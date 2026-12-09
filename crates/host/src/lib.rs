@@ -13,7 +13,9 @@
 //!
 //! Every command is fixed here; none comes from the input. Callers pass file content as bytes.
 
+pub mod apt;
 mod dotenv;
+pub mod download;
 mod egress;
 mod file;
 mod fs;
@@ -46,7 +48,7 @@ pub use dotenv::{
     dotenv_check, dotenv_edit, dotenv_keys, Pair as DotenvPair, Report as DotenvReport,
     Written as DotenvWritten,
 };
-pub use egress::{curl_proxy, egress_proxy, plain_proxy};
+pub use egress::{egress_proxy, plain_proxy};
 pub use file::{file_ensure, read_file_source, FileEnsure};
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed, PackageEnsure};
@@ -235,9 +237,12 @@ pub trait System {
         })
     }
 
-    /// The node's egress proxy every download from the node goes through ([`egress_proxy`]).
-    fn egress_proxy(&self) -> Option<String> {
-        egress_proxy()
+    /// Downloads a file to a new path using the Node's egress settings.
+    ///
+    /// # Errors
+    /// The request, download policy, or destination file fails.
+    fn download(&self, request: &download::Download<'_>, destination: &Path) -> Result<(), String> {
+        download::fetch(request, destination)
     }
 
     /// A user's id by name.

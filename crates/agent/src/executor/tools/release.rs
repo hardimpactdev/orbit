@@ -9,32 +9,33 @@
 //!   (`tool.release_destination_unmanaged`).
 //! - The download is checked against its SHA-256 before anything is unpacked (`tool.release_checksum_mismatch`), the
 //!   binary is checked (`tool.release_layout_mismatch`), and a new link moves onto the link with one rename.
-//! - Any failure removes the new folder and keeps the old link.
+//! - A failed check restores the previous link when its binary is usable. Cleanup keeps any live target.
 //!
-//! Additions for Omega: the Conn Server is a release Tool, so a `unit` is restarted after the switch and checked active;
-//! a unit that does not come back gets the old link and a restart again (`tool.release_restart_failed`). The tarball's
+//! A Tool with a `unit` restarts it after the switch and checks that it is active. If the check fails, the agent
+//! restores a usable previous binary and restarts the unit again. The tarball's
 //! SHA-256 is kept as `.orbit-sha256` so a new pin for the same version reinstalls, and the result reports both digests
 //! so the Gateway can compare them with the observer's. Versions other than the new and the previous one are pruned.
 
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use orbit_host::download::{Download, Transport};
 use orbit_host::{System, strings};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use super::apt::{Apt, Kind, valid_package};
 use super::{ToolError, ToolInput, process_targets, verify_processes, write_file};
+use crate::executor::agent_install::runtime::sha256_file;
 use crate::executor::processes::check::Revert;
 
 /// The largest tarball a release download may be.
 const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What the Gateway pins for one release Tool version.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ReleaseInput {
     /// The tarball (`.tar.gz`), `https` only.
     pub url: String,
@@ -45,6 +46,17 @@ pub struct ReleaseInput {
     /// A systemd unit to restart after the switch, for a service such as the Conn Server.
     #[serde(default)]
     pub unit: Option<String>,
+}
+
+impl std::fmt::Debug for ReleaseInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReleaseInput")
+            .field("sha256", &self.sha256)
+            .field("source", &self.source)
+            .field("unit", &self.unit)
+            .finish_non_exhaustive()
+    }
 }
 
 fn valid_version(version: &str) -> bool {
@@ -187,20 +199,6 @@ fn linked(layout: &Layout, source: &str) -> Result<Option<Linked>, ToolError> {
     }))
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
 /// A folder removed when dropped, unless kept.
 struct Scratch(Option<PathBuf>);
 
@@ -260,31 +258,21 @@ fn restart<S: System>(system: &S, unit: &str) -> Result<(), String> {
 
 /// Installs, updates or converges one release Tool to its pinned version.
 /// Downloads `release`'s tarball to `tarball` through the node's egress proxy and checks its SHA-256 before anything is
-/// unpacked. The URL goes to curl on standard input, never in its arguments.
+/// unpacked.
 pub(crate) fn download<S: System>(
     system: &S,
     release: &ReleaseInput,
     tarball: &Path,
 ) -> Result<(), ToolError> {
-    let config = format!(
-        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n{}",
-        release.url,
-        tarball.display(),
-        orbit_host::curl_proxy(system.egress_proxy().as_deref())
-    );
-    let exit = system
-        .exec(
-            660,
-            &strings(&["/usr/bin/curl", "--config", "-"]),
-            Some(config.as_bytes()),
-        )
-        .map_err(|e| ToolError::new("tool.release_download_failed", format!("curl: {e}")))?;
-    if !exit.success() {
-        return Err(ToolError::new(
-            "tool.release_download_failed",
-            format!("the download failed (curl exit {:?})", exit.code),
-        ));
-    }
+    let request = Download {
+        url: &release.url,
+        timeout: Duration::from_secs(600),
+        max_bytes: MAX_TARBALL_BYTES,
+        transport: Transport::Https,
+    };
+    system
+        .download(&request, tarball)
+        .map_err(|error| ToolError::new("tool.release_download_failed", error))?;
     let found = sha256_file(tarball)
         .map_err(|e| ToolError::new("tool.release_failed", format!("tarball: {e}")))?;
     if found != release.sha256 {
@@ -294,6 +282,11 @@ pub(crate) fn download<S: System>(
         ));
     }
     Ok(())
+}
+
+fn executable(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// Unpacks `tarball` into `folder` and returns `release.source` in it, which must be an executable file.
@@ -322,9 +315,7 @@ pub(crate) fn unpack<S: System>(
             )
         })?;
     let binary = folder.join(&release.source);
-    let executable = fs::symlink_metadata(&binary)
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if !executable {
+    if !executable(&binary) {
         return Err(ToolError::new(
             "tool.release_layout_mismatch",
             format!("the tarball has no executable {}", release.source),
@@ -371,7 +362,9 @@ pub fn write<S: System>(
                 ),
             ));
         }
-        if current.version == version && current.sha256.as_deref() == Some(release.sha256.as_str())
+        if current.version == version
+            && current.sha256.as_deref() == Some(release.sha256.as_str())
+            && executable(&current.target)
         {
             return Ok(answer(input, &layout, "unchanged", current, unit, false));
         }
@@ -383,7 +376,7 @@ pub fn write<S: System>(
     }
 
     // Every Process that will restart on the new version is found before anything changes.
-    let targets = process_targets(apt, input)?;
+    let mut targets = process_targets(apt, input)?;
 
     let failed = |what: &str, e: std::io::Error| {
         ToolError::new("tool.release_failed", format!("{what}: {e}"))
@@ -430,58 +423,67 @@ pub fn write<S: System>(
         return Err(failed("link", e));
     }
     // The switch back: the old link, or none, and the unit restarted on it.
-    let switch_back = || -> Result<(), String> {
+    let switch_back = || -> Result<(), Revert> {
+        let live = fs::read_link(&layout.link).map_err(|e| Revert::Failed(format!("link: {e}")))?;
+        if live != binary {
+            return Err(Revert::Failed(
+                "the live link changed during the write".into(),
+            ));
+        }
         if let Some(old) = &current {
+            if !executable(&old.target) {
+                return Err(Revert::Unavailable(
+                    "the previous release binary is missing or unusable".into(),
+                ));
+            }
             let back = layout.link.with_extension(format!("back-{run}"));
-            std::os::unix::fs::symlink(&old.target, &back)
+            if let Err(e) = std::os::unix::fs::symlink(&old.target, &back)
                 .and_then(|()| fs::rename(&back, &layout.link))
-                .map_err(|e| format!("link: {e}"))?;
+            {
+                let _ = fs::remove_file(&back);
+                return Err(Revert::Failed(format!("link: {e}")));
+            }
         } else {
             match fs::remove_file(&layout.link) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("link: {e}"));
+                    return Err(Revert::Failed(format!("link: {e}")));
                 }
                 _ => {}
             }
         }
         match unit {
-            Some(unit) => restart(system, unit),
-            None => Ok(()),
+            Some(unit) if current.is_some() => restart(system, unit).map_err(Revert::Failed),
+            _ => Ok(()),
         }
     };
-    let restore = |why: String| {
-        let _ = switch_back();
-        why
+    let restore = |error: ToolError| match switch_back() {
+        Ok(()) => error,
+        Err(cause) => error.with_failed_revert(cause),
     };
     // Every error from here on has switched back, or tried to.
     let switched = (|| {
         if fs::read_link(&layout.link).ok().as_deref() != Some(binary.as_path()) {
-            return Err(ToolError::new(
+            return Err(restore(ToolError::new(
                 "tool.release_link_failed",
-                restore(format!(
-                    "{} does not point at the new binary",
-                    layout.link.display()
-                )),
-            ));
+                format!("{} does not point at the new binary", layout.link.display()),
+            )));
         }
         let restarted = match unit {
             Some(unit) => {
                 restart(system, unit)
-                    .map_err(|e| ToolError::new("tool.release_restart_failed", restore(e)))?;
+                    .map_err(|e| restore(ToolError::new("tool.release_restart_failed", e)))?;
                 true
             }
             None => false,
         };
         // Every Process that runs this Tool's program restarts on the new version; one that fails switches the Tool
         // back.
-        verify_processes(apt, input, targets, || {
-            switch_back().map_err(Revert::Failed)
-        })?;
+        verify_processes(apt, input, &mut targets, switch_back)?;
         Ok(restarted)
     })();
     // The folder the link points at stays, so the live binary never dangles: on success, and when a switch back
     // failed and left the link on the new version.
-    if switched.is_ok() || fs::read_link(&layout.link).ok().as_deref() == Some(binary.as_path()) {
+    if switched.is_ok() || !safe_to_remove_folder(&layout.link, &folder) {
         new_folder.keep();
     }
     let restarted = switched?;
@@ -503,6 +505,14 @@ pub fn write<S: System>(
         sha256: Some(release.sha256.clone()),
     };
     Ok(answer(input, &layout, "applied", &now, unit, restarted))
+}
+
+/// Keep the release when the live link still leads into it or cannot be read.
+fn safe_to_remove_folder(link: &Path, folder: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => !target.starts_with(folder),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Drops the link and Orbit's version folders. A unit is left as it is.

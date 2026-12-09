@@ -1,10 +1,11 @@
-//! Tool actions against a fake apt, dpkg, gpg and curl that keep a package database and record every command.
+//! Tool actions against a fake apt, dpkg, gpg and downloads that keep a package database and record every command.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use orbit_host::Exit;
+use orbit_host::download::{Download, Transport};
 use serde_json::json;
 
 use super::*;
@@ -27,9 +28,8 @@ struct Fake {
     /// The unit stays inactive after a restart.
     unit_fails: RefCell<bool>,
     calls: RefCell<Vec<Vec<String>>>,
-    stdins: RefCell<Vec<String>>,
-    /// The node's egress proxy.
-    proxy: Option<String>,
+    downloads: RefCell<Vec<String>>,
+    broken_sources: RefCell<Option<PathBuf>>,
 }
 
 impl Fake {
@@ -75,8 +75,17 @@ fn last(argv: &[String]) -> &str {
 }
 
 impl System for Fake {
-    fn egress_proxy(&self) -> Option<String> {
-        self.proxy.clone()
+    fn download(&self, request: &Download<'_>, output: &Path) -> Result<(), String> {
+        self.downloads.borrow_mut().push(request.url.to_owned());
+        let bytes = match request.transport {
+            Transport::Https => self.tarball.borrow(),
+            _ => self.key.borrow(),
+        };
+        fs::write(
+            output,
+            bytes.as_deref().ok_or("unexpected HTTP status 404")?,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn run_clean(&self, _: Duration, argv: &[String]) -> Result<String, String> {
@@ -147,7 +156,12 @@ impl System for Fake {
             if let Some(err) = self.update_error.borrow().clone() {
                 return Err(err);
             }
-            return if *self.update_fails.borrow() {
+            let broken_sources = self
+                .broken_sources
+                .borrow()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            return if *self.update_fails.borrow() || broken_sources {
                 Err("E: Failed to fetch".into())
             } else {
                 Ok(String::new())
@@ -179,48 +193,10 @@ impl System for Fake {
         Err(format!("unexpected change {argv:?}"))
     }
 
-    fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+    fn exec(&self, _: u32, argv: &[String], _: Option<&[u8]>) -> Result<Exit, String> {
         self.calls.borrow_mut().push(argv.to_vec());
-        let stdin = stdin
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .unwrap_or_default();
-        self.stdins.borrow_mut().push(stdin.clone());
-        let ok = |stdout: String| {
-            Ok(Exit {
-                code: Some(0),
-                stdout: stdout.into_bytes(),
-                stderr: Vec::new(),
-            })
-        };
-        if argv[0] == "/usr/bin/curl" {
-            let output = stdin
-                .lines()
-                .find_map(|l| l.strip_prefix("output = \""))
-                .and_then(|l| l.strip_suffix('"'))
-                .unwrap();
-            if output.ends_with("release.tar.gz") {
-                let Some(bytes) = self.tarball.borrow().clone() else {
-                    return Ok(Exit {
-                        code: Some(22),
-                        stdout: Vec::new(),
-                        stderr: b"404".to_vec(),
-                    });
-                };
-                std::fs::write(output, bytes).unwrap();
-                return ok(String::new());
-            }
-            let Some(bytes) = self.key.borrow().clone() else {
-                return Ok(Exit {
-                    code: Some(22),
-                    stdout: Vec::new(),
-                    stderr: b"404".to_vec(),
-                });
-            };
-            std::fs::write(output, bytes).unwrap();
-            return ok(String::new());
-        }
         if argv[0] == "/usr/bin/systemctl" {
-            let code = if *self.unit_fails.borrow() { 3 } else { 0 };
+            let code = if self.unit_fails.replace(false) { 3 } else { 0 };
             return Ok(Exit {
                 code: Some(code),
                 stdout: Vec::new(),
@@ -643,9 +619,10 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
     let apt = apt(&fake, &root);
     let repo: Repository = serde_json::from_value(repository_value()).unwrap();
     *fake.key.borrow_mut() = Some(ARMORED.to_vec());
-    let out = apt.publish(&repo, &["rex".into()]).unwrap();
-    assert_eq!(out["status"], "ready");
-    assert_eq!(out["key_changed"], true);
+    let packages = ["rex".into()];
+    let out = apt.publish(&repo, &packages).unwrap();
+    assert_eq!(out.status, "ready");
+    assert!(out.key_changed);
     let keyring = fs::read(apt.keyring("rex")).unwrap();
     assert!(
         !keyring.starts_with(b"-----BEGIN"),
@@ -666,12 +643,7 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
             "a secret in argv: {argv:?}"
         );
     }
-    assert!(
-        fake.stdins
-            .borrow()
-            .iter()
-            .any(|s| s.contains("url = \"https://user:tok3n@"))
-    );
+    assert_eq!(fake.downloads.borrow().len(), 1);
     let update = fake
         .calls
         .borrow()
@@ -688,9 +660,10 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
 
     // A repeat with the same key fetches nothing.
     fake.calls.borrow_mut().clear();
-    let out = apt.publish(&repo, &["rex".into()]).unwrap();
-    assert_eq!(out["key_changed"], false);
-    assert_eq!(fake.ran("/usr/bin/curl"), 0);
+    let packages = ["rex".into()];
+    let out = apt.publish(&repo, &packages).unwrap();
+    assert!(!out.key_changed);
+    assert_eq!(fake.downloads.borrow().len(), 1);
 }
 
 #[test]
@@ -703,7 +676,7 @@ fn a_keyring_with_two_primary_keys_publishes_only_the_recorded_one() {
         let repo: Repository = serde_json::from_value(value).unwrap();
         *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
         let out = apt.publish(&repo, &[]).unwrap();
-        assert_eq!(out["key_changed"], true);
+        assert!(out.key_changed);
         assert_eq!(
             keys_in(&apt.keyring("rex")),
             [recorded, subkey],
@@ -712,8 +685,8 @@ fn a_keyring_with_two_primary_keys_publishes_only_the_recorded_one() {
 
         // A repeat reads the one-key keyring as the recorded key and fetches nothing.
         fake.calls.borrow_mut().clear();
-        assert_eq!(apt.publish(&repo, &[]).unwrap()["key_changed"], false);
-        assert_eq!(fake.ran("/usr/bin/curl"), 0);
+        assert!(!apt.publish(&repo, &[]).unwrap().key_changed);
+        assert_eq!(fake.downloads.borrow().len(), 1);
     }
 }
 
@@ -790,17 +763,15 @@ fn a_tool_from_a_repository_is_preferred_only_once_verified() {
         "the candidate comes from the repository alone"
     );
 
-    // A refused write leaves the package out of the preference.
+    // A refused first write leaves a freshly published repository's pins as they were.
     let fresh = Fake::default();
     fresh.offer("rex", &["0.9.0"]);
     *fresh.update_fails.borrow_mut() = true;
     let apt = Apt {
         system: &fresh,
-        root: apt.root.clone(),
-        prefix: "orbit".into(),
-        checks: &Healthy,
-        reserved: reserved::Reserved::new(),
+        ..apt
     };
+    apt.pin(input.repository.as_ref().unwrap(), &[]).unwrap();
     write(&apt, Kind::Install, &input, true).unwrap_err();
     assert_eq!(
         read(apt.preferences_file("rex")),
@@ -970,54 +941,6 @@ fn a_release_tool_installs_checks_its_digest_switches_and_restarts() {
         (Some("unchanged"), Some(false))
     );
     assert_eq!(fake.ran("restart"), 1);
-}
-
-#[test]
-fn a_release_download_goes_through_the_nodes_egress_proxy() {
-    let fake = Fake {
-        proxy: Some("http://10.232.2.1:3128".into()),
-        ..Fake::default()
-    };
-    let root = root();
-    let apt = apt(&fake, &root);
-    let (bytes, sha) = tarball("0.7.1");
-    *fake.tarball.borrow_mut() = Some(bytes);
-    write(
-        &apt,
-        Kind::Install,
-        &release_tool("0.7.1", &sha, false),
-        true,
-    )
-    .unwrap();
-    let downloads: Vec<String> = fake
-        .stdins
-        .borrow()
-        .iter()
-        .filter(|s| s.contains("release.tar.gz"))
-        .cloned()
-        .collect();
-    assert_eq!(downloads.len(), 1, "{downloads:?}");
-    assert!(
-        downloads[0].contains("proxy = \"http://10.232.2.1:3128\"\n"),
-        "{}",
-        downloads[0]
-    );
-}
-
-#[test]
-fn a_release_download_without_an_egress_proxy_names_none() {
-    let (fake, root) = (Fake::default(), root());
-    let apt = apt(&fake, &root);
-    let (bytes, sha) = tarball("0.7.1");
-    *fake.tarball.borrow_mut() = Some(bytes);
-    write(
-        &apt,
-        Kind::Install,
-        &release_tool("0.7.1", &sha, false),
-        true,
-    )
-    .unwrap();
-    assert!(!fake.stdins.borrow().iter().any(|s| s.contains("proxy")));
 }
 
 #[test]
@@ -1496,4 +1419,209 @@ fn a_constrained_update_stops_at_a_candidate_outside_it() {
     )
     .unwrap_err();
     assert_eq!(error.code, "tool.installed_version_unparseable");
+}
+
+#[test]
+fn failed_repository_publish_removes_written_files_and_restores_previous_ones() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+
+    // Unrelated repository files stay untouched on any failure.
+    let other_sources = apt.sources("other");
+    write_file(&other_sources, b"keep-me\n", 0o644).unwrap();
+
+    // 1. Fresh add whose index refresh fails leaves no files behind.
+    let mut broken_value = repository_value();
+    broken_value["auth"] = json!({"login": "robot", "password": "secret"});
+    let repo_v1: Repository = serde_json::from_value(broken_value.clone()).unwrap();
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
+    *fake.update_fails.borrow_mut() = true;
+    let error = apt.publish(&repo_v1, &["rex".into()]).unwrap_err();
+    assert_eq!(error.code, "tool.repository_unavailable");
+    for path in [
+        apt.preferences_file("rex"),
+        apt.keyring("rex"),
+        apt.sources("rex"),
+        apt.auth("rex"),
+    ] {
+        assert!(
+            !path.exists(),
+            "failed publish left {} behind",
+            path.display()
+        );
+    }
+    assert_eq!(read(other_sources.clone()), "keep-me\n");
+
+    // 2. Successful publish establishes v1 on disk.
+    *fake.update_fails.borrow_mut() = false;
+    apt.publish(&repo_v1, &["rex".into()]).unwrap();
+    let v1_pref = fs::read(apt.preferences_file("rex")).unwrap();
+    let v1_gpg = fs::read(apt.keyring("rex")).unwrap();
+    let v1_sources = fs::read(apt.sources("rex")).unwrap();
+    let v1_auth = fs::read(apt.auth("rex")).unwrap();
+
+    // 3. Re-publish with a new URI, key, pins and removed auth fails on refresh: v1 is restored verbatim.
+    let mut v2_value = repository_value();
+    v2_value["uris"] = json!(["https://broken.example.com/rex"]);
+    v2_value["signing_key"]["fingerprint"] = json!(OLD_FP);
+    let repo_v2: Repository = serde_json::from_value(v2_value).unwrap();
+    *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
+    *fake.update_fails.borrow_mut() = true;
+    let error = apt
+        .publish(&repo_v2, &["rex".into(), "rex-extra".into()])
+        .unwrap_err();
+    assert_eq!(error.code, "tool.repository_unavailable");
+    assert_eq!(fs::read(apt.preferences_file("rex")).unwrap(), v1_pref);
+    assert_eq!(fs::read(apt.keyring("rex")).unwrap(), v1_gpg);
+    assert_eq!(fs::read(apt.sources("rex")).unwrap(), v1_sources);
+    assert_eq!(fs::read(apt.auth("rex")).unwrap(), v1_auth);
+    assert_eq!(
+        fs::metadata(apt.auth("rex")).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "restored auth file keeps 0600 mode"
+    );
+}
+
+#[test]
+fn failed_repository_publish_in_converge_does_not_poison_unrelated_tools() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
+    // Any apt-get update fails while `orbit-rex.sources` exists on disk.
+    *fake.broken_sources.borrow_mut() = Some(apt.sources("rex"));
+    fake.offer("ripgrep", &["14.0"]);
+    let (bytes, sha) = tarball("1.0.0");
+    *fake.tarball.borrow_mut() = Some(bytes);
+
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "repositories": [{"repository": repository_value(), "packages": ["rex"]}],
+        "tools": [
+            {"id": 1, "manager": "apt", "package": "rex", "repository": repository_value(), "repository_packages": ["rex"]},
+            {"id": 2, "manager": "apt", "package": "ripgrep", "package_owned": true},
+            {
+                "id": 3,
+                "manager": "release",
+                "package": "conn-server",
+                "desired_version": "1.0.0",
+                "package_owned": false,
+                "release": {
+                    "url": "https://github.com/nckrtl/conn/releases/download/x.tar.gz",
+                    "sha256": sha,
+                    "source": "conn-server/conn-server",
+                    "unit": "conn-server.service"
+                }
+            }
+        ],
+    }))
+    .unwrap();
+    let out = converge(&apt, &input).unwrap();
+    assert_eq!(out["repositories"][0]["status"], "failed");
+    assert_eq!(
+        out["repositories"][0]["error_code"],
+        "tool.repository_unavailable"
+    );
+    assert!(
+        !apt.sources("rex").exists(),
+        "failed repository was cleaned up before apt refresh"
+    );
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["error_code"], "tool.repository_failed");
+    assert_eq!(tools[1]["outcome"], "applied");
+    assert_eq!(tools[1]["installed_version"], "14.0");
+    assert_eq!(tools[2]["outcome"], "applied");
+    assert_eq!(tools[2]["installed_version"], "1.0.0");
+    assert_eq!(out["changed"], 2);
+}
+
+#[test]
+fn a_missing_rollback_binary_keeps_the_live_release() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let (old, old_sha) = tarball("0.7.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt,
+        Kind::Install,
+        &release_tool("0.7.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let previous = fs::read_link(&link).unwrap();
+    let checks = FakeChecks::new(|| {
+        if previous.exists() {
+            fs::remove_file(&previous).unwrap();
+        }
+        false
+    });
+    let apt = Apt {
+        checks: &checks,
+        ..apt
+    };
+    let (new, new_sha) = tarball("0.7.1");
+    *fake.tarball.borrow_mut() = Some(new);
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("0.7.1", &new_sha, true)),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.rollback_unavailable");
+    assert_ne!(fs::read_link(&link).unwrap(), previous);
+    assert!(
+        read(link).contains("0.7.1"),
+        "the live binary remains runnable"
+    );
+}
+
+#[test]
+fn switching_repository_drops_the_old_pin_only_on_success() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let old = repository_value();
+    let mut new = repository_value();
+    new["name"] = json!("next");
+    new["uris"] = json!(["https://next.example.com/"]);
+    let old_repo = serde_json::from_value(old.clone()).unwrap();
+    let new_repo = serde_json::from_value(new.clone()).unwrap();
+    apt.pin(&old_repo, &["rex".into(), "rex-tools".into()])
+        .unwrap();
+    apt.pin(&new_repo, &["next-tools".into()]).unwrap();
+    let old_pins = read(apt.preferences_file("rex"));
+    let new_pins = read(apt.preferences_file("next"));
+    let input = tool(json!({
+        "package": "rex", "package_owned": true, "desired_version": "1.0",
+        "repository": new, "repository_packages": ["next-tools", "rex"],
+        "previous_repository": {"repository": old, "packages": ["rex-tools"]}
+    }));
+    fake.has("rex", "1.0");
+    assert_eq!(
+        write(&apt, Kind::Update, &input, true).unwrap_err().code,
+        "tool.desired_version_unavailable"
+    );
+    assert_eq!(read(apt.preferences_file("rex")), old_pins);
+    assert_eq!(read(apt.preferences_file("next")), new_pins);
+
+    fake.offer("rex", &["1.0"]);
+    let out = write(&apt, Kind::Update, &input, true).unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert_eq!(fake.installs(), 0, "the requested version already runs");
+    assert!(read(apt.preferences_file("rex")).starts_with("Package: rex-tools\n"));
+    assert!(read(apt.preferences_file("next")).starts_with("Package: next-tools rex\n"));
+
+    let archive = tool(json!({
+        "package": "rex", "package_owned": true,
+        "previous_repository": {"repository": new, "packages": ["next-tools"]}
+    }));
+    let out = write(&apt, Kind::Update, &archive, true).unwrap();
+    assert_eq!(out["outcome"], "applied");
+    assert!(read(apt.preferences_file("next")).starts_with("Package: next-tools\n"));
+    assert!(fake.calls.borrow().iter().any(|args| {
+        args.iter().any(|arg| arg == "policy")
+            && args.iter().any(|arg| arg == "Dir::State::status=/dev/null")
+            && !args
+                .iter()
+                .any(|arg| arg.starts_with("Dir::Etc::sourcelist="))
+    }));
 }

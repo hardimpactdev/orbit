@@ -1746,3 +1746,120 @@ async fn failed_tool_writes_can_only_be_retried_by_their_verb(app: Application) 
         assert_eq!(body["error"]["code"], "tool.state_invalid");
     }
 }
+
+#[test]
+fn tool_converge_records_repository_outcomes_and_moves_only_confirmed_pins() {
+    fn reply(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        assert_eq!(kind, orbit_proto::action::TOOL_CONVERGE);
+        let tool = &params["tools"][0];
+        assert_eq!(tool["repository"]["name"], "new");
+        assert_eq!(tool["previous_repository"]["repository"]["name"], "old");
+        assert_eq!(tool["previous_repository"]["packages"], json!([]));
+        assert_eq!(params["repositories"][0]["packages"], json!([]));
+        Ok(json!({
+            "repositories": [
+                {"name": "new", "status": "ready", "key_changed": false},
+                {"name": "broken", "status": "failed", "error_code": "tool.repository_unavailable"},
+                {"name": "unused", "status": "removed"}
+            ],
+            "tools": [{
+                "id": tool["id"], "package": "gh", "manager": "apt",
+                "status": "installed", "outcome": "applied", "installed_version": "1.0"
+            }]
+        }))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(reply);
+    let app = crate::app::testing_on(
+        &dir.path().join("gateway.db"),
+        &key,
+        std::sync::Arc::clone(&agent),
+    );
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        node("n1").await;
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let old = tdb::upsert_repository("n1", "old", &definition(), None, now)
+            .await
+            .unwrap();
+        let new = tdb::upsert_repository("n1", "new", &definition(), None, now)
+            .await
+            .unwrap();
+        let broken = tdb::upsert_repository("n1", "broken", &definition(), None, now)
+            .await
+            .unwrap();
+        let unused = tdb::upsert_repository("n1", "unused", &definition(), None, now)
+            .await
+            .unwrap();
+        tdb::set_repository_status(new.id, "failed", Some("tool.repository_failed"), now)
+            .await
+            .unwrap();
+
+        let tool = tdb::insert(
+            &tdb::NewTool {
+                node: "n1",
+                manager: "apt",
+                package: "gh",
+                desired_version: Some("1.0"),
+                version_constraint: None,
+                apt_repository_id: Some(old.id),
+                release: None,
+                status: "installed",
+                installed_version: Some("1.0"),
+                owned: true,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        tdb::set_intent(tool.id, Some("1.0"), Some(new.id), None, "updating", now)
+            .await
+            .unwrap();
+        let tool = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(
+            tdb::repository_packages(old.id, None).await.unwrap(),
+            ["gh"]
+        );
+        assert_eq!(
+            tdb::get_repository(old.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .tool_count,
+            1
+        );
+        let state = state(&app).await;
+        let error =
+            crate::operations::tools::converge_tools(&state, "n1", &[tool], "tool-proof".into())
+                .await
+                .unwrap_err();
+        assert_eq!(error.code(), "tool.converge_failed");
+        let applied = tdb::get_repository(new.id).await.unwrap().unwrap();
+        assert_eq!(applied.status, "ready");
+        assert_eq!(applied.error_code, None);
+        let failed = tdb::get_repository(broken.id).await.unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(
+            failed.error_code.as_deref(),
+            Some("tool.repository_unavailable")
+        );
+        assert!(tdb::get_repository(unused.id).await.unwrap().is_none());
+        assert_eq!(
+            tdb::repository_packages(new.id, None).await.unwrap(),
+            ["gh"]
+        );
+        assert_eq!(
+            tdb::get_repository(old.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .tool_count,
+            0
+        );
+    }));
+}

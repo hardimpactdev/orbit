@@ -71,9 +71,15 @@ pub fn current(root: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Points `current` at `version` with one rename, so a reader sees the old or the new version and
-/// never a missing link.
+/// Points `current` at a complete agent version with one rename.
 pub fn flip(root: &Path, version: &str) -> io::Result<()> {
+    if !valid_version(version) {
+        return Err(io::Error::other("invalid agent version"));
+    }
+    let binary = fs::symlink_metadata(agent(root, version))?;
+    if !binary.is_file() || binary.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::other("agent version has no usable binary"));
+    }
     let staged = root.join(format!(".{CURRENT}.{}.flip", std::process::id()));
     match fs::remove_file(&staged) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -201,6 +207,7 @@ mod tests {
         let root = root();
         fs::create_dir_all(root.join("v1/bin")).unwrap();
         fs::write(root.join("v1").join(AGENT), "old agent").unwrap();
+        fs::set_permissions(agent(&root, "v1"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("v1/.orbit-sha256"), "v1sha\n").unwrap();
         flip(&root, "v1").unwrap();
 
@@ -264,12 +271,24 @@ mod tests {
     }
 
     #[test]
-    fn flip_replaces_the_link_and_leaves_no_staged_link() {
+    fn flip_requires_a_usable_target_and_keeps_the_live_agent_on_failure() {
         let root = root();
+        for version in ["v1", "v2"] {
+            let download = root.join(".download");
+            fs::write(&download, version).unwrap();
+            build(&root, version, &download, &[]).unwrap();
+        }
         flip(&root, "v1").unwrap();
         flip(&root, "v2").unwrap();
+        fs::remove_file(agent(&root, "v1")).unwrap();
+
+        assert!(flip(&root, "v1").is_err());
         assert_eq!(current(&root).unwrap().as_deref(), Some("v2"));
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(root.join("current").join(AGENT)).unwrap(),
+            "v2"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 

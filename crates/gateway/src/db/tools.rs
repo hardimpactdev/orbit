@@ -496,9 +496,12 @@ pub async fn process_tool(process: i64) -> Result<Option<i64>> {
         .flatten())
 }
 
-/// The owned packages of a repository on its node, `but` left out.
+/// Owned packages last confirmed on a repository, excluding `but` and pending removals.
 pub async fn repository_packages(repository_id: i64, but: Option<i64>) -> Result<Vec<String>> {
-    sql("SELECT package FROM tools WHERE apt_repository_id = ?1 AND owned = 1 AND (?2 IS NULL OR id != ?2)
+    sql("SELECT package FROM tools WHERE
+         CASE WHEN confirmed_intent IS NULL THEN apt_repository_id
+              ELSE json_extract(confirmed_intent, '$.apt_repository_id') END = ?1
+         AND owned = 1 AND (?2 IS NULL OR id != ?2)
          AND status != 'removing' AND coalesce(failed_operation, '') != 'remove' ORDER BY package")?
     .bind(repository_id)
     .bind(but)
@@ -546,7 +549,10 @@ macro_rules! repository_select {
     ($rest:literal) => {
         concat!(
             "SELECT r.id, r.node, r.name, r.definition, r.auth, r.status, r.error_code,
-                (SELECT COUNT(*) FROM tools t WHERE t.apt_repository_id = r.id), r.created_at, r.updated_at
+                (SELECT COUNT(*) FROM tools t WHERE t.node = r.node AND
+                    (t.apt_repository_id = r.id OR (t.owned = 1 AND
+                     json_extract(t.confirmed_intent, '$.apt_repository_id') = r.id))),
+                r.created_at, r.updated_at
              FROM apt_repositories r ",
             $rest
         )

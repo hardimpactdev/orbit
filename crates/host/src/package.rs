@@ -270,15 +270,7 @@ fn pin_available(system: &impl System, package: &str, version: &str) -> Result<b
                 format!("apt-cache madison: {detail}"),
             )
         })?;
-    Ok(stdout.lines().any(|line| {
-        let mut parts = line.split('|');
-        let name = parts.next().map(str::trim);
-        let found = parts.next().map(str::trim);
-        let archive = parts.next().map(str::trim);
-        name == Some(package)
-            && found == Some(version)
-            && archive.is_some_and(|archive| !archive.is_empty())
-    }))
+    Ok(crate::apt::madison_lists(&stdout, package, version))
 }
 
 fn install(

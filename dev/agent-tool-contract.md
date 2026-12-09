@@ -94,7 +94,7 @@ Older agents send none of these; the fields default to `null`.
 | `tool.core` | The agent Tool cannot be removed or turned off. |
 | `tool.package_invalid` | The agent manager writes only `orbit-agent`. |
 | `tool.release_invalid` | Missing or bad `desired_version`, `release`, `url`, `sha256` or `source`, or a `unit` set. |
-| `tool.release_download_failed` | curl could not fetch the tarball. |
+| `tool.release_download_failed` | The agent could not download the tarball. |
 | `tool.release_checksum_mismatch` | The tarball is not the pin. Nothing changed. |
 | `tool.release_layout_mismatch` | The tarball has no executable `source`. Nothing changed. |
 | `tool.agent_not_in_runtime` | The agent does not run from `/opt/<prefix>-agent/<version>/bin/orbit-agent`. |
@@ -124,3 +124,27 @@ JetStream order and receipt):
 5. `tool.remove`: `tool.core`.
 
 The container-agent restart is covered by unit tests only: the VM had no network to install Incus.
+
+
+## Fan-out clone proof
+
+On a Sabre or Shark clone, install and update a checksummed release Tool through `orbit-proxy`. Confirm that the relay
+receives the HTTPS CONNECT request and the static `NO_PROXY` entries still reach local services. Force a Process check
+failure after removing the previous binary from the clone. The new link must still resolve to an executable.
+
+Publish a signed apt repository, then fail its index refresh during a replacement. Verify that the source, keyring,
+preferences, and root-only login are restored. Converge Tools from that repository and from a working source. Verify the
+Gateway records the repository failure and the working Tool result. Move a Tool to another repository and then to the
+default archive. Confirm that only packages still owned on the previous source retain their preferences.
+
+Compare the shared agent CLI Tool records and the binaries reported by the clone with these tested versions:
+
+| Tool | Version |
+| --- | --- |
+| Claude Code | `2.1.337` |
+| Codex | `0.174.0` |
+| Grok CLI | `1.0.106` |
+| agy | `1.5.26` |
+
+Avoid Claude Code `2.1.333` through `2.1.336` and defer `2.1.339`. Upgrade agy from `1.5.25` with
+`AGY_CLI_DISABLE_AUTO_UPDATE=true` still set in the Conn unit. Never run `grok update --channel unified`.

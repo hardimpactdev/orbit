@@ -86,7 +86,6 @@ pub(super) fn check_paths(steps: &[Step]) -> Result<(), ActionError> {
             Step::Fetch { dest, .. } => {
                 let owner = Owned::root(dest, 0o644);
                 check_path(dest, Kind::File, &owner)?;
-                check_path(&format!("{dest}.part"), Kind::File, &owner)?;
             }
             Step::Release {
                 prefix,

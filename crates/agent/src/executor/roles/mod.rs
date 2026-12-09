@@ -302,6 +302,10 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
+    /// Checks the built runtime before its version is made current.
+    RuntimeCheck {
+        version_dir: String,
+    },
     /// Incus from the pinned `.deb` files on a node without it, and on a nested node the drop-in that runs it without
     /// AppArmor ([`instances::incus_install`]).
     IncusInstall {
@@ -621,7 +625,10 @@ pub(crate) mod tests {
     /// Every name a step creates or removes on the node.
     fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
-            Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
+            Step::OsRelease { .. }
+            | Step::Packages(_)
+            | Step::WaitHttp { .. }
+            | Step::RuntimeCheck { .. } => vec![],
             Step::User { name, home } => vec![name.clone(), home.clone()],
             Step::Dir(o) | Step::File { owned: o, .. } | Step::KeyFile { owned: o, .. } => {
                 vec![o.path.clone()]

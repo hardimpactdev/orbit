@@ -1,5 +1,4 @@
-//! The node's egress proxy: the plain HTTP relay in the executor's own `HTTPS_PROXY`. Every download from the node takes
-//! it, though each one runs with a cleared environment: Git through `https_proxy`, curl through its `proxy` setting.
+//! The credential-free HTTP relay used by Node and Instance clients.
 
 /// The node's egress proxy, when the executor's `HTTPS_PROXY` names a plain relay ([`plain_proxy`]).
 #[must_use]
@@ -10,7 +9,7 @@ pub fn egress_proxy() -> Option<String> {
 }
 
 /// Whether `value` is a plain HTTP relay, `http://<host>:<port>` with an optional final `/`: no credentials, path or query,
-/// so it can go in a child's environment or a curl config without carrying a secret or another setting.
+/// so it can go in a client's environment without carrying a secret or another setting.
 #[must_use]
 pub fn plain_proxy(value: &str) -> bool {
     let Some((host, port)) = value
@@ -30,15 +29,9 @@ pub fn plain_proxy(value: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
-/// The curl config line that sends a download through `proxy`, or nothing without one.
-#[must_use]
-pub fn curl_proxy(proxy: Option<&str>) -> String {
-    proxy.map_or_else(String::new, |proxy| format!("proxy = \"{proxy}\"\n"))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{curl_proxy, plain_proxy};
+    use super::plain_proxy;
 
     #[test]
     fn a_proxy_is_a_plain_relay_without_credentials_or_url_overrides() {
@@ -60,14 +53,5 @@ mod tests {
         ] {
             assert!(!plain_proxy(url), "{url}");
         }
-    }
-
-    #[test]
-    fn curl_takes_the_proxy_in_its_config() {
-        assert_eq!(
-            curl_proxy(Some("http://10.232.2.1:3128")),
-            "proxy = \"http://10.232.2.1:3128\"\n"
-        );
-        assert_eq!(curl_proxy(None), "");
     }
 }

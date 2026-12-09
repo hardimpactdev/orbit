@@ -1,14 +1,14 @@
-//! The agent Tool's write against an agent folder and a fake curl; `tar` runs for real.
+//! The agent Tool's write against an agent folder and a fake downloader; `tar` runs for real.
 
 use std::cell::RefCell;
 use std::time::Duration;
 
-use orbit_host::Exit;
+use orbit_host::download::Download;
 use serde_json::json;
 
 use super::*;
 
-/// Serves `tarball` to curl and runs `tar`.
+/// Serves `tarball` to the release downloader and runs `tar`.
 #[derive(Default)]
 struct Fake {
     tarball: RefCell<Option<Vec<u8>>>,
@@ -33,32 +33,11 @@ impl System for Fake {
         }
     }
 
-    fn exec(&self, _: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        assert_eq!(argv, ["/usr/bin/curl", "--config", "-"]);
-        let config = String::from_utf8(stdin.unwrap().to_vec()).unwrap();
-        // The URL reaches curl on standard input only.
-        assert!(argv.iter().all(|a| !a.contains("https://")));
+    fn download(&self, _: &Download<'_>, output: &Path) -> Result<(), String> {
         *self.downloads.borrow_mut() += 1;
-        let output = config
-            .lines()
-            .find_map(|l| l.strip_prefix("output = \""))
-            .and_then(|l| l.strip_suffix('"'))
-            .unwrap();
-        match self.tarball.borrow().clone() {
-            Some(bytes) => {
-                fs::write(output, bytes).unwrap();
-                Ok(Exit {
-                    code: Some(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            }
-            None => Ok(Exit {
-                code: Some(22),
-                stdout: Vec::new(),
-                stderr: b"404".to_vec(),
-            }),
-        }
+        let tarball = self.tarball.borrow();
+        let bytes = tarball.as_deref().ok_or("unexpected HTTP status 404")?;
+        fs::write(output, bytes).map_err(|error| error.to_string())
     }
 }
 
@@ -99,7 +78,9 @@ impl Box_ {
         let base = std::env::temp_dir().join(format!("orbit-agent-tool-{}", Uuid::new_v4()));
         let runtime = base.join("agent");
         fs::create_dir_all(runtime.join("v1/bin")).unwrap();
-        fs::write(runtime.join("v1").join(runtime::AGENT), "v1 binary").unwrap();
+        let binary = runtime.join("source");
+        fs::write(&binary, "v1 binary").unwrap();
+        runtime::build(&runtime, "v1", &binary, &[]).unwrap();
         runtime::flip(&runtime, "v1").unwrap();
         Self {
             node: Node {
@@ -270,7 +251,8 @@ fn refuses_an_agent_outside_the_runtime_folder_and_a_drifted_current() {
     assert_eq!(err.code, "tool.agent_not_in_runtime");
 
     fs::create_dir_all(b.root().join("v2/bin")).unwrap();
-    runtime::flip(b.root(), "v2").unwrap();
+    fs::remove_file(b.root().join("current")).unwrap();
+    std::os::unix::fs::symlink("v2", b.root().join("current")).unwrap();
     let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &"a".repeat(64))).unwrap_err();
     assert_eq!(err.code, "tool.agent_runtime_drift");
     assert_eq!(*fake.downloads.borrow(), 0);

@@ -59,7 +59,13 @@ fn error_code(error: &JobError) -> &str {
 /// repository's owned packages, and a release pin. `removing` leaves the Tool out of its
 /// repository's packages; a write keeps it in.
 pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
-    let (repository, mut packages) = match tool.apt_repository_id {
+    let repo_id = if removing {
+        tool.rollback_intent()
+            .map_or(tool.apt_repository_id, |intent| intent.apt_repository_id)
+    } else {
+        tool.apt_repository_id
+    };
+    let (repository, mut packages) = match repo_id {
         Some(id) => {
             let repo = tdb::get_repository(id)
                 .await
@@ -97,6 +103,25 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Includes the last confirmed repository so a write can move the package's apt pin.
+async fn write_input(tool: &Tool) -> Result<Value, String> {
+    let mut params = input(tool, false).await?;
+    if let Some(previous) = tool.rollback_intent()
+        && previous.apt_repository_id != tool.apt_repository_id
+    {
+        params["repository_changed"] = json!(true);
+        if let Some(id) = previous.apt_repository_id
+            && let Some(repository) = tdb::get_repository(id).await.map_err(db_err)?
+        {
+            params["previous_repository"] = json!({
+                "repository": repository.agent_input(),
+                "packages": tdb::repository_packages(id, Some(tool.id)).await.map_err(db_err)?,
+            });
+        }
+    }
+    Ok(params)
+}
+
 async fn load(id: i64) -> Result<Tool, String> {
     tdb::get(id)
         .await
@@ -114,7 +139,7 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -
         action::TOOL_UPDATE
     };
     let res = match require_online(&state, &tool.node).await {
-        Ok(()) => match input(&tool, false).await {
+        Ok(()) => match write_input(&tool).await {
             Ok(params) => send_action(&state, &tool.node, kind, params).await,
             Err(e) => Err(e.into()),
         },
@@ -262,7 +287,7 @@ pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
     let mut inputs = Vec::new();
     let mut repositories: Vec<Value> = Vec::new();
     for tool in tools {
-        let input = input(tool, false).await?;
+        let input = write_input(tool).await?;
         if let Some(id) = tool.apt_repository_id
             && !repositories.iter().any(|r| r["id"] == json!(id))
         {
@@ -318,6 +343,9 @@ pub async fn converge_tools(
         }
     };
     let mut failures = Vec::new();
+    if let Some(repositories) = out["repositories"].as_array() {
+        record_repository_outcomes(node, repositories, &mut failures).await?;
+    }
     if let Some(results) = out["tools"].as_array_mut() {
         for result in results.iter_mut() {
             let Some(tool) = tools.iter().find(|t| result["id"] == json!(t.id)) else {
@@ -355,6 +383,63 @@ pub async fn converge_tools(
     } else {
         Err(JobError::coded("tool.converge_failed", failures.join("; ")))
     }
+}
+
+/// Records each apt repository outcome from `tool.converge`, ported from Orbit's
+/// `AptRepositoryOutcomes::record`: `ready` clears any prior failure, `removed` deletes an unused
+/// record (or marks it failed if Tools still reference it), and `failed` records the error code
+/// and fails the converge.
+async fn record_repository_outcomes(
+    node: &str,
+    repositories: &[Value],
+    failures: &mut Vec<String>,
+) -> Result<(), String> {
+    let now = Utc::now();
+    for outcome in repositories {
+        let Some(name) = outcome["name"].as_str() else {
+            continue;
+        };
+        let Some(repo) = tdb::find_repository(node, name).await.map_err(db_err)? else {
+            continue;
+        };
+        match outcome["status"].as_str().unwrap_or("failed") {
+            "ready" => {
+                tdb::set_repository_status(repo.id, "ready", None, now)
+                    .await
+                    .map_err(db_err)?;
+            }
+            "removed" => {
+                if repo.tool_count > 0 {
+                    tdb::set_repository_status(
+                        repo.id,
+                        "failed",
+                        Some("tool.repository_remove_failed"),
+                        now,
+                    )
+                    .await
+                    .map_err(db_err)?;
+                    failures.push(format!(
+                        "apt repository {name}: tool.repository_remove_failed: Tools still reference it"
+                    ));
+                } else {
+                    tdb::delete_repository(repo.id).await.map_err(db_err)?;
+                }
+            }
+            _ => {
+                let code = outcome["error_code"]
+                    .as_str()
+                    .filter(|c| c.starts_with("tool."))
+                    .unwrap_or("tool.repository_failed");
+                let detail =
+                    orbit_redact::redact_credentials(outcome["error"].as_str().unwrap_or("failed"));
+                tdb::set_repository_status(repo.id, "failed", Some(code), now)
+                    .await
+                    .map_err(db_err)?;
+                failures.push(format!("apt repository {name}: {code}: {detail}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a converge of `tool` counts as when it fails: its first install, or an update.

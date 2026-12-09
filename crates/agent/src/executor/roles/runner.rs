@@ -40,6 +40,7 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
+        Step::RuntimeCheck { version_dir } => format!("check runtime {version_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
         Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
         Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
@@ -192,9 +193,16 @@ impl Run {
                 Ok(changed)
             }
             Step::Fetch { url, sha256, dest } => {
-                let changed = fetch(url, sha256, Path::new(dest), orbit_host::egress_proxy())?;
+                let changed = fetch(url, sha256, Path::new(dest))?;
                 self.mark(dest, changed);
                 Ok(changed)
+            }
+            Step::RuntimeCheck { version_dir } => {
+                super::runtime::verify_tree(
+                    Path::new(version_dir),
+                    &orbit_host::NodeSystem::new(),
+                )?;
+                Ok(false)
             }
             Step::IncusInstall {
                 base,
@@ -497,6 +505,8 @@ fn release(
         package_owned: true,
         repository: None,
         repository_packages: Vec::new(),
+        previous_repository: None,
+        repository_changed: false,
         processes: Vec::new(),
         release: Some(release::ReleaseInput {
             url: artifact.url.into(),
@@ -682,50 +692,41 @@ pub(super) fn run_script(body: &str, args: &[String], user: Option<&str>) -> Res
 }
 
 /// How long one pinned download may take.
-const FETCH_SECS: u32 = 900;
+/// Installs a checked artifact beside the destination, then renames it into place.
+fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
+    use crate::executor::agent_install::runtime::sha256_file;
+    use orbit_host::download::{Download, Transport};
 
-/// Keeps `dest` when it already holds `sha256`, else downloads `url` beside it through `proxy` and renames it into place
-/// once its SHA-256 matches. The URL and the proxy reach curl in its configuration on standard input, never in its
-/// arguments, and curl runs with a cleared environment. Answers whether `dest` changed.
-fn fetch(url: &str, sha256: &str, dest: &Path, proxy: Option<String>) -> Result<bool, String> {
-    if crate::executor::agent_install::runtime::sha256_file(dest).is_ok_and(|found| found == sha256)
-    {
+    if sha256_file(dest).is_ok_and(|found| found == sha256) {
         return Ok(false);
     }
-    let folder = dest
-        .parent()
-        .ok_or_else(|| format!("{} has no folder", dest.display()))?;
-    fs::create_dir_all(folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
-    let part = std::path::PathBuf::from(format!("{}.part", dest.display()));
-    let config = format!(
-        "url = \"{url}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nretry = 3\nproto = \"=https\"\nproto-redir = \"=https\"\n{}",
-        part.display(),
-        orbit_host::curl_proxy(proxy.as_deref())
-    );
-    use orbit_host::System as _;
-    let exit = orbit_host::NodeSystem::new()
-        .exec(
-            FETCH_SECS,
-            &orbit_host::strings(&["/usr/bin/curl", "-q", "--config", "-"]),
-            Some(config.as_bytes()),
-        )
-        .map_err(|e| format!("curl: {e}"))?;
-    if !exit.success() {
+    let folder = dest.parent().ok_or("download destination has no parent")?;
+    fs::create_dir_all(folder).map_err(|error| format!("create {}: {error}", folder.display()))?;
+    let part = folder.join(format!(".download-{}", uuid::Uuid::new_v4()));
+    orbit_host::download::fetch(
+        &Download {
+            url,
+            timeout: std::time::Duration::from_secs(900),
+            max_bytes: 512 * 1024 * 1024,
+            transport: Transport::Https,
+        },
+        &part,
+    )?;
+    let result = (|| {
+        let found = sha256_file(&part).map_err(|error| format!("read artifact: {error}"))?;
+        if found != sha256 {
+            return Err("downloaded artifact checksum mismatch".into());
+        }
+        // Cached artifacts may be read by the development user's runtime.
+        fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .map_err(|error| format!("set artifact mode: {error}"))?;
+        fs::rename(&part, dest).map_err(|error| format!("publish artifact: {error}"))?;
+        Ok(true)
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&part);
-        return Err(format!(
-            "download of {url} failed (curl exit {:?}): {}",
-            exit.code,
-            orbit_redact::redact_tail(&exit.stderr(), 5)
-        ));
     }
-    let found = crate::executor::agent_install::runtime::sha256_file(&part)
-        .map_err(|e| format!("read {}: {e}", part.display()))?;
-    if found != sha256 {
-        let _ = fs::remove_file(&part);
-        return Err(format!("checksum mismatch for {url}"));
-    }
-    fs::rename(&part, dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
-    Ok(true)
+    result
 }
 
 fn script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
@@ -885,7 +886,7 @@ mod tests {
         let digest = crate::executor::agent_install::runtime::sha256_file(&dest).unwrap();
         // The URL is never read: the file already holds the pin.
         assert_eq!(
-            fetch("https://invalid.invalid/a.deb", &digest, &dest, None),
+            fetch("https://invalid.invalid/a.deb", &digest, &dest),
             Ok(false)
         );
         assert_eq!(fs::read(&dest).unwrap(), b"pinned");
@@ -898,10 +899,10 @@ mod tests {
         fs::write(&source, b"local").unwrap();
         let dest = dir.path().join("cache/a.deb");
         let url = format!("file://{}", source.display());
-        let err = fetch(&url, &"0".repeat(64), &dest, None).unwrap_err();
-        assert!(err.starts_with("download of "), "{err}");
+        let err = fetch(&url, &"0".repeat(64), &dest).unwrap_err();
+        assert_eq!(err, "invalid download URL");
         assert!(!dest.exists());
-        assert!(!dir.path().join("cache/a.deb.part").exists());
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 0);
     }
 
     #[test]

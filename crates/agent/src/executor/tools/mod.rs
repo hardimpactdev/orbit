@@ -21,6 +21,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use orbit_host::apt::AptCandidateSource;
 use orbit_host::{NodeSystem, System};
 use orbit_proto::version::{Constraint, normalize_debian};
 use serde::Deserialize;
@@ -29,7 +30,7 @@ use serde_json::{Value, json};
 use super::processes::check::{self, Checked, Dependent, Failure, Revert, Timing, Wait};
 use super::{Context, agent_install};
 use apt::{Apt, Kind, confirmed_packages, held_packages, valid_package};
-use repository::Repository;
+use repository::{Repository, SavedFile, restore_files};
 
 /// One apt change at a time on this node: dpkg holds one lock, and a repository's preference must not change under a
 /// running write.
@@ -48,6 +49,14 @@ impl ToolError {
             code,
             detail: detail.into(),
         }
+    }
+
+    fn with_failed_revert(self, cause: Revert) -> Self {
+        let (code, why) = match cause {
+            Revert::Unavailable(why) => ("tool.rollback_unavailable", why),
+            Revert::Failed(why) => ("tool.rollback_failed", why),
+        };
+        Self::new(code, format!("{}; switching back: {why}", self.detail))
     }
 }
 
@@ -108,6 +117,12 @@ pub struct ToolInput {
     /// The packages of that repository Orbit owns, this one included once it is owned.
     #[serde(default)]
     pub repository_packages: Vec<String>,
+    /// The repository a write leaves, with the owned packages that remain there.
+    #[serde(default)]
+    pub previous_repository: Option<RepositoryInput>,
+    /// The confirmed repository differs from the requested one.
+    #[serde(default)]
+    pub repository_changed: bool,
     /// For the `release` manager: the pinned tarball, its SHA-256, the binary in it and an optional unit.
     #[serde(default)]
     pub release: Option<release::ReleaseInput>,
@@ -150,7 +165,34 @@ impl ToolInput {
         if let Some(repository) = &self.repository {
             repository.validate()?;
         }
+        if let Some(previous) = &self.previous_repository {
+            previous.repository.validate()?;
+            if !previous
+                .packages
+                .iter()
+                .all(|package| valid_package(package))
+            {
+                return Err(ToolError::new(
+                    "tool.package_invalid",
+                    "previous_repository.packages",
+                ));
+            }
+            if self
+                .repository
+                .as_ref()
+                .is_some_and(|repository| repository.name == previous.repository.name)
+            {
+                return Err(ToolError::new(
+                    "tool.repository_invalid",
+                    "previous and requested repositories are the same",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    fn switching_repository(&self) -> bool {
+        self.repository_changed || self.previous_repository.is_some()
     }
 
     /// The Processes' unit names and health checks.
@@ -236,13 +278,13 @@ pub(crate) fn process_targets<'a, S: System>(
 pub(crate) fn verify_processes<S: System>(
     apt: &Apt<'_, S>,
     input: &ToolInput,
-    mut targets: Vec<Box<dyn Checked + '_>>,
+    targets: &mut [Box<dyn Checked + '_>],
     revert: impl FnOnce() -> Result<(), Revert>,
 ) -> Result<(), ToolError> {
     if targets.is_empty() {
         return Ok(());
     }
-    check::verify(&mut targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
+    check::verify(targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
         match failed {
             Failure::RolledBack { reason } => ToolError::new(
                 "tool.upgrade_rolled_back",
@@ -303,7 +345,7 @@ pub fn remove_action(ctx: &Context, params: &Value) -> Result<Value, ActionError
     locked(|| remove(&node_apt(ctx, &system, &checks), &input)).map_err(ActionError::from)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RepositoryInput {
     pub repository: Repository,
     /// The packages of the repository Orbit owns on this node.
@@ -314,11 +356,9 @@ pub struct RepositoryInput {
 /// Params [`RepositoryInput`]. Publishes a signed apt repository.
 pub fn apt_repository_add_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let input: RepositoryInput = parse(params)?;
-    if !input.packages.iter().all(|p| valid_package(p)) {
-        return Err(ToolError::new("tool.package_invalid", "packages").into());
-    }
     let (system, checks) = (NodeSystem::new(), NodeChecks::new(ctx));
     locked(|| node_apt(ctx, &system, &checks).publish(&input.repository, &input.packages))
+        .map(|published| json!(published))
         .map_err(ActionError::from)
 }
 
@@ -391,28 +431,26 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
     for entry in &input.repositories {
         let name = entry.repository.name.clone();
         match apt.publish(&entry.repository, &entry.packages) {
-            Ok(_) => repositories.push(json!({"name": name, "status": "ready"})),
+            Ok(published) => repositories.push(
+                json!({"name": name, "status": "ready", "key_changed": published.key_changed}),
+            ),
             Err(e) => {
                 failed_repositories.push(name.clone());
                 repositories.push(json!({"name": name, "status": "failed", "error_code": e.code, "error": orbit_redact::redact_credentials(&e.detail)}));
             }
         }
     }
-    // One index refresh for every Tool; a failed one fails each Tool without a write.
-    let refreshed = if !input.tools.iter().any(|tool| tool.manager == "apt") {
-        Ok(())
-    } else {
-        apt.refresh(None)
-    };
+    let mut refresh = None;
     let mut tools = Vec::new();
     for tool in &input.tools {
-        let result = match (&tool.repository, &refreshed) {
-            (Some(repo), _) if failed_repositories.contains(&repo.name) => Err(ToolError::new(
+        let result = match &tool.repository {
+            Some(repo) if failed_repositories.contains(&repo.name) => Err(ToolError::new(
                 "tool.repository_failed",
                 format!("repository {} did not publish", repo.name),
             )),
-            (_, Err(error)) => Err(error.clone()),
-            _ => write(apt, Kind::Converge, tool, false),
+            _ => write_with(apt, Kind::Converge, tool, || {
+                refresh.get_or_insert_with(|| apt.refresh(None)).clone()
+            }),
         };
         tools.push(match result {
             Ok(mut value) => {
@@ -516,6 +554,12 @@ fn needs_write(
     };
     // A held package at its desired version inside the constraint needs nothing; any other version needs a write apt refuses.
     if found.held {
+        if input.switching_repository() {
+            return Err(ToolError::new(
+                "tool.package_held",
+                format!("{package} is held at {}", found.version),
+            ));
+        }
         return match input.desired_version.as_deref() {
             None if allows(constraint, &found.version) => Ok(false),
             Some(desired) if desired == found.version && allows(constraint, &found.version) => {
@@ -530,10 +574,11 @@ fn needs_write(
             )),
         };
     }
-    if input
-        .desired_version
-        .as_deref()
-        .is_some_and(|d| d != found.version)
+    if input.switching_repository()
+        || input
+            .desired_version
+            .as_deref()
+            .is_some_and(|d| d != found.version)
     {
         return Ok(true);
     }
@@ -548,6 +593,17 @@ pub fn write<S: System>(
     kind: Kind,
     input: &ToolInput,
     refresh: bool,
+) -> Result<Value, ToolError> {
+    write_with(apt, kind, input, || {
+        if refresh { apt.refresh(None) } else { Ok(()) }
+    })
+}
+
+fn write_with<S: System>(
+    apt: &Apt<'_, S>,
+    kind: Kind,
+    input: &ToolInput,
+    refresh: impl FnOnce() -> Result<(), ToolError>,
 ) -> Result<Value, ToolError> {
     if input.manager != "apt" && input.version_constraint.is_some() {
         return Err(ToolError::new(
@@ -579,68 +635,138 @@ pub fn write<S: System>(
     }
     let targets = process_targets(apt, input)?;
     let repository = input.repository.as_ref();
-    if let Some(repository) = repository {
-        // Only what Orbit already owns stays preferred until this package is verified.
-        apt.pin(
-            repository,
-            &held_packages(&input.repository_packages, package, input.package_owned),
-        )?;
-    }
-    if refresh {
-        apt.refresh(None)?;
-    }
-    let version = apt.candidate(package, input.desired_version.as_deref(), repository)?;
-    // Port of `candidate` in Orbit's `write_policy.ts`: apt's candidate is checked against the constraint, never chosen
-    // from it. An update without an exact version stops at a candidate outside it; any other write is refused.
-    if let Some(c) = &constraint {
-        let normalized = normalize_debian(&version).ok_or_else(|| {
-            ToolError::new(
-                "tool.candidate_version_unparseable",
-                format!("{package} {version} cannot be compared with the constraint"),
-            )
-        })?;
-        if !c.allows(&normalized) {
-            if kind == Kind::Update && input.desired_version.is_none() {
-                let found = installed.expect("an update needs an installed package");
-                return Ok(answer(
-                    "blocked_by_constraint",
-                    Some(found.version),
-                    found.held,
+    let switching = input.switching_repository();
+    let files = input
+        .previous_repository
+        .iter()
+        .map(|old| &old.repository)
+        .chain(repository)
+        .map(|repo| SavedFile::read(apt.preferences_file(&repo.name)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let write = || {
+        if let Some(previous) = &input.previous_repository {
+            let remaining = held_packages(&previous.packages, package, false);
+            apt.pin(&previous.repository, &remaining)?;
+        }
+        if let Some(repository) = repository {
+            apt.pin(
+                repository,
+                &held_packages(
+                    &input.repository_packages,
+                    package,
+                    input.package_owned && !switching,
+                ),
+            )?;
+        }
+        refresh()?;
+        let path = repository.map(|repo| apt.sources(&repo.name));
+        let source = match path.as_deref() {
+            Some(path) => AptCandidateSource::SourceList(path),
+            None if switching => AptCandidateSource::AllIgnoringInstalled,
+            None => AptCandidateSource::All,
+        };
+        let version = apt.candidate(package, input.desired_version.as_deref(), source)?;
+        // Port of `candidate` in Orbit's `write_policy.ts`: apt's candidate is checked against the constraint, never chosen
+        // from it. An update without an exact version stops at a candidate outside it; any other write is refused.
+        if let Some(c) = &constraint {
+            let normalized = normalize_debian(&version).ok_or_else(|| {
+                ToolError::new(
+                    "tool.candidate_version_unparseable",
+                    format!("{package} {version} cannot be compared with the constraint"),
+                )
+            })?;
+            if !c.allows(&normalized) {
+                if kind == Kind::Update && input.desired_version.is_none() && !switching {
+                    let found = installed.expect("an update needs an installed package");
+                    return Ok(answer(
+                        "blocked_by_constraint",
+                        Some(found.version),
+                        found.held,
+                    ));
+                }
+                return Err(ToolError::new(
+                    "tool.version_constraint_blocked",
+                    format!("{package} {version}, apt's candidate, is outside the constraint"),
                 ));
             }
-            return Err(ToolError::new(
-                "tool.version_constraint_blocked",
-                format!("{package} {version}, apt's candidate, is outside the constraint"),
-            ));
         }
-    }
-    if installed
-        .as_ref()
-        .is_some_and(|found| found.version == version)
-    {
-        let found = installed.expect("checked above");
-        return Ok(answer("unchanged", Some(found.version), found.held));
-    }
-    apt.write(package, &version)?;
-    let after = apt.installed(package)?;
-    match after {
-        Some(found) if found.version == version => {
-            let previous = installed.as_ref().map(|i| i.version.clone());
-            verify_processes(apt, input, targets, || {
-                revert_apt(apt, input, previous.as_deref())
-            })?;
+        let confirm_pin = || {
             if let Some(repository) = repository {
                 apt.pin(
                     repository,
                     &confirmed_packages(&input.repository_packages, package),
                 )?;
             }
-            Ok(answer("applied", Some(found.version), found.held))
+            Ok(())
+        };
+        if let Some(found) = installed.as_ref().filter(|found| found.version == version) {
+            if switching {
+                confirm_pin()?;
+            }
+            return Ok(answer(
+                if switching { "applied" } else { "unchanged" },
+                Some(found.version.clone()),
+                found.held,
+            ));
         }
-        _ => Err(ToolError::new(
-            "tool.installed_version_mismatch",
-            format!("{package} is not at {version} after the write"),
-        )),
+        let previous = installed.as_ref().map(|found| found.version.as_str());
+        let after = apt
+            .write(package, &version)
+            .and_then(|()| apt.installed(package));
+        let verified = after.and_then(|found| {
+            found
+                .filter(|found| found.version == version)
+                .ok_or_else(|| {
+                    ToolError::new(
+                        "tool.installed_version_mismatch",
+                        format!("{package} is not at {version} after the write"),
+                    )
+                })
+        });
+        let mut targets = targets;
+        let found = match verified {
+            Ok(found) => found,
+            Err(error) => {
+                return Err(revert_write(apt, input, previous, &mut targets, error));
+            }
+        };
+        verify_processes(apt, input, &mut targets, || {
+            revert_apt(apt, input, previous)
+        })?;
+        confirm_pin().map_err(|error| revert_write(apt, input, previous, &mut targets, error))?;
+        Ok(answer("applied", Some(found.version), found.held))
+    };
+    write().map_err(|error| restore_files(&files, error))
+}
+
+/// A failed apt command or read may follow a partial write. Restore the version when it changed.
+fn revert_write<S: System>(
+    apt: &Apt<'_, S>,
+    input: &ToolInput,
+    previous: Option<&str>,
+    targets: &mut [Box<dyn Checked + '_>],
+    error: ToolError,
+) -> ToolError {
+    let Some(previous) = previous else {
+        return error;
+    };
+    if apt
+        .installed(&input.package)
+        .is_ok_and(|found| found.is_some_and(|found| found.version == previous))
+    {
+        return error;
+    }
+    let restored = revert_apt(apt, input, Some(previous)).and_then(|()| {
+        for target in targets {
+            target.after_revert();
+            check::check(target.as_mut(), apt.checks.wait(), apt.checks.timing())
+                .map_err(|why| Revert::Failed(format!("on the previous version: {why}")))?;
+        }
+        Ok(())
+    });
+    match restored {
+        Ok(()) => error,
+        Err(cause) => error.with_failed_revert(cause),
     }
 }
 
@@ -656,8 +782,33 @@ fn revert_apt<S: System>(
             "{package} had no version before this write"
         )));
     };
+    let previous_repository = match &input.previous_repository {
+        Some(previous) => {
+            apt.pin(
+                &previous.repository,
+                &confirmed_packages(&previous.packages, package),
+            )
+            .map_err(|error| Revert::Failed(error.to_string()))?;
+            Some(&previous.repository)
+        }
+        None if input.switching_repository() => None,
+        None => input.repository.as_ref(),
+    };
+    if input.switching_repository()
+        && let Some(repository) = &input.repository
+    {
+        apt.pin(
+            repository,
+            &held_packages(&input.repository_packages, package, false),
+        )
+        .map_err(|error| Revert::Failed(error.to_string()))?;
+    }
+    let path = previous_repository.map(|repo| apt.sources(&repo.name));
+    let source = path
+        .as_deref()
+        .map_or(AptCandidateSource::All, AptCandidateSource::SourceList);
     let version = apt
-        .candidate(package, Some(previous), input.repository.as_ref())
+        .candidate(package, Some(previous), source)
         .map_err(|e| match e.code {
             "tool.desired_version_unavailable" => {
                 Revert::Unavailable(format!("{package}={previous} is no longer offered"))

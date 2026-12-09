@@ -16,6 +16,13 @@
 //!
 //! A version names its pins, so a new pin builds a new version beside the old one and `current` flips to it.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
+use orbit_host::System;
+use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins, script};
@@ -125,11 +132,111 @@ pub fn install(s: &Settings) -> Vec<Step> {
             &PHPACTOR,
             format!("{root}/{}/phpactor/phpactor.phar", version()),
         ),
+        Step::RuntimeCheck {
+            version_dir: format!("{root}/{}", version()),
+        },
         Step::Link {
             path: format!("{root}/current"),
             target: version(),
         },
     ]
+}
+
+const PHP_DEFINITION: &str = include_str!("../../../../../tools/static-php/definition.json");
+const MBREGEX_PROBE: &str =
+    r#"exit(function_exists('mb_split') && mb_split('\s+', 'a  b') === ['a', 'b'] ? 0 : 1);"#;
+
+#[derive(Deserialize)]
+struct PhpBuild {
+    without: Vec<String>,
+    cli_extensions: Vec<String>,
+    versions: BTreeMap<String, PhpRelease>,
+}
+
+#[derive(Deserialize)]
+struct PhpRelease {
+    extensions: Vec<String>,
+}
+
+enum RuntimeFile {
+    Executable,
+    Data,
+}
+
+fn check_regular(path: &Path, file: RuntimeFile) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("runtime layout: {}: {error}", path.display()))?;
+    if !metadata.is_file()
+        || (matches!(file, RuntimeFile::Executable) && metadata.permissions().mode() & 0o111 == 0)
+    {
+        return Err(format!(
+            "runtime layout: {} is not a usable file",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn modules(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Checks the built PHP layout and required modules before the runtime is switched.
+pub(super) fn verify_tree(dir: &Path, system: &impl System) -> Result<(), String> {
+    let build: PhpBuild = serde_json::from_str(PHP_DEFINITION)
+        .map_err(|error| format!("static PHP definition: {error}"))?;
+    let release = build
+        .versions
+        .get(pins::PHP_VERSION)
+        .ok_or("runtime PHP pin has no static PHP definition")?;
+    let php_root = dir.join("php").join(pins::PHP_VERSION);
+    let php = php_root.join("bin/php");
+    check_regular(&php, RuntimeFile::Executable)?;
+    check_regular(&php_root.join("bin/frankenphp"), RuntimeFile::Executable)?;
+    check_regular(&dir.join("composer/composer.phar"), RuntimeFile::Executable)?;
+    check_regular(&dir.join("phpactor/phpactor.phar"), RuntimeFile::Data)?;
+    let php = php.to_string_lossy();
+    let run = |args: &[&str]| {
+        let argv = std::iter::once(php.as_ref())
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let output = system
+            .exec(30, &argv, None)
+            .map_err(|_| "cannot run the pinned PHP binary")?;
+        if !output.success() {
+            return Err("pinned PHP runtime check failed");
+        }
+        Ok(output.stdout())
+    };
+
+    let static_modules = modules(&run(&["-n", "-m"])?);
+    let excluded =
+        |module: &String| build.without.contains(module) || build.cli_extensions.contains(module);
+    let mismatched = release
+        .extensions
+        .iter()
+        .filter(|module| static_modules.contains(*module) == excluded(module))
+        .collect::<Vec<_>>();
+    if !mismatched.is_empty() {
+        return Err(format!(
+            "runtime PHP static module mismatch: {mismatched:?}"
+        ));
+    }
+    for extension in &build.cli_extensions {
+        let module = php_root.join("modules").join(format!("{extension}.so"));
+        check_regular(&module, RuntimeFile::Data)?;
+        let option = format!("extension={}", module.display());
+        if !modules(&run(&["-n", "-d", &option, "-m"])?).contains(extension) {
+            return Err(format!("runtime PHP cannot load CLI extension {extension}"));
+        }
+    }
+    run(&["-n", "-r", MBREGEX_PROBE]).map_err(|_| "runtime PHP lacks working mb_split")?;
+    Ok(())
 }
 
 pub fn uninstall(s: &Settings) -> Vec<Step> {
@@ -208,7 +315,7 @@ mod tests {
             !steps.iter().any(|st| matches!(st, Step::File { .. })),
             "no vendored file goes onto the node"
         );
-        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 3) else {
+        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 4) else {
             panic!("{steps:?}")
         };
         assert_eq!(*name, "runtime-build");
@@ -268,6 +375,49 @@ mod tests {
         }
         fs::write(path, content).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_with_missing_php_modules_cannot_be_published() {
+        struct BrokenPhp;
+        impl System for BrokenPhp {
+            fn exec(
+                &self,
+                _: u32,
+                argv: &[String],
+                _: Option<&[u8]>,
+            ) -> Result<orbit_host::Exit, String> {
+                assert_eq!(&argv[1..], ["-n", "-m"]);
+                Ok(orbit_host::Exit {
+                    code: Some(0),
+                    stdout: b"[PHP Modules]\nCore\nmbstring\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+            fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
+                panic!("runtime verification must not change host state")
+            }
+            fn run_clean(&self, _: std::time::Duration, _: &[String]) -> Result<String, String> {
+                panic!("unexpected runtime verification command")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            format!("php/{}/bin/php", pins::PHP_VERSION),
+            format!("php/{}/bin/frankenphp", pins::PHP_VERSION),
+            "composer/composer.phar".into(),
+            "phpactor/phpactor.phar".into(),
+        ] {
+            let path = dir.path().join(path);
+            write_exec(&path, "fixture");
+        }
+        let error = verify_tree(dir.path(), &BrokenPhp).unwrap_err();
+        assert!(
+            error.starts_with("runtime PHP static module mismatch"),
+            "{error}"
+        );
+        assert!(error.contains("pdo_pgsql"));
     }
 
     fn tar(args: &[&str], archive: &Path, dir: &Path, member: &str) {

@@ -329,6 +329,11 @@ mod tests {
         let state = base.join("state");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&state).unwrap();
+        for version in ["v1", "v2"] {
+            let binary = root.join("source");
+            std::fs::write(&binary, version).unwrap();
+            runtime::build(&root, version, &binary, &[]).unwrap();
+        }
         runtime::flip(&root, "v1").unwrap();
         Plan {
             id: Uuid::new_v4(),

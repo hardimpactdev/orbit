@@ -5,18 +5,21 @@
 //! `node-converge-tools.yml` (hardimpactdev/orbit `main`). The publication reads and verifies the signing key before it
 //! writes anything, so a key that fails to fetch or verify leaves the preference, keyring and source as they were. It
 //! then holds the repository's preference to the packages Orbit owns, writes the keyring and the `.sources` file, and
-//! reads the repository's package index. Changes from the Ansible task: the key URL and any repository login reach
-//! `curl` and apt only through standard input and a root-only `auth.conf.d` file, never an argument; a downloaded keyring
+//! reads the repository's package index. The key is downloaded in-process and apt logins are stored in a root-only
+//! `auth.conf.d` file. A downloaded keyring
 //! may hold more primary keys than the recorded one (a vendor publishes the next key next to the current one), and only
 //! the recorded key is exported into the keyring apt trusts; and `Architectures` is written only when the Gateway names
 //! them, so apt uses the node's own architecture otherwise.
 
 use std::fs;
+use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use orbit_host::{System, strings};
-use serde::Deserialize;
+use orbit_host::System;
+use orbit_host::download::{Download, Transport};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::apt::{Apt, first_line};
@@ -40,7 +43,7 @@ pub struct Repository {
     pub auth: Option<Auth>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SigningKey {
     pub url: String,
     /// The primary key's fingerprint: 40 or 64 upper-case hex characters.
@@ -57,11 +60,10 @@ impl std::fmt::Debug for Repository {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Repository")
             .field("name", &self.name)
-            .field("uris", &self.uris)
             .field("suites", &self.suites)
             .field("components", &self.components)
             .field("architectures", &self.architectures)
-            .field("signing_key", &self.signing_key)
+            .field("signing_fingerprint", &self.signing_key.fingerprint)
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -201,6 +203,88 @@ impl Drop for Scratch {
     }
 }
 
+/// A regular apt file captured before a write, including its access mode.
+pub(super) struct SavedFile {
+    path: PathBuf,
+    prior: Option<(Vec<u8>, u32)>,
+}
+
+impl SavedFile {
+    pub(super) fn read(path: PathBuf) -> Result<Self, ToolError> {
+        let read = || -> std::io::Result<_> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let metadata = file.metadata()?;
+            const MAX_APT_FILE: u64 = 2 * 1024 * 1024;
+            if !metadata.is_file() || metadata.len() > MAX_APT_FILE {
+                return Err(std::io::Error::other("expected a small regular apt file"));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_APT_FILE + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_APT_FILE {
+                return Err(std::io::Error::other("apt file is too large"));
+            }
+            Ok(Some((bytes, metadata.permissions().mode() & 0o777)))
+        };
+        let prior = read().map_err(|error| {
+            ToolError::new(
+                "tool.repository_failed",
+                format!("{}: {error}", path.display()),
+            )
+        })?;
+        Ok(Self { path, prior })
+    }
+
+    fn restore(&self) -> std::io::Result<()> {
+        match &self.prior {
+            Some((bytes, mode)) => write_file(&self.path, bytes, *mode),
+            None => remove_if_present(&self.path),
+        }
+    }
+}
+
+pub(super) fn restore_files(files: &[SavedFile], error: ToolError) -> ToolError {
+    let failures: Vec<_> = files
+        .iter()
+        .rev()
+        .filter_map(|file| {
+            file.restore()
+                .err()
+                .map(|cause| format!("{}: {cause}", file.path.display()))
+        })
+        .collect();
+    if failures.is_empty() {
+        error
+    } else {
+        ToolError::new(
+            "tool.rollback_failed",
+            format!(
+                "{}; restoring apt files: {}",
+                error.detail,
+                failures.join(", ")
+            ),
+        )
+    }
+}
+
+/// The repository and preference that were successfully published.
+#[derive(Debug, Serialize)]
+pub struct PublishedRepository<'a> {
+    pub name: &'a str,
+    pub status: &'static str,
+    pub key_changed: bool,
+    pub sources: String,
+    pub packages: &'a [String],
+}
+
 impl<S: System> Apt<'_, S> {
     /// The primary fingerprints gpg reads from `keyring`; `None` when gpg runs and cannot read it.
     fn primaries(
@@ -284,45 +368,47 @@ impl<S: System> Apt<'_, S> {
         Ok(out)
     }
 
-    /// Downloads the signing key into the scratch folder through the node's egress proxy. The URL goes to `curl` on
-    /// standard input.
+    /// Downloads a signing key through the Node's configured HTTP relay.
     fn fetch_key(&self, scratch: &Scratch, url: &str) -> Result<PathBuf, ToolError> {
         let candidate = scratch.0.join("candidate");
-        let config = format!(
-            "url = \"{url}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 30\nmax-filesize = {MAX_KEY_BYTES}\nproto = \"=https,http\"\n{}",
-            candidate.display(),
-            orbit_host::curl_proxy(self.system.egress_proxy().as_deref())
-        );
-        let exit = self
-            .system
-            .exec(
-                60,
-                &strings(&["/usr/bin/curl", "--config", "-"]),
-                Some(config.as_bytes()),
-            )
-            .map_err(|e| ToolError::new("tool.repository_unavailable", format!("curl: {e}")))?;
-        if !exit.success() {
-            // Only the exit code: curl's message and the config can name a URL that holds a token.
-            return Err(ToolError::new(
-                "tool.repository_unavailable",
-                format!(
-                    "the signing key download failed (curl exit {:?})",
-                    exit.code
-                ),
-            ));
-        }
+        let request = Download {
+            url,
+            timeout: Duration::from_secs(30),
+            max_bytes: MAX_KEY_BYTES,
+            transport: Transport::HttpOrHttps,
+        };
+        self.system
+            .download(&request, &candidate)
+            .map_err(|error| ToolError::new("tool.repository_unavailable", error))?;
         Ok(candidate)
     }
 
     /// `tool.apt_repository_add`: publishes `repository` with a preference that prefers `packages`.
-    pub fn publish(
+    pub fn publish<'a>(
         &self,
-        repository: &Repository,
-        packages: &[String],
-    ) -> Result<Value, ToolError> {
+        repository: &'a Repository,
+        packages: &'a [String],
+    ) -> Result<PublishedRepository<'a>, ToolError> {
         repository.validate()?;
+        if !packages
+            .iter()
+            .all(|package| super::apt::valid_package(package))
+        {
+            return Err(ToolError::new("tool.package_invalid", "packages"));
+        }
         let name = &repository.name;
         let keyring = self.keyring(name);
+        let sources_path = self.sources(name);
+        let auth_path = self.auth(name);
+        let files = [
+            self.preferences_file(name),
+            keyring.clone(),
+            sources_path.clone(),
+            auth_path.clone(),
+        ]
+        .into_iter()
+        .map(SavedFile::read)
+        .collect::<Result<Vec<_>, _>>()?;
         let wanted = vec![repository.signing_key.fingerprint.clone()];
         let scratch = Scratch::new()?;
 
@@ -355,60 +441,70 @@ impl<S: System> Apt<'_, S> {
             Some(only)
         };
 
-        // Hold the repository to the packages Orbit owns before its key and source are published.
-        self.pin(repository, packages)?;
         let failed = |what: &str, e: std::io::Error| {
             ToolError::new("tool.repository_failed", format!("{what}: {e}"))
         };
-        if let Some(candidate) = &verified {
-            let folder = keyring.parent().unwrap_or(Path::new("/"));
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(folder)
-                .map_err(|e| failed("keyrings folder", e))?;
-            let binary = fs::read(candidate).map_err(|e| failed("verified key", e))?;
-            write_file(&keyring, &binary, 0o644).map_err(|e| failed("keyring", e))?;
-        }
-        fs::set_permissions(&keyring, fs::Permissions::from_mode(0o644))
-            .map_err(|e| failed("keyring mode", e))?;
-        let sources_path = self.sources(name);
-        let real_keyring =
-            Path::new("/").join(keyring.strip_prefix(&self.root).unwrap_or(&keyring));
-        write_file(
-            &sources_path,
-            repository.sources(&real_keyring).as_bytes(),
-            0o644,
-        )
-        .map_err(|e| failed("sources", e))?;
-        let auth_path = self.auth(name);
-        match &repository.auth {
-            Some(auth) => {
-                if let Some(folder) = auth_path.parent() {
-                    fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o755)
-                        .create(folder)
-                        .map_err(|e| failed("auth folder", e))?;
-                }
-                write_file(&auth_path, repository.auth_conf(auth).as_bytes(), 0o600)
-                    .map_err(|e| failed("auth", e))?;
+        let publish = || -> Result<(), ToolError> {
+            // Hold the repository to the packages Orbit owns before its key and source are published.
+            self.pin(repository, packages)?;
+            if let Some(candidate) = &verified {
+                let folder = keyring.parent().unwrap_or(Path::new("/"));
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(folder)
+                    .map_err(|e| failed("keyrings folder", e))?;
+                let binary = fs::read(candidate).map_err(|e| failed("verified key", e))?;
+                write_file(&keyring, &binary, 0o644).map_err(|e| failed("keyring", e))?;
+            } else if fs::metadata(&keyring)
+                .map_err(|e| failed("keyring mode", e))?
+                .permissions()
+                .mode()
+                & 0o7777
+                != 0o644
+            {
+                fs::set_permissions(&keyring, fs::Permissions::from_mode(0o644))
+                    .map_err(|e| failed("keyring mode", e))?;
             }
-            None => remove_if_present(&auth_path).map_err(|e| failed("auth", e))?,
-        }
-        self.refresh(Some(repository)).map_err(|e| {
-            ToolError::new(
-                "tool.repository_unavailable",
-                format!("the package index does not read: {}", e.detail),
+            let real_keyring =
+                Path::new("/").join(keyring.strip_prefix(&self.root).unwrap_or(&keyring));
+            write_file(
+                &sources_path,
+                repository.sources(&real_keyring).as_bytes(),
+                0o644,
             )
-        })?;
-        Ok(json!({
-            "name": name,
-            "status": "ready",
-            "key_changed": verified.is_some(),
-            "sources": format!("/etc/apt/sources.list.d/{}-{name}.sources", self.prefix),
-            "packages": packages,
-        }))
+            .map_err(|e| failed("sources", e))?;
+
+            match &repository.auth {
+                Some(auth) => {
+                    if let Some(folder) = auth_path.parent() {
+                        fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o755)
+                            .create(folder)
+                            .map_err(|e| failed("auth folder", e))?;
+                    }
+                    write_file(&auth_path, repository.auth_conf(auth).as_bytes(), 0o600)
+                        .map_err(|e| failed("auth", e))?;
+                }
+                None => remove_if_present(&auth_path).map_err(|e| failed("auth", e))?,
+            }
+            self.refresh(Some(repository)).map_err(|e| {
+                ToolError::new(
+                    "tool.repository_unavailable",
+                    format!("the package index does not read: {}", e.detail),
+                )
+            })?;
+            Ok(())
+        };
+        publish().map_err(|error| restore_files(&files, error))?;
+        Ok(PublishedRepository {
+            name,
+            status: "ready",
+            key_changed: verified.is_some(),
+            sources: format!("/etc/apt/sources.list.d/{}-{name}.sources", self.prefix),
+            packages,
+        })
     }
 
     /// `tool.apt_repository_remove`: removes the source, keyring, preference and login of `name`.

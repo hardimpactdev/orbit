@@ -461,6 +461,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
         | Step::Fetch { .. }
+        | Step::RuntimeCheck { .. }
         | Step::IncusInstall { .. }
         | Step::InstanceHostFree(_)
         | Step::InstanceHostRemove(_)
