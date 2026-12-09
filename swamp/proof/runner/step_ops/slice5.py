@@ -169,7 +169,7 @@ def caddy_fleet_ca(run, args):
     return []
 
 
-@registry.step('managed_gateway', ('setup',), {'as'}, lock='global',
+@registry.step('managed_gateway', ('setup',), {'as'}, {'candidate'}, lock='global',
                binds=lambda args: (args['as'],))
 def managed_gateway(run, args):
     """Use a commit-stamped build of the proof runtime as the managed previous release."""
@@ -183,11 +183,20 @@ def managed_gateway(run, args):
                             capture_output=True, text=True, timeout=60)
     if staged.returncode:
         return ['could not stage the commit-stamped binary inside the clone Gateway']
+    candidate = args.get('candidate', '')
+    if candidate:
+        if not re.fullmatch(r'[a-f0-9]{40}', candidate):
+            raise steps.Infra('candidate requires a full commit SHA')
+        staged = subprocess.run(
+            run.fleet._incus_cmd('file', 'push', '/home/agent/s5-gateway-candidate', 'gateway/run/s5-gateway-candidate'),
+            capture_output=True, text=True, timeout=60)
+        if staged.returncode:
+            return ['prepare /home/agent/s5-gateway-candidate with the requested candidate build stamp']
     script = r'''
 import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
-commit = sys.argv[1]
+commit, candidate = sys.argv[1:]
 root = Path('/opt/orbit-gateway')
 binary = root / commit[:12] / 'bin/orbit-gateway'
 binary.parent.mkdir(parents=True)
@@ -197,13 +206,19 @@ with binary.open('rb') as file:
     digest = hashlib.file_digest(file, 'sha256').hexdigest()
 (binary.parent.parent / 'release.json').write_text(json.dumps({'commit': commit, 'sha256': digest}))
 (root / 'current').symlink_to(commit[:12])
-for candidate in ('a' * 40, 'b' * 40):
-    directory = root / 'artifacts' / candidate
+for sha, artifact, valid_digest in (
+    ('a' * 40, '/bin/false', False),
+    ('b' * 40, '/bin/false', True),
+    (candidate, '/run/s5-gateway-candidate', True),
+):
+    if not sha:
+        continue
+    directory = root / 'artifacts' / sha
     directory.mkdir(parents=True)
-    shutil.copyfile('/bin/false', directory / 'orbit-gateway')
+    shutil.copyfile(artifact, directory / 'orbit-gateway')
     with (directory / 'orbit-gateway').open('rb') as file:
         candidate_digest = hashlib.file_digest(file, 'sha256').hexdigest()
-    (directory / 'sha256').write_text(('0' * 64 if candidate.startswith('a') else candidate_digest) + '\n')
+    (directory / 'sha256').write_text((candidate_digest if valid_digest else '0' * 64) + '\n')
 dropin = Path('/etc/systemd/system/orbit-gateway.service.d/99-slice5-managed.conf')
 dropin.parent.mkdir(exist_ok=True)
 dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-gateway\n'
@@ -211,7 +226,7 @@ dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-gateway\n'
 subprocess.run(['systemctl', 'daemon-reload'], check=True)
 subprocess.run(['systemctl', 'restart', 'orbit-gateway.service'], check=True)
 '''
-    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit]), timeout=60)
+    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit, candidate]), timeout=60)
     if done.returncode:
         return [f'could not start managed Gateway fixture: {done.stderr.strip()[-240:]}']
     ready = run.fleet.wait_gateway_ready()
@@ -221,15 +236,15 @@ subprocess.run(['systemctl', 'restart', 'orbit-gateway.service'], check=True)
     return []
 
 
-@registry.step('gateway_release_result', ('expect',), {'operation', 'outcome', 'code'}, set(), lock='global')
+@registry.step('gateway_release_result', ('expect',), {'operation', 'outcome'}, {'code'}, lock='global')
 def gateway_release_result(run, args):
     operation, error = run.fleet.follow_operation(args['operation'], seconds=120, gateway_restart=True)
     steps.record_evidence(run, 'gateway-release', {'operation': args['operation']}, operation)
     if error:
         return [error]
     return steps.check_json(operation, [
-        {'path': 'status', 'equals': 'failed'},
-        {'path': 'error_code', 'equals': args['code']},
+        {'path': 'status', 'equals': 'succeeded' if args['outcome'] == 'verified' else 'failed'},
+        {'path': 'error_code', 'equals': args.get('code')},
         {'path': 'result.outcome', 'equals': args['outcome']},
     ])
 

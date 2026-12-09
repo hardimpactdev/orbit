@@ -71,6 +71,8 @@ and on the two managed app guests. The copied base supplies the inner test Gatew
 For the native updater case, build `orbit-gateway` from the exact clone runtime commit with `ORBIT_GATEWAY_BUILD_COMMIT`
 set to that full SHA. Use the host build wrapper on Beast or Shark. Copy the executable into `/home/agent/s5-gateway-build`
 in the clone assigned `gateway:release:deploy`. The case stages and runs that binary from the clone Gateway's release layout.
+Build the same source with the fixture stamp `cccccccccccccccccccccccccccccccccccccccc` and copy it to
+`/home/agent/s5-gateway-candidate` to exercise the successful release and manual rollback.
 
 From the host checkout, run each shard with the corresponding host and clone name:
 

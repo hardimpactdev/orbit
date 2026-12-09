@@ -4,6 +4,10 @@ target: gateway
 sources: [gateway]
 baseline: [operations]
 parallel: 1
+batches:
+  managed-release-rollback:
+    summary: Fresh clone Gateway with a healthy proof release and its retained predecessor.
+    budget_seconds: 900
 
 cases:
   - id: invalid-commit
@@ -70,3 +74,51 @@ cases:
               method: POST
               path: gateway/release-automation/resume
               expect: {status: 200, json: [{path: data.paused, equals: false}]}
+
+  - id: healthy-release-and-explicit-rollback
+    batch: managed-release-rollback
+    exclusive: true
+    covers: [verified, atomic-switch, rollback, automation-pause]
+    timeout: 240
+    summary: A healthy candidate becomes current, and an explicit rollback serves the original binary with the same database.
+    setup:
+      - managed_gateway: {as: previous, candidate: cccccccccccccccccccccccccccccccccccccccc}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: gateway/releases
+              body: {commit: cccccccccccccccccccccccccccccccccccccccc}
+              save: {data.phases.run.operation_id: deploy_op}
+              expect: {status: 202}
+        expect:
+          - gateway_release_result: {operation: '${deploy_op}', outcome: verified}
+          - api:
+              method: GET
+              path: /health
+              expect: {status: 200, json: [{path: version, equals: cccccccccccccccccccccccccccccccccccccccc}]}
+      - act:
+          - api:
+              method: POST
+              path: 'gateway/releases/${previous}/rollback'
+              save: {data.phases.run.operation_id: rollback_op}
+              expect:
+                status: 202
+                json: [{path: data.trigger, equals: rollback}]
+        expect:
+          - gateway_release_result: {operation: '${rollback_op}', outcome: verified}
+          - node_sh:
+              on: gateway
+              cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}"'
+          - api:
+              method: GET
+              path: gateway/releases/cccccccccccc
+              expect: {status: 200, json: [{path: data.outcome, equals: verified}]}
+          - api:
+              method: GET
+              path: gateway/release-automation
+              expect:
+                status: 200
+                json:
+                  - {path: data.paused, equals: true}
+                  - {path: data.pause.reason, equals: rollback}
