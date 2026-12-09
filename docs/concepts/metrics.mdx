@@ -1,0 +1,31 @@
+---
+title: "Metrics"
+description: "Gateway extension running Prometheus and Grafana as managed Docker Processes with HTTP Service Discovery, Caddy and FrankenPHP scraping, WireGuard Grafana auth, and NATS node metrics."
+---
+
+**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) with its own runtime switch, independent of [`analytics`](/concepts/analytics). It deploys Prometheus and Grafana as managed Docker [Processes](/concepts/processes) (via `bollard`)—never as a core node role—and scrapes fleet nodes, Caddy, FrankenPHP, and task delivery insights through the Gateway.
+
+## Architecture
+
+- **Managed Docker Processes:** [`metrics:enable`](/api/metrics/enable) deploys Prometheus and Grafana as Docker Processes on the target node. [`metrics:disable`](/api/metrics/disable) removes the stack cleanly.
+- **Prometheus HTTP Service Discovery:** Prometheus discovers active scrape targets dynamically from [`metrics:discovery`](/api/metrics/discovery) (`GET /api/v1/metrics/discovery`).
+- **Caddy and FrankenPHP scraping:** [`metrics:scrape`](/api/metrics/scrape) scrapes managed Caddy and FrankenPHP web servers through the Gateway over NATS.
+- **Per-node exporters:** Enable or disable node exporters per fleet node with [`metrics:exporter:enable`](/api/metrics/exporter-enable) and [`metrics:exporter:disable`](/api/metrics/exporter-disable).
+- **WireGuard Grafana auth:** [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) verifies a WireGuard peer's Grafana access (`204` or `403`). Inspect or rotate the Grafana administrator password with [`metrics:credentials`](/api/metrics/credentials) and [`metrics:credentials:reset`](/api/metrics/credentials-reset) (covered by `APP_KEY` rotation while disabled).
+- **Node resource metrics:** [`node:metrics`](/api/node/metrics) (`GET /api/v1/nodes/{node}/metrics`) reads live node CPU, memory, disk, and network usage over NATS KV and Core NATS Request/Reply.
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`metrics:enable`](/api/metrics/enable) | `metrics-enable` | Deploy Prometheus and Grafana as Docker Processes. |
+| [`metrics:disable`](/api/metrics/disable) | `metrics-disable` | Remove the Metrics stack. |
+| [`metrics:status`](/api/metrics/status) | `metrics-status` | Show stack and per-node exporter status. |
+| [`metrics:exporter:enable`](/api/metrics/exporter-enable) | `metrics-exporter-enable` | Enable Metrics exporters on a node. |
+| [`metrics:exporter:disable`](/api/metrics/exporter-disable) | `metrics-exporter-disable` | Disable Metrics exporters on a node. |
+| [`metrics:credentials`](/api/metrics/credentials) | `metrics-credentials` | Read the Grafana administrator login. |
+| [`metrics:credentials:reset`](/api/metrics/credentials-reset) | `metrics-credentials-reset` | Rotate the Grafana administrator password. |
+| [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) | `metrics-grafana-authorize` | Check a WireGuard peer's Grafana access. |
+| [`metrics:discovery`](/api/metrics/discovery) | `metrics-discovery` | Discover Prometheus scrape targets. |
+| [`metrics:scrape`](/api/metrics/scrape) | `metrics-scrape` | Scrape a managed Caddy or FrankenPHP web server. |
+| [`node:metrics`](/api/node/metrics) | `node-metrics` | Read live node resource usage. |

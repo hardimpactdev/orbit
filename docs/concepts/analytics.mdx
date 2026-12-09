@@ -1,0 +1,28 @@
+---
+title: "Analytics"
+description: "Gateway extension running Plausible as managed Docker Processes with encrypted API credentials, per-Instance tracking Routes, and live Stats API reads."
+---
+
+**Analytics** (`analytics`) is an Orbit [extension](/concepts/extensions) with its own runtime switch, independent of [`metrics`](/concepts/metrics). It deploys Plausible (with PostgreSQL and ClickHouse) as managed Docker [Processes](/concepts/processes) (via `bollard`)—never as a core node role—and manages per-Instance tracking Routes and live Stats API queries.
+
+## Architecture
+
+- **Managed Docker Processes:** [`analytics:enable`](/api/analytics/enable) deploys the Plausible stack as Docker Processes on the target node, [`analytics:update`](/api/analytics/update) updates the Plausible Process, and [`analytics:disable`](/api/analytics/disable) removes the stack.
+- **Encrypted API key:** Store or remove the fleet Plausible API key with [`analytics:credentials:set`](/api/analytics/credentials-set) and [`analytics:credentials:unset`](/api/analytics/credentials-unset), and inspect key status with [`analytics:credentials`](/api/analytics/credentials). Credentials are stored encrypted in SQLite and covered by `APP_KEY` rotation even while `analytics` is disabled.
+- **Per-Instance tracking Routes:** Enable or disable Plausible tracking on a production Instance with [`instance:analytics:enable`](/api/analytics/instance-enable) and [`instance:analytics:disable`](/api/analytics/instance-disable), and inspect tracking status with [`instance:analytics:show`](/api/analytics/instance-show). Tracking Routes preserve visitor IP forwarding and site history.
+- **Live Stats API:** Read live visitor, pageview, and breakdown stats for an Instance via [`instance:analytics:stats`](/api/analytics/instance-stats).
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`analytics:enable`](/api/analytics/enable) | `analytics-enable` | Deploy the Plausible stack on a node. |
+| [`analytics:disable`](/api/analytics/disable) | `analytics-disable` | Remove the Plausible stack. |
+| [`analytics:update`](/api/analytics/update) | `analytics-update` | Update the Plausible Process. |
+| [`analytics:credentials`](/api/analytics/credentials) | `analytics-credentials` | Show Plausible API key status. |
+| [`analytics:credentials:set`](/api/analytics/credentials-set) | `analytics-credentials-set` | Set the fleet Plausible API key. |
+| [`analytics:credentials:unset`](/api/analytics/credentials-unset) | `analytics-credentials-unset` | Remove the fleet Plausible API key. |
+| [`instance:analytics:show`](/api/analytics/instance-show) | `instance-analytics-show` | Show Instance analytics tracking state. |
+| [`instance:analytics:enable`](/api/analytics/instance-enable) | `instance-analytics-enable` | Enable tracking for a production Instance. |
+| [`instance:analytics:disable`](/api/analytics/instance-disable) | `instance-analytics-disable` | Disable tracking for an Instance. |
+| [`instance:analytics:stats`](/api/analytics/instance-stats) | `instance-analytics-stats` | Read live Plausible stats for an Instance. |

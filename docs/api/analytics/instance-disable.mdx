@@ -1,0 +1,27 @@
+---
+title: "instance:analytics:disable"
+sidebarTitle: "instance:analytics:disable"
+openapi: "/openapi.json DELETE /api/v1/instances/{instance}/analytics"
+description: "Disable Plausible tracking for an Instance."
+---
+
+Disable Plausible tracking for an Instance and remove its tracking Route while preserving historical site data in Plausible.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/instances/12/analytics"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `analytics` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-analytics-disable` when `analytics` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `analytics` switch is off, or another Operation holds the Instance. |

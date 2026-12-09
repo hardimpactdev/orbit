@@ -90,7 +90,9 @@
               "concepts/conn",
               "concepts/clusters",
               "concepts/tasks",
-              "concepts/factory"
+              "concepts/factory",
+              "concepts/metrics",
+              "concepts/analytics"
             ]
           },
           {
@@ -159,6 +161,7 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
+              "api/node/metrics",
               "api/node/update",
               "api/node/credentials",
               "api/node/remove",
@@ -456,6 +459,36 @@
               "api/factory/project-dependencies-show",
               "api/factory/instance-dependencies-show",
               "api/factory/metrics-task-insights"
+            ]
+          },
+          {
+            "group": "Metrics",
+            "pages": [
+              "api/metrics/enable",
+              "api/metrics/disable",
+              "api/metrics/status",
+              "api/metrics/exporter-enable",
+              "api/metrics/exporter-disable",
+              "api/metrics/credentials",
+              "api/metrics/credentials-reset",
+              "api/metrics/grafana-authorize",
+              "api/metrics/discovery",
+              "api/metrics/scrape"
+            ]
+          },
+          {
+            "group": "Analytics",
+            "pages": [
+              "api/analytics/enable",
+              "api/analytics/disable",
+              "api/analytics/update",
+              "api/analytics/credentials",
+              "api/analytics/credentials-set",
+              "api/analytics/credentials-unset",
+              "api/analytics/instance-show",
+              "api/analytics/instance-enable",
+              "api/analytics/instance-disable",
+              "api/analytics/instance-stats"
             ]
           },
           {

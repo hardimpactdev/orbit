@@ -1,0 +1,25 @@
+---
+title: "metrics:status"
+sidebarTitle: "metrics:status"
+openapi: "/openapi.json GET /api/v1/metrics/status"
+description: "Show the Metrics stack and per-node exporter status."
+---
+
+Inspect the Prometheus/Grafana stack state and per-node exporter status across the fleet.
+
+```bash
+curl -s "$GATEWAY/api/v1/metrics/status"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-status` when `metrics` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `metrics` switch is off. |

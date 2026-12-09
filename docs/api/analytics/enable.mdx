@@ -1,0 +1,30 @@
+---
+title: "analytics:enable"
+sidebarTitle: "analytics:enable"
+openapi: "/openapi.json POST /api/v1/analytics"
+description: "Deploy the Plausible analytics stack as managed Docker Processes on a node."
+---
+
+Deploy Plausible (with PostgreSQL and ClickHouse) as managed Docker Processes on a fleet node.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/analytics" \
+  -H "Content-Type: application/json" \
+  -d '{ "node": "services" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `analytics` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `analytics-enable` when `analytics` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Target node not found. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `analytics` switch is off, or another Operation holds the stack. |
+| `422` | `validation.failed` | Invalid request payload. |

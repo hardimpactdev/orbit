@@ -1,0 +1,24 @@
+---
+title: "metrics:grafana:authorize"
+sidebarTitle: "metrics:grafana:authorize"
+openapi: "/openapi.json GET /api/v1/metrics/grafana/authorize"
+description: "Check a WireGuard peer's Grafana access."
+---
+
+Verify whether the calling WireGuard peer is authorized to access Grafana (`204 No Content` when admitted, `403` when refused).
+
+```bash
+curl -s -i "$GATEWAY/api/v1/metrics/grafana/authorize"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer or missing Grafana access. |
+| `409` | `extension.disabled` | The `metrics` switch is off. |

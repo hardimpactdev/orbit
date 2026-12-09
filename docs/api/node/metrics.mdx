@@ -1,0 +1,27 @@
+---
+title: "node:metrics"
+sidebarTitle: "node:metrics"
+openapi: "/openapi.json GET /api/v1/nodes/{node}/metrics"
+description: "Read live node CPU, memory, disk, and network resource usage over NATS."
+---
+
+Read live resource usage for a fleet node over NATS KV and Core NATS Request/Reply.
+
+```bash
+curl -s "$GATEWAY/api/v1/nodes/beast/metrics"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `node-metrics`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Node not found. |
+| `409` | `conflict` | Node is agentless or offline. |
+| `422` | `validation.failed` | Invalid query parameters. |
+| `503` | `service_unavailable` | Node agent or NATS is unreachable. |

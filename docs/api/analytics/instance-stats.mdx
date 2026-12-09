@@ -1,0 +1,27 @@
+---
+title: "instance:analytics:stats"
+sidebarTitle: "instance:analytics:stats"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/analytics/stats"
+description: "Read live Plausible visitor and pageview stats for an Instance."
+---
+
+Query Plausible's Stats API for live visitor, pageview, and breakdown metrics for a tracked Instance.
+
+```bash
+curl -s "$GATEWAY/api/v1/instances/12/analytics/stats?period=7d"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `analytics` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-analytics-stats` when `analytics` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `extension.disabled` or conflict | The `analytics` switch is off, or analytics is not enabled for this Instance. |
+| `422` | `validation.failed` | Invalid period or query filters. |
