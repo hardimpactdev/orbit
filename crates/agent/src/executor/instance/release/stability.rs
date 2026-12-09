@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use super::super::exec;
 
-/// How long started units must stay `active` without restarting (`gw:families/instance/stability.rs::DELAY_MS`).
-pub const DELAY: Duration = Duration::from_secs(10);
+/// How long started units must stay `active` without restarting: exceeds `RestartSec=2` on FrankenPHP and Process
+/// units so a startup crash-loop is caught in `ActiveState` or `NRestarts`.
+pub const DELAY: Duration = Duration::from_secs(3);
 
 /// One `systemctl show` reading of a service unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,11 +197,11 @@ mod tests {
                 ),
                 (
                     "orbit-frankenphp.service".to_owned(),
-                    Duration::from_secs(12)
+                    Duration::from_secs(2) + DELAY
                 ),
                 (
                     "orbit-process-4-queue.service".to_owned(),
-                    Duration::from_secs(13)
+                    Duration::from_secs(3) + DELAY
                 ),
             ]
         );
