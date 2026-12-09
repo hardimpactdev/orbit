@@ -103,6 +103,9 @@ impl Extension for Tasks {
             let host = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?;
+            if host.extension_enabled(SLUG).await? {
+                workflow::reconcile(&*host).await?;
+            }
             relay::invalidate(&*host).await
         })
     }

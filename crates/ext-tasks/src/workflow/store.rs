@@ -21,6 +21,19 @@ pub(super) async fn group_for_instance(instance: i64) -> HostResult<Option<i64>>
         .map_err(crate::database_error)
 }
 
+pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
+    sql(
+        "SELECT w.task_id FROM task_workflows w JOIN tasks t ON t.id = w.task_id
+         WHERE t.status IN ('running', 'waiting_for_review')",
+    )?
+    .select()
+    .await
+    .map_err(crate::database_error)?
+    .iter()
+    .map(|r| r.try_get(0).map_err(crate::database_error))
+    .collect()
+}
+
 pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
     sql("SELECT state FROM task_workflows WHERE task_id = ?1")?
         .bind(task)

@@ -243,9 +243,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
-            for extension in crate::extensions::registry().iter() {
-                crate::extensions::reconcile_runtime(extension.slug()).await;
-            }
             // Agents can request a snapshot as soon as the auth callout admits them.
             let requests = crate::websocket_apps::start(&state)
                 .await
@@ -289,13 +286,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 .setup()
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
-            let conn = (*state).clone();
-            laravel::task::spawn(async move {
-                if let Err(error) = crate::conn_relay::observations(&conn).await {
-                    tracing::error!(%error, "Conn observation consumer ended");
-                }
-                std::process::exit(1);
-            });
             let router = (*state).clone();
             laravel::task::spawn(async move {
                 // Without receipts no Operation can finish; systemd restarts the Gateway.
@@ -319,6 +309,17 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             operations::resume(&state).await?;
+            // Extension workflows inspect the final status of interrupted Operations.
+            for extension in crate::extensions::registry().iter() {
+                crate::extensions::reconcile_runtime(extension.slug()).await;
+            }
+            let conn = (*state).clone();
+            laravel::task::spawn(async move {
+                if let Err(error) = crate::conn_relay::observations(&conn).await {
+                    tracing::error!(%error, "Conn observation consumer ended");
+                }
+                std::process::exit(1);
+            });
             laravel::task::spawn(crate::gateway_release::automation::run((*state).clone()));
             // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
             laravel::task::spawn(crate::pki::renewal::run((*state).clone()));

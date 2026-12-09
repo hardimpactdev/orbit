@@ -874,6 +874,81 @@ async fn task_lifecycle_checks_admission_and_retries_cancellation_without_a_cont
     }
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
+    let (s, project) = ready(&app).await;
+    let node = "tasks-restart";
+    db::insert_node(node, "10.44.0.49", &[], chrono::Utc::now())
+        .await
+        .unwrap();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let check = crate::operations::record(node, "tasks.check", json!({}))
+        .await
+        .unwrap();
+    let publish = crate::operations::record(node, "tasks.publish", json!({}))
+        .await
+        .unwrap();
+    let mut cases = Vec::new();
+    for (status, step, mode, operation, reason) in [
+        (
+            "running",
+            json!({"Checking": {"handoff": 1, "commit": commit, "operation": check.id}}),
+            None,
+            None,
+            Some("check_failed"),
+        ),
+        (
+            "waiting_for_review",
+            json!({"Approved": commit}),
+            Some("pr_when_done"),
+            Some(publish.id),
+            Some("publish_failed"),
+        ),
+        (
+            "waiting_for_review",
+            json!({"Approved": commit}),
+            Some("review_before_pr"),
+            None,
+            None,
+        ),
+    ] {
+        let (_, body) = create(&s, json!({
+            "project_id": project, "title": "Restart fixture", "brief": "Check the task", "pr_mode": mode,
+        })).await;
+        let task = body["data"]["id"].as_i64().unwrap();
+        db::sql("UPDATE tasks SET status = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(status)
+            .statement()
+            .await
+            .unwrap();
+        db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)").unwrap()
+            .bind(task)
+            .bind(json!({
+                "work": task,
+                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_subtask"},
+                "step": step, "checked_mode": mode, "publish_operation": operation,
+            }).to_string())
+            .statement().await.unwrap();
+        cases.push((json!(task), reason));
+    }
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    for (task, _) in &cases {
+        assert_eq!(show(&s, task).await["needs_attention"], false);
+    }
+
+    let state = app.resolve::<crate::AppState>().await;
+    crate::operations::resume(&state).await.unwrap();
+    crate::extensions::reconcile_runtime("tasks").await;
+    for (task, reason) in cases {
+        let task = show(&s, &task).await;
+        assert_eq!(task["needs_attention"], reason.is_some(), "{task}");
+        assert_eq!(task["attention"]["reason"].as_str(), reason, "{task}");
+    }
+}
+
 /// Uses the Gateway's real JetStream guard store and a sealed in-process node.
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn tasks_agent_list_agrees_over_http_and_mcp(app: Application) {
@@ -1100,7 +1175,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 &s,
                 "task-start",
                 json!({
-                    "task": task, "allowed_models": ["model-1"], "max_requests": 2,
+                    "task": task, "allowed_models": ["gpt-6.2-sol", "claude-opus-5-5"], "max_requests": 2,
                 }),
             )
             .await;
@@ -1161,8 +1236,35 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
             let entry = kv.get(&key).await.unwrap().unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&entry).unwrap()["guard"],
-                json!({"allowed_models": ["model-1"], "max_requests": 2})
+                json!({"allowed_models": ["claude-opus-5-5", "gpt-6.2-sol"], "max_requests": 2})
             );
+            if ending == "cancel" {
+                let path = format!("{T}/{task}/start");
+                let (status, refused) = call(&s, Method::POST, &path, Some(json!({
+                    "allowed_models": ["gpt-6.2-sol"], "max_requests": 5,
+                }))).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+                assert!(refused.to_string().contains("claude-opus-5-5"));
+                assert_eq!(kv.get(&key).await.unwrap().unwrap(), entry);
+
+                let (status, retry) = call(&s, Method::POST, &path, Some(json!({
+                    "allowed_models": ["gpt-6.2-sol", "claude-opus-5-5", "extra-model"],
+                    "max_requests": 5,
+                }))).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+                let done = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
+                assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+                let updated = kv.get(&key).await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&updated).unwrap()["guard"],
+                    json!({"allowed_models": ["claude-opus-5-5", "extra-model", "gpt-6.2-sol"], "max_requests": 5})
+                );
+                let (status, retry) = call(&s, Method::POST, &path, None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+                let done = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
+                assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+                assert_eq!(kv.get(&key).await.unwrap().unwrap(), updated);
+            }
 
             let initial = runs
                 .iter()

@@ -22,13 +22,12 @@ const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
-    #[serde(default)]
-    allowed_models: Vec<String>,
+    allowed_models: Option<Vec<String>>,
     max_requests: Option<u64>,
 }
 
 impl Start {
-    pub(crate) fn parse(body: &[u8]) -> HostResult<TaskPolicy> {
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Option<TaskPolicy>> {
         let start = if body.is_empty() {
             Self::default()
         } else {
@@ -36,8 +35,26 @@ impl Start {
                 crate::validation("Send an optional list of allowed_models and max_requests.")
             })?
         };
-        TaskPolicy::new(start.allowed_models, start.max_requests)
+        if start.allowed_models.is_none() && start.max_requests.is_none() {
+            return Ok(None);
+        }
+        let models = start.allowed_models.unwrap_or_else(default_models);
+        for required in workflow::required_models() {
+            if !models.iter().any(|model| model == required) {
+                return Err(crate::validation(format!(
+                    "allowed_models must include the task role model {required}."
+                )));
+            }
+        }
+        TaskPolicy::new(models, start.max_requests).map(Some)
     }
+}
+
+fn default_models() -> Vec<String> {
+    workflow::required_models()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn group(id: i64) -> HostResult<Row> {
@@ -67,7 +84,7 @@ fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
-    policy: TaskPolicy,
+    policy: Option<TaskPolicy>,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     check_start(
@@ -86,7 +103,7 @@ pub(crate) async fn start(
     .await
 }
 
-async fn provision(host: &dyn Host, id: i64, policy: TaskPolicy) -> HostResult<i64> {
+async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> HostResult<i64> {
     let (project, binding) = tasks::transaction(async || {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
@@ -110,6 +127,9 @@ async fn provision(host: &dyn Host, id: i64, policy: TaskPolicy) -> HostResult<i
             .await?
             .is_some_and(|i| i.status == "active")
         {
+            if let Some(policy) = policy {
+                policy.apply(host, instance).await?;
+            }
             return Ok(instance);
         }
         return Err(Refusal::conflict(
@@ -125,6 +145,10 @@ async fn provision(host: &dyn Host, id: i64, policy: TaskPolicy) -> HostResult<i
         })
         .await?;
     wait(host, operation).await?;
+    let policy = match policy {
+        Some(policy) => policy,
+        None => TaskPolicy::new(default_models(), None)?,
+    };
     policy.apply(host, instance).await?;
     tasks::transaction(async || {
         store::provisioned(id, instance, Utc::now()).await?;

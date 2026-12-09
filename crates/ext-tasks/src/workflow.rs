@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use orbit_extension::{
-    Host, HostResult, Refusal, ReviewedPullRequest,
+    Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use orbit_proto::{
@@ -35,6 +35,10 @@ use crate::{
 enum Role {
     Implementer,
     Reviewer,
+}
+
+pub(crate) fn required_models() -> [&'static str; 2] {
+    [Role::Implementer, Role::Reviewer].map(|role| role.profile().1)
 }
 
 impl Role {
@@ -202,6 +206,8 @@ struct Workflow {
     checked_mode: Option<publish::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_round: Option<MergeRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publish_operation: Option<Uuid>,
     step: Step,
 }
 
@@ -362,7 +368,11 @@ pub(crate) async fn inspect(host: &dyn Host, task: &Row) -> HostResult<()> {
         return Ok(());
     }
     let group = task.parent_id.unwrap_or(task.id);
-    let _lock = host.lock(SLUG, &group.to_string()).await?;
+    let _lock = match host.try_lock(SLUG, &group.to_string()) {
+        Ok(lock) => lock,
+        Err(error) if error.code == "extension.busy" => return Ok(()),
+        Err(error) => return Err(error),
+    };
     if tasks::status_of(&tasks::find(task.id).await?)?.active()
         && let Some(instance) = instance(group).await?
     {
@@ -462,6 +472,7 @@ async fn queue(
         check_failures: 0,
         checked_mode: None,
         merge_round: None,
+        publish_operation: None,
         step,
     })
 }
@@ -959,6 +970,66 @@ pub(crate) async fn record_check(task: i64, id: Uuid) -> HostResult<()> {
     };
     *operation = Some(id);
     store::save(task, &workflow).await
+}
+
+pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostResult<()> {
+    let mut workflow = store::workflow(task)
+        .await?
+        .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+    workflow.publish_operation = operation;
+    store::save(task, &workflow).await
+}
+
+pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<()> {
+    for task in store::active_workflows().await? {
+        let _lock = match host.try_lock(SLUG, &task.to_string()) {
+            Ok(lock) => lock,
+            Err(error) if error.code == "extension.busy" => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(workflow) = store::workflow(task).await? else {
+            continue;
+        };
+        let group = tasks::find(task).await?;
+        let (operation, reason, message) = match workflow.step {
+            Step::Checking { operation, .. } => (
+                operation,
+                AttentionReason::CheckFailed,
+                "The Project check did not finish. Use task:start to retry it.",
+            ),
+            Step::Approved(commit)
+                if (workflow.publish_operation.is_some()
+                    || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+                        && publish::mode(&group).await? == publish::Mode::PrWhenDone))
+                    && !publish::pull_request(task)
+                        .await?
+                        .is_some_and(|pr| pr.commit == commit) =>
+            {
+                (
+                    workflow.publish_operation,
+                    AttentionReason::PublishFailed,
+                    "Task publication did not finish. Use task:complete to retry it.",
+                )
+            }
+            _ => continue,
+        };
+        if group
+            .attention
+            .is_some_and(|attention| attention.reason == reason)
+        {
+            continue;
+        }
+        if let Some(id) = operation
+            && host
+                .operation(id)
+                .await?
+                .is_some_and(|op| op.status == OperationStatus::Running)
+        {
+            continue;
+        }
+        crate::flag_attention(task, reason, Some(message)).await?;
+    }
+    Ok(())
 }
 
 fn stale_check() -> Refusal {

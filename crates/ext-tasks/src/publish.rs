@@ -142,6 +142,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
     let result = publish(host, task, review).await;
     tasks::transaction(async || {
+        workflow::record_publish(task, None).await?;
         match &result {
             Ok(pull) => {
                 let text = serde_json::to_string(pull)
@@ -216,6 +217,7 @@ async fn step<T: Send + 'static>(
             }),
         )
         .await?;
+    workflow::record_publish(task, Some(operation.id)).await?;
     let settled = host.wait_operation(operation.id, TIMEOUT).await?;
     match receive.await {
         Ok(result) if settled.status == OperationStatus::Succeeded || result.is_err() => result,

@@ -257,6 +257,99 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
 }
 
 #[tokio::test]
+async fn tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
+    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
+        return;
+    };
+    let nats = live.gateway.clone();
+    let app = crate::app::testing_mcp_with(move |state| {
+        state.nats = nats.clone();
+        state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
+    });
+    tokio::time::timeout(Duration::from_secs(10), app.scope(async || {
+        let (s, project) = ready(&app).await;
+        s.bus.setup().await.unwrap();
+        db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], chrono::Utc::now()).await.unwrap();
+        let state = app.resolve::<crate::AppState>().await;
+        let _replay = crate::realtime::replay::start(&state).await.unwrap();
+        let publisher = laravel::task::spawn(crate::realtime::run((*state).clone()));
+        let observer = laravel::task::spawn(async move {
+            crate::conn_relay::observations(&state).await.unwrap();
+        });
+        let mut events = s.nats.subscribe(format!("{}.events.task.updated", s.subject_prefix)).await.unwrap();
+        s.nats.flush().await.unwrap();
+
+        let mut instances = Vec::new();
+        for name in ["busy", "free"] {
+            let instance = task_instance(&s, project, name).await;
+            let task = db::sql("SELECT task_id FROM task_instances WHERE instance_id = ?1")
+                .unwrap().bind(instance).scalar::<i64>().await.unwrap().unwrap();
+            let agent = db::sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                    environment_id, conversation_id, created_at)
+                 VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'test-model', 'high', 'working', 'env', ?2, 'now')
+                 RETURNING id")
+                .unwrap().bind(task).bind(THREAD).scalar::<i64>().await.unwrap().unwrap();
+            db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)").unwrap()
+                .bind(task)
+                .bind(json!({
+                    "work": task,
+                    "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_subtask"},
+                    "step": {"Agent": {"id": agent, "candidate": null, "nudged": false, "turn": {
+                        "Accepted": {"run_id": RUN, "requests": [], "terminal": false}
+                    }}},
+                }).to_string())
+                .statement().await.unwrap();
+            instances.push((task, instance));
+        }
+
+        let (busy, first) = instances[0];
+        let (free, second) = instances[1];
+        let host = app.resolve::<dyn orbit_extension::Host>().await;
+        let lock = host.try_lock("tasks", &busy.to_string()).unwrap();
+
+        let stream = async_nats::jetstream::new(s.nats.clone());
+        for (instance, event_id, event) in [
+            (first, "busy-input", Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) }),
+            (first, "busy-clear", Event::Cleared { request_id: "question".into() }),
+            (second, "free-input", Event::Input { request_id: "question".into(), run_id: Some(RUN.into()) }),
+        ] {
+            let observation = Observation {
+                instance_id: instance.try_into().unwrap(), event_id: event_id.into(),
+                thread_id: THREAD.into(), project_id: "p".into(), delegated: false,
+                occurred_at: chrono::Utc::now(), initial: false, event,
+            };
+            stream.publish(conn::observation_subject(&s.subject_prefix, NODE), serde_json::to_vec(&observation).unwrap().into())
+                .await.unwrap().await.unwrap();
+        }
+        loop {
+            let event: Value = serde_json::from_slice(&events.next().await.unwrap().payload).unwrap();
+            if event["id"] == free && event["data"]["attention"]["reason"] == "agent_question" {
+                break;
+            }
+        }
+        let (status, task) = call(&s, Method::GET, &format!("{T}/{busy}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert_eq!(task["data"]["needs_attention"], false);
+        let (status, agents) = call(&s, Method::GET, &format!("{T}/{busy}/agents"), None).await;
+        assert_eq!(status, StatusCode::OK, "{agents}");
+        assert_eq!(agents["data"][0]["state"], "working");
+        drop(lock);
+
+        for reason in [Some("agent_question"), None] {
+            loop {
+                let event: Value = serde_json::from_slice(&events.next().await.unwrap().payload).unwrap();
+                if event["id"] == busy {
+                    assert_eq!(event["data"]["attention"]["reason"].as_str(), reason, "{event}");
+                    break;
+                }
+            }
+        }
+        observer.abort();
+        publisher.abort();
+    })).await.expect("unlocked tasks and read endpoints must make progress under contention");
+}
+
+#[tokio::test]
 async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
     let node_key = nkeys::KeyPair::new_user();
     let Some(live) = crate::nats_auth::tests::Live::start(&[(NODE, &node_key)]).await else {

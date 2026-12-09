@@ -1,8 +1,12 @@
 //! The Gateway owns the Conn relay inventory. Extensions opt in by Instance ID.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    time::Duration,
+};
 
-use futures::StreamExt as _;
+use async_nats::jetstream::Message;
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
 use orbit_proto::{
     conn,
@@ -170,36 +174,88 @@ pub(crate) async fn observations(state: &AppState) -> anyhow::Result<()> {
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let consumer = stream
-        .get_or_create_consumer(
-            "gateway-conn",
-            consumer::pull::Config {
-                durable_name: Some("gateway-conn".into()),
-                ack_policy: AckPolicy::Explicit,
-                ack_wait: Duration::from_secs(120),
-                max_ack_pending: 1,
-                ..Default::default()
-            },
-        )
+        .create_consumer(consumer::pull::Config {
+            durable_name: Some("gateway-conn".into()),
+            ack_policy: AckPolicy::Explicit,
+            ack_wait: Duration::from_secs(120),
+            max_ack_pending: 256,
+            ..Default::default()
+        })
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let mut messages = consumer
         .messages()
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    while let Some(message) = messages.next().await {
-        let message = message.map_err(|error| anyhow::anyhow!("{error}"))?;
-        if let Some(node) = message.subject.split('.').nth(2) {
-            match serde_json::from_slice::<conn::Observation>(&message.payload) {
-                Ok(observation) => observed(node, &observation).await?,
-                Err(error) => tracing::warn!(%error, "Invalid Conn observation"),
+    let mut applying = FuturesUnordered::new();
+    let mut waiting = HashMap::<u64, VecDeque<PendingObservation>>::new();
+    let mut unacked = HashSet::new();
+    loop {
+        tokio::select! {
+            Some((instance, sequence, result)) = applying.next() => {
+                result?;
+                unacked.remove(&sequence);
+                if let Entry::Occupied(mut entry) = waiting.entry(instance) {
+                    if let Some(next) = entry.get_mut().pop_front() {
+                        applying.push(apply_observation(next));
+                    } else {
+                        entry.remove();
+                    }
+                }
+            }
+            message = messages.next() => {
+                let message = message
+                    .ok_or_else(|| anyhow::anyhow!("Conn observation subscription ended"))?
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let observation: conn::Observation = match serde_json::from_slice(&message.payload) {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        tracing::warn!(%error, "Invalid Conn observation");
+                        ack(&message).await?;
+                        continue;
+                    }
+                };
+                let sequence = message.info().map_err(|error| anyhow::anyhow!("{error}"))?.stream_sequence;
+                // JetStream may redeliver during a long task Operation. The original delivery
+                // is still queued and will be acknowledged after it is applied.
+                if !unacked.insert(sequence) {
+                    continue;
+                }
+                let pending = PendingObservation { sequence, message, observation };
+                match waiting.entry(pending.observation.instance_id) {
+                    Entry::Occupied(mut entry) => entry.get_mut().push_back(pending),
+                    Entry::Vacant(entry) => {
+                        entry.insert(VecDeque::new());
+                        applying.push(apply_observation(pending));
+                    }
+                }
             }
         }
-        message
-            .ack()
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
-    anyhow::bail!("Conn observation subscription ended")
+}
+
+struct PendingObservation {
+    sequence: u64,
+    message: Message,
+    observation: conn::Observation,
+}
+
+async fn apply_observation(pending: PendingObservation) -> (u64, u64, anyhow::Result<()>) {
+    let result = async {
+        if let Some(node) = pending.message.subject.split('.').nth(2) {
+            observed(node, &pending.observation).await?;
+        }
+        ack(&pending.message).await
+    }
+    .await;
+    (pending.observation.instance_id, pending.sequence, result)
+}
+
+async fn ack(message: &Message) -> anyhow::Result<()> {
+    message
+        .ack()
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 pub(crate) async fn observed(node: &str, observation: &conn::Observation) -> anyhow::Result<()> {
