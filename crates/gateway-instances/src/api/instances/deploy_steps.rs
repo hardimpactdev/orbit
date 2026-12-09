@@ -11,13 +11,13 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use super::{find, status};
 use crate::{
     api::{
         ApiError, ApiResult, data,
-        instances::setup_steps::{check_timeout, valid_name},
+        instances::setup_steps::{check_inputs, check_timeout, valid_name},
     },
     db::{
         instances::Instance,
@@ -149,6 +149,23 @@ fn given(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.is_empty())
 }
 
+/// A member that may be `null`: absent is `None`, `null` is `Some(None)`.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+fn check_phase_inputs(phase_name: &str, inputs: &[String]) -> Result<(), ApiError> {
+    if phase_name == phase::AFTER && !inputs.is_empty() {
+        return Err(ApiError::validation(
+            "inputs",
+            "inputs are only supported for before_activation steps",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateBody {
@@ -157,6 +174,8 @@ struct CreateBody {
     phase: Option<String>,
     timeout_seconds: Option<i64>,
     required: Option<bool>,
+    #[serde(default, deserialize_with = "nullable")]
+    inputs: Option<Option<Vec<String>>>,
     before: Option<String>,
     after: Option<String>,
 }
@@ -168,6 +187,9 @@ struct UpdateBody {
     phase: Option<String>,
     timeout_seconds: Option<i64>,
     required: Option<bool>,
+    /// Absent keeps the stored inputs; `null` or `[]` clears them.
+    #[serde(default, deserialize_with = "nullable")]
+    inputs: Option<Option<Vec<String>>>,
     before: Option<String>,
     after: Option<String>,
 }
@@ -205,12 +227,15 @@ async fn create(
         check_phase(&phase)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
+        let inputs = check_inputs(&b.inputs.flatten().unwrap_or_default())?;
+        check_phase_inputs(&phase, &inputs)?;
         let step = DeployStep {
             name: b.name,
             phase,
             command: b.command,
             timeout_seconds: timeout,
             required: b.required.unwrap_or(true),
+            inputs,
         };
         let mut steps = sdb::deploy_steps(i.id).await?;
         place(
@@ -239,14 +264,19 @@ async fn update(
             && new_phase.is_none()
             && b.timeout_seconds.is_none()
             && b.required.is_none()
+            && b.inputs.is_none()
             && before.is_none()
             && after.is_none()
         {
             return Err(ApiError::validation(
                 "body",
-                "provide at least one of command, phase, timeout_seconds, required, before or after",
+                "provide at least one of command, phase, timeout_seconds, required, inputs, before or after",
             ));
         }
+        let inputs = b
+            .inputs
+            .map(|inputs| check_inputs(&inputs.unwrap_or_default()))
+            .transpose()?;
         let mut steps = sdb::deploy_steps(i.id).await?;
         let at = steps
             .iter()
@@ -264,11 +294,15 @@ async fn update(
         if let Some(r) = b.required {
             step.required = r;
         }
+        if let Some(inputs) = inputs {
+            step.inputs = inputs;
+        }
         let moved = new_phase.as_deref().is_some_and(|p| p != step.phase);
         if let Some(p) = new_phase {
             check_phase(&p)?;
             step.phase = p;
         }
+        check_phase_inputs(&step.phase, &step.inputs)?;
         if before.is_none() && after.is_none() && !moved {
             steps.insert(at, step.clone());
         } else {
@@ -308,6 +342,7 @@ mod tests {
             command: "true".into(),
             timeout_seconds: t,
             required: true,
+            inputs: Vec::new(),
         }
     }
 
@@ -376,5 +411,8 @@ mod tests {
         assert!(check_command(&"x".repeat(MAX_COMMAND_BYTES)).is_ok());
         assert!(check_command(&"x".repeat(MAX_COMMAND_BYTES + 1)).is_err());
         assert!(check_phase("before_activation").is_ok() && check_phase("after").is_err());
+        assert!(check_phase_inputs(phase::BEFORE, &["composer.lock".into()]).is_ok());
+        assert!(check_phase_inputs(phase::AFTER, &[]).is_ok());
+        assert!(check_phase_inputs(phase::AFTER, &["composer.lock".into()]).is_err());
     }
 }

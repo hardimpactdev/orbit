@@ -16536,6 +16536,15 @@
                   "required": {
                     "type": "boolean"
                   },
+                  "inputs": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
                   "before": {
                     "type": "string"
                   },
@@ -16631,6 +16640,15 @@
                   },
                   "required": {
                     "type": "boolean"
+                  },
+                  "inputs": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   },
                   "before": {
                     "type": "string"
@@ -26245,7 +26263,8 @@
           "phase",
           "command",
           "timeout_seconds",
-          "required"
+          "required",
+          "inputs"
         ],
         "properties": {
           "name": {
@@ -26271,6 +26290,12 @@
           },
           "required": {
             "type": "boolean"
+          },
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

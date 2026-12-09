@@ -17,6 +17,7 @@ use orbit_proto::ActionError;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::super::phases::{Outcome, Phases, Step};
 
@@ -144,6 +145,17 @@ pub trait Releases {
     fn wake_preparation(&mut self) -> Result<(), ActionError>;
     /// Checks the commit out in preparation with its `.env`, shared links, web server and units, all disabled.
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError>;
+    /// The Git object ID of each workspace path at `HEAD` in preparation; none for a path the commit lacks.
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError>;
+    /// The recorded digest of a `before_activation` step in preparation, if any.
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError>;
+    /// Sets a `before_activation` step's record in preparation, or removes it with `None`; records of steps not in `keep` go.
+    fn set_step_record(
+        &mut self,
+        name: &str,
+        digest: Option<&str>,
+        keep: &[String],
+    ) -> Result<(), ActionError>;
     /// Runs a deploy step in preparation (`None`) or in the release `sha`.
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError>;
     /// The content digest of preparation's build. The candidate is a copy-on-write clone of preparation's sealed
@@ -431,6 +443,21 @@ fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
     })
 }
 
+/// Digest of a `before_activation` step's command and declared input object IDs at `HEAD`.
+/// Returns `None` when the step declares no inputs or any declared input is absent at `HEAD` (so the step always runs).
+pub fn production_step_digest(step: &Step, ids: &[Option<String>]) -> Option<String> {
+    if step.inputs.is_empty() || ids.len() != step.inputs.len() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update("production\n");
+    h.update(format!("command {:x}\n", Sha256::digest(&step.command)));
+    for (path, id) in step.inputs.iter().zip(ids) {
+        h.update(format!("input {path} {}\n", id.as_deref()?));
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
 /// Orbit's `build`: wake preparation, check out and install, run the build steps, measure and seal.
 fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
     if j.built {
@@ -444,11 +471,27 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         j.checkout_ready = true;
         save(m, j)?;
     }
+    let step_names: Vec<String> = plan.steps.iter().map(|s| s.name.clone()).collect();
     for (index, step) in plan.steps.iter().enumerate() {
         crate::executor::cancellation::checkpoint()?;
         let key = format!("before-{index}");
         if j.completed_steps.contains(&key) {
             continue;
+        }
+        let digest = if step.inputs.is_empty() {
+            None
+        } else {
+            let ids = m.input_ids(&step.inputs)?;
+            production_step_digest(step, &ids)
+        };
+        if digest.is_some() && m.step_record(&step.name)? == digest {
+            crate::executor::progress::report(&format!("step:{}", step.name), "skipped", None, None);
+            j.completed_steps.push(key);
+            save(m, j)?;
+            continue;
+        }
+        if !step.inputs.is_empty() {
+            m.set_step_record(&step.name, None, &step_names)?;
         }
         // Off traffic, so a step a crash cut off runs again, as the development deploy runs it again. A step that is not
         // required may fail: the build goes on (Orbit's best-effort step).
@@ -460,6 +503,8 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
                 ));
             }
             j.failed_steps.push(step.name.clone());
+        } else if let Some(d) = digest.as_deref() {
+            m.set_step_record(&step.name, Some(d), &step_names)?;
         }
         j.completed_steps.push(key);
         save(m, j)?;

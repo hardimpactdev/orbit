@@ -209,7 +209,7 @@ async fn plan(
         .partition(|s| s.phase == crate::db::steps::phase::BEFORE);
     let step = |s: crate::db::steps::DeployStep| {
         json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
-            "required": s.required})
+            "required": s.required, "inputs": s.inputs})
     };
     Ok(json!({
         "flavor": "production",

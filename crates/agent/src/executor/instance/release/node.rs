@@ -31,7 +31,7 @@ use super::super::phases::Step;
 use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
-    fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
+    fetch, git_at, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
     push_file, snapshot, start_container, wait_active,
 };
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
@@ -43,6 +43,8 @@ const FLAVOR: Flavor = Flavor::Production;
 const KEY: &str = "user.orbit.release.";
 /// Where the shared volume is mounted in every release container.
 pub const SHARED: &str = "/srv/shared";
+/// Where `before_activation` deploy steps with `inputs` record their last passing digest inside preparation.
+const RELEASE_STEP_RECORDS: &str = "/srv/workspace/.git/orbit-release-steps/done";
 
 fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
@@ -1203,6 +1205,67 @@ impl Releases for Node<'_> {
         self.checkout(sha)?;
         self.shared_links()?;
         self.install(&self.prep())
+    }
+
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
+        let prep = self.prep();
+        Ok(orbit_git::head_objects(
+            &orbit_git::NodeSystem::new(),
+            WORKSPACE,
+            paths,
+            &git_at(&self.project, &prep)?,
+        )
+        .map_err(git_error)?)
+    }
+
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError> {
+        let path = format!("{RELEASE_STEP_RECORDS}/{name}");
+        Ok(pull_file(&self.project, &self.prep(), &path)?.map(|d| d.trim().to_owned()))
+    }
+
+    fn set_step_record(
+        &mut self,
+        name: &str,
+        digest: Option<&str>,
+        keep: &[String],
+    ) -> Result<(), ActionError> {
+        let prep = self.prep();
+        let listed = exec(
+            &self.project,
+            &prep,
+            30,
+            &[
+                "find",
+                RELEASE_STEP_RECORDS,
+                "-maxdepth",
+                "1",
+                "-type",
+                "f",
+                "-printf",
+                "%f\\n",
+            ],
+        )
+        .unwrap_or_default();
+        for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
+            incus::remove_file(
+                &self.project,
+                &prep,
+                &format!("{RELEASE_STEP_RECORDS}/{stale}"),
+            )?;
+        }
+        let path = format!("{RELEASE_STEP_RECORDS}/{name}");
+        match digest {
+            Some(d) => Ok(push_file(
+                &self.project,
+                &prep,
+                &path,
+                0,
+                0,
+                "0644",
+                format!("{d}\n").as_bytes(),
+            )?),
+            None => Ok(incus::remove_file(&self.project, &prep, &path)?),
+        }
     }
 
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
