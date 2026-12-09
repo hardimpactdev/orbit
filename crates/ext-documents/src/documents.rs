@@ -31,7 +31,7 @@ use crate::{
 
 mod lifecycle;
 
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 10 * 1024 * 1024;
 const INLINE_BYTES: usize = 1024 * 1024;
 const MAX_BASE64: usize = 4 * MAX_BYTES.div_ceil(3);
 const MAX_REQUEST: usize = MAX_BASE64 + 64 * 1024;
@@ -721,11 +721,23 @@ async fn download_file(
 }
 
 async fn verified_body(s3: &S3<'_>, version: &Version) -> HostResult<Vec<u8>> {
-    let body = s3
-        .get(&version.storage_key, version.size_bytes)
-        .await
-        .map_err(body_error)?;
-    if body.len() != version.size_bytes || hex::encode(Sha256::digest(&body)) != version.sha256 {
+    verified_object(
+        s3,
+        &version.storage_key,
+        version.size_bytes,
+        &version.sha256,
+    )
+    .await
+}
+
+pub(super) async fn verified_object(
+    s3: &S3<'_>,
+    key: &str,
+    size: usize,
+    sha256: &str,
+) -> HostResult<Vec<u8>> {
+    let body = s3.get(key, size).await.map_err(body_error)?;
+    if body.len() != size || hex::encode(Sha256::digest(&body)) != sha256 {
         return Err(body_unavailable());
     }
     Ok(body)
@@ -735,7 +747,7 @@ fn searchable_type(media_type: &str) -> bool {
     media_type.starts_with("text/") || EDITABLE_TYPES.contains(&media_type)
 }
 
-fn searchable_text<'body>(bytes: &'body [u8], media_type: &str) -> Option<&'body str> {
+pub(super) fn searchable_text<'body>(bytes: &'body [u8], media_type: &str) -> Option<&'body str> {
     if searchable_type(media_type) && !bytes.contains(&0) {
         return std::str::from_utf8(bytes).ok();
     }

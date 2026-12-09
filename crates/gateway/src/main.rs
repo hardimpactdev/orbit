@@ -447,6 +447,25 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("vpn:import")) {
         return vpn::cli::run();
     }
+    if let Some(name) = std::env::args_os().nth(1)
+        && let Some(command) = offline_command(&name)
+    {
+        let db_path = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
+        return match run_offline_command(
+            command,
+            db_path.as_ref(),
+            std::env::args_os().skip(2).collect(),
+        ) {
+            Ok(output) => {
+                print!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("orbit-gateway: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only).
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
         return match nats_seed().and_then(|seed| nats_auth::Keys::from_seed(&seed)) {
@@ -496,6 +515,42 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn offline_command(name: &std::ffi::OsStr) -> Option<orbit_extension::OfflineCommand> {
+    extensions::registry()
+        .iter()
+        .filter_map(orbit_extension::Extension::offline_command)
+        .find(|command| name == command.name)
+}
+
+fn run_offline_command(
+    command: orbit_extension::OfflineCommand,
+    db_path: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+) -> anyhow::Result<String> {
+    let app = app::offline_tool(db_path, args.iter().any(|arg| arg == "--dry-run"));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(
+            app.scope(async move || (command.run)(laravel::db::default_connection()?, args).await),
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[test]
+fn import_documents_dispatches_offline_through_the_extension_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("missing.sqlite");
+    let command = || offline_command(std::ffi::OsStr::new("import-documents")).unwrap();
+    let help = run_offline_command(command(), &db_path, vec!["--help".into()]).unwrap();
+    for arg in ["--source-db", "--manifest", "--dry-run"] {
+        assert!(help.contains(arg));
+    }
+    let error = run_offline_command(command(), &db_path, vec!["--dry-run".into()]).unwrap_err();
+    assert!(error.to_string().contains("--source-db"));
+    assert!(!db_path.exists());
 }
 
 fn import_project_instructions() -> anyhow::Result<()> {

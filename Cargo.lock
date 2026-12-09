@@ -3217,9 +3217,11 @@ dependencies = [
 name = "orbit-ext-documents"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "base64 0.23.1",
  "chrono",
+ "clap",
  "futures",
  "hex",
  "hmac 0.12.1",
@@ -3231,9 +3233,11 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "unicode-normalization",

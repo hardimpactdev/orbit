@@ -14,14 +14,14 @@ pub use orbit_proto::instance::AgentHomeFile;
 pub mod live;
 mod rotation;
 
-use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::{ffi::OsString, fmt};
 
 use futures::future::BoxFuture;
 use laravel::{
     container::Registrar,
-    db::{Migrations, Transaction},
+    db::{Connection, Migrations, Transaction},
 };
 
 mod api;
@@ -127,6 +127,16 @@ impl laravel::http::IntoResponse for Refusal {
     }
 }
 
+/// A maintenance subcommand that runs with the existing Gateway database and no serving services.
+/// The Gateway opens the database read-only when the arguments include `--dry-run`.
+#[derive(Debug)]
+pub struct OfflineCommand {
+    /// The command name after `orbit-gateway`.
+    pub name: &'static str,
+    /// Runs the command and returns its output for stdout.
+    pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
+}
+
 /// An optional Gateway feature behind one switch.
 ///
 /// The switch rules live in [`Registry`]; an extension only declares itself and its parts.
@@ -136,6 +146,11 @@ pub trait Extension: Send + Sync + 'static {
 
     /// One sentence that describes the extension.
     fn description(&self) -> &'static str;
+
+    /// The optional offline maintenance subcommand, available independently of the switch.
+    fn offline_command(&self) -> Option<OfflineCommand> {
+        None
+    }
 
     /// The slugs of the extensions that must be on before this one.
     fn dependencies(&self) -> &'static [&'static str] {

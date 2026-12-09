@@ -3,13 +3,15 @@
 mod cleanup;
 mod documents;
 mod entries;
+mod import;
 mod s3;
 mod storage;
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry, ToolInput,
+    Api, EncryptedColumn, EncryptedTable, Extension, HostResult, OfflineCommand, Registry,
+    ToolInput,
 };
 use serde_json::json;
 
@@ -27,6 +29,13 @@ impl Extension for Documents {
 
     fn description(&self) -> &'static str {
         "Project Documents use private S3 storage configured on the Gateway."
+    }
+
+    fn offline_command(&self) -> Option<OfflineCommand> {
+        Some(OfflineCommand {
+            name: "import-documents",
+            run: |db, args| Box::pin(import::run(db, args)),
+        })
     }
 
     fn routes(&self, route: &mut Api<'_>) {

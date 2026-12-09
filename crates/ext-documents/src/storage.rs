@@ -67,6 +67,12 @@ impl Config {
             },
         )
     }
+
+    pub(super) fn points_to(&self, endpoint: &Url, region: &str, bucket: &str) -> bool {
+        self.destination.endpoint == *endpoint
+            && self.destination.region == region
+            && self.destination.bucket == bucket
+    }
 }
 
 #[derive(Deserialize)]

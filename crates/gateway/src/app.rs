@@ -175,12 +175,24 @@ pub(crate) async fn migrate() -> laravel::Result<()> {
 /// The application without the serving parts, for a one-off command on the Gateway's database
 /// at `db_path`. It runs no migration: the serving Gateway owns the schema.
 pub fn tool(db_path: &str, network: Option<WireGuardNetwork>) -> Application {
+    tool_with_database(sqlite(db_path), network)
+}
+
+pub(crate) fn offline_tool(db_path: &std::path::Path, read_only: bool) -> Application {
+    let options = SqliteOptions::new().filename(db_path).read_only(read_only);
+    tool_with_database(ConnectionConfig::sqlite(options).max_connections(1), None)
+}
+
+fn tool_with_database(
+    database: ConnectionConfig,
+    network: Option<WireGuardNetwork>,
+) -> Application {
     let env = Env::from_iter(
         PASSED_THROUGH
             .into_iter()
             .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
     );
-    configure("127.0.0.1:0", env, sqlite(db_path))
+    configure("127.0.0.1:0", env, database)
         .with_config(move |config, _| {
             if let Some(network) = network {
                 config.set(network);

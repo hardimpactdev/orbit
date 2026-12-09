@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unicode_normalization::UnicodeNormalization as _;
 
-const MAX_DEPTH: i64 = 32;
+pub(super) const MAX_DEPTH: i64 = 32;
 const PAGE_SIZE: u16 = 50;
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
