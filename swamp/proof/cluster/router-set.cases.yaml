@@ -4,6 +4,12 @@ target: app-prod
 sources: [gateway]
 baseline: [operations]
 parallel: 1
+batches:
+  legacy-router:
+    summary: Clean clone for a Cluster with a private DNS suffix and a legacy HTTPS upstream.
+    budget_seconds: 900
+    setup:
+      - node_enroll: {nodes: [app-dev, app-prod]}
 
 cases:
   - id: managed-router-assignment-provisions-fleet-tls
@@ -47,7 +53,7 @@ cases:
       - caddy_fleet_ca: {on: app-prod}
 
   - id: legacy-multi-label-host-rewrites-host-and-tls-name
-    batch: prod-fleet
+    batch: legacy-router
     exclusive: true
     covers: [legacy-forwarding, tls, multi-label, active-unset-refusal]
     timeout: 600
