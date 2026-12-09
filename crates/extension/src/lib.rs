@@ -14,6 +14,7 @@ pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::FORWARDED_PEER_HEADER;
 pub use orbit_proto::instance::AgentHomeFile;
+pub use orbit_proto::metrics::{MetricsRead, NodeMetrics};
 pub mod live;
 mod rotation;
 

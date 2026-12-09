@@ -54,6 +54,9 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+    /// Resource usage recorded when the observer published this report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<crate::metrics::NodeMetrics>,
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -163,6 +166,7 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
+            metrics: None,
         }
     }
 

@@ -5,7 +5,13 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 use futures::future::BoxFuture;
 use laravel::db::Connection;
 pub use orbit_proto::rpc::WebMetrics;
-use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
+
+use orbit_proto::{
+    HealthCheck,
+    docker::DockerStartup,
+    instance::AgentHomeFile,
+    metrics::{MetricsRead, NodeMetrics},
+};
 use uuid::Uuid;
 
 use crate::{Refusal, live::PendingEvent};
@@ -604,6 +610,12 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
     /// Awake, active web Instances whose metrics can be scraped on a node.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
+    /// Reads the resource sample recorded in node state or takes a new sample from the agent.
+    fn node_metrics<'a>(
+        &'a self,
+        node: &'a str,
+        read: MetricsRead,
+    ) -> BoxFuture<'a, HostResult<NodeMetrics>>;
     /// Reads the Prometheus exposition of a managed web server on the node.
     fn web_metrics<'a>(
         &'a self,

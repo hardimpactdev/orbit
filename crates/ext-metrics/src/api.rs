@@ -3,12 +3,17 @@ use std::{collections::BTreeMap, net::IpAddr};
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, rejection::JsonRejection},
+    extract::{
+        Path, Query,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use laravel::container::Inject;
-use orbit_extension::{Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal, WebMetrics};
+use orbit_extension::{
+    Caller, FORWARDED_PEER_HEADER, Host, HostResult, MetricsRead, NodeMetrics, Refusal, WebMetrics,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,6 +26,51 @@ use crate::{
 };
 
 const LOCK: &str = "stack";
+
+#[derive(Deserialize)]
+pub(super) struct MetricsQuery {
+    #[serde(default)]
+    fresh: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct NodeMetricsResponse {
+    data: NodeMetricsData,
+}
+
+#[derive(Serialize)]
+struct NodeMetricsData {
+    node_name: String,
+    #[serde(flatten)]
+    sample: NodeMetrics,
+}
+
+pub(super) async fn node_metrics(
+    host: Inject<dyn Host>,
+    Path(node): Path<String>,
+    query: Result<Query<MetricsQuery>, QueryRejection>,
+) -> HostResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<NodeMetricsResponse>,
+)> {
+    let Query(query) = query
+        .map_err(|_| Refusal::new(422, "validation.failed", "Fresh must be true or false."))?;
+    let read = if query.fresh {
+        MetricsRead::Live
+    } else {
+        MetricsRead::Recorded
+    };
+    let sample = host.node_metrics(&node, read).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(NodeMetricsResponse {
+            data: NodeMetricsData {
+                node_name: node,
+                sample,
+            },
+        }),
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

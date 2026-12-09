@@ -405,6 +405,15 @@ impl Call for DockerProcessState {
     type Reply = Option<String>;
 }
 
+/// Takes a new sample of resource usage on the node.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct SampleNodeMetrics {}
+
+impl Call for SampleNodeMetrics {
+    const KIND: &'static str = kind::NODE_METRICS;
+    type Reply = crate::metrics::NodeMetrics;
+}
+
 /// A local web server whose Prometheus exposition the agent can read.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -429,6 +438,7 @@ pub mod kind {
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
+    pub const NODE_METRICS: &str = "node.metrics";
     pub const WEB_METRICS: &str = "web.metrics";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
@@ -444,6 +454,7 @@ pub mod kind {
         TASK_TURN,
         TASK_METRICS,
         DOCKER_PROCESS_STATE,
+        NODE_METRICS,
         WEB_METRICS,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
@@ -471,6 +482,13 @@ pub trait Handler: Send + Sync + 'static {
 
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
         Err("rpc.unknown: no process.docker_state handler".into())
+    }
+
+    fn node_metrics(
+        &self,
+        _: SampleNodeMetrics,
+    ) -> impl Future<Output = Result<crate::metrics::NodeMetrics, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no node.metrics handler".into()))
     }
 
     fn web_metrics(&self, _: WebMetrics) -> impl Future<Output = Result<String, String>> + Send {
@@ -584,6 +602,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::TASK_METRICS => {
             let call = decode!(TaskMetrics);
             encode(&Answer::from(handler.task_metrics(call).await))
+        }
+        kind::NODE_METRICS => {
+            let call = decode!(SampleNodeMetrics);
+            encode(&Answer::from(handler.node_metrics(call).await))
         }
         kind::WEB_METRICS => {
             let call = decode!(WebMetrics);

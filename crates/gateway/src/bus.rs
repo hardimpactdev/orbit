@@ -221,10 +221,34 @@ impl Bus {
         call: &C,
         wait: Duration,
     ) -> Result<C::Reply, String> {
+        match self.call_answer(node, recipient, call, wait).await {
+            Ok(answer) => answer.into_result(),
+            Err(rpc::CallError::NoResponders) => {
+                Err(format!("node {node} has no agent that answers calls"))
+            }
+            Err(rpc::CallError::TimedOut) => Err(format!(
+                "node {node} did not answer within {}s",
+                wait.as_secs()
+            )),
+            Err(rpc::CallError::Failed(err)) => {
+                Err(format!("call {} on node {node}: {err}", C::KIND))
+            }
+        }
+    }
+
+    /// Sends a sealed call, keeping transport errors distinct from answers from the agent.
+    pub async fn call_answer<C: rpc::Call>(
+        &self,
+        node: &str,
+        recipient: &str,
+        call: &C,
+        wait: Duration,
+    ) -> Result<rpc::Answer<C::Reply>, rpc::CallError> {
         let expires_at = chrono::Utc::now()
             + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::days(1));
-        let request = rpc::request(call, node, recipient, expires_at)
-            .map_err(|err| format!("seal the call for node {node}: {err}"))?;
+        let request = rpc::request(call, node, recipient, expires_at).map_err(|err| {
+            rpc::CallError::Failed(format!("seal the call for node {node}: {err}"))
+        })?;
         #[cfg(test)]
         if let Some(agent) = &self.agent {
             return tokio::time::timeout(wait, async {
@@ -240,24 +264,12 @@ impl Bus {
                     let _clock = ResumeClock;
                     tokio::time::sleep(self.call_delay).await;
                 }
-                agent.call::<C>(node, &request)
+                rpc::Answer::from(agent.call::<C>(node, &request))
             })
             .await
-            .map_err(|_| format!("node {node} did not answer within {}s", wait.as_secs()))?;
+            .map_err(|_| rpc::CallError::TimedOut);
         }
-        match rpc::send::<C>(&self.client, &self.prefix, node, &request, wait).await {
-            Ok(answer) => answer.into_result(),
-            Err(rpc::CallError::NoResponders) => {
-                Err(format!("node {node} has no agent that answers calls"))
-            }
-            Err(rpc::CallError::TimedOut) => Err(format!(
-                "node {node} did not answer within {}s",
-                wait.as_secs()
-            )),
-            Err(rpc::CallError::Failed(err)) => {
-                Err(format!("call {} on node {node}: {err}", C::KIND))
-            }
-        }
+        rpc::send::<C>(&self.client, &self.prefix, node, &request, wait).await
     }
 
     /// Stores the order on the orders stream under `msg_id`, so a retry of this store whose first

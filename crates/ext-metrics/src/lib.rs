@@ -1,4 +1,4 @@
-//! Orbit's Prometheus and Grafana stack.
+//! Orbit node metrics and the Prometheus and Grafana stack.
 
 mod api;
 mod exporters;
@@ -25,10 +25,11 @@ impl Extension for Metrics {
     }
 
     fn description(&self) -> &'static str {
-        "Metrics runs Prometheus and Grafana and monitors selected nodes."
+        "Metrics reports node resource usage and manages Prometheus and Grafana."
     }
 
     fn routes(&self, route: &mut Api<'_>) {
+        route.get("node:metrics", "/nodes/{node}/metrics", api::node_metrics);
         route.post("metrics:enable", "/metrics", api::enable);
         route.delete("metrics:disable", "/metrics", api::disable);
         route.put(

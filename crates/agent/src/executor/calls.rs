@@ -6,8 +6,9 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan,
     DockerProcessState, FirewallList, Handler, ProcessLogs, ProcessLogsReply, QueryRows,
-    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics, TaskMetricsReply,
-    TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics, WebsocketHealth,
+    SampleNodeMetrics, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics,
+    TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics,
+    WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -18,6 +19,7 @@ pub(crate) struct Calls(
     pub Running,
     pub Journal,
     pub Arc<orbit_agent::conn_relay::Relay<crate::observer::conn::Guests>>,
+    pub Arc<orbit_agent::node_metrics::Sampler>,
 );
 
 fn redacted<T>(result: Result<T, String>) -> Result<T, String> {
@@ -36,6 +38,13 @@ impl Handler for Calls {
     fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {
         processes::docker::runtime_state(&self.0.roles.prefix, call.id, &call.name)
             .map_err(|error| error.to_string())
+    }
+
+    async fn node_metrics(
+        &self,
+        _: SampleNodeMetrics,
+    ) -> Result<orbit_proto::metrics::NodeMetrics, String> {
+        crate::observer::node_metrics(&self.4, &self.0.roles).await
     }
 
     async fn web_metrics(&self, call: WebMetrics) -> Result<String, String> {
@@ -105,6 +114,7 @@ mod tests {
             Running::default(),
             Journal::open(dir.path()).unwrap(),
             Arc::new(relay),
+            Arc::default(),
         );
         let login = DatabaseLogin {
             driver: SqlDriver::Pgsql,

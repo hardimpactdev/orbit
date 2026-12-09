@@ -1968,6 +1968,87 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/metrics": {
+      "get": {
+        "operationId": "node-metrics",
+        "summary": "Read node resource usage",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Requires the Metrics extension switch. By default, returns the agent\u2019s latest resource sample from node state in NATS KV. Set fresh=true to ask the agent for a new sample. Capacity and usage are in bytes. Filesystem, storage pool, and container readings are included when the local runtime reports them.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "fresh",
+            "in": "query",
+            "required": false,
+            "description": "Request a new sample over Core NATS.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node resource sample.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/NodeMetrics"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Metrics extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The query is invalid (`validation.failed`) or the agent has no recorded sample (`node.metrics_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The node is offline (`node.offline`) or the sample could not be read (`node.metrics_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{node}/roles": {
       "get": {
         "operationId": "node-role-list",
@@ -19801,6 +19882,242 @@
             ],
             "format": "date-time",
             "description": "When the state is offline, the last check-in this Gateway saw, or null if it saw none. Null in every other state."
+          }
+        }
+      },
+      "NodeMetricsBytes": {
+        "type": "object",
+        "required": [
+          "used",
+          "total"
+        ],
+        "properties": {
+          "used": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "NodeMetrics": {
+        "type": "object",
+        "required": [
+          "node_name",
+          "observed_at",
+          "cores",
+          "memory",
+          "swap",
+          "load",
+          "uptime_seconds",
+          "pressure",
+          "disks",
+          "storage_pools",
+          "containers"
+        ],
+        "properties": {
+          "node_name": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the agent took the sample."
+          },
+          "cores": {
+            "type": "array",
+            "description": "Busy ratio per logical CPU, in CPU order. Null means the agent has no measurement interval for that CPU.",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "memory": {
+            "$ref": "#/components/schemas/NodeMetricsBytes"
+          },
+          "swap": {
+            "$ref": "#/components/schemas/NodeMetricsBytes"
+          },
+          "load": {
+            "type": "object",
+            "required": [
+              "one",
+              "five",
+              "fifteen"
+            ],
+            "properties": {
+              "one": {
+                "type": "number",
+                "minimum": 0
+              },
+              "five": {
+                "type": "number",
+                "minimum": 0
+              },
+              "fifteen": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          },
+          "uptime_seconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pressure": {
+            "type": "object",
+            "required": [
+              "cpu",
+              "memory",
+              "io"
+            ],
+            "properties": {
+              "cpu": {
+                "$ref": "#/components/schemas/NodeMetricsStall"
+              },
+              "memory": {
+                "$ref": "#/components/schemas/NodeMetricsStall"
+              },
+              "io": {
+                "$ref": "#/components/schemas/NodeMetricsStall"
+              }
+            }
+          },
+          "disks": {
+            "type": "array",
+            "description": "Space at local filesystem mounts, including ZFS datasets.",
+            "items": {
+              "type": "object",
+              "required": [
+                "mount",
+                "filesystem",
+                "used",
+                "total"
+              ],
+              "properties": {
+                "mount": {
+                  "type": "string"
+                },
+                "filesystem": {
+                  "type": "string"
+                },
+                "used": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "storage_pools": {
+            "type": "array",
+            "description": "Configured Incus pools that reported space, including ZFS-backed pools.",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "driver",
+                "used",
+                "total"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "driver": {
+                  "type": "string"
+                },
+                "used": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "total": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "containers": {
+            "type": "array",
+            "description": "Usage reported for containers in the managed Incus projects and for managed Docker Processes. Includes Incus containers that are running or frozen.",
+            "items": {
+              "type": "object",
+              "required": [
+                "runtime",
+                "name",
+                "project",
+                "cpu_usage_ns",
+                "memory_used_bytes",
+                "disk_used_bytes"
+              ],
+              "properties": {
+                "runtime": {
+                  "type": "string",
+                  "enum": [
+                    "incus",
+                    "docker"
+                  ]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "project": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "cpu_usage_ns": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "Cumulative CPU time since the container started, in nanoseconds."
+                },
+                "memory_used_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                "disk_used_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      },
+      "NodeMetricsStall": {
+        "type": "object",
+        "required": [
+          "some_avg10"
+        ],
+        "properties": {
+          "some_avg10": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100,
+            "description": "Percentage of time with at least one task stalled over the last ten seconds."
           }
         }
       },

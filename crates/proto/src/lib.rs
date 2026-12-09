@@ -22,6 +22,7 @@ pub mod instance;
 pub mod instance_check;
 pub mod instance_publish;
 pub mod kv;
+pub mod metrics;
 pub mod object;
 pub mod pki;
 pub mod production;

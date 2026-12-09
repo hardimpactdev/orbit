@@ -10,7 +10,7 @@ use laravel::{
 use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, Host,
-    HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus,
+    HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts, OperationStatus,
     PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts,
     Secret, WebMetrics, live::PendingEvent,
 };
@@ -744,6 +744,17 @@ impl Host for GatewayHost {
             rows.iter()
                 .map(|row| row.try_get(0).map_err(db_error))
                 .collect()
+        })
+    }
+
+    fn node_metrics<'a>(
+        &'a self,
+        node: &'a str,
+        read: MetricsRead,
+    ) -> BoxFuture<'a, HostResult<orbit_extension::NodeMetrics>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::node_metrics::read(&self.state, node, read).await
         })
     }
 

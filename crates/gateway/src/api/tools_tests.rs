@@ -34,6 +34,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
         NodeState {
             wireguard_peer: None,
             instance_power: Default::default(),
+            metrics: None,
             node: name.into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),

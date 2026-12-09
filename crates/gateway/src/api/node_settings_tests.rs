@@ -662,6 +662,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
     let mut observed = orbit_proto::state::NodeState {
         wireguard_peer: None,
         instance_power: Default::default(),
+        metrics: None,
         node: "beast".into(),
         observed_at: Utc::now(),
         roles: std::collections::BTreeMap::from([(
@@ -785,6 +786,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         let old_state = orbit_proto::state::NodeState {
             wireguard_peer: None,
             instance_power: Default::default(),
+            metrics: None,
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([(
@@ -894,6 +896,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         let prev_both_state = orbit_proto::state::NodeState {
             wireguard_peer: None,
             instance_power: Default::default(),
+            metrics: None,
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([

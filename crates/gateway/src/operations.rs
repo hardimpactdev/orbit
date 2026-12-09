@@ -171,6 +171,7 @@ pub fn action_timeout(kind: &str) -> Duration {
 pub fn call_timeout(kind: &str) -> Duration {
     match kind {
         rpc::kind::WEBSOCKET_HEALTH | rpc::kind::DOCKER_PROCESS_STATE => Duration::from_secs(4),
+        rpc::kind::NODE_METRICS => Duration::from_millis(800),
         rpc::kind::WEB_METRICS => Duration::from_secs(8),
         <rpc::DependencyScan as rpc::Call>::KIND => Duration::from_secs(10),
         rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {

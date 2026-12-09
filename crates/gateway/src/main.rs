@@ -21,6 +21,7 @@ mod mcp;
 mod model_forwarder;
 mod nats_auth;
 mod nats_config;
+mod node_metrics;
 mod objects;
 mod operations;
 mod pki;
