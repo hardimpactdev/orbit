@@ -11,11 +11,12 @@ Verify Vaultwarden access using the pinned `bw` CLI in an ephemeral `0700` RAM-o
 curl -s -X PUT "$GATEWAY/api/v1/vault" \
   -H "Content-Type: application/json" \
   -d '{
-    "server_url": "https://vault.example.com",
+    "url": "https://vault.example.com",
+    "account": "ops@example.com",
     "client_id": "user.example",
     "client_secret": "secret",
     "master_password": "master-password",
-    "collection_id": "collection-uuid"
+    "collection_id": "00000000-0000-0000-0000-000000000000"
   }'
 ```
 
