@@ -1273,7 +1273,11 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         "upstream": "https://shop-omega.prod",
     }))
     .unwrap();
-    router.caddy.reconcile(vec![public_site], &[]).await.unwrap();
+    router
+        .caddy
+        .reconcile(vec![public_site], &[])
+        .await
+        .unwrap();
 
     let port = router.caddy.base().https_port;
     let answer = Command::new("curl")
