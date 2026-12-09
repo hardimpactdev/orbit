@@ -901,16 +901,18 @@ mod tests {
         }
     }
 
-    fn run_start_script(
+    struct StartCase<'a> {
         changed: bool,
-        pinned: &str,
-        load_state: &str,
-        active_state: &str,
-        main_pid: &str,
-        exe_target: &str,
+        pinned: &'a str,
+        load_state: &'a str,
+        active_state: &'a str,
+        main_pid: &'a str,
+        exe_target: &'a str,
         linger_exists: bool,
         wants_exists: bool,
-    ) -> Vec<String> {
+    }
+
+    fn run_start_script(case: &StartCase<'_>) -> Vec<String> {
         use std::os::unix::fs::PermissionsExt as _;
         let scratch = tempfile::tempdir().expect("scratch");
         let bin = scratch.path().join("bin");
@@ -920,10 +922,10 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&linger).unwrap();
         std::fs::create_dir_all(&wants).unwrap();
-        if linger_exists {
+        if case.linger_exists {
             std::fs::write(linger.join(USER), "").unwrap();
         }
-        if wants_exists {
+        if case.wants_exists {
             std::os::unix::fs::symlink("/etc/systemd/system/conn-server.service", wants.join(UNIT))
                 .unwrap();
         }
@@ -939,17 +941,18 @@ mod tests {
                     "#!/bin/sh\n\
                      if [ \"$1\" = show ]; then\n\
                        case \"$*\" in\n\
-                         *LoadState*) printf '%s\\n' '{load_state}' ;;\n\
-                         *) printf 'ActiveState=%s\\nMainPID=%s\\n' '{active_state}' '{main_pid}' ;;\n\
+                         *LoadState*) printf '%s\\n' '{}' ;;\n\
+                         *) printf 'ActiveState=%s\\nMainPID=%s\\n' '{}' '{}' ;;\n\
                        esac\n\
                        exit 0\n\
                      fi\n\
-                     printf 'systemctl %s\\n' \"$*\" >> '{log_path}'\n"
+                     printf 'systemctl %s\\n' \"$*\" >> '{log_path}'\n",
+                    case.load_state, case.active_state, case.main_pid
                 ),
             ),
             (
                 "readlink",
-                format!("#!/bin/sh\nprintf '%s' '{exe_target}'\n"),
+                format!("#!/bin/sh\nprintf '%s' '{}'\n", case.exe_target),
             ),
         ] {
             let p = bin.join(name);
@@ -957,8 +960,8 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         start_service(
-            changed,
-            pinned,
+            case.changed,
+            case.pinned,
             linger.to_str().unwrap(),
             wants.to_str().unwrap(),
             |_, argv| {
@@ -983,16 +986,16 @@ mod tests {
 
     #[test]
     fn service_start_enables_lingering_first_and_skips_reload_when_unchanged_and_loaded() {
-        let changed_cmds = run_start_script(
-            true,
-            "/opt/conn-server/pin/conn-server",
-            "loaded",
-            "inactive",
-            "0",
-            "",
-            false,
-            false,
-        );
+        let changed_cmds = run_start_script(&StartCase {
+            changed: true,
+            pinned: "/opt/conn-server/pin/conn-server",
+            load_state: "loaded",
+            active_state: "inactive",
+            main_pid: "0",
+            exe_target: "",
+            linger_exists: false,
+            wants_exists: false,
+        });
         assert_eq!(
             changed_cmds,
             [
@@ -1003,28 +1006,28 @@ mod tests {
             ]
         );
 
-        let loaded_cmds = run_start_script(
-            false,
-            "/opt/conn-server/pin/conn-server",
-            "loaded",
-            "inactive",
-            "0",
-            "",
-            true,
-            true,
-        );
+        let loaded_cmds = run_start_script(&StartCase {
+            changed: false,
+            pinned: "/opt/conn-server/pin/conn-server",
+            load_state: "loaded",
+            active_state: "inactive",
+            main_pid: "0",
+            exe_target: "",
+            linger_exists: true,
+            wants_exists: true,
+        });
         assert_eq!(loaded_cmds, ["systemctl start -- conn-server.service"]);
 
-        let already_running = run_start_script(
-            false,
-            "/opt/conn-server/pin/conn-server",
-            "loaded",
-            "active",
-            "123",
-            "/opt/conn-server/pin/conn-server",
-            true,
-            true,
-        );
+        let already_running = run_start_script(&StartCase {
+            changed: false,
+            pinned: "/opt/conn-server/pin/conn-server",
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "123",
+            exe_target: "/opt/conn-server/pin/conn-server",
+            linger_exists: true,
+            wants_exists: true,
+        });
         assert!(
             already_running.is_empty(),
             "already-active pinned server needs no reload or start: {already_running:?}"
@@ -1034,20 +1037,28 @@ mod tests {
     #[test]
     fn an_unchanged_unit_restarts_if_its_running_binary_differs_from_the_pin() {
         let pinned = "/opt/conn-server/0.7.2/conn-server";
-        let old = run_start_script(
-            false,
+        let old = run_start_script(&StartCase {
+            changed: false,
             pinned,
-            "loaded",
-            "active",
-            "123",
-            "/opt/conn-server/0.7.1/conn-server",
-            true,
-            true,
-        );
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "123",
+            exe_target: "/opt/conn-server/0.7.1/conn-server",
+            linger_exists: true,
+            wants_exists: true,
+        });
         assert_eq!(old, ["systemctl restart -- conn-server.service"]);
 
-        let not_loaded =
-            run_start_script(false, pinned, "not-found", "inactive", "0", "", true, false);
+        let not_loaded = run_start_script(&StartCase {
+            changed: false,
+            pinned,
+            load_state: "not-found",
+            active_state: "inactive",
+            main_pid: "0",
+            exe_target: "",
+            linger_exists: true,
+            wants_exists: false,
+        });
         assert_eq!(
             not_loaded,
             [

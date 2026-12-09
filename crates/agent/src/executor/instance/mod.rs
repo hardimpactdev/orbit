@@ -590,7 +590,7 @@ fn checkout(
         }
         None => {
             let Some(head) =
-                orbit_git::head_commit(&system, WORKSPACE, Some(at.clone())).map_err(git_error)?
+                orbit_git::head_commit(&system, WORKSPACE, Some(&at)).map_err(git_error)?
             else {
                 return Err("the seed's workspace has no commit".into());
             };

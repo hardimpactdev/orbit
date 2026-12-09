@@ -28,11 +28,11 @@ const MAX_LOCK_WAIT_MS: u64 = 300_000;
 pub fn head_commit(
     system: &NodeSystem,
     worktree: &str,
-    guest: Option<crate::At>,
+    guest: Option<&crate::At>,
 ) -> Result<Option<String>, Failure> {
     let tree = path(worktree, "worktree")?;
-    crate::trustable(guest.as_ref(), &tree)?;
-    let system = &system.targeted(guest.as_ref(), None)?;
+    crate::trustable(guest, &tree)?;
+    let system = &system.targeted(guest, None)?;
     head(system, &tree)
 }
 
@@ -734,12 +734,11 @@ fn guard_tree(
     )?;
     let staged = system.bytes(CODE, tree, &["ls-files", "-z", "--stage"])?;
     let owned_disk;
-    let disk = match cached_disk {
-        Some(cached) => Some(cached),
-        None => {
-            owned_disk = system.listing(tree, WALK_LIMIT)?;
-            owned_disk.as_ref()
-        }
+    let disk = if let Some(cached) = cached_disk {
+        Some(cached)
+    } else {
+        owned_disk = system.listing(tree, WALK_LIMIT)?;
+        owned_disk.as_ref()
     };
     let mut wanted = Vec::new();
     for entry in entries(&listed) {

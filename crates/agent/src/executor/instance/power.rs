@@ -281,10 +281,10 @@ fn wake_live_with_ready(
     live: &super::Live,
     probe: WebProbe,
     ready: Option<Duration>,
-    mut on_ready: Option<&mut dyn FnMut()>,
+    on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<orbit_power::WakeReceipt, String> {
     let receipt = resume_release(&ctx.roles, &live.name, probe, ready)?;
-    if let Some(cb) = on_ready.as_deref_mut() {
+    if let Some(cb) = on_ready {
         cb();
     }
     swap(&ctx.roles, instance_id, false)?;
@@ -495,7 +495,7 @@ fn wake_container_with_ready(
     ctx: &Context,
     instance_id: u64,
     wake: Wake<'_>,
-    mut on_ready: Option<&mut dyn FnMut()>,
+    on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
@@ -592,7 +592,7 @@ fn wake_container_with_ready(
                 // Release held visits immediately once the container is awake and web-ready; keep the power and
                 // instance locks while swapping Caddy back and reconciling background config so no sleep can interleave.
                 let released_early = on_ready.is_some();
-                if let Some(cb) = on_ready.as_deref_mut() {
+                if let Some(cb) = on_ready {
                     cb();
                 }
                 if wake.visitors == Visitors::Release {
