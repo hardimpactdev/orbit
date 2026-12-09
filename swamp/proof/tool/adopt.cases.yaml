@@ -20,7 +20,6 @@ cases:
       - node_sh:
           on: app-dev
           cmd: >-
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null &&
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tree >/dev/null &&
             date -u +%Y-%m-%dT%H:%M:%S.%NZ &&
             systemctl restart orbit-agent.service

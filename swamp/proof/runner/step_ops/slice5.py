@@ -374,15 +374,26 @@ with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=10) as connection:
 def schedule_journal(run, args):
     """Wait for the manually started Schedule's output using the journal stream."""
     script = r'''
-import select, subprocess, sys
+import os, select, subprocess, sys, time
 
 container, unit, line = sys.argv[1:]
 command = ['incus', 'exec', '--project', 'orbit-instances', container, '--', 'journalctl',
-           '--follow', '--lines=1', '--output=cat', '--unit', unit, '--grep', '^' + line + '$']
-with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as journal:
+           '--follow', '--lines=100', '--no-pager', '--output=cat', '--unit', unit]
+with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as journal:
+    deadline = time.monotonic() + 20
+    data = b''
+    found = False
     try:
-        ready, _, _ = select.select([journal.stdout], [], [], 20)
-        found = bool(ready and journal.stdout.readline().strip() == line)
+        while not found:
+            ready, _, _ = select.select([journal.stdout], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                break
+            chunk = os.read(journal.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            lines = (data + chunk).split(b'\n')
+            data = lines.pop()
+            found = line.encode() in (message.strip() for message in lines)
     finally:
         journal.terminate()
 sys.exit(0 if found else 1)
