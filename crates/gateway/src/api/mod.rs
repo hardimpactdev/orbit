@@ -90,10 +90,13 @@ pub fn routes(route: &mut Router) {
         .prefix(PREFIX)
         .middleware(identify_caller)
         .group(|route| {
-            route.get(
+            let api = &mut Api::new(route, &mut operations, PREFIX);
+            api.get(
+                "gateway:agent-asset:download",
                 orbit_gateway_core::release_assets::DOWNLOAD_ROUTE,
                 crate::gateway_release::agent_assets::download,
             );
+            api.http_only("gateway:agent-asset:download");
         });
     route
         .prefix(PREFIX)
