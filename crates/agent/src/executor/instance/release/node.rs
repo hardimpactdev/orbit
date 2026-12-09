@@ -34,9 +34,9 @@ use super::super::{
     fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
     push_file, snapshot, start_container, wait_active,
 };
-use super::ReleaseParams;
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
 use super::stability;
+use super::{Live, ReleaseParams};
 
 const FLAVOR: Flavor = Flavor::Production;
 /// Each release container's identity, as Orbit's `user.orbit.release.*` keys.
@@ -567,41 +567,76 @@ impl<'a> Node<'a> {
     /// whether the cache was built, and the restarted units.
     pub fn sync_environment(
         &mut self,
+        lock: Lock,
         application: &str,
         environment: &str,
         restart: &[String],
     ) -> Result<Value, ActionError> {
-        use orbit_proto::release_limits as limits;
-        let failed =
-            |stage| ActionError::coded("env.runtime_refresh_failed", format_args!("{stage}"));
-        let live = Releases::inventory(self)?
-            .live
-            .ok_or_else(|| failed("the Instance has no live release"))?;
-        let name = self.name(&live);
-        if self.status(&name)?.as_deref() != Some("Running") {
+        self.sync_environment_with(
+            lock,
+            super::super::ensure_live_awake,
+            Self::status,
+            |node, name| node.refresh_environment(name, application, environment, restart),
+        )
+    }
+
+    fn sync_environment_with(
+        &mut self,
+        lock: Lock,
+        wake: impl FnOnce(&Context, u64, &Live) -> Result<(), String>,
+        status: impl FnOnce(&Self, &str) -> Result<Option<String>, ActionError>,
+        refresh: impl FnOnce(&Self, &str) -> Result<(bool, Vec<String>), ActionError>,
+    ) -> Result<Value, ActionError> {
+        let live = Releases::inventory(self)?.live.ok_or_else(|| {
+            ActionError::coded(
+                "env.runtime_refresh_failed",
+                "the Instance has no live release",
+            )
+        })?;
+        let target = Live::new(lock, self.project.clone(), self.name(&live));
+        wake(self.ctx, self.id, &target)?;
+        if status(self, &target.name)?.as_deref() != Some("Running") {
             return Err(ActionError::coded(
                 "process.target_inactive",
                 "the live release is not running",
             ));
         }
+        let (cache, restarted) = refresh(self, &target.name)?;
+        Ok(json!({
+            "live": live,
+            "runtime": if cache { "refreshed" } else { "uncached" },
+            "restarted": restarted,
+        }))
+    }
+
+    fn refresh_environment(
+        &self,
+        name: &str,
+        application: &str,
+        environment: &str,
+        restart: &[String],
+    ) -> Result<(bool, Vec<String>), ActionError> {
+        use orbit_proto::release_limits as limits;
+        let failed =
+            |stage| ActionError::coded("env.runtime_refresh_failed", format_args!("{stage}"));
         let client = Local::default();
         incus::publish_release_env(
             &client,
             &self.project,
-            &name,
+            name,
             &format!("{application}/.env"),
             environment.as_bytes(),
         )?;
         let cached = format!("{application}/bootstrap/cache/config.php");
         let check_cache = || failed("cannot check the release configuration cache");
-        let cached = FilePath::new(&self.project, &name, &cached).map_err(|_| check_cache())?;
+        let cached = FilePath::new(&self.project, name, &cached).map_err(|_| check_cache())?;
         let cache = match client.stat_file(cached, Instant::now() + Duration::from_secs(30)) {
             Ok(None) => false,
             Ok(Some(info)) if info.kind == FileKind::File => true,
             _ => return Err(check_cache()),
         };
         let run = |cwd, secs, argv: &[&str]| {
-            incus::exec_private(&client, &self.project, &name, cwd, secs, argv)
+            incus::exec_private(&client, &self.project, name, cwd, secs, argv)
         };
         if cache {
             run(
@@ -650,11 +685,7 @@ impl<'a> Node<'a> {
             })?;
             restarted.push(unit.clone());
         }
-        Ok(json!({
-            "live": live,
-            "runtime": if cache { "refreshed" } else { "uncached" },
-            "restarted": restarted,
-        }))
+        Ok((cache, restarted))
     }
 
     fn sh(
@@ -1723,6 +1754,7 @@ fn stable_service_units(web_unit: &str, units: &[Unit]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    use std::cell::Cell;
     use std::collections::{BTreeMap, VecDeque};
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixListener;
@@ -2090,6 +2122,56 @@ mod tests {
             domain: domain.into(),
             publication: publication.into(),
         }
+    }
+
+    #[test]
+    fn sync_environment_wakes_a_frozen_live_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::executor::tests::ctx();
+        let mut node = Node {
+            ctx: &ctx,
+            id: 7,
+            project: project(&ctx.roles),
+            paths: Paths {
+                root: dir.path().to_owned(),
+                private: dir.path().join(".release"),
+            },
+            plan: None,
+        };
+        fs::create_dir(&node.paths.private).unwrap();
+        let commit = "a".repeat(40);
+        node.save_inventory(&Inventory {
+            live: Some(commit.clone()),
+            old: None,
+        })
+        .unwrap();
+        let lock = node.lock().unwrap();
+        let container = "instance-7-aaaaaaaaaaaa";
+        let state = Cell::new("Frozen");
+
+        let result = node
+            .sync_environment_with(
+                lock,
+                |_, id, live| {
+                    assert_eq!(id, 7);
+                    assert_eq!(live.name, container);
+                    assert_eq!(state.replace("Running"), "Frozen");
+                    Ok(())
+                },
+                |_, name| {
+                    assert_eq!(name, container);
+                    Ok(Some(state.get().to_owned()))
+                },
+                |_, name| {
+                    assert_eq!(name, container);
+                    Ok((false, Vec::new()))
+                },
+            )
+            .expect("a sleeping release should wake and refresh its environment");
+        assert_eq!(
+            result,
+            json!({"live": commit, "runtime": "uncached", "restarted": []})
+        );
     }
 
     #[test]

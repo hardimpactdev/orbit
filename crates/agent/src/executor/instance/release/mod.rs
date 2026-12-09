@@ -209,6 +209,17 @@ pub struct Live {
     pub name: String,
 }
 
+impl Live {
+    /// Keeps the selected release locked for the caller's action.
+    pub(in crate::executor) fn new(lock: Lock, project: String, name: String) -> Self {
+        Self {
+            _lock: lock,
+            project,
+            name,
+        }
+    }
+}
+
 /// The live release container of production Instance `id`, or `None` when no release serves yet. Reads only until
 /// the Instance's release folder exists.
 pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, ActionError> {
@@ -217,11 +228,9 @@ pub fn live(ctx: &Context, id: u64) -> Result<Option<Live>, ActionError> {
     }
     let mut node = Node::new(ctx, id, None)?;
     let lock = node.lock()?;
-    Ok(node.live_container()?.map(|(project, name)| Live {
-        _lock: lock,
-        project,
-        name,
-    }))
+    Ok(node
+        .live_container()?
+        .map(|(project, name)| Live::new(lock, project, name)))
 }
 
 /// The releases project and the container the live link of production Instance `id` names, without the release lock:
@@ -279,8 +288,8 @@ pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, Actio
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("params.restart: {e}"))?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
-    let _lock = node.lock()?;
-    node.sync_environment(&p.application, &p.environment, &units)
+    let lock = node.lock()?;
+    node.sync_environment(lock, &p.application, &p.environment, &units)
 }
 
 /// `instance.create` of a production Instance: the shared volume and the Instance's folder. A repeat changes nothing.
