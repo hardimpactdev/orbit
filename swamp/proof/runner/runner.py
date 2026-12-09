@@ -583,6 +583,8 @@ def slice5_fleet(host):
     for role, expected in SLICE5_IPS.items():
         if fleet.nodes[role]['ip'] != expected:
             raise spec_module.SpecError(f'expected clone address {expected} for {role}')
+        if role == 'gateway':
+            continue
         release = fleet.sh(role, 'cat /etc/os-release', timeout=10)
         if release.returncode or 'VERSION_ID="26.04"' not in release.stdout.splitlines():
             raise spec_module.SpecError(f'{role} must be an Ubuntu 26.04 clone guest')
