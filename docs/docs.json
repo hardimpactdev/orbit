@@ -89,7 +89,8 @@
               "concepts/documents",
               "concepts/conn",
               "concepts/clusters",
-              "concepts/tasks"
+              "concepts/tasks",
+              "concepts/factory"
             ]
           },
           {
@@ -444,6 +445,17 @@
               "api/task/agent-list",
               "api/model-price/list",
               "api/model-price/create"
+            ]
+          },
+          {
+            "group": "Factory",
+            "pages": [
+              "api/factory/task-insights",
+              "api/factory/ci-runners",
+              "api/factory/ci-runners-reconcile",
+              "api/factory/project-dependencies-show",
+              "api/factory/instance-dependencies-show",
+              "api/factory/metrics-task-insights"
             ]
           },
           {

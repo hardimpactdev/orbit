@@ -1,0 +1,53 @@
+---
+title: "Factory"
+description: "Gateway extension for webhook-driven auto-merge, trusted feedback, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
+---
+
+**Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
+
+## Project settings: `auto_merge` and `maintenance`
+
+Configure autonomy per Project via extension-owned Project settings on [`project:update`](/api/project/update):
+
+- **`auto_merge`:** Enables webhook-driven merging of Orbit-authored task pull requests once required checks pass.
+- **`maintenance`:** Enables periodic dependency scanning and automated maintenance rounds.
+
+## Webhook-driven auto-merge and authorship guard
+
+- **Webhook-driven:** Factory reacts to GitHub webhook events rather than polling CI in a loop.
+- **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it—outside pull requests are never modified or merged.
+- **Trusted feedback:** Reviews and comments from trusted actors feed back into the task's Conn Server loop so agents address requested changes automatically.
+
+## Dependency scanning and maintenance rounds
+
+- **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/factory/project-dependencies-show) and [`instance:dependencies:show`](/api/factory/instance-dependencies-show).
+- **Maintenance rounds:** When `maintenance` is enabled, Factory observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically.
+
+## Docker Process CI runners
+
+Factory CI runners run as managed Docker [Processes](/concepts/processes) (via `bollard`), never as a core node role. Inspect runner places with [`ci:runners`](/api/factory/ci-runners) and reconcile runner capacity on a node with [`ci:runners:reconcile`](/api/factory/ci-runners-reconcile).
+
+## Task delivery insights
+
+Query task throughput, cycle time, and merge outcomes with [`task:insights`](/api/factory/task-insights) or scrape Prometheus metrics from [`metrics:task-insights`](/api/factory/metrics-task-insights).
+
+## Gateway-internal Operations
+
+Factory drives deterministic Git, merge, and maintenance steps through five Gateway-internal Operations:
+
+- `tasks.pr_merge` — merges a verified Orbit-authored task pull request.
+- `tasks.dependency_merge` — merges a verified dependency-update pull request.
+- `project.observe` — scans a Project's locked dependencies and open work.
+- `project.routine` — runs scheduled maintenance routines for a Project.
+- `tasks.maintenance_finish` — finalizes a completed maintenance round.
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`task:insights`](/api/factory/task-insights) | `task-insights` | Show task delivery insights. |
+| [`ci:runners`](/api/factory/ci-runners) | `ci-runners` | List Factory CI runners and places. |
+| [`ci:runners:reconcile`](/api/factory/ci-runners-reconcile) | `ci-runners-reconcile` | Reconcile Factory CI runner places on a node. |
+| [`project:dependencies:show`](/api/factory/project-dependencies-show) | `project-dependencies-show` | Show a Project's locked dependencies. |
+| [`instance:dependencies:show`](/api/factory/instance-dependencies-show) | `instance-dependencies-show` | Show an Instance's locked dependencies. |
+| [`metrics:task-insights`](/api/factory/metrics-task-insights) | `metrics-task-insights` | Scrape task delivery metrics. |

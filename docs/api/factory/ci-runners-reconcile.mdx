@@ -1,0 +1,30 @@
+---
+title: "ci:runners:reconcile"
+sidebarTitle: "ci:runners:reconcile"
+openapi: "/openapi.json PUT /api/v1/ci/runners/{node}"
+description: "Reconcile Factory Docker Process CI runner places on a node."
+---
+
+Reconcile the desired number of Factory Docker Process CI runner places on a fleet node.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/ci/runners/beast" \
+  -H "Content-Type: application/json" \
+  -d '{ "places": 2 }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-runners-reconcile` when `factory` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Node not found. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `factory` extension switch is off, or another Operation holds the node. |
+| `422` | `validation.failed` | Invalid runner place count or payload. |

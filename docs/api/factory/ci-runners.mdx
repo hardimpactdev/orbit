@@ -1,0 +1,25 @@
+---
+title: "ci:runners"
+sidebarTitle: "ci:runners"
+openapi: "/openapi.json GET /api/v1/ci/runners"
+description: "List Factory CI runners and configured runner places across nodes."
+---
+
+List managed Docker Process CI runners and configured places across fleet nodes.
+
+```bash
+curl -s "$GATEWAY/api/v1/ci/runners"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-runners` when `factory` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `factory` extension switch is off. |

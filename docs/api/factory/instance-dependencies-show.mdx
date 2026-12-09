@@ -1,0 +1,28 @@
+---
+title: "instance:dependencies:show"
+sidebarTitle: "instance:dependencies:show"
+openapi: "/openapi.json GET /api/v1/instances/{instance}/dependencies"
+description: "Show an Instance's locked dependencies."
+---
+
+Inspect locked dependencies observed on a specific Instance.
+
+```bash
+curl -s "$GATEWAY/api/v1/instances/12/dependencies"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-dependencies-show` when `factory` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `extension.disabled` | The `factory` extension switch is off. |
+| `422` | `validation.failed` | Invalid identifier. |
+| `502` | `bad_gateway` | Upstream dependency lookup failed. |
