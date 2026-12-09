@@ -171,7 +171,7 @@ pub fn converge(host: &Host, input: &Input) -> Result<Value, String> {
     };
 
     // A new key reaches the running tunnel without a restart, as the hub loads its key.
-    let live_key = |host: &Host| host.read("wg", &["show", &host.interface, "public-key"]);
+    let live_key = |host: &Host| host.device().and_then(|d| d.public_key);
     if live_key(host).as_deref() != Some(public_key.as_str())
         && (!host.succeeds(
             "wg",

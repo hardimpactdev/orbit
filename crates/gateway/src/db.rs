@@ -32,6 +32,7 @@ pub mod schedules;
 pub mod secrets;
 pub mod steps;
 pub mod tools;
+pub mod vpn;
 pub mod websockets;
 
 pub type Result<T> = laravel::Result<T>;

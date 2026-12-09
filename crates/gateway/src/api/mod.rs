@@ -25,6 +25,8 @@ pub(crate) mod routes;
 pub(crate) mod schedules;
 mod seed_archives;
 mod tools;
+pub(crate) mod vpn;
+pub(crate) use node_settings::canonical_key as canonical_wireguard_key;
 pub(crate) mod websockets;
 
 #[cfg(test)]
@@ -130,6 +132,7 @@ pub fn routes(route: &mut Router) {
             schedules::routes(route);
             seed_archives::routes(route);
             tools::routes(route);
+            vpn::routes(route);
             extensions::routes(route);
         });
     route

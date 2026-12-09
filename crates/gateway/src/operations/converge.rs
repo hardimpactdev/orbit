@@ -332,6 +332,9 @@ async fn apply(
     record_roles(target, &work.unchanged, None, ws_activation).await?;
     settle_tools(&target.node, &work.met_tools).await?;
     if work.is_empty() && !websocket && rebind.is_empty() {
+        if state.presence.is_online(&target.node) {
+            out["vpn"] = crate::vpn::converge_node(state, &target.node).await?;
+        }
         out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
         return Ok(out);
     }
@@ -389,6 +392,7 @@ async fn apply(
         let tools = tools::tools_by_id(&target.node, &ids).await?;
         out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
+    out["vpn"] = crate::vpn::converge_node(state, &target.node).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
 }

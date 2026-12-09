@@ -198,6 +198,7 @@ const fn secret_endpoint(
 
 /// Every Operation-starting endpoint under `/api/v1`. Verified against `docs/openapi.json` by test.
 pub(crate) const ENDPOINTS: &[Endpoint] = &[
+    endpoint("POST", "/api/v1/vpn/converge", crate::vpn::KIND),
     secret_endpoint(
         "PUT",
         "/api/v1/vault",

@@ -31,6 +31,7 @@ mod schedule_runs;
 mod secret;
 mod source;
 mod ssh;
+mod vpn;
 mod websocket_apps;
 
 #[cfg(test)]
@@ -433,6 +434,9 @@ fn main() -> ExitCode {
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("import")) {
         return project_import::run();
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("vpn:import")) {
+        return vpn::cli::run();
     }
     // `orbit-gateway nats-config` prints the authorization part of `nats.conf` (public keys only).
     if std::env::args().nth(1).as_deref() == Some("nats-config") {

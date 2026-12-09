@@ -228,11 +228,11 @@ fn removal_stops_the_hub_and_keeps_the_key_unless_purged() {
 
 #[test]
 fn parses_live_listings() {
-    let peers = parse_allowed_ips("K1\t10.6.0.6/32 10.6.0.5/32\nK2\t(none)\n");
+    let peers = host::parse_allowed_ips("K1\t10.6.0.6/32 10.6.0.5/32\nK2\t(none)\n");
     assert_eq!(peers["K1"], "10.6.0.5/32 10.6.0.6/32");
     assert_eq!(peers["K2"], "");
     assert_eq!(
-        parse_address("9: orbit    inet 10.6.0.1/24 scope global orbit\n"),
+        host::parse_address("9: orbit    inet 10.6.0.1/24 scope global orbit\n"),
         Some("10.6.0.1/24".parse().unwrap())
     );
 }

@@ -11,6 +11,43 @@ use std::{
     time::Duration,
 };
 
+use std::collections::BTreeMap;
+
+use orbit_firewall::netread::{DeviceRead, LinkRead};
+
+use super::net::Cidr;
+
+/// The public state of a running WireGuard interface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    pub public_key: Option<String>,
+    pub listen_port: u16,
+    /// Each peer's key and its allowed addresses, sorted and space-joined.
+    pub peers: BTreeMap<String, String>,
+}
+
+/// `wg show <if> allowed-ips`: each peer's key and its allowed addresses, sorted and space-joined.
+pub fn parse_allowed_ips(listing: &str) -> BTreeMap<String, String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let key = fields.next()?;
+            let mut ips: Vec<&str> = fields.filter(|ip| *ip != "(none)").collect();
+            ips.sort_unstable();
+            Some((key.to_string(), ips.join(" ")))
+        })
+        .collect()
+}
+
+/// The first line of `ip -4 -o address show dev <if>`: its address with the prefix.
+pub fn parse_address(listing: &str) -> Option<Cidr> {
+    let line = listing.lines().next()?;
+    let mut fields = line.split_whitespace();
+    fields.find(|f| *f == "inet")?;
+    fields.next()?.parse().ok()
+}
+
 /// The node's WireGuard files and tools for one interface.
 pub struct Host {
     /// `/etc/wireguard`.
@@ -136,6 +173,58 @@ impl Host {
             return None;
         }
         Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+    }
+
+    /// The running interface's public state, read over netlink (the old agent's `netread::device_read`); no private key
+    /// is copied. None when no device has the name. Tests read the stub `wg show`.
+    pub fn device(&self) -> Option<Device> {
+        if self.bin.is_none() {
+            let read = orbit_firewall::netread::device_read(&self.interface);
+            return match read {
+                Ok(DeviceRead::Present {
+                    public_key,
+                    listen_port,
+                    peers,
+                    ..
+                }) => Some(Device {
+                    public_key,
+                    listen_port,
+                    peers: peers
+                        .into_iter()
+                        .map(|(key, peer)| (key, peer.allowed_ips.join(" ")))
+                        .collect(),
+                }),
+                _ => None,
+            };
+        }
+        let show = |field: &str| self.read("wg", &["show", &self.interface, field]);
+        let listing = show("allowed-ips")?;
+        Some(Device {
+            public_key: show("public-key").filter(|k| is_key(k)),
+            listen_port: show("listen-port")
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0),
+            peers: parse_allowed_ips(&listing),
+        })
+    }
+
+    /// The interface's first IPv4 address with its prefix, read over netlink (`netread::link_read`). Tests read the stub
+    /// `ip`.
+    pub fn address(&self) -> Result<Option<Cidr>, orbit_firewall::Failure> {
+        if self.bin.is_none() {
+            return Ok(match orbit_firewall::netread::link_read(&self.interface)? {
+                LinkRead::Present { addresses, .. } => addresses
+                    .iter()
+                    .find(|a| a.family == "inet")
+                    .and_then(|a| format!("{}/{}", a.address, a.prefix).parse().ok()),
+                _ => None,
+            });
+        }
+        let listing = self.read(
+            "ip",
+            &["-4", "-o", "address", "show", "dev", &self.interface],
+        );
+        Ok(listing.as_deref().and_then(parse_address))
     }
 
     /// Makes `/etc/wireguard` exist, owned by its creator, mode 0700.

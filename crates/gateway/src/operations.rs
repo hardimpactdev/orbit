@@ -119,7 +119,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::TOOL_INSTALL
         | action::TOOL_UPDATE
         | action::TOOL_REMOVE
-        | action::TOOL_APT_REPOSITORY_ADD => ROLE_ACTION_TIMEOUT,
+        | action::TOOL_APT_REPOSITORY_ADD
+        | action::VPN_CONVERGE
+        | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY
         | action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
@@ -869,12 +871,17 @@ async fn add_node(
     }) {
         apply_role(state, &name, role, dispatch).await?;
     }
+    db::transaction(async |_| crate::vpn::adopt_peer(&name).await)
+        .await
+        .map_err(db_err)?;
+    let vpn = crate::vpn::converge_node(state, &name).await?;
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,
         "bootstrap": bootstrap.result["output"],
         "setup": setup,
         "roles_added": target.roles,
+        "vpn": vpn,
         "timings_ms": {"bootstrap": ms(bootstrap.done_at), "first_heartbeat": ms(heartbeat)},
     }))
 }
@@ -1235,6 +1242,7 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         .map_err(db_err)?;
     state.presence.forget(&node);
     state.node_states.forget(&node);
+    crate::vpn::refresh(&state).await;
     Ok(json!({
         "contacted": agent.is_some(),
         "agent": agent,

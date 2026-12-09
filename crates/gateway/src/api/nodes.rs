@@ -563,6 +563,23 @@ pub(super) async fn check_address_available(node: &str, address: &str) -> ApiRes
             ),
         ));
     }
+    if db::vpn::peer_at(address)
+        .await?
+        .is_some_and(|peer| peer != node)
+        || db::vpn::peer(node)
+            .await?
+            .is_some_and(|peer| peer.address.to_string() != address)
+        || db::vpn::settings().await?.is_some_and(|settings| {
+            let hub_ip = settings.address.split_once('/').map(|(ip, _)| ip);
+            let hub = settings.hub_node.as_deref();
+            hub.is_some() && (hub == Some(node)) != (hub_ip == Some(address))
+        })
+    {
+        return Err(ApiError::conflict(
+            "node.wireguard_ip_taken",
+            "The WireGuard address conflicts with a staged VPN peer or hub.",
+        ));
+    }
     Ok(())
 }
 
@@ -604,9 +621,11 @@ async fn add_without_agent(
                 format!("node {} already exists", body.name),
             ));
         }
+        crate::vpn::adopt_peer(&body.name).await?;
         find_node(&body.name).await
     })
     .await?;
+    crate::vpn::refresh(state).await;
     Ok((StatusCode::CREATED, data(view(state, node, &[], false))).into_response())
 }
 

@@ -17,14 +17,14 @@ fn client() -> reqwest::ClientBuilder {
 }
 
 #[derive(Clone)]
-pub(super) struct Http {
+pub(crate) struct Http {
     client: Client,
     base: Url,
     token: Option<Zeroizing<String>>,
 }
 
 impl Http {
-    pub(super) fn new(base: &str, token_file: Option<&Path>) -> Result<Self> {
+    pub(crate) fn new(base: &str, token_file: Option<&Path>) -> Result<Self> {
         let base = Url::parse(base).context("invalid Gateway API URL")?;
         ensure!(
             matches!(base.scheme(), "http" | "https")
@@ -52,7 +52,7 @@ impl Http {
         })
     }
 
-    pub(super) fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {
+    pub(crate) fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .expect("validated HTTP URL")
@@ -68,18 +68,18 @@ impl Http {
         }
     }
 
-    pub(super) async fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T> {
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T> {
         let response = send(self.request(Method::GET, path), path).await?;
         decode(response, StatusCode::OK, path).await
     }
 }
 
 #[derive(Deserialize)]
-pub(super) struct Data<T> {
-    pub(super) data: T,
+pub(crate) struct Data<T> {
+    pub(crate) data: T,
 }
 
-pub(super) async fn send(request: RequestBuilder, path: &[&str]) -> Result<Response> {
+pub(crate) async fn send(request: RequestBuilder, path: &[&str]) -> Result<Response> {
     request
         .send()
         .await
@@ -87,7 +87,7 @@ pub(super) async fn send(request: RequestBuilder, path: &[&str]) -> Result<Respo
         .with_context(|| format!("Gateway request /{}", path.join("/")))
 }
 
-pub(super) fn check(response: &Response, expected: &[StatusCode], path: &[&str]) -> Result<()> {
+pub(crate) fn check(response: &Response, expected: &[StatusCode], path: &[&str]) -> Result<()> {
     ensure!(
         expected.contains(&response.status()),
         "Gateway /{} returned HTTP {}",
@@ -97,7 +97,7 @@ pub(super) fn check(response: &Response, expected: &[StatusCode], path: &[&str])
     Ok(())
 }
 
-pub(super) async fn decode<T: DeserializeOwned>(
+pub(crate) async fn decode<T: DeserializeOwned>(
     response: Response,
     expected: StatusCode,
     path: &[&str],

@@ -197,6 +197,7 @@ async fn mutate(
 async fn changed(id: i64, change: ClusterChange) -> ApiResult {
     let cluster = find(id).await?;
     realtime::cluster_changed(&cluster, change).await?;
+    crate::vpn::refresh_after_commit().await?;
     Ok(data(cluster))
 }
 
@@ -282,6 +283,7 @@ async fn destroy(
         refuse_router_change(&cluster)?;
         clusters::delete(id).await?;
         realtime::cluster_changed(&cluster, ClusterChange::Deleted).await?;
+        crate::vpn::refresh_after_commit().await?;
         Ok(data(cluster))
     })
     .await
@@ -351,6 +353,9 @@ async fn set_state(
             require_no_private_routes(id, None).await?;
         }
         clusters::set_state(id, desired, Utc::now()).await?;
+        if desired == State::Inactive {
+            db::vpn::delete_cluster_answer(id).await?;
+        }
         changed(id, ClusterChange::Updated).await
     })
     .await

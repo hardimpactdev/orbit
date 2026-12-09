@@ -543,6 +543,674 @@
         }
       }
     },
+    "/api/v1/vpn": {
+      "get": {
+        "operationId": "vpn-show",
+        "summary": "Show the VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Requires Gateway access. Returns the configured hub, WireGuard peers, routing domains, desired private DNS and the last confirmed zone digest.",
+        "responses": {
+          "200": {
+            "description": "Configured VPN state. The data field is null before configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "address",
+                            "listen_port",
+                            "endpoint",
+                            "domain",
+                            "hub",
+                            "peers",
+                            "peer_dns_domains",
+                            "dns",
+                            "zone_digest",
+                            "converged_at"
+                          ],
+                          "properties": {
+                            "address": {
+                              "type": "string",
+                              "example": "10.44.0.1/24"
+                            },
+                            "listen_port": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 65535
+                            },
+                            "endpoint": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "example": "vpn.example.net:51820"
+                            },
+                            "domain": {
+                              "type": "string",
+                              "example": "orbit"
+                            },
+                            "hub": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "peers": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "name",
+                                  "address",
+                                  "public_key"
+                                ],
+                                "properties": {
+                                  "name": {
+                                    "type": "string",
+                                    "example": "vpn"
+                                  },
+                                  "address": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  },
+                                  "public_key": {
+                                    "type": "string",
+                                    "description": "The public WireGuard key."
+                                  }
+                                },
+                                "additionalProperties": false
+                              }
+                            },
+                            "peer_dns_domains": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "dns": {
+                              "type": "object",
+                              "required": [
+                                "records",
+                                "suffixes",
+                                "requesters",
+                                "overrides"
+                              ],
+                              "properties": {
+                                "records": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  }
+                                },
+                                "suffixes": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  }
+                                },
+                                "requesters": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string"
+                                  }
+                                },
+                                "overrides": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "string",
+                                      "format": "ipv4"
+                                    }
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            },
+                            "zone_digest": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "converged_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            }
+                          },
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "vpn-update",
+        "summary": "Update the VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Requires Gateway access. The hub address must match its Node and use the configured WireGuard network. Set endpoint to null to use the hub Node host. After the first successful convergence, updates queue reconciliation for the hub and any changed peer policy.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "example": "10.44.0.1/24"
+                  },
+                  "listen_port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "endpoint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "example": "vpn.example.net:51820"
+                  },
+                  "domain": {
+                    "type": "string",
+                    "example": "orbit"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configured VPN state. The data field is null before configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "address",
+                            "listen_port",
+                            "endpoint",
+                            "domain",
+                            "hub",
+                            "peers",
+                            "peer_dns_domains",
+                            "dns",
+                            "zone_digest",
+                            "converged_at"
+                          ],
+                          "properties": {
+                            "address": {
+                              "type": "string",
+                              "example": "10.44.0.1/24"
+                            },
+                            "listen_port": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 65535
+                            },
+                            "endpoint": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "example": "vpn.example.net:51820"
+                            },
+                            "domain": {
+                              "type": "string",
+                              "example": "orbit"
+                            },
+                            "hub": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "peers": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "name",
+                                  "address",
+                                  "public_key"
+                                ],
+                                "properties": {
+                                  "name": {
+                                    "type": "string",
+                                    "example": "vpn"
+                                  },
+                                  "address": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  },
+                                  "public_key": {
+                                    "type": "string",
+                                    "description": "The public WireGuard key."
+                                  }
+                                },
+                                "additionalProperties": false
+                              }
+                            },
+                            "peer_dns_domains": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "dns": {
+                              "type": "object",
+                              "required": [
+                                "records",
+                                "suffixes",
+                                "requesters",
+                                "overrides"
+                              ],
+                              "properties": {
+                                "records": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  }
+                                },
+                                "suffixes": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  }
+                                },
+                                "requesters": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string"
+                                  }
+                                },
+                                "overrides": {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "string",
+                                      "format": "ipv4"
+                                    }
+                                  }
+                                }
+                              },
+                              "additionalProperties": false
+                            },
+                            "zone_digest": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "converged_at": {
+                              "type": [
+                                "string",
+                                "null"
+                              ],
+                              "format": "date-time"
+                            }
+                          },
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The hub address is assigned to another Node or peer."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/vpn/converge": {
+      "post": {
+        "operationId": "vpn-converge",
+        "summary": "Converge the VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Requires Gateway access. Pushes the full peer list and DNS zone to the hub. After it acknowledges the push, Orbit reconciles online Linux peers with agents and enables automatic updates.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The running vpn.converge Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "vpn.hub_missing. Configure a VPN and enroll its hub Node."
+          }
+        }
+      }
+    },
+    "/api/v1/vpn/import": {
+      "post": {
+        "operationId": "vpn-import",
+        "summary": "Stage a VPN import",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Requires Gateway access. Import a capture with orbit-gateway vpn:import. The capture contains public WireGuard keys and private DNS answers. The destination stores the records without sending agent orders. An active private Route owns its DNS answer.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "hub",
+                  "nodes",
+                  "catalog",
+                  "domains"
+                ],
+                "properties": {
+                  "hub": {
+                    "type": "object",
+                    "required": [
+                      "address",
+                      "listen_port",
+                      "endpoint"
+                    ],
+                    "properties": {
+                      "address": {
+                        "type": "string",
+                        "example": "10.44.0.1/24"
+                      },
+                      "listen_port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "endpoint": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "nodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "name",
+                        "status"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "name": {
+                          "type": "string",
+                          "example": "vpn"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "wireguard_ip": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "wireguard_public_key": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "roles": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "additionalProperties": true
+                    }
+                  },
+                  "catalog": {
+                    "type": "object",
+                    "properties": {
+                      "records": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "string",
+                              "format": "ipv4"
+                            }
+                          },
+                          {
+                            "type": "array",
+                            "maxItems": 0,
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "suffixes": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "string",
+                              "format": "ipv4"
+                            }
+                          },
+                          {
+                            "type": "array",
+                            "maxItems": 0,
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "requesters": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "integer"
+                            }
+                          },
+                          {
+                            "type": "array",
+                            "maxItems": 0,
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      },
+                      "overrides": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": {
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "format": "ipv4"
+                                  }
+                                },
+                                {
+                                  "type": "array",
+                                  "maxItems": 0,
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          {
+                            "type": "array",
+                            "maxItems": 0,
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "domains": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Imported counts, matched Nodes, and skipped entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "hub_node",
+                        "nodes_matched",
+                        "hub_peers",
+                        "dns_records",
+                        "dns_suffixes",
+                        "dns_overrides",
+                        "skipped"
+                      ],
+                      "properties": {
+                        "hub_node": {
+                          "type": "string"
+                        },
+                        "nodes_matched": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "hub_peers": {
+                          "type": "integer"
+                        },
+                        "dns_records": {
+                          "type": "integer"
+                        },
+                        "dns_suffixes": {
+                          "type": "integer"
+                        },
+                        "dns_overrides": {
+                          "type": "integer"
+                        },
+                        "skipped": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "vpn.import_closed after convergence, or vpn.import_conflict when a source identity conflicts with the destination."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/nodes": {
       "get": {
         "operationId": "node-list",

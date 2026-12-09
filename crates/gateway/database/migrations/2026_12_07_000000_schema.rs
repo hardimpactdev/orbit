@@ -655,6 +655,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .statement()
         .await?;
     ensure_clusters(tx).await?;
+    ensure_vpn(tx).await?;
     ensure_audit_scrub(tx).await
 }
 
@@ -706,6 +707,59 @@ async fn ensure_clusters(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             fingerprint TEXT NOT NULL,
             response TEXT NOT NULL,
             PRIMARY KEY (caller, scope, key)
+        )",
+    ] {
+        tx.query(statement).statement().await?;
+    }
+    Ok(())
+}
+
+/// Adds VPN records to new and already-migrated databases.
+async fn ensure_vpn(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    for statement in [
+        // The hub: its address with the VPN prefix (`10.44.0.1/24`), port, public endpoint (null: the hub node's host
+        // with the port), the VPN domain, and the vpn node. The hub's public key is that node's `wireguard_public_key`.
+        "CREATE TABLE IF NOT EXISTS vpn (
+            id               INTEGER PRIMARY KEY CHECK (id = 1),
+            address          TEXT NOT NULL,
+            listen_port      INTEGER NOT NULL CHECK (listen_port BETWEEN 1 AND 65535),
+            endpoint         TEXT,
+            domain           TEXT NOT NULL,
+            hub_node         TEXT,
+            imported_domains TEXT NOT NULL DEFAULT '[]',
+            zone_digest      TEXT,
+            applied_input    TEXT,
+            peer_policy      TEXT,
+            converged_at     TEXT,
+            updated_at       TEXT NOT NULL
+        )",
+        // A peer whose node has yet to register with this Gateway.
+        "CREATE TABLE IF NOT EXISTS vpn_peers (
+            name       TEXT PRIMARY KEY,
+            address    TEXT NOT NULL UNIQUE,
+            public_key TEXT NOT NULL UNIQUE,
+            created_at TEXT NOT NULL
+        )",
+        // Imported private DNS answers: `record` (exact name) or `suffix` (a TLD and everything below it). `requester`
+        // is empty for every requester, or the node or peer name an override answers.
+        "CREATE TABLE IF NOT EXISTS private_dns_records (
+            id        INTEGER PRIMARY KEY,
+            kind      TEXT NOT NULL CHECK (kind IN ('record', 'suffix')),
+            name      TEXT NOT NULL,
+            address   TEXT NOT NULL,
+            requester TEXT NOT NULL DEFAULT '',
+            UNIQUE (kind, name, requester)
+        )",
+        // A Cluster's names answered by its Router: the TLD (a suffix), Route domains outside it, the Router's
+        // WireGuard address for everyone, and its LAN address for the listed members.
+        "CREATE TABLE IF NOT EXISTS vpn_cluster_answers (
+            cluster_id     INTEGER PRIMARY KEY REFERENCES clusters (id) ON DELETE CASCADE,
+            tld            TEXT,
+            names          TEXT NOT NULL,
+            router_address TEXT NOT NULL,
+            router_lan     TEXT,
+            lan_members    TEXT NOT NULL,
+            updated_at     TEXT NOT NULL
         )",
     ] {
         tx.query(statement).statement().await?;

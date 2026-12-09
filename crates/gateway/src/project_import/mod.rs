@@ -5,7 +5,7 @@ mod cli;
 mod completion;
 #[cfg(target_os = "linux")]
 mod export;
-mod http;
+pub(crate) mod http;
 #[cfg(any(target_os = "linux", test))]
 mod plan;
 

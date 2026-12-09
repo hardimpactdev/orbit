@@ -1,8 +1,8 @@
 # vpn role: the contract the Gateway and the import need
 
-The agent side of slice 5's vpn role is built (`crates/agent/src/executor/vpn/`). The Gateway's part comes after the move onto laravel-rust (`laravel-rust-move.md`). User docs: `docs/concepts/vpn.mdx`.
+The Gateway owns peer records, hub settings, and the desired private DNS zone. The agent owns the WireGuard interface and DNS listener. User docs are in `docs/concepts/vpn.mdx`.
 
-Every action goes to `<prefix>.agent.<node>.action` as `{"id", "kind", "params"}`. Params refuse unknown fields. A failure answers `ok: false` with `error` = `"<code>: <detail>"` or just `"<code>"`; the Gateway takes the part before the first `: ` as the Operation's `error_code`. No action answers or logs a private key. The default 30 s timeout fits both kinds, except the first run on a node without `wireguard-tools`, which installs it with apt (give both kinds the role timeout, 30 min).
+Both actions use sealed orders on `<prefix>.agent.<node>.orders`. An agent returns its result in the receipt. Each action has the 30-minute role timeout because the first run can install WireGuard tools. Receipts carry public keys only.
 
 Names: the interface, `/etc/wireguard/<prefix>.{conf,key,dns-link}`, `wg-quick@<prefix>.service`, `/etc/sysctl.d/90-<prefix>-wireguard-forwarding.conf` and `/run/lock/<prefix>-wireguard.lock` take `ORBIT_NAME_PREFIX`. The prefix must fit a Linux interface name (15 bytes), else `wireguard.interface_invalid`. The zone lives in `<state>/vpn/dns.json`.
 
@@ -12,12 +12,13 @@ Names: the interface, `/etc/wireguard/<prefix>.{conf,key,dns-link}`, `wg-quick@<
 
 ## `vpn.converge` (the vpn node only)
 
-Send it after every change to a node's WireGuard address or public key, a node add or removal, and every change to the zone (Routes, Clusters, Cluster Routers, Node TLDs, platform names). The input is always the whole state; the agent changes only what differs.
+The first successful `vpn:converge` enables automatic pushes. After that, node enrollment, removal, address and key changes, committed private Route changes, and Cluster DNS changes can trigger a push. The agent receives the whole state and applies the differences.
 
 ```json
 {
   "address": "10.6.0.1/24",
   "listen_port": 51820,
+  "transport_ports": {"nats": 4222, "agent_nats": 4222, "wireguard": 51820},
   "peers": [{"name": "beast", "public_key": "<44 base64>", "address": "10.6.0.5"}],
   "dns": {
     "records":    {"gateway.orbit": "10.6.0.2", "shop.example.com": "10.6.0.9"},
@@ -54,7 +55,7 @@ Errors: `vpn.input_invalid`, `vpn.dns_zone_invalid`, `vpn.role_missing`, `vpn.fo
 
 ## `node.wireguard_converge` (every other node, a node converge phase)
 
-The fast-converge work (s5-7) adds this as one phase of `node.converge` on every node but the hub; its digest is the input below.
+This phase of `node.converge` repairs managed Linux peers after the hub has converged. The input digest identifies the order on retry.
 
 ```json
 {
@@ -74,19 +75,34 @@ Order for a new node: `node.wireguard_converge` (learn its key) → `vpn.converg
 
 ## One-time import from the old Gateway
 
-The import reads the old Gateway once, writes the result into the Omega Gateway, and then the old Gateway stops writing to the vpn node. The cutover itself needs Nick's go.
+Run the importer from a Node with destination Gateway access and trusted SSH host keys for the source hub and peer. Give it a file for the source bearer token when required.
+
+```sh
+orbit-gateway vpn:import --source https://source.example.net \
+  --source-token-file /run/credentials/source-token --hub-ssh root@vpn \
+  --peer-ssh root@peer --destination https://gateway.orbit
+```
+
+Use `--dry-run` in place of `--destination` to validate and print counts. Use `--snapshot PATH` in place of the source and SSH options to load a JSON capture. The fixture at `crates/gateway/tests/fixtures/vpn-import/body.json` shows the shape.
+
+The live capture checks that every running hub peer is visible in the source Gateway response. The import writes the capture in one transaction. Peers that have yet to register remain in the hub peer list. A conflicting Node address or key stops the import and leaves existing records intact. Import stages the records without sending agent orders. The explicit first convergence belongs to the separate cutover.
 
 What to read, per old source:
 
-| Omega field | Old source |
+| Destination field | Old source |
 | --- | --- |
-| Node `wireguard_ip`, `wireguard_public_key` | `nodes.wireguard_ip`, `nodes.wireguard_public_key` of every node not `removing`, prod nodes included. Nodes Omega does not manage yet stay as hub peers only (name, key, address). |
+| Node `wireguard_ip`, `wireguard_public_key` | `nodes.wireguard_ip`, `nodes.wireguard_public_key` of every node not `removing`, prod nodes included. Nodes the destination does not manage yet stay as hub peers only (name, key, address). |
 | `vpn.converge` `address`, `listen_port` | The old hub's `VpnConfiguration` (`serverAddress`, `port`) from the vpn settings. |
 | `peers` | The rows above, as `WireGuardServerConfigRenderer` lists them. |
 | `dns` | The live `/var/lib/orbit/private-dns/catalog.json` on the vpn node, one read: `records`, `suffixes`, `requesters` (old node ids → node names), `overrides` (`node:<id>` → node name). Empty maps are written as `[]` by PHP; read both. |
 | Peer DNS `domains` | `PeerDnsPolicy` for each node (the same list for every peer), or `/etc/wireguard/orbit.dns-link` lines 3+ on a peer. |
 | `hub.endpoint` | The old peer files' `Endpoint`. |
 
-The hub key: when Omega takes over the existing hub, peers keep working only if the hub keeps its key. Copy `/etc/wireguard/orbit.key` to `/etc/wireguard/<prefix>.key` on the vpn node as root (`install -m 600`), on the node; it never leaves the node or reaches the Gateway. A peer keeps its own key the same way. With `ORBIT_NAME_PREFIX=orbit` the files already have the right names.
+The hub key: when Orbit takes over the existing hub, peers keep working only if the hub keeps its key. Copy `/etc/wireguard/orbit.key` to `/etc/wireguard/<prefix>.key` on the vpn node as root (`install -m 600`), on the node; it never leaves the node or reaches the Gateway. A peer keeps its own key the same way. With `ORBIT_NAME_PREFIX=orbit` the files already have the right names.
 
 Changes from the old catalog: the most specific suffix wins (the old listener took the first in file order; they differ only for nested TLDs), a non-A question on a zone name answers NODATA (the old listener forwarded it, and answered unknown types as A), and a failed upstream answers SERVFAIL (the old one answered NXDOMAIN).
+
+
+## Linux proof in a fan-out clone
+
+Build the Gateway and Linux agent from the same commit and install them only in the clone. Stage a sanitized capture with a hub, a managed Linux peer, a peer without a registered Node, and split DNS overrides. Confirm the import sends no orders. Converge the test hub, inspect its live peers with `wg show orbit peers`, and query exact, suffix, and LAN override answers from different test peers. Update a peer endpoint or routing domain and verify the peer applies it. Rekey a test peer and verify the new public key reaches the hub. Switch and withdraw Cluster DNS and verify answers after each acknowledgment. Check that changing one peer leaves the hub interface and other tunnels up.

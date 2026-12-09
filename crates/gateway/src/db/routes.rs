@@ -160,7 +160,14 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(ts(now))
         .update()
         .await?;
-    realtime::updated(Record::Route(id)).await
+    realtime::updated(Record::Route(id)).await?;
+    if status == "active" {
+        if let Some(route) = get(id).await?.filter(|r| r.publication == "private") {
+            super::vpn::retire_route_answer(&route.domain).await?;
+        }
+        crate::vpn::refresh_after_commit().await?;
+    }
+    Ok(())
 }
 
 pub async fn set_instance(id: i64, instance_id: i64, now: DateTime<Utc>) -> Result<()> {
@@ -184,6 +191,7 @@ pub async fn update(
     if domain_taken(domain, Some(id)).await? {
         return Ok(false);
     }
+    let previous = get(id).await?;
     sql("UPDATE routes SET domain = ?2, publication = ?3, web_root = ?4, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
         .bind(domain)
@@ -193,6 +201,17 @@ pub async fn update(
         .update()
         .await?;
     realtime::updated(Record::Route(id)).await?;
+    if let Some(previous) = previous.filter(|r| r.status == "active") {
+        if previous.publication == "private" {
+            super::vpn::retire_route_answer(&previous.domain).await?;
+        }
+        if publication == "private"
+            && (previous.publication != "private" || previous.domain != domain)
+        {
+            super::vpn::retire_route_answer(domain).await?;
+        }
+    }
+    crate::vpn::refresh_after_commit().await?;
     Ok(true)
 }
 
@@ -277,7 +296,7 @@ pub async fn delete(id: i64) -> Result<()> {
             .bind(id)
             .update()
             .await?;
-        Ok(())
+        crate::vpn::refresh_after_commit().await
     })
     .await
 }

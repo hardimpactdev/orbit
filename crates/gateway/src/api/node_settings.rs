@@ -435,6 +435,12 @@ async fn update_node(
             sdb::set_platform(&current.name, p).await?;
         }
         if let Some(k) = key {
+            if db::vpn::peer_by_key(k).await?.is_some() {
+                return Err(ApiError::conflict(
+                    "node.wireguard_key_taken",
+                    "This WireGuard key belongs to a staged peer.",
+                ));
+            }
             sdb::set_wireguard_key(&current.name, k).await?;
         }
         if let Some(next) = &settings {
@@ -450,6 +456,9 @@ async fn update_node(
         Ok(())
     })
     .await?;
+    if key.is_some() || address.is_some() || name.is_some() {
+        crate::vpn::refresh(state).await;
+    }
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let mut reply = json!({"data": view(state, n, &tools, false)});

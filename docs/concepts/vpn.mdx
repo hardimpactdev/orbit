@@ -3,13 +3,11 @@ title: "VPN and private DNS"
 description: "How the vpn node runs the fleet's WireGuard hub and private DNS, and how every other node keeps its tunnel and split DNS through node converge."
 ---
 
-<Note>
-  **Being built:** The node agent carries out VPN and private DNS actions today. The Gateway endpoints that manage peers, tunnels, and private DNS records are under active development.
-</Note>
-
 Every node reaches the others through one WireGuard network. The node with the `vpn` [role](/concepts/nodes-and-roles#roles) is its **hub**: every other node, production nodes included, is a **peer** that connects to the hub. The hub also answers **private DNS**, the names only Orbit nodes resolve, such as `gateway.orbit` or a private Route domain.
 
 ## The hub
+
+Use `vpn-show` to inspect the hub, peers, and desired DNS zone. Set the hub address with `vpn-update` using the same address as the hub Node and the prefix of `ORBIT_WIREGUARD_CIDR`. Run `vpn-converge` to apply the first configuration. After the hub acknowledges it, Orbit pushes changes to its peer list and DNS zone as the records change.
 
 The Gateway records every peer and every private DNS record and sends the whole list to the hub with `vpn.converge`. The node agent on the hub then:
 
@@ -22,9 +20,9 @@ A peer the Gateway no longer lists is removed from the hub. A hub address change
 
 ## A node's own tunnel
 
-Node converge restores each node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Gateway's input and starts or cycles `wg-quick@orbit` only when that file changed or the tunnel was down. A node that lost its configuration gets it back this way.
+Node converge restores each managed Linux Node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Gateway's input and starts or cycles `wg-quick@orbit` only when that file changed or the tunnel was down. A node that lost its configuration gets it back this way.
 
-The private key never leaves the node. When the key file is missing, the node generates a new key pair, loads it into the running tunnel, and reports only the new public key (`key_created: true`). The Gateway then sends the hub the new key with `vpn.converge`. No separate rekey call exists.
+The private key never leaves the node. When the key file is missing, the node generates a new key pair, loads it into the running tunnel, and reports only the new public key (`key_created: true`). The Gateway then sends the hub the new key with `vpn.converge`.
 
 ## Split DNS
 
@@ -38,7 +36,7 @@ The node applies the policy in three places:
 | `/etc/wireguard/orbit.dns-link` | The link, the DNS server, then one routing domain per line. |
 | The live `orbit` link | Set again by converge when it drifted, without cycling the tunnel. |
 
-A node needs a resolver off the tunnel before it takes the policy (`wireguard.peer_dns_uplink_missing` otherwise). With a `check`, converge also proves that the private name resolves through the link and the public name resolves outside it.
+A node needs a resolver off the tunnel before it takes the policy (`wireguard.peer_dns_uplink_missing` otherwise).
 
 ## Private DNS answers
 

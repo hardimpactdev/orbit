@@ -38,6 +38,8 @@ pub enum ResourceKind {
     /// A node's Route sends: one converge at a time computes its sites and sends them, so the node applies them in the
     /// order the Gateway computed them. Held only while one send runs; a sender waits for it, never refused.
     RouteSend,
+    /// A full VPN snapshot and its delivery to the hub.
+    VpnSend,
     /// A connection being attached to an Instance or destroyed (named by slug).
     DatabaseConnection,
     /// A managed database server an Operation changes (`409 operation.target_busy`).
