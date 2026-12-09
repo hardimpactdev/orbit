@@ -1,0 +1,27 @@
+---
+title: "vault:sync"
+sidebarTitle: "vault:sync"
+openapi: "/openapi.json POST /api/v1/vault/sync"
+description: "Reconcile the Vaultwarden collection and repair drift via a vault.sync Operation."
+---
+
+Run a full reconciliation of all Orbit-managed database owner and user credentials against the configured Vaultwarden collection by item ID.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/vault/sync"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `vault` extension to be enabled (`409 extension.disabled` when off).
+- **Operation (`vault.sync`)**: Returns HTTP `202 Accepted` with a running `vault.sync` Operation serialized under the Gateway Lock map. Poll [`operation:show`](/api/operation/show) until `succeeded` or `failed`.
+- **Manual drift repair**: Normal credential changes sync automatically via post-commit database lifecycle hooks. Use `vault:sync` to adopt existing items without duplicates or repair drift after a Vaultwarden outage.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `vault-sync` when `vault` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `vault` extension switch is off, Vault is not configured, or another Vault Operation is already running. |

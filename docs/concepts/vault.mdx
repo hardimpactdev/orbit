@@ -1,0 +1,49 @@
+---
+title: "Vault"
+description: "Gateway extension that syncs Orbit database credentials into a Vaultwarden collection via event-driven lifecycle hooks and a pinned Bitwarden CLI in RAM-only tmpfs."
+---
+
+**Vault** (`vault`) is an Orbit [extension](/concepts/extensions) that keeps your Vaultwarden collection in sync with every database credential Orbit manages—both database owner credentials and per-user credentials.
+
+## Switch, setup, and teardown
+
+Like every Orbit extension, Vault separates its runtime switch from its stored configuration:
+
+1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `vault`. While the switch is off, every `vault:*` HTTP route returns `409 extension.disabled`, its MCP tools are omitted from `tools/list`, and database lifecycle hooks do nothing.
+2. **Configure with `vault:setup`:** Call [`vault:setup`](/api/vault/setup) (`PUT /api/v1/vault`) with your Vaultwarden server URL, account credentials, master password, and collection ID. The Gateway starts a `vault.setup` Operation that verifies access, stores the credentials encrypted, and records item-ID mappings.
+3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) pauses lifecycle sync and hides the endpoints while keeping the stored configuration and item-ID mappings intact. `APP_KEY` rotation continues to re-encrypt stored Vaultwarden credentials while the extension is off (`Extension::encrypted_tables()`).
+4. **Teardown with `vault:destroy`:** Call [`vault:destroy`](/api/vault/destroy) (`DELETE /api/v1/vault`) to start a `vault.teardown` Operation that removes managed Vaultwarden items and deletes the stored setup.
+
+## Event-driven sync and manual drift repair
+
+Vault runs **no periodic polling timer**. Sync is strictly event-driven, backed by manual full reconciliation when needed:
+
+- **Database user lifecycle hooks:** Post-commit typed hooks fire on `database_user` create, password rotation, and destroy to upsert, update, or delete the matching Vaultwarden item immediately.
+- **Database owner credentials:** Post-commit hooks also sync and delete database owner credentials (`DatabaseCredentialTarget::Owner`) on database create, register, destroy, and Instance create.
+- **Lock serialization and coalescing:** Concurrent mutations serialize through the Gateway's Lock map and coalesce cleanly without blocking SQLite transactions while calling Vaultwarden.
+- **Failure visibility and drift repair:** If a hook sync fails, the failure is recorded in [`vault:status`](/api/vault/status). Call [`vault:sync`](/api/vault/sync) (`POST /api/v1/vault/sync`) to run a `vault.sync` Operation that reconciles the full Vaultwarden collection by item ID and repairs any drift.
+
+## Pinned `bw` CLI in `0700` RAM-only tmpfs
+
+To preserve Bitwarden organization-key cryptography without re-implementing it in Rust, the Gateway runs the pinned official Bitwarden CLI (`bw`) directly on the Gateway host (never on fleet nodes):
+
+- **SHA-256 verification:** The Gateway verifies the `bw` binary's pinned SHA-256 digest before every run and refuses execution on mismatch.
+- **Ephemeral `0700` RAM-only tmpfs:** Each run creates a private `0700` RAM-only tmpfs directory (`BITWARDENCLI_APPDATA_DIR`) so session state never touches disk.
+- **Stdin and environment only:** Vaultwarden client secrets, master passwords, and session keys are passed strictly over stdin or environment variables—never in CLI arguments.
+- **RAII cleanup:** On success, error, or panic, the runner logs out (`bw logout`) and wipes the tmpfs directory immediately.
+- **Secret redaction:** `orbit-redact` scrubs all secret material from errors, logs, Operations, and Activity records.
+
+## Endpoints and Operations
+
+| Endpoint | MCP tool | Operation | Purpose |
+| --- | --- | --- | --- |
+| [`vault:setup`](/api/vault/setup) | `vault-setup` | `vault.setup` | Verify and store encrypted Vaultwarden credentials and collection settings. |
+| [`vault:status`](/api/vault/status) | `vault-status` | — | Show Vault configuration state, item count, and last sync status. |
+| [`vault:sync`](/api/vault/sync) | `vault-sync` | `vault.sync` | Reconcile the full Vaultwarden collection and repair drift by item ID. |
+| [`vault:destroy`](/api/vault/destroy) | `vault-destroy` | `vault.teardown` | Remove managed Vaultwarden items and delete the stored Vault setup. |
+
+## Next steps
+
+- Enable the extension with [`extension:enable`](/api/extension/enable) and configure it with [`vault:setup`](/api/vault/setup).
+- Check sync health with [`vault:status`](/api/vault/status) or repair drift with [`vault:sync`](/api/vault/sync).
+- Read how extension switches and `APP_KEY` rotation work in [Extensions](/concepts/extensions).

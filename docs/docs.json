@@ -84,7 +84,8 @@
               "concepts/operations",
               "concepts/live-events",
               "concepts/extensions",
-              "concepts/ai-router"
+              "concepts/ai-router",
+              "concepts/vault"
             ]
           },
           {
@@ -364,6 +365,15 @@
               "api/ai-router/account-enable",
               "api/ai-router/account-disable",
               "api/ai-router/usage"
+            ]
+          },
+          {
+            "group": "Vault",
+            "pages": [
+              "api/vault/setup",
+              "api/vault/status",
+              "api/vault/sync",
+              "api/vault/destroy"
             ]
           },
           {

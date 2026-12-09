@@ -1,0 +1,36 @@
+---
+title: "vault:setup"
+sidebarTitle: "vault:setup"
+openapi: "/openapi.json PUT /api/v1/vault"
+description: "Verify and store encrypted Vaultwarden credentials via a vault.setup Operation."
+---
+
+Verify Vaultwarden access using the pinned `bw` CLI in an ephemeral `0700` RAM-only tmpfs and store the encrypted setup in the Gateway.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/vault" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "server_url": "https://vault.example.com",
+    "client_id": "user.example",
+    "client_secret": "secret",
+    "master_password": "master-password",
+    "collection_id": "collection-uuid"
+  }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `vault` extension to be enabled (`409 extension.disabled` when off).
+- **Operation (`vault.setup`)**: Returns HTTP `202 Accepted` with a running `vault.setup` Operation serialized under the Gateway Lock map. Poll [`operation:show`](/api/operation/show) until `succeeded` or `failed`.
+- **Encrypted storage**: Stores Vaultwarden credentials encrypted in SQLite, covered by `APP_KEY` rotation even while the extension is disabled. Secret values never appear in API responses, Operations, logs, or Activity records.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `vault-setup` when `vault` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `vault` extension switch is off, or another Vault Operation is already running. |
+| `422` | `validation.failed` | Missing or invalid Vaultwarden setup fields. |

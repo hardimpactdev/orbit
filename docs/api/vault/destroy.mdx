@@ -1,0 +1,27 @@
+---
+title: "vault:destroy"
+sidebarTitle: "vault:destroy"
+openapi: "/openapi.json DELETE /api/v1/vault"
+description: "Remove managed Vaultwarden items and delete the stored Vault setup via a vault.teardown Operation."
+---
+
+Remove Orbit-managed database items from the Vaultwarden collection and delete the stored Vault setup and item-ID mappings from the Gateway.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/vault"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `vault` extension to be enabled (`409 extension.disabled` when off).
+- **Operation (`vault.teardown`)**: Returns HTTP `202 Accepted` with a running `vault.teardown` Operation serialized under the Gateway Lock map. Poll [`operation:show`](/api/operation/show) until `succeeded` or `failed`.
+- **Teardown vs. disable**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored credentials and item mappings), `vault:destroy` removes managed Vaultwarden items and deletes the stored configuration.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `vault-destroy` when `vault` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `vault` extension switch is off, or another Vault Operation is already running. |

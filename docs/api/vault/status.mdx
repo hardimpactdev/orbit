@@ -1,0 +1,27 @@
+---
+title: "vault:status"
+sidebarTitle: "vault:status"
+openapi: "/openapi.json GET /api/v1/vault"
+description: "Show Vault configuration state, managed item count, and last sync status."
+---
+
+Inspect whether Vault is configured, how many database credentials are tracked, and whether the last event-driven or manual sync succeeded.
+
+```bash
+curl -s "$GATEWAY/api/v1/vault"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `vault` extension to be enabled (`409 extension.disabled` when off).
+- **Read-only**: Reads Gateway Vault metadata directly without calling Vaultwarden or starting an Operation. Secret values are never returned.
+- **Failure surfacing**: When an event-driven database lifecycle hook fails to sync with Vaultwarden, the failure appears here so you can run [`vault:sync`](/api/vault/sync) to repair drift.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `vault-status` when `vault` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `vault` extension switch is off. |

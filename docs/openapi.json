@@ -12671,6 +12671,11 @@
         "summary": "Write, replace, or remove a development Instance's task model guard",
         "description": "Starts an ai_router.task_guard Operation. An update replaces the policy and keeps the number of admitted requests. Instance teardown removes the guard and its usage.",
         "tags": ["Extensions"],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
