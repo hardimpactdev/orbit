@@ -105,8 +105,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let [manifest_path] = rest.as_slice() else {
         bail!("usage: orbit-gateway import-services <manifest.json> [--dry-run]");
     };
-    let bytes = std::fs::read(Path::new(manifest_path))
-        .with_context(|| format!("read {manifest_path}"))?;
+    let bytes =
+        std::fs::read(Path::new(manifest_path)).with_context(|| format!("read {manifest_path}"))?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {manifest_path}"))?;
     let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
@@ -489,8 +489,16 @@ mod tests {
 
         let dry = apply(&manifest, true).await.unwrap();
         assert!(dry.dry_run);
-        assert_eq!(dry.servers_inserted, vec!["services-postgres", "services-valkey"]);
-        assert!(ddb::get_server("services-postgres").await.unwrap().is_none());
+        assert_eq!(
+            dry.servers_inserted,
+            vec!["services-postgres", "services-valkey"]
+        );
+        assert!(
+            ddb::get_server("services-postgres")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let first = apply(&manifest, false).await.unwrap();
         assert!(!first.dry_run);

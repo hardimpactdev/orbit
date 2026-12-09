@@ -1,0 +1,280 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+# Each main push has its own group. GitHub keeps only one pending run per group.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  plan:
+    name: Plan and format
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      packages: ${{ steps.plan.outputs.packages }}
+      doctests: ${{ steps.plan.outputs.doctests }}
+      docs: ${{ steps.plan.outputs.docs }}
+      hud: ${{ steps.plan.outputs.hud }}
+      proof: ${{ steps.plan.outputs.proof }}
+      releases: ${{ steps.plan.outputs.releases }}
+      gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
+      agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      proved: ${{ steps.plan.outputs.proved }}
+      tree: ${{ steps.plan.outputs.tree }}
+      base_tree: ${{ steps.plan.outputs.base_tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - run: python3 -m unittest discover -s tools/ci-plan
+      - name: Plan affected surfaces
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) base=$(git rev-parse HEAD^1) ;;
+            merge_group) base=$GROUP_BASE ;;
+            push) base=$PUSH_BEFORE ;;
+          esac
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
+            echo "proved=false" >> "$GITHUB_OUTPUT"
+            python3 tools/ci-plan/plan.py all >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=1 origin "$base"
+          fi
+          base_tree=$(git rev-parse "$base^{tree}")
+          echo "base_tree=$base_tree" >> "$GITHUB_OUTPUT"
+          python3 tools/ci-plan/plan.py "$base" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" >> "$GITHUB_OUTPUT"
+          fi
+
+  rust:
+    name: Rust clippy and tests
+    needs: plan
+    if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.proved != 'true'
+    # A configured Larger Runner takes precedence. The standard public runner
+    # supplies 4 vCPU, which this public repository can use on GitHub Free.
+    runs-on: ${{ vars.ORBIT_CI_RUST_RUNNER || (github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: ci-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@0cccd59f03b32c54f0db097c518c320bfc8c73b3 # v2.71.1
+        with:
+          tool: nextest
+      - name: Clippy, nextest, and doctests
+        env:
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+          DOCTEST_PACKAGES: ${{ needs.plan.outputs.doctests }}
+          PROFILE: ${{ needs.plan.outputs.proof == 'true' && 'default' || 'ci' }}
+        run: |
+          set -euo pipefail
+          read -ra packages <<< "$PACKAGES"
+          affected=()
+          for package in "${packages[@]}"; do affected+=(-p "$package"); done
+          cargo clippy --locked "${affected[@]}" --all-targets -- -D warnings
+          cargo nextest run --locked "${affected[@]}" --profile "$PROFILE"
+          if [[ -n "$DOCTEST_PACKAGES" ]]; then
+            read -ra packages <<< "$DOCTEST_PACKAGES"
+            affected=()
+            for package in "${packages[@]}"; do affected+=(-p "$package"); done
+            cargo test --locked "${affected[@]}" --doc
+          fi
+
+  hud:
+    name: HUD
+    needs: plan
+    if: needs.plan.outputs.hud == 'true' && needs.plan.outputs.proved != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/hud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build
+
+  docs:
+    name: Docs
+    needs: plan
+    if: needs.plan.outputs.docs == 'true' && needs.plan.outputs.proved != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      - run: npm install --global mint@4.3.153
+      - run: mint validate
+      - run: mint broken-links
+
+  release-binaries:
+    name: Build ${{ matrix.binary }}
+    needs: [plan, rust, hud, docs]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success'
+      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
+      && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
+      && (needs.hud.result == 'success' || needs.hud.result == 'skipped')
+      && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        binary: ${{ fromJSON(needs.plan.outputs.releases || '[]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: release-${{ matrix.binary }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and verify the release asset
+        env:
+          BINARY: ${{ matrix.binary }}
+          ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p "$BINARY" --bin "$BINARY"
+          mkdir assets
+          asset="$BINARY-$GITHUB_SHA-linux-x86_64"
+          case "$BINARY" in
+            orbit-gateway)
+              cp target/release/orbit-gateway assets/orbit-gateway
+              ./assets/orbit-gateway --version | grep -Fx "orbit-gateway $GITHUB_SHA"
+              mv assets/orbit-gateway "assets/$asset"
+              ;;
+            orbit-agent)
+              asset="$asset.tar.gz"
+              tar -czf "assets/$asset" -C target/release orbit-agent
+              tar -tzf "assets/$asset" | grep -Fx orbit-agent
+              ;;
+          esac
+          cd assets
+          sha256sum "$asset" > "$asset.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.binary }}
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish main builds
+    needs: [plan, release-binaries]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-binaries.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: assets/
+      - name: Upload the commit assets to builds-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BINARIES: ${{ needs.plan.outputs.releases }}
+        run: python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
+
+  required:
+    name: Required checks
+    if: always()
+    needs: [plan, rust, hud, docs, release-binaries, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify the stages
+        env:
+          PLAN: ${{ needs.plan.result }}
+          RUST: ${{ needs.rust.result }}
+          HUD: ${{ needs.hud.result }}
+          DOCS: ${{ needs.docs.result }}
+          RELEASE: ${{ needs.release-binaries.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          PUBLISH_EXPECTED: ${{ github.event_name == 'push' && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true') }}
+        run: |
+          set -euo pipefail
+          [[ "$PLAN" == success ]]
+          for result in "$RUST" "$HUD" "$DOCS" "$RELEASE" "$PUBLISH"; do
+            [[ "$result" == success || "$result" == skipped ]]
+          done
+          # Pushes with binaries must publish before this check can pass.
+          if [[ "$PUBLISH_EXPECTED" == true ]]; then
+            [[ "$RELEASE" == success && "$PUBLISH" == success ]]
+          fi
+      - name: Record the tested trees
+        if: >-
+          github.event_name == 'merge_group' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          TREE: ${{ needs.plan.outputs.tree }}
+          BASE_TREE: ${{ needs.plan.outputs.base_tree }}
+        run: printf '%s\n%s\n' "$TREE" "$BASE_TREE" > ci-tree
+      - name: Publish the tree proof
+        if: >-
+          github.event_name == 'merge_group' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-tree-${{ needs.plan.outputs.tree }}-${{ needs.plan.outputs.base_tree }}
+          path: ci-tree
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

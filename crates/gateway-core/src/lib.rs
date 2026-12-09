@@ -42,6 +42,7 @@ pub mod presets;
 pub mod realtime;
 pub mod redact;
 pub mod release_alerts;
+pub mod release_assets;
 pub mod secret;
 pub mod ssh;
 pub mod vpn_zone;
