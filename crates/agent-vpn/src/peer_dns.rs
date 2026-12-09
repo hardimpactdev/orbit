@@ -4,16 +4,90 @@
 //! the `<interface>.dns-link` marker, `resolvectl` on the WireGuard link with `default-route no`, and the check that a
 //! private name resolves through the link while a public one does not.
 
-use std::{net::IpAddr, sync::LazyLock};
+use std::{fs, io, net::IpAddr, os::unix::fs::PermissionsExt, sync::LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::host::Host;
+use super::host::{Host, remove};
 use super::net::valid_domain;
 
 /// Orbit's limit, so systemd's 1,024 routing domains keep headroom (`PeerDnsPolicy`).
 pub const MAX_DOMAINS: usize = 512;
+
+const WG_QUICK_PROFILE: &str = "wg-quick";
+const WG_QUICK_LOCAL: &str = "local/wg-quick";
+const APPARMOR_RULES: &str = r#"  dbus (send)
+      bus=system
+      path=/org/freedesktop/resolve1
+      interface=org.freedesktop.resolve1.Manager
+      member="{RevertLink,GetLink,SetLinkDefaultRoute}"
+      peer=(name=org.freedesktop.resolve1, label=unconfined),
+
+  dbus (send)
+      bus=system
+      path=/org/freedesktop/resolve1/link/*
+      interface=org.freedesktop.DBus.Properties
+      member="{Get,GetAll}"
+      peer=(name=org.freedesktop.resolve1, label=unconfined),
+
+  file r /etc/nsswitch.conf,
+  file r /etc/passwd,
+"#;
+
+/// Extends the packaged profile so wg-quick can run the resolver hooks at boot.
+pub(super) fn ensure_apparmor(host: &Host) -> io::Result<()> {
+    let profile = host.apparmor.join(WG_QUICK_PROFILE);
+    if !profile.try_exists()? {
+        return Ok(());
+    }
+
+    // The profile is shared by every interface, whose WireGuard locks are separate.
+    let directory = fs::File::open(&host.apparmor)?;
+    rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)?;
+    let local = host.apparmor.join(WG_QUICK_LOCAL);
+    let (previous, mode) = match fs::read_to_string(&local) {
+        Ok(contents) if contents.contains(APPARMOR_RULES.trim()) => return Ok(()),
+        Ok(contents) => (Some(contents), fs::metadata(&local)?.permissions().mode()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (None, 0o644),
+        Err(error) => return Err(error),
+    };
+    fs::create_dir_all(host.apparmor.join("local"))?;
+    let mut contents = previous.clone().unwrap_or_default();
+    if !contents.is_empty() && !contents.ends_with('\n') {
+        contents.push('\n');
+    }
+    contents.push_str("\n  # Orbit WireGuard split DNS\n");
+    contents.push_str(APPARMOR_RULES);
+    host.publish(&local, contents.as_bytes(), mode)?;
+
+    if host.succeeds("apparmor_parser", &["-r", &profile.to_string_lossy()]) {
+        return Ok(());
+    }
+    // Restore the file so the next converge retries the reload.
+    match previous {
+        Some(contents) => host.publish(&local, contents.as_bytes(), mode).map(|_| ()),
+        None => remove(&local),
+    }
+    .map_err(|error| {
+        io::Error::other(format!(
+            "reload failed and could not restore local policy: {error}"
+        ))
+    })?;
+    Err(io::Error::other(
+        "could not reload wg-quick AppArmor profile",
+    ))
+}
+
+/// A missing local policy is drift, even while the running tunnel and resolver agree.
+pub(super) fn apparmor_matches(host: &Host) -> bool {
+    match host.apparmor.join(WG_QUICK_PROFILE).try_exists() {
+        Ok(false) => true,
+        Ok(true) => fs::read_to_string(host.apparmor.join(WG_QUICK_LOCAL))
+            .is_ok_and(|contents| contents.contains(APPARMOR_RULES.trim())),
+        Err(_) => false,
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct Policy {
@@ -61,8 +135,7 @@ impl Policy {
 }
 
 /// wg-quick runs hooks in a shell. The route marker is escaped so a domain that names an account never expands to its
-/// home. Orbit's hook sets the server and domains; `default-route no` is checked first and only written when not
-/// already `no`, avoiding `systemd-resolved`'s `Access denied` when a link already defaults to non-default-route.
+/// home. Orbit's hook sets the server and domains, then skips the default-route write if the link already reports `no`.
 pub fn post_up(policy: &Policy) -> String {
     let routed: Vec<String> = policy
         .sorted_domains()

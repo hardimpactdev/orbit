@@ -53,6 +53,7 @@ case "$1" in
                 "AllowedIPs = "*) printf '%s\n' "${line#AllowedIPs = }" > "$S/peers/$key" ;;
             esac
         done < "$conf"
+        export WG_QUICK_HOOK=1
         while IFS= read -r hook; do
             eval "${hook//%i/$IF}"
         done < <(sed -n 's/^PostUp = //p' "$conf")
@@ -64,6 +65,11 @@ esac"#;
 const WG_QUICK: &str = r#"log wg-quick "$@"
 [ "$1" = strip ] || exit 1
 ! grep -q INVALID "$2""#;
+
+const APPARMOR_PARSER: &str = r#"log apparmor_parser "$@"
+[ "$1" = -r ] && [ "$2" = "$AA/wg-quick" ] || exit 1
+[ -f "$AA/local/wg-quick" ] && [ ! -e "$S/apparmor-reload-failure" ] || exit 1
+touch "$S/apparmor-loaded""#;
 
 const WG: &str = r#"log wg "$@"
 pub() { case "$1" in BBBB*) echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= ;; CCCC*) echo DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD= ;; *) return 1 ;; esac; }
@@ -118,6 +124,9 @@ case "$1" in
         if [ "$#" = 2 ]; then printf 'Link 9 (%s): %s\n' "$2" "$(cat "$R/domain" 2>/dev/null)"
         else shift 2; echo "$*" > "$R/domain"; fi ;;
     default-route)
+        if [ "${WG_QUICK_HOOK:-}" = 1 ] && [ -f "$AA/wg-quick" ]; then
+            [ -e "$S/apparmor-loaded" ] || exit 1
+        fi
         if [ "$#" = 2 ]; then printf 'Link 9 (%s): %s\n' "$2" "$(cat "$R/default-route" 2>/dev/null || echo yes)"
         else echo "$3" > "$R/default-route"; fi ;;
     revert) rm -f "$R/dns" "$R/domain" "$R/default-route" ;;
@@ -165,19 +174,21 @@ impl Drop for Fixture {
 impl Fixture {
     pub fn new(interface: &str) -> Self {
         let root = std::env::temp_dir().join(format!("orbit-vpn-{}", uuid::Uuid::new_v4()));
-        for dir in ["wireguard", "bin", "state", "sysctl"] {
+        for dir in ["wireguard", "bin", "state", "sysctl", "apparmor.d"] {
             fs::create_dir_all(root.join(dir)).expect("create WireGuard fixture directory");
         }
         let header = format!(
-            "#!/bin/bash\nset -eu\nS='{s}'\nWG='{wg}'\nBIN='{bin}'\nIF='{interface}'\nPATH=\"$BIN:$PATH\"\nlog() {{ printf '%s\\n' \"$*\" >> '{log}'; }}\n",
+            "#!/bin/bash\nset -eu\nS='{s}'\nWG='{wg}'\nAA='{aa}'\nBIN='{bin}'\nIF='{interface}'\nPATH=\"$BIN:$PATH\"\nlog() {{ printf '%s\\n' \"$*\" >> '{log}'; }}\n",
             s = root.join("state").display(),
             wg = root.join("wireguard").display(),
+            aa = root.join("apparmor.d").display(),
             bin = root.join("bin").display(),
             log = root.join("commands.log").display(),
         );
         for (name, body) in [
             ("systemctl", SYSTEMCTL),
             ("wg-quick", WG_QUICK),
+            ("apparmor_parser", APPARMOR_PARSER),
             ("wg", WG),
             ("sysctl", SYSCTL),
             ("ip", IP),
@@ -193,6 +204,7 @@ impl Fixture {
         let host = Host {
             wireguard: root.join("wireguard"),
             sysctl: root.join("sysctl"),
+            apparmor: root.join("apparmor.d"),
             interface: interface.into(),
             lock: root.join("wireguard.lock"),
             bin: Some(root.join("bin")),
