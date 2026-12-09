@@ -104,6 +104,7 @@ words!(pub AttentionReason {
     MissingReceipt = "missing_receipt",
     TurnFailed = "turn_failed",
     CheckFailed = "check_failed",
+    PublishFailed = "publish_failed",
 });
 
 words!(pub AgentScope {
@@ -153,6 +154,8 @@ pub enum AttentionReason {
     TurnFailed,
     /// The Project's check failed in a way the agents cannot fix.
     CheckFailed,
+    /// A reviewed branch or its pull request could not be published.
+    PublishFailed,
 }
 
 /// Where an agent starts and stops: one per subtask, or one for the whole task.

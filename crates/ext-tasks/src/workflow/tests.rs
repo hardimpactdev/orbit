@@ -207,6 +207,7 @@ async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             status: if parent.is_some() { "todo" } else { "running" },
             deliverables: None,
             issue: None,
+            pr_mode: None,
             ready_at: None,
         },
         Utc::now(),

@@ -17,6 +17,7 @@ mod lifecycle;
 mod metrics;
 mod model;
 mod pricing;
+mod publish;
 mod receipt;
 mod relay;
 mod store;
@@ -107,7 +108,11 @@ impl Extension for Tasks {
     }
 
     fn project_settings(&self) -> &'static [&'static str] {
-        &[TaskOrchestration::NAME, check::SETTING]
+        &[
+            TaskOrchestration::NAME,
+            check::SETTING,
+            publish::PROJECT_SETTING,
+        ]
     }
 
     fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
@@ -115,6 +120,10 @@ impl Extension for Tasks {
             let current = store::orchestration(project).await?;
             Ok(Map::from_iter([
                 (TaskOrchestration::NAME.to_owned(), current.view()),
+                (
+                    publish::PROJECT_SETTING.to_owned(),
+                    json!(publish::project_mode(project).await?),
+                ),
                 (
                     check::SETTING.to_owned(),
                     json!(check::command(project).await?),
@@ -132,6 +141,9 @@ impl Extension for Tasks {
             if let Some(value) = changes.get(TaskOrchestration::NAME) {
                 let next = store::orchestration(project).await?.changed(value)?;
                 store::set_orchestration(project, next, Utc::now()).await?;
+            }
+            if let Some(value) = changes.get(publish::PROJECT_SETTING) {
+                publish::set_project_mode(project, value).await?;
             }
             if let Some(value) = changes.get(check::SETTING) {
                 check::set_command(project, value).await?;
@@ -253,13 +265,17 @@ async fn agents_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostR
 }
 
 async fn update_route(
+    host: Inject<dyn Host>,
     Path(task): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(|e| validation(e.body_text()))?;
-    Ok(data(
-        tasks::update(tasks::task_id(&json!(task))?, &body).await?,
-    ))
+    let task = tasks::task_id(&json!(task))?;
+    let _lock = body
+        .get("pr_mode")
+        .map(|_| host.try_lock(SLUG, &task.to_string()))
+        .transpose()?;
+    Ok(data(tasks::update(task, &body).await?))
 }
 
 async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
@@ -333,6 +349,7 @@ mod tests {
                 status: "backlog",
                 deliverables: None,
                 issue: None,
+                pr_mode: None,
                 ready_at: None,
             },
             Utc::now(),

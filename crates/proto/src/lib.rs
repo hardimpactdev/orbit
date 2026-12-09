@@ -19,6 +19,7 @@ pub mod github_credentials;
 pub mod health_check;
 pub mod instance;
 pub mod instance_check;
+pub mod instance_publish;
 pub mod kv;
 pub mod object;
 pub mod pki;
@@ -387,6 +388,8 @@ pub mod action {
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Verify a candidate and run a Project check in a restricted Instance.
     pub const INSTANCE_CHECK: &str = "instance.check";
+    pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
+    pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
     /// Params `{"instance_id"}`. What serves a production Instance (`live`, `old`, address, artifact), checked against
@@ -556,6 +559,8 @@ pub mod action {
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,
         INSTANCE_CHECK,
+        INSTANCE_TASK_EXPORT,
+        INSTANCE_TASK_VERIFY,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,

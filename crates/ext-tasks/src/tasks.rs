@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::brief::{self, SubtaskBrief};
 use crate::deliverable::{Deliverable, Errors};
 use crate::model::{SubtaskStatus, TaskStatus};
+use crate::publish::{self, Mode};
 use crate::store::{self, Filter, New, Row};
 use crate::trim_text;
 
@@ -158,6 +159,8 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "brief": r.brief,
         "status": r.status,
         "issue": r.issue,
+        "pr_mode": publish::mode(r).await?,
+        "pull_request": publish::pull_request(r.id).await?,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason,
@@ -382,6 +385,30 @@ fn optional_deliverables(
     }
 }
 
+enum ModeChange {
+    Inherit,
+    Set(Mode),
+}
+
+impl ModeChange {
+    fn mode(self) -> Option<Mode> {
+        match self {
+            Self::Inherit => None,
+            Self::Set(mode) => Some(mode),
+        }
+    }
+}
+
+fn optional_mode(errors: &mut Errors, value: Option<&Value>) -> Option<ModeChange> {
+    match publish::parse_mode(value?) {
+        Ok(mode) => Some(mode.map_or(ModeChange::Inherit, ModeChange::Set)),
+        Err(message) => {
+            errors.add("pr_mode", message);
+            None
+        }
+    }
+}
+
 struct NewSubtask {
     title: String,
     brief: String,
@@ -419,6 +446,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             "brief",
             "status",
             "issue",
+            "pr_mode",
             "deliverables",
             "subtasks",
         ],
@@ -457,6 +485,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             }
         }
     };
+    let pr_mode = optional_mode(&mut e, map.get("pr_mode")).and_then(ModeChange::mode);
     let own = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let subtasks = parse_subtasks(&mut e, map.get("subtasks"));
     e.finish()?;
@@ -502,6 +531,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
                 status: status.as_str(),
                 deliverables: own.as_deref(),
                 issue,
+                pr_mode,
                 ready_at: (status == TaskStatus::Todo).then_some(now),
             },
             now,
@@ -517,6 +547,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
                     status: SubtaskStatus::Todo.as_str(),
                     deliverables: Some(&s.deliverables),
                     issue: None,
+                    pr_mode: None,
                     ready_at: None,
                 },
                 now,
@@ -618,10 +649,10 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
             ));
         }
         let status = status_of(&parent)?;
-        if status.ended() {
+        if status.ended() || status == TaskStatus::WaitingForReview {
             return Err(Refusal::conflict(
                 "tasks.group_closed",
-                "An ended task cannot take new subtasks.",
+                "A task cannot take new subtasks after its work has ended.",
             ));
         }
         // A task with deliverables of its own does its work itself; an outcome found later is a new task. In backlog,
@@ -660,6 +691,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
                 status: SubtaskStatus::Todo.as_str(),
                 deliverables: Some(&deliverables),
                 issue: None,
+                    pr_mode: None,
                 ready_at: None,
             },
             now,
@@ -693,6 +725,7 @@ struct Changes {
     brief: Option<String>,
     status: Option<String>,
     position: Option<i64>,
+    pr_mode: Option<ModeChange>,
     deliverables: Option<Vec<Deliverable>>,
 }
 
@@ -710,7 +743,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
     let known: &[&str] = if subtask {
         &["title", "brief", "position", "deliverables"]
     } else {
-        &["title", "brief", "status", "deliverables"]
+        &["title", "brief", "status", "deliverables", "pr_mode"]
     };
     for key in map.keys() {
         if !known.contains(&key.as_str()) {
@@ -754,6 +787,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
             }
         },
     };
+    let pr_mode = optional_mode(&mut e, map.get("pr_mode"));
     let deliverables = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     e.finish()?;
     Ok(Changes {
@@ -761,6 +795,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
         brief,
         status,
         position,
+        pr_mode,
         deliverables,
     })
 }
@@ -810,6 +845,15 @@ async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
             _ => return Err(deliverables_locked()),
         }
         task.deliverables = Some(deliverables);
+    }
+    if let Some(mode) = c.pr_mode {
+        if current.ended() || publish::pull_request(task.id).await?.is_some() {
+            return Err(Refusal::conflict(
+                "tasks.publish_mode_locked",
+                "The task's publish mode is locked.",
+            ));
+        }
+        task.pr_mode = mode.mode().map(|mode| mode.as_str().to_owned());
     }
     task.title = c.title.unwrap_or(task.title);
     task.brief = c.brief.unwrap_or(task.brief);

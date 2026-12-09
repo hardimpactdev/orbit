@@ -12,6 +12,7 @@ use serde::Deserialize;
 use crate::{
     SLUG, check,
     model::TaskStatus,
+    publish,
     store::{self, Row},
     tasks, workflow,
 };
@@ -181,8 +182,9 @@ pub(crate) async fn end(
         Box::pin(async move {
             let task = group(id).await?;
             end.check(&task)?;
-            if matches!(end, End::Cancel) {
-                check::cancel(&*worker, id).await?;
+            match end {
+                End::Cancel => check::cancel(&*worker, id).await?,
+                End::Complete => publish::release(&worker, id).await?,
             }
             if let Some(binding) = store::task_instance(id).await? {
                 // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.

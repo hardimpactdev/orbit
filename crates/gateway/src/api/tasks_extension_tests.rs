@@ -1083,6 +1083,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
         for (ending, final_status) in [("cancel", "cancelled"), ("complete", "completed")] {
             let mut brief = json!({
                 "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
+                "pr_mode": "review_before_pr",
             });
             if ending == "cancel" {
                 brief["subtasks"] = json!([
@@ -1379,6 +1380,14 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
             if ending == "complete" {
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 1);
                 assert_eq!(show(&s, task).await["status"], "waiting_for_review");
+                // Start teardown with an already-published review so this fixture only needs Conn and the node.
+                db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
+                    .unwrap()
+                    .bind(task.as_i64().unwrap())
+                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": COMMIT}).to_string())
+                    .statement()
+                    .await
+                    .unwrap();
             } else {
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 2);
                 let work_id = record["subtask_id"].as_i64().unwrap();
@@ -1466,3 +1475,6 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
 
 #[path = "tasks_conn_relay_tests.rs"]
 mod conn_relay;
+
+#[path = "tasks_publish_tests.rs"]
+mod publish;

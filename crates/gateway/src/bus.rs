@@ -419,8 +419,10 @@ pub mod fake {
     /// Each action's output, or its error.
     pub type Answer = fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>;
 
+    type Handler = dyn Fn(&str, &Value) -> Result<Value, orbit_proto::ActionError> + Send + Sync;
+
     pub struct Agent {
-        answer: Answer,
+        answer: Box<Handler>,
         keys: Mutex<HashMap<String, SealKey>>,
         /// Carry orders out but send no receipt, as when the Gateway is gone before the receipt arrives.
         hold: AtomicBool,
@@ -453,9 +455,14 @@ pub mod fake {
     }
 
     impl Agent {
-        pub fn new(answer: Answer) -> Arc<Self> {
+        pub fn new(
+            answer: impl Fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<Self> {
             Arc::new(Self {
-                answer,
+                answer: Box::new(answer),
                 keys: Mutex::default(),
                 hold: AtomicBool::new(false),
                 hold_kinds: Mutex::default(),

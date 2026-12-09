@@ -33,6 +33,7 @@ mod machine;
 pub(super) mod mail;
 mod phases;
 mod phpactor;
+pub(super) mod publish;
 mod release;
 pub mod render;
 mod source;

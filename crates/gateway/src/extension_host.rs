@@ -383,6 +383,36 @@ impl Host for GatewayHost {
         })
     }
 
+    fn export_task_branch(&self, id: i64, commit: Commit) -> BoxFuture<'_, HostResult<Vec<u8>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::export(&self.state, id, commit).await
+        })
+    }
+
+    fn push_task_branch(
+        &self,
+        id: i64,
+        commit: Commit,
+        bundle: Vec<u8>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::push(&self.state, id, commit, bundle).await
+        })
+    }
+
+    fn ready_task_pull_request(
+        &self,
+        id: i64,
+        review: orbit_extension::ReviewedPullRequest,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::ready(&self.state, id, review).await
+        })
+    }
+
     fn restricted_instance<'a>(
         &'a self,
         project: i64,

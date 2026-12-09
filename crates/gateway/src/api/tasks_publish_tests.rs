@@ -1,0 +1,677 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path as RoutePath, Query, State},
+    http::HeaderMap,
+    routing::{delete, get, patch, post},
+};
+use laravel::Application;
+use orbit_proto::{
+    ActionError, action,
+    conn::{Event, Observation, ReceiptFile},
+    instance_publish::{Export, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout},
+    object, rpc,
+};
+use serde_json::{Value, json};
+
+use super::{
+    READY, T, call, command, create, last_check, lifecycle_done, ready, settle_check, show,
+};
+use crate::{AppState, api::tests::TestState, bus, db, github};
+
+const NODE: &str = "tasks-publish";
+const TOKEN: &str = "ghs_publication_fixture";
+
+struct Git {
+    scratch: tempfile::TempDir,
+    guest: PathBuf,
+    remote: PathBuf,
+    base: String,
+    candidate: String,
+    drift: AtomicBool,
+}
+
+fn git(at: &Path, args: &[&str]) -> String {
+    let output = Command::new("/usr/bin/git")
+        .current_dir(at)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn commit(at: &Path, message: &str) -> String {
+    git(
+        at,
+        &[
+            "-c",
+            "user.name=Task",
+            "-c",
+            "user.email=task@example.test",
+            "commit",
+            "-qam",
+            message,
+            "--allow-empty",
+        ],
+    );
+    git(at, &["rev-parse", "HEAD"])
+}
+
+impl Git {
+    fn new() -> Arc<Self> {
+        let scratch = tempfile::tempdir().unwrap();
+        let guest = scratch.path().join("guest");
+        let remote = scratch.path().join("remote.git");
+        std::fs::create_dir(&guest).unwrap();
+        std::fs::create_dir(&remote).unwrap();
+        git(&guest, &["init", "-qb", "main"]);
+        git(&remote, &["init", "--bare", "-qb", "main"]);
+        std::fs::write(guest.join("change.txt"), "base").unwrap();
+        git(&guest, &["add", "change.txt"]);
+        let base = commit(&guest, "base");
+        git(&guest, &["push", remote.to_str().unwrap(), "main"]);
+        std::fs::write(guest.join("change.txt"), "reviewed").unwrap();
+        let candidate = commit(&guest, "reviewed change");
+        Arc::new(Self {
+            scratch,
+            guest,
+            remote,
+            base,
+            candidate,
+            drift: false.into(),
+        })
+    }
+
+    fn remote_head(&self, branch: &str) -> Option<String> {
+        let refs = git(
+            &self.remote,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        (!refs.is_empty()).then_some(refs)
+    }
+
+    fn verify(&self, checkout: &TaskCheckout) -> Result<Value, ActionError> {
+        assert_eq!(checkout.commit.as_str(), self.candidate);
+        assert!(checkout.branch.starts_with("task-"));
+        if git(&self.guest, &["rev-parse", "HEAD"]) != checkout.commit.as_str() {
+            return Err(ActionError::coded(
+                HEAD_DRIFT,
+                "The task checkout no longer matches the reviewed branch and commit.",
+            ));
+        }
+        assert_eq!(
+            git(&self.guest, &["branch", "--show-current"]),
+            checkout.branch
+        );
+        Ok(Value::Null)
+    }
+
+    fn order(
+        &self,
+        nats: &async_nats::Client,
+        kind: &str,
+        params: &Value,
+    ) -> Result<Value, ActionError> {
+        assert!(!params.to_string().contains(TOKEN));
+        let id = params["instance_id"].as_i64().unwrap_or_default();
+        match kind {
+            rpc::kind::TASK_TURN => {
+                let role = if params["target"]["title"]
+                    .as_str()
+                    .is_some_and(|title| title.starts_with("Reviewer agent"))
+                {
+                    format!("reviewer-{id}")
+                } else {
+                    format!("agent-{id}")
+                };
+                Ok(json!({
+                    "thread_id": params["target"]["thread_id"].as_str().unwrap_or(&role),
+                    "run_id": params["request_id"],
+                }))
+            }
+            rpc::kind::TASK_METRICS => {
+                let thread = params["thread_id"].as_str().unwrap();
+                Ok(json!({
+                    "usage": {"Ok": super::usage_sample(thread, 1, None)},
+                    "line_diff": {"Ok": {"threadId": thread, "turns": 1, "files": 1, "additions": 1, "deletions": 0}},
+                }))
+            }
+            action::INSTANCE_CREATE => {
+                let branch = params["branch"].as_str().unwrap();
+                git(&self.guest, &["checkout", "-qB", branch, &self.candidate]);
+                Ok(json!({
+                    "container": format!("instance-{id}"), "address": "10.253.0.21",
+                    "branch": branch, "commit": self.base, "conn": {"environment_id": format!("publish-env-{id}")},
+                    "started": [], "phases": {},
+                }))
+            }
+            action::INSTANCE_CHECK => {
+                assert_eq!(params["candidate_commit"], self.candidate);
+                Ok(json!({"exit_code": 0, "output": ""}))
+            }
+            action::INSTANCE_TASK_EXPORT => {
+                let export: Export = serde_json::from_value(params.clone()).unwrap();
+                self.verify(&export.checkout)?;
+                assert_eq!(export.base.as_str(), self.base);
+                let bundle = self.scratch.path().join("guest.bundle");
+                git(
+                    &self.guest,
+                    &[
+                        "bundle",
+                        "create",
+                        bundle.to_str().unwrap(),
+                        &format!("refs/heads/{}", export.checkout.branch),
+                        &format!("^{}", export.base.as_str()),
+                    ],
+                );
+                let bytes = std::fs::read(bundle).unwrap();
+                let js = async_nats::jetstream::new(nats.clone());
+                let bucket = object::out_bucket(orbit_proto::DEFAULT_SUBJECT_PREFIX, NODE);
+                let runtime = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    runtime.block_on(async move {
+                        object::write(
+                            &js,
+                            &bucket,
+                            &export.object.to_string(),
+                            &mut bytes.as_slice(),
+                            MAX_BUNDLE_BYTES,
+                        )
+                        .await
+                        .unwrap();
+                    })
+                })
+                .join()
+                .unwrap();
+                Ok(Value::Null)
+            }
+            action::INSTANCE_TASK_VERIFY => {
+                if self.drift.swap(false, Ordering::SeqCst) {
+                    commit(&self.guest, "changed after export");
+                }
+                self.verify(&serde_json::from_value(params.clone()).unwrap())
+            }
+            action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+                Ok(json!({}))
+            }
+            _ => panic!("unexpected task order {kind}"),
+        }
+    }
+}
+
+struct GitHub {
+    git: Arc<Git>,
+    pulls: Mutex<HashMap<String, Value>>,
+    writes: Mutex<Vec<(&'static str, Value)>>,
+}
+
+impl GitHub {
+    fn pull(&self, branch: &str, draft: bool) -> Value {
+        json!({
+            "number": 41, "node_id": "PR_fixture", "html_url": "https://github.com/acme/shop/pull/41",
+            "state": "open", "draft": draft, "user": {"login": "orbit-acme[bot]", "type": "Bot"},
+            "head": {"ref": branch, "sha": self.git.remote_head(branch).expect("the branch was pushed first"),
+                     "repo": {"full_name": "acme/shop"}},
+            "base": {"ref": "main", "sha": self.git.base, "repo": {"full_name": "acme/shop"}},
+        })
+    }
+
+    async fn start(git: Arc<Git>) -> (Arc<Self>, String) {
+        let github = Arc::new(Self {
+            git,
+            pulls: Mutex::default(),
+            writes: Mutex::default(),
+        });
+        let router = Router::new()
+            .route("/repos/acme/shop/installation", get(installation))
+            .route("/app/installations/5/access_tokens", post(mint))
+            .route("/installation/token", delete(revoke))
+            .route("/repos/acme/shop/pulls", get(list).post(open))
+            .route("/repos/acme/shop/pulls/{number}", patch(edit))
+            .route("/graphql", post(mark_ready))
+            .with_state(Arc::clone(&github));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (github, api)
+    }
+}
+
+fn token(headers: &HeaderMap) {
+    assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+}
+
+async fn installation(headers: HeaderMap) -> Json<Value> {
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer ey")
+    );
+    Json(json!({"id": 5, "permissions": {"contents": "write", "pull_requests": "write"}}))
+}
+
+async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    assert!(
+        headers["authorization"]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer ey")
+    );
+    // Provisioning also asks for a scoped read token on the node. It has no publication grant.
+    assert_eq!(body["repositories"], json!(["shop"]));
+    let mut permissions = body["permissions"].clone();
+    permissions["metadata"] = json!("read");
+    let secret = if permissions["contents"] == "write" {
+        TOKEN
+    } else {
+        "ghs_seed_fixture"
+    };
+    Json(json!({
+        "token": secret, "permissions": permissions,
+        "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339(),
+    }))
+}
+
+async fn revoke(headers: HeaderMap) -> axum::http::StatusCode {
+    token(&headers);
+    axum::http::StatusCode::NO_CONTENT
+}
+
+async fn list(
+    State(github): State<Arc<GitHub>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    token(&headers);
+    assert_eq!(query["state"], "open");
+    let branch = query["head"].strip_prefix("acme:").unwrap();
+    Json(json!(
+        github
+            .pulls
+            .lock()
+            .unwrap()
+            .get(branch)
+            .into_iter()
+            .collect::<Vec<_>>()
+    ))
+}
+
+async fn open(
+    State(github): State<Arc<GitHub>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    token(&headers);
+    assert_eq!(body["base"], "main");
+    assert_eq!(body["draft"], false);
+    let branch = body["head"].as_str().unwrap();
+    let pull = github.pull(branch, false);
+    github
+        .pulls
+        .lock()
+        .unwrap()
+        .insert(branch.into(), pull.clone());
+    github.writes.lock().unwrap().push(("open", body));
+    Json(pull)
+}
+
+async fn edit(
+    State(github): State<Arc<GitHub>>,
+    RoutePath(number): RoutePath<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    token(&headers);
+    assert_eq!(number, 42);
+    let pulls = github.pulls.lock().unwrap();
+    let pull = pulls
+        .values()
+        .find(|pull| pull["number"] == number)
+        .unwrap()
+        .clone();
+    github.writes.lock().unwrap().push(("edit", body));
+    Json(pull)
+}
+
+async fn mark_ready(
+    State(github): State<Arc<GitHub>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    token(&headers);
+    assert!(
+        body["query"]
+            .as_str()
+            .unwrap()
+            .contains("markPullRequestReadyForReview")
+    );
+    assert_eq!(body["variables"]["id"], "PR_existing");
+    github.writes.lock().unwrap().push(("ready", body));
+    Json(
+        json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {
+            "id": "PR_existing", "isDraft": false, "headRefOid": github.git.candidate, "state": "OPEN"
+        }}}}),
+    )
+}
+
+async fn last_op(kind: &str) -> Option<db::Operation> {
+    let id = db::sql("SELECT id FROM operations WHERE kind = ?1 ORDER BY rowid DESC LIMIT 1")
+        .unwrap()
+        .bind(kind)
+        .scalar::<String>()
+        .await
+        .unwrap()?;
+    db::get_operation(id.parse().unwrap()).await.unwrap()
+}
+
+async fn checked_task(
+    app: &Application,
+    s: &TestState,
+    project: i64,
+    mode: Option<&str>,
+    candidate: &str,
+) -> (Value, u64, String) {
+    let (status, body) = create(
+        s,
+        json!({
+            "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
+            "deliverables": command(), "pr_mode": mode,
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
+    let task = body["data"]["id"].clone();
+    let (status, start) = call(
+        s,
+        axum::http::Method::POST,
+        &format!("{T}/{task}/start"),
+        None,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{start}");
+    assert_eq!(
+        lifecycle_done(app, &start["data"], "tasks.provision")
+            .await
+            .status,
+        orbit_extension::OperationStatus::Succeeded
+    );
+    let instance = show(s, &task).await["instance_id"].as_u64().unwrap();
+    let branch = db::instances::get(i64::try_from(instance).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .branch
+        .unwrap();
+    let delivery = json!({"candidate_commit": candidate, "check_results": [], "verification_summary": "Checked checkout"});
+    observe(s, instance, "agent", "delivery", delivery).await;
+    assert_eq!(
+        settle_check(app, last_check().await).await.status,
+        db::Status::Succeeded
+    );
+    (task, instance, branch)
+}
+
+async fn observe(s: &TestState, instance: u64, role: &str, event: &str, receipt: Value) {
+    let turn = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .rfind(|run| run.kind == rpc::kind::TASK_TURN && run.params["instance_id"] == instance)
+        .unwrap();
+    crate::conn_relay::observed(
+        NODE,
+        &Observation {
+            instance_id: instance,
+            thread_id: format!("{role}-{instance}"),
+            event_id: format!("{instance}-{event}"),
+            project_id: "fixture".into(),
+            delegated: false,
+            initial: false,
+            occurred_at: chrono::Utc::now(),
+            event: Event::TurnFinished {
+                run_id: turn.params["request_id"].as_str().unwrap().into(),
+                receipt: ReceiptFile::Present(receipt.to_string()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn review(commit: &str, title: &str, body: &str) -> Value {
+    json!({"commit": commit, "verdict": "approved", "blocking_findings": [], "title": title, "body": body})
+}
+
+async fn publication_result(app: &Application, s: &TestState, task: &Value) -> Value {
+    let state = app.resolve::<AppState>().await;
+    let mut releases = state.locks.releases(Some(Duration::from_secs(10)));
+    loop {
+        let task = show(s, task).await;
+        if !task["pull_request"].is_null() || task["needs_attention"] == true {
+            return task;
+        }
+        assert!(releases.next().await, "publication did not settle: {task}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
+    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
+        return;
+    };
+    let git = Git::new();
+    let (github, api) = GitHub::start(Arc::clone(&git)).await;
+    let nats = live.gateway.clone();
+    let app = crate::app::testing_mcp_with({
+        let git = Arc::clone(&git);
+        move |state| {
+            state.github_api = api.as_str().into();
+            state.task_git_remote = Some(git.remote.clone());
+            state.nats = nats.clone();
+            let agent = bus::fake::Agent::new({
+                let nats = nats.clone();
+                let git = Arc::clone(&git);
+                move |kind, params| git.order(&nats, kind, params)
+            });
+            state.bus =
+                Arc::new(bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+        }
+    });
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        s.bus.setup().await.unwrap();
+        let state = app.resolve::<AppState>().await;
+        crate::objects::bucket(&state.nats, object::out_bucket(&state.subject_prefix, NODE))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::access::set_address(NODE, Some("10.44.0.42"))
+            .await
+            .unwrap();
+        db::set_role(NODE, "app-dev", "active", now).await.unwrap();
+        crate::presence::test_seen(NODE, "0.1.0", now)
+            .await
+            .unwrap();
+        db::record_seal_key(NODE, &s.bus.agent().unwrap().seal_key(NODE))
+            .await
+            .unwrap();
+        github::token::cache_tests::store_app(github::tests::TEST_KEY).await;
+        let seed = db::instances::insert(
+            &db::instances::NewInstance {
+                project_id: project,
+                node: NODE.into(),
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::instances::set_seed(seed.id, &format!("seed-{}", git.base), &git.base, now)
+            .await
+            .unwrap();
+        db::instances::set_status(seed.id, "active", now)
+            .await
+            .unwrap();
+
+        let (status, body) = call(
+            &s,
+            axum::http::Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"task_pr_mode": "pr_when_done"})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["task_pr_mode"], "pr_when_done");
+
+        let (task, instance, branch) = checked_task(&app, &s, project, None, &git.candidate).await;
+        observe(
+            &s,
+            instance,
+            "reviewer",
+            "wrong-commit",
+            review(&git.base, "Wrong", "Wrong"),
+        )
+        .await;
+        assert!(last_op("tasks.sync").await.is_none());
+        assert!(git.remote_head(&branch).is_none());
+        observe(
+            &s,
+            instance,
+            "reviewer",
+            "approved",
+            review(
+                &git.candidate,
+                "Reviewed title",
+                "Reviewed body\n\n- Evidence",
+            ),
+        )
+        .await;
+        let published = publication_result(&app, &s, &task).await;
+        assert_eq!(published["pull_request"]["number"], 41, "{published}");
+        assert_eq!(published["pull_request"]["commit"], git.candidate);
+        assert_eq!(
+            git.remote_head(&branch).as_deref(),
+            Some(git.candidate.as_str())
+        );
+        for kind in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
+            assert_eq!(last_op(kind).await.unwrap().status, db::Status::Succeeded);
+        }
+
+        let (manual, instance, branch) =
+            checked_task(&app, &s, project, Some("review_before_pr"), &git.candidate).await;
+        let first = last_op("tasks.sync").await.unwrap().id;
+        observe(
+            &s,
+            instance,
+            "reviewer",
+            "approved",
+            review(&git.candidate, "Edited title", "Edited body"),
+        )
+        .await;
+        assert_eq!(last_op("tasks.sync").await.unwrap().id, first);
+        assert_eq!(show(&s, &manual).await["status"], "waiting_for_review");
+        assert!(git.remote_head(&branch).is_none());
+        // Model a previously opened draft on this same task branch.
+        let remote = git.remote.to_str().unwrap();
+        self::git(&git.guest, &["push", remote, &branch]);
+        let mut existing = github.pull(&branch, true);
+        existing["number"] = json!(42);
+        existing["node_id"] = json!("PR_existing");
+        github
+            .pulls
+            .lock()
+            .unwrap()
+            .insert(branch.clone(), existing);
+        let (status, release) = call(
+            &s,
+            axum::http::Method::POST,
+            &format!("{T}/{manual}/complete"),
+            None,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{release}");
+        let done = lifecycle_done(&app, &release["data"], "tasks.cancel").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{done:?}"
+        );
+        assert_eq!(show(&s, &manual).await["pull_request"]["number"], 42);
+
+        let (drifted, instance, branch) =
+            checked_task(&app, &s, project, None, &git.candidate).await;
+        git.drift.store(true, Ordering::SeqCst);
+        observe(
+            &s,
+            instance,
+            "reviewer",
+            "approved",
+            review(&git.candidate, "Do not publish", "HEAD changed"),
+        )
+        .await;
+        let failed = publication_result(&app, &s, &drifted).await;
+        assert_eq!(failed["attention"]["reason"], "publish_failed");
+        assert_eq!(
+            last_op("tasks.sync").await.unwrap().status,
+            db::Status::Succeeded
+        );
+        let refused = last_op("tasks.publish").await.unwrap();
+        assert_eq!(refused.status, db::Status::Failed);
+        assert_eq!(refused.error_code.as_deref(), Some(HEAD_DRIFT));
+        assert!(git.remote_head(&branch).is_none());
+        assert!(failed["pull_request"].is_null());
+        assert!(
+            !std::fs::read_to_string(git.guest.join(".git/config"))
+                .unwrap()
+                .contains(TOKEN)
+        );
+        assert!(!git.guest.join(".git-credentials").exists());
+
+        let writes = github.writes.lock().unwrap();
+        assert_eq!(
+            writes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            ["open", "edit", "ready"]
+        );
+        assert_eq!(writes[0].1["title"], "Reviewed title");
+        assert_eq!(writes[0].1["body"], "Reviewed body\n\n- Evidence");
+        assert_eq!(
+            writes[1].1,
+            json!({"title": "Edited title", "body": "Edited body"})
+        );
+    })
+    .await;
+}

@@ -728,6 +728,8 @@ mod tests {
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_publications".to_owned(),
+            "DROP TABLE task_project_publish_modes".to_owned(),
             "DROP TABLE task_workflows".to_owned(),
             "DROP TABLE task_handoffs".to_owned(),
             "DROP TABLE model_prices".to_owned(),

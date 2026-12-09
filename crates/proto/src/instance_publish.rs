@@ -1,0 +1,43 @@
+//! Credential-free node orders for exporting and verifying a reviewed task branch.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::instance_check::Commit;
+
+/// Matches the Git primitive's bounded guest export.
+pub const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Time allowed to write the bundle to the node's out-bucket.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Time allowed for the complete node order, including guest verification.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Refusal used when the guest no longer has the reviewed commit checked out on the task branch.
+pub const HEAD_DRIFT: &str = "tasks.head_drift";
+
+/// The requested Git state of the guest checkout.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TaskCheckout {
+    /// The restricted Instance assigned to the task.
+    pub instance_id: u64,
+    /// The branch that must be checked out.
+    pub branch: String,
+    /// The exact commit the peer reviewed.
+    pub commit: Commit,
+}
+
+/// An export of the reviewed task branch into the host node's out-bucket.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Export {
+    /// The branch and reviewed commit to export.
+    #[serde(flatten)]
+    pub checkout: TaskCheckout,
+    /// A unique subject token for this transfer.
+    pub object: Uuid,
+    /// The commit the task Instance was cloned from. The Gateway fetches it from origin.
+    pub base: Commit,
+}

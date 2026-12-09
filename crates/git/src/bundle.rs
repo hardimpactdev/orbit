@@ -63,6 +63,30 @@ impl BundleInput {
         self.exclude = commits;
         Ok(self)
     }
+
+    /// Exports a guest branch only while it names the expected commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid path, branch or commit.
+    pub fn from_guest(
+        repository: &str,
+        branch: &str,
+        target: &str,
+        at: crate::At,
+        expected_head: &str,
+    ) -> Result<Self, Failure> {
+        crate::branch(branch)?;
+        commit(expected_head)?;
+        let mut input = Self::new(repository, &format!("refs/heads/{branch}"), target)?;
+        input.guest = Some(GuestExport {
+            at,
+            expected_head: expected_head.to_owned(),
+            max_bytes: MAX_GUEST_BYTES,
+            budget_ms: 10_000,
+        });
+        Ok(input)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +198,9 @@ pub fn bundle_ensure(system: &NodeSystem, input: &BundleInput) -> Result<Bundled
     let name = temporary.file().display().to_string();
     let output = if guest.is_some() { "-" } else { &name };
     let mut args = vec!["bundle", "create", "--quiet", "--", output, reference];
+    if guest.is_some() {
+        args.insert(0, "--no-replace-objects");
+    }
     args.extend(kept.iter().map(String::as_str));
     let bytes = if let Some(source) = guest {
         // Git emits the pack as bytes inside the guest. The executor alone owns the staged Node file.
@@ -354,4 +381,37 @@ impl Drop for Temporary {
         let _ = std::fs::remove_file(self.0.join("bundle.lock"));
         let _ = std::fs::remove_dir(&self.0);
     }
+}
+
+/// Whether HEAD is attached to the named branch at the expected commit.
+///
+/// # Errors
+///
+/// Returns an error if the repository cannot be read or an operand is invalid.
+pub fn verify_checkout(
+    system: &NodeSystem,
+    repository: &str,
+    guest: Option<&crate::At>,
+    name: &str,
+    expected: &str,
+) -> Result<bool, Failure> {
+    let repository = path(repository, "repository")?;
+    crate::branch(name)?;
+    commit(expected)?;
+    let system = system.targeted(guest, Some(10_000))?;
+    require_repository(&system, CODE, &repository, crate::Kind::WorkTree)?;
+    if crate::head_branch(&system, CODE, &repository)?.as_deref() != Some(name) {
+        return Ok(false);
+    }
+    let head = system.text(
+        CODE,
+        &repository,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        ],
+    )?;
+    Ok(head.trim() == expected)
 }

@@ -35,6 +35,7 @@ mod schedule_runs;
 mod secret;
 mod source;
 mod ssh;
+mod task_publish;
 mod vpn;
 mod websocket_apps;
 
@@ -286,6 +287,8 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    #[cfg(test)]
+    pub(crate) task_git_remote: Option<std::path::PathBuf>,
     release_alert_webhook: Option<release_alerts::WebhookConfig>,
     pub(crate) github_reads: github::read_cache::ReadCache,
     /// Committed record events on their way to clients.
@@ -336,6 +339,8 @@ impl AppState {
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            #[cfg(test)]
+            task_git_remote: None,
             release_alert_webhook: config.release_alert_webhook.clone(),
             github_reads: Default::default(),
             events: realtime::Outbox::default(),
@@ -390,6 +395,7 @@ impl AppState {
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            task_git_remote: None,
             release_alert_webhook: None,
             github_reads: Default::default(),
             events: realtime::Outbox::default(),

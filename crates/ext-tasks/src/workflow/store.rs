@@ -216,6 +216,20 @@ pub(super) async fn handoff(
         .ok_or_else(|| invalid_record("missing handoff ID"))
 }
 
+pub(super) async fn review(task: i64, work: i64, commit: &Commit) -> HostResult<Review> {
+    let text = sql("SELECT receipt FROM task_handoffs
+                    WHERE task_id = ?1 AND work_id = ?2 AND kind = 'review' AND commit_sha = ?3
+                    ORDER BY id DESC LIMIT 1")?
+    .bind(task)
+    .bind(work)
+    .bind(commit.as_str())
+    .scalar::<String>()
+    .await
+    .map_err(crate::database_error)?
+    .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))?;
+    serde_json::from_str(&text).map_err(invalid_record)
+}
+
 pub(super) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
 }

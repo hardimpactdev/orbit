@@ -67,6 +67,7 @@ pub(crate) struct Row {
     pub status: String,
     pub deliverables: Option<Vec<Deliverable>>,
     pub issue: Option<i64>,
+    pub pr_mode: Option<String>,
     pub attention: Option<Attention>,
     pub ready_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
@@ -99,6 +100,7 @@ fn row(r: &SqlRow) -> Result<Row> {
             .map(|text| Deliverable::from_stored(&text))
             .transpose()?,
         issue: r.try_get(8)?,
+        pr_mode: r.try_get(17)?,
         attention,
         ready_at: opt_time(r, 12)?,
         started_at: opt_time(r, 13)?,
@@ -113,7 +115,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode \
              FROM tasks ",
             $tail
         ))
@@ -184,14 +186,15 @@ pub(crate) struct New<'a> {
     pub status: &'a str,
     pub deliverables: Option<&'a [Deliverable]>,
     pub issue: Option<i64>,
+    pub pr_mode: Option<crate::publish::Mode>,
     pub ready_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
-             created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING id",
+             created_at, updated_at, pr_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.parent.map(|(p, _)| p))
@@ -203,6 +206,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
+    .bind(new.pr_mode.map(crate::publish::Mode::as_str))
     .insert_returning_id()
     .await?;
     id.ok_or_else(|| laravel::Error::msg("the task insert returned no id").into())
@@ -211,7 +215,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 /// Writes the fields `task:update` changes.
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7
+        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7, pr_mode = ?8
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -221,6 +225,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(deliverables_text(r.deliverables.as_deref()))
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
+    .bind(r.pr_mode.as_deref())
     .update()
     .await?;
     Ok(())

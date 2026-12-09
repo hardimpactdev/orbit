@@ -34,6 +34,8 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
         kind,
         action::INSTANCE_CREATE
             | action::INSTANCE_CHECK
+            | action::INSTANCE_TASK_EXPORT
+            | action::INSTANCE_TASK_VERIFY
             | action::INSTANCE_DEPLOY
             | action::INSTANCE_DESTROY
             | action::INSTANCE_ROLLBACK

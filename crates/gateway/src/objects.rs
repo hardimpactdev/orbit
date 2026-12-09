@@ -208,6 +208,40 @@ pub(crate) async fn copy_to_node(
     put_in(nats, prefix, to, name, &mut reader).await
 }
 
+/// Takes one bounded object from the authenticated source node's out-bucket.
+pub(crate) async fn take_node_object(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt as _;
+
+    let source = object::out_bucket(&state.subject_prefix, node);
+    let store = bucket(&state.nats, source.clone()).await?;
+    let info = store.info(name).await.map_err(|error| error.to_string())?;
+    written_by_node(&info, &source, name)?;
+    let result = async {
+        if info.size as u64 > limit {
+            return Err("The node's object exceeds the transfer limit.".into());
+        }
+        let mut bytes = Vec::new();
+        let reader = store.get(name).await.map_err(|error| error.to_string())?;
+        reader
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() != info.size {
+            return Err("The node's object does not match the recorded size.".into());
+        }
+        Ok(bytes)
+    }
+    .await;
+    drop_object(&store, name).await;
+    result
+}
+
 /// Whether the metadata a node wrote names exactly its own object: a node writes the metadata itself, and the object
 /// store client follows the bucket, chunk subject and link it names. A link or another bucket would have the Gateway
 /// read an object the node may not read.

@@ -382,6 +382,28 @@ pub enum ConnEnvironmentAccess {
     Allowed,
 }
 
+/// Approved pull request text and the commit it applies to.
+#[derive(Debug)]
+pub struct ReviewedPullRequest {
+    /// The exact commit approved by the reviewer.
+    pub commit: orbit_proto::instance_check::Commit,
+    /// The title from the approved receipt.
+    pub title: String,
+    /// The body from the approved receipt.
+    pub body: String,
+}
+
+/// A ready GitHub pull request for a task branch.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TaskPullRequest {
+    /// The pull request number in the Project's repository.
+    pub number: u64,
+    /// The link returned by GitHub.
+    pub url: String,
+    /// The reviewed commit published on the pull request.
+    pub commit: orbit_proto::instance_check::Commit,
+}
+
 /// The Gateway services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
@@ -450,6 +472,25 @@ pub trait Host: Send + Sync + 'static {
         environment_id: &'a str,
         call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>>;
+    /// Exports a restricted Instance's reviewed branch without GitHub credentials.
+    fn export_task_branch(
+        &self,
+        instance: i64,
+        commit: orbit_proto::instance_check::Commit,
+    ) -> BoxFuture<'_, HostResult<Vec<u8>>>;
+    /// Rechecks the guest's HEAD and pushes the reviewed objects from the Gateway.
+    fn push_task_branch(
+        &self,
+        instance: i64,
+        commit: orbit_proto::instance_check::Commit,
+        bundle: Vec<u8>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+    /// Opens or updates the ready pull request for the pushed commit.
+    fn ready_task_pull_request(
+        &self,
+        instance: i64,
+        review: ReviewedPullRequest,
+    ) -> BoxFuture<'_, HostResult<TaskPullRequest>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,

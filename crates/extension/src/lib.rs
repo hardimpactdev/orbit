@@ -32,8 +32,8 @@ pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
     DockerVolume, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
-    OperationStatus, ProcessFacts, ProjectFacts, RestrictedClone, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget, Secret, StartProcess,
+    OperationStatus, ProcessFacts, ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate,
+    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

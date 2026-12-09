@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use orbit_extension::{
-    Host, HostResult, Refusal,
+    Host, HostResult, Refusal, ReviewedPullRequest,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use orbit_proto::{
@@ -24,6 +24,7 @@ use crate::{
     SLUG, check,
     metrics::{self, Pull},
     model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
+    publish,
     receipt::{self, Delivery, Finding, Review, Verdict},
     relay,
     store::{self as tasks_store, Row},
@@ -197,6 +198,8 @@ struct Workflow {
     orchestration: TaskOrchestration,
     #[serde(default)]
     check_failures: u8,
+    #[serde(default)]
+    checked_mode: Option<publish::Mode>,
     step: Step,
 }
 
@@ -455,6 +458,7 @@ async fn queue(
         work: work.id,
         orchestration,
         check_failures: 0,
+        checked_mode: None,
         step,
     })
 }
@@ -560,7 +564,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     {
         return Ok(());
     }
-    if let Some(turn) = prepare(task, observation).await? {
+    let advanced = if let Some(turn) = prepare(task, observation).await? {
         if matches!(observation.event, Event::TurnFinished { .. }) {
             let work = turn.workflow.work;
             if work != task
@@ -584,7 +588,10 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
             changed(task).await
         })
         .await?;
-    }
+        true
+    } else {
+        false
+    };
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(());
     };
@@ -593,12 +600,17 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
         .filter(|pending| pending.operation.is_none())
     {
         check::start(&host, task, pending).await?;
-    } else if matches!(workflow.step, Step::Agent(ActiveAgent {
+    } else if matches!(&workflow.step, Step::Agent(ActiveAgent {
         turn: Turn::Pending { event_id: Some(id), .. },
         ..
-    }) if id == observation.event_id)
+    }) if id == &observation.event_id)
     {
         dispatch(&*host, task).await?;
+    } else if advanced
+        && matches!(workflow.step, Step::Approved(_))
+        && workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+    {
+        publish::schedule(host, task);
     }
     Ok(())
 }
@@ -721,6 +733,7 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         ),
         AttentionReason::TurnFailed => (AgentState::Failed, "The agent turn failed in Conn."),
         AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
+        AttentionReason::PublishFailed => (AgentState::Failed, "The task publication failed."),
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
@@ -786,6 +799,41 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
         }
     }
     Ok(())
+}
+
+pub(crate) async fn approved_mode(task: i64) -> HostResult<Option<publish::Mode>> {
+    Ok(store::workflow(task)
+        .await?
+        .and_then(|workflow| match workflow.step {
+            Step::Approved(_) => workflow.checked_mode,
+            _ => None,
+        }))
+}
+
+pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
+    let Some(Workflow {
+        work,
+        step: Step::Approved(commit),
+        ..
+    }) = store::workflow(task).await?
+    else {
+        return Ok(None);
+    };
+    let review = store::review(task, work, &commit).await?;
+    match review {
+        Review {
+            commit: reviewed,
+            verdict: Verdict::Approved { title, body, .. },
+        } if reviewed == commit => Ok(Some(ReviewedPullRequest {
+            commit,
+            title,
+            body,
+        })),
+        _ => Err(Refusal::conflict(
+            "tasks.approval_unavailable",
+            "The checked commit has no approved review receipt.",
+        )),
+    }
 }
 
 pub(crate) struct PendingCheck {
@@ -907,7 +955,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         "Independently review checked commit {}. Use the review receipt to record your verdict.",
         commit.as_str()
     );
-    let next = queue(
+    let mut next = queue(
         &group,
         &work,
         workflow.orchestration,
@@ -916,6 +964,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         &instruction,
     )
     .await?;
+    next.checked_mode = Some(publish::mode(&group).await?);
     store::save(task, &next).await
 }
 
