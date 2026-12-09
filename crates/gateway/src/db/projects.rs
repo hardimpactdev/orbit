@@ -99,6 +99,18 @@ pub async fn get_project(slug: &str) -> Result<Option<Project>> {
     sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
 }
 
+pub(crate) async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
+    sql("SELECT id FROM projects
+         WHERE source_access = 'github_app' AND repository_identity = ?1 COLLATE NOCASE
+         ORDER BY id")?
+    .bind(repository)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
+}
+
 /// The slug of the Project that holds `value` in `column`, other than Project `except`.
 pub async fn project_holding(
     column: ProjectUnique,

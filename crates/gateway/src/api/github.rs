@@ -3,10 +3,9 @@
 //!
 //! Ported from Orbit's `GitHubAppController`, `InstallGitHubAppAction`, `CompleteGitHubAppRegistrationAction`,
 //! `ShowGitHubAppAction`, `SyncGitHubAppAction`, `DestroyGitHubAppAction`, `GitHubAppData`, `GitHubAppInstallData`,
-//! `GitHubAppManifestPage` and `InstallGitHubAppRequest`. Nothing here contacts a node or starts an Operation: the
-//! Gateway answers within the request. `register` and `callback` are opened by the operator's browser and the webhook
-//! by GitHub, so they sit outside the WireGuard peer check; the registration's single-use state and the webhook's HMAC guard
-//! them instead.
+//! `GitHubAppManifestPage` and `InstallGitHubAppRequest`. The operator opens `register` and `callback` in a browser,
+//! and GitHub calls the webhook.
+//! The registration's single-use state and the webhook's HMAC guard these routes outside the WireGuard peer check.
 
 use axum::{
     Json,
@@ -25,6 +24,8 @@ use super::{ApiError, ApiResult, data};
 use crate::AppState;
 use crate::db::github::{self as gdb, App, Registration};
 use crate::github::{self, Credentials, GitHubError};
+
+mod merge_events;
 
 /// How long a registration waits for GitHub's redirect: GitHub's one-time code is good for an hour.
 const REGISTRATION_LIFETIME: TimeDelta = TimeDelta::hours(1);
@@ -318,8 +319,7 @@ struct StateQuery {
 }
 
 /// The App manifest: read access for clones and deployments, write access for task pull requests, a public App other
-/// accounts can install, and the webhook when the registration names one. An empty `default_events` is left out, as
-/// GitHub refuses `[]`; installation events reach every App with a webhook anyway.
+/// accounts can install, and the webhook and its subscriptions when the registration names one.
 fn manifest(r: &Registration) -> Value {
     let mut manifest = json!({
         "name": r.name,
@@ -340,6 +340,8 @@ fn manifest(r: &Registration) -> Value {
     });
     if let Some(url) = &r.webhook_url {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
+        manifest["default_permissions"]["merge_queues"] = json!("read");
+        manifest["default_events"] = json!(merge_events::EVENTS);
     }
     manifest
 }
@@ -588,8 +590,7 @@ const INSTALLATION_EVENTS: [&str; 3] = [
 ];
 
 /// The App's webhook. Every delivery must carry `X-Hub-Signature-256` under the stored webhook secret. Installation
-/// events read the installation list from GitHub again, as `github:app:sync` does; `ping` is answered; every other
-/// event is accepted and ignored, since the Gateway reads checks and commits when it needs them.
+/// events refresh the installations, `ping` is answered, and task PR events can start merge Operations.
 async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let secret = stored_app()
         .await?
@@ -626,9 +627,11 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
                 .into_response(),
         );
     }
+    let started = merge_events::handle(&event, &body).await?;
+    let handled = if started > 0 { "scheduled" } else { "ignored" };
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"data": {"event": event, "handled": "ignored"}})),
+        Json(json!({"data": {"event": event, "handled": handled}})),
     )
         .into_response())
 }

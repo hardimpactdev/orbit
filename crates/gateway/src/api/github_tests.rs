@@ -152,6 +152,17 @@ async fn install_registers_through_the_manifest_page_and_the_callback(app: Appli
         json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
     );
     assert_eq!(manifest["default_permissions"]["checks"], "read");
+    assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
+    assert_eq!(
+        manifest["default_events"],
+        json!([
+            "check_suite",
+            "check_run",
+            "status",
+            "pull_request",
+            "merge_group"
+        ])
+    );
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;
     assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
 

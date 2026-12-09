@@ -12,6 +12,10 @@ use super::*;
 use crate::github::tests::TEST_KEY;
 
 pub(crate) async fn store_app(key: &str) {
+    store_app_with_secret(key, None).await;
+}
+
+pub(crate) async fn store_app_with_secret(key: &str, secret: Option<&str>) {
     let identity = db::github::Identity {
         app_id: 77,
         slug: "orbit-acme".into(),
@@ -21,7 +25,7 @@ pub(crate) async fn store_app(key: &str) {
         url: "https://github.com/apps/orbit-acme".into(),
     };
     assert!(
-        db::github::insert_app(&identity, key, None, Utc::now())
+        db::github::insert_app(&identity, key, secret, Utc::now())
             .await
             .unwrap()
     );

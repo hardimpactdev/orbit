@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
-    task_merge::{TaskMergeQueue, TaskReviews},
+    task_merge::{MergeEvent, TaskMergeQueue, TaskReviews},
 };
 use orbit_proto::instance_check::{Commit, MergeRound};
 
@@ -13,12 +13,22 @@ use crate::{
     settings,
 };
 
+mod reactive;
+
 const FACTORY: &str = "factory";
 const TASKS: &str = "tasks";
 
 pub(super) struct Queue;
 
 impl TaskMergeQueue for Queue {
+    fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(reactive::github_event(project, event))
+    }
+
+    fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(reactive::task_published(task))
+    }
+
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             let (host, reviews) = services().await?;
@@ -59,10 +69,15 @@ impl TaskMergeQueue for Queue {
 }
 
 async fn services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
+    let (host, reviews) = resolve_services().await?;
+    enabled(&*host).await?;
+    Ok((host, reviews))
+}
+
+async fn resolve_services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(service_error)?;
-    enabled(&*host).await?;
     let reviews = laravel::resolve::<dyn TaskReviews>()
         .await
         .map_err(service_error)?;
@@ -206,6 +221,27 @@ async fn admit(
     repository: &Repository,
     pull: &PullRequest,
 ) -> HostResult<()> {
+    let head = reviewed_head(reviews, task, pull).await?;
+    if pull.mergeable == Some(false) {
+        return merge_round(host, reviews, task, repository.project, pull, head).await;
+    }
+    if !ci_green(repository, &head).await? {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.ci_not_green",
+            "CI has not passed on the pull request head.",
+        ));
+    }
+    if queued(repository, pull, &head).await? {
+        return Ok(());
+    }
+    enqueue(host, reviews, task, repository, pull, head).await
+}
+
+async fn reviewed_head(
+    reviews: &dyn TaskReviews,
+    task: i64,
+    pull: &PullRequest,
+) -> HostResult<Commit> {
     if pull.state != "open" || pull.draft || pull.merged {
         return Err(Refusal::conflict(
             "tasks.pr_merge.not_ready",
@@ -219,31 +255,45 @@ async fn admit(
             "The task has no approved review receipt for the pull request head.",
         ));
     }
-    if pull.mergeable == Some(false) {
-        return merge_round(host, reviews, task, repository.project, pull, head).await;
-    }
+    Ok(head)
+}
+
+async fn ci_green(repository: &Repository, head: &Commit) -> HostResult<bool> {
     let github = &repository.github;
     let (runs, statuses) = futures::try_join!(
         github.check_runs(head.as_str()),
         github.commit_statuses(head.as_str()),
     )
     .map_err(github_error)?;
-    if !green_ci(&runs, &statuses) {
-        return Err(Refusal::conflict(
-            "tasks.pr_merge.ci_not_green",
-            "CI has not passed on the pull request head.",
-        ));
-    }
-    if github
+    Ok(green_ci(&runs, &statuses))
+}
+
+async fn queued(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<bool> {
+    repository
+        .github
         .queued(&pull.node_id, head.as_str())
         .await
-        .map_err(github_error)?
-    {
-        return Ok(());
+        .map_err(github_error)
+}
+
+async fn enqueue(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    head: Commit,
+) -> HostResult<()> {
+    if pull.mergeable == Some(false) {
+        return merge_round(host, reviews, task, repository.project, pull, head).await;
     }
     auto_merge_enabled(host, repository.project).await?;
     // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
-    match github.enqueue(&pull.node_id, head.as_str()).await {
+    match repository
+        .github
+        .enqueue(&pull.node_id, head.as_str())
+        .await
+    {
         Ok(_) => Ok(()),
         Err(Error::GraphQl) => {
             // Mergeability can be unknown on the first read or change as the base advances.

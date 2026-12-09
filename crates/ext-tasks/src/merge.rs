@@ -1,7 +1,7 @@
 use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult,
-    task_merge::{TaskBranch, TaskMergeTarget, TaskReviews},
+    task_merge::{TaskBranch, TaskMergeTarget, TaskPublicationMatch, TaskReviews},
 };
 use orbit_proto::instance_check::{Commit, MergeRound};
 
@@ -81,6 +81,38 @@ impl TaskReviews for Reviews {
                 project: group.project_id,
                 pull_request: publish::pull_request(task).await?,
             }))
+        })
+    }
+
+    fn published_tasks(
+        &self,
+        project: i64,
+        matching: TaskPublicationMatch,
+    ) -> BoxFuture<'_, HostResult<Vec<(i64, u64)>>> {
+        Box::pin(async move {
+            let (number, commit) = match &matching {
+                TaskPublicationMatch::Number(number) => (i64::try_from(*number).ok(), None),
+                TaskPublicationMatch::Commit(commit) => (None, Some(commit.as_str())),
+                _ => return Ok(Vec::new()),
+            };
+            let rows = store::sql(
+                "SELECT t.id, json_extract(p.pull_request, '$.number')
+                 FROM task_publications p JOIN tasks t ON t.id = p.task_id
+                 WHERE t.project_id = ?1 AND t.parent_id IS NULL
+                   AND ((?2 IS NOT NULL AND json_extract(p.pull_request, '$.number') = ?2)
+                     OR (?3 IS NOT NULL AND json_extract(p.pull_request, '$.commit') = ?3))
+                 ORDER BY t.id",
+            )?
+            .bind(project)
+            .bind(number)
+            .bind(commit)
+            .select()
+            .await
+            .map_err(database_error)?;
+            rows.iter()
+                .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                .collect::<laravel::Result<_>>()
+                .map_err(database_error)
         })
     }
 

@@ -23,8 +23,14 @@ use crate::{
     api::tests::{SERVING_NODE, assert_operations_hold_none_of, record_serving},
     bus,
     db::{self, instances},
-    github::{tests::TEST_KEY, token::cache_tests::store_app},
+    github::{
+        tests::TEST_KEY,
+        token::cache_tests::{store_app, store_app_with_secret},
+    },
 };
+
+#[path = "factory_merge/webhook.rs"]
+mod webhook;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -41,6 +47,8 @@ struct GitHub {
     pulls: HashMap<u64, Value>,
     queued: Vec<u64>,
     moved_green: bool,
+    failing_ci: bool,
+    ci_reads: usize,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -163,8 +171,13 @@ async fn pull(
     Json(pr)
 }
 
-async fn checks(Path(sha): Path<String>, headers: HeaderMap) -> Json<Value> {
+async fn checks(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> Json<Value> {
     token_auth(&headers);
+    github.lock().unwrap().ci_reads += 1;
     assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
     let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
     Json(json!({"total_count": 1, "check_runs": [
@@ -179,7 +192,11 @@ async fn statuses(
 ) -> Json<Value> {
     token_auth(&headers);
     assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
-    let status = if sha == PENDING || (sha == MOVED && !github.lock().unwrap().moved_green) {
+    let mut github = github.lock().unwrap();
+    github.ci_reads += 1;
+    let status = if github.failing_ci {
+        "failure"
+    } else if sha == PENDING || (sha == MOVED && !github.moved_green) {
         "pending"
     } else {
         "success"
@@ -416,7 +433,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
-async fn group(s: &TestState, github: &MockGitHub) -> [(i64, i64); 3] {
+async fn group(s: &TestState, github: &MockGitHub, secret: Option<&str>) -> [(i64, i64); 3] {
     let project = create_project(s).await;
     enable_factory(s).await;
     assert_eq!(
@@ -425,7 +442,7 @@ async fn group(s: &TestState, github: &MockGitHub) -> [(i64, i64); 3] {
             .0,
         StatusCode::OK
     );
-    store_app(TEST_KEY).await;
+    store_app_with_secret(TEST_KEY, secret).await;
     db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
         .await
         .unwrap();
@@ -484,7 +501,7 @@ async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
     let app = factory_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
-        let tasks = group(&s, &github).await.map(|(task, _)| task);
+        let tasks = group(&s, &github, None).await.map(|(task, _)| task);
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         let host = app.resolve::<dyn Host>().await;
         db::sql("DELETE FROM task_publications WHERE task_id = ?1")
@@ -547,7 +564,7 @@ async fn factory_dependency_merge_blocks_after_upstream_closes_unmerged() {
     let github = MockGitHub::default();
     let app = factory_app(Arc::clone(&github));
     app.scope(async || {
-        let tasks = group(&state(&app).await, &github)
+        let tasks = group(&state(&app).await, &github, None)
             .await
             .map(|(task, _)| task);
         assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
@@ -600,7 +617,7 @@ async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
     let app = factory_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
-        let group = group(&s, &github).await;
+        let group = group(&s, &github, None).await;
         let tasks = group.map(|(task, _)| task);
         let (task, instance) = group[0];
         let now = Utc::now();

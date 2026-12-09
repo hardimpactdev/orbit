@@ -30,6 +30,25 @@ pub(super) async fn contains(project: i64, task: i64) -> HostResult<bool> {
         .is_some())
 }
 
+pub(super) async fn group(project: i64, task: i64) -> HostResult<Vec<i64>> {
+    default_connection()
+        .map_err(database_error)?
+        .query(
+            "SELECT task_id FROM factory_dependency_merges
+             WHERE project_id = ?1 AND group_id = (
+                 SELECT group_id FROM factory_dependency_merges WHERE project_id = ?1 AND task_id = ?2
+             ) ORDER BY position",
+        )
+        .bind(project)
+        .bind(task)
+        .select()
+        .await
+        .map_err(database_error)?
+        .iter()
+        .map(|row| row.try_get(0).map_err(database_error))
+        .collect()
+}
+
 pub(super) async fn register(project: i64, group: &[i64]) -> HostResult<()> {
     let first = *group.first().ok_or_else(invalid_group)?;
     let db = default_connection().map_err(database_error)?;

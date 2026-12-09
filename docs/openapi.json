@@ -9241,7 +9241,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "GitHub's deliveries for the App, checked against `X-Hub-Signature-256` with the stored webhook secret. Installation events read the installations again, as sync does; `ping` is answered; other events are accepted and ignored.",
+        "description": "GitHub's deliveries for the App, checked against `X-Hub-Signature-256` with the stored webhook secret. Installation events refresh the installations and `ping` returns `pong`. Check, status, pull request, and merge group events can schedule merge Operations for eligible Orbit task PRs.",
         "responses": {
           "200": {
             "description": "Handled (`pong` or `synced`).",
@@ -9262,7 +9262,7 @@
             }
           },
           "202": {
-            "description": "Accepted and ignored.",
+            "description": "Accepted (`scheduled` or `ignored`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9309,6 +9309,16 @@
               }
             }
           },
+          "502": {
+            "description": "GitHub could not provide the pull request, CI state, or merge queue access.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "GitHub could not be read (`github.unavailable`).",
             "content": {
@@ -9334,7 +9344,7 @@
             "name": "X-GitHub-Event",
             "in": "header",
             "required": false,
-            "description": "GitHub event name (`ping`, `installation`, `installation_repositories`, `installation_target`, or other).",
+            "description": "GitHub event name, including `ping`, installation events, `check_suite`, `check_run`, `status`, `pull_request`, and `merge_group`.",
             "schema": {
               "type": "string"
             }
@@ -23777,7 +23787,8 @@
             "enum": [
               "pong",
               "synced",
-              "ignored"
+              "ignored",
+              "scheduled"
             ],
             "description": "How the Gateway handled the delivery."
           },

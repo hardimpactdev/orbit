@@ -230,8 +230,21 @@ fn vault_sync_uses_no_polling_timers() {
     let mut files = Vec::new();
     sources(&crates_dir().join("ext-vault/src"), &mut files);
     files.push(crates_dir().join("gateway/src/extensions.rs"));
+    assert_no_polling_timers(&files);
+}
+
+#[test]
+fn factory_auto_merge_uses_no_polling_timers() {
+    let mut files = Vec::new();
+    sources(&crates_dir().join("ext-factory/src"), &mut files);
+    files.push(crates_dir().join("gateway/src/api/github.rs"));
+    files.push(crates_dir().join("gateway/src/api/github/merge_events.rs"));
+    assert_no_polling_timers(&files);
+}
+
+fn assert_no_polling_timers(files: &[PathBuf]) {
     for path in files {
-        for line in fs::read_to_string(&path).unwrap().lines() {
+        for line in fs::read_to_string(path).unwrap().lines() {
             for timer in ["sleep", "sleep_until", "interval", "interval_at"] {
                 assert!(
                     !names(line, timer),

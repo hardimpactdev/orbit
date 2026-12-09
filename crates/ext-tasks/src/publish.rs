@@ -5,6 +5,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use chrono::Utc;
 use orbit_extension::{
     Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest, TaskPullRequest,
+    task_merge::TaskMergeQueue,
 };
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
@@ -120,9 +121,14 @@ pub(crate) async fn already_published(task: i64, commit: &Commit) -> HostResult<
 pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
     laravel::task::spawn(async move {
         let run = async {
-            let _lock = host.lock(SLUG, &task.to_string()).await?;
+            let lock = host.lock(SLUG, &task.to_string()).await?;
             if host.extension_enabled(SLUG).await? && workflow::should_publish(task).await? {
                 release(&host, task).await?;
+                drop(lock);
+                // Checks can finish before GitHub returns the PR and Tasks records its publication.
+                if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await {
+                    queue.task_published(task).await?;
+                }
             }
             Ok::<(), Refusal>(())
         };
