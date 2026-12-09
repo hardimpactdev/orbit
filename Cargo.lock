@@ -3133,6 +3133,7 @@ dependencies = [
  "orbit-agent-vpn",
  "orbit-ai-forwarder",
  "orbit-caddy",
+ "orbit-core-yaml",
  "orbit-docker",
  "orbit-firewall",
  "orbit-git",
@@ -3262,6 +3263,15 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "orbit-core-yaml"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_yaml_ng",
 ]
 
 [[package]]
