@@ -280,7 +280,7 @@ mod tests {
     }
 
     fn converge_for_test(ctx: &Context, params: &Value) -> Result<Value, String> {
-        converge_with(ctx, params, || Ok(()), super::firewall::reconcile)
+        converge_with(ctx, params, || Ok(()), crate::executor::firewall::reconcile)
     }
 
     #[test]
