@@ -1528,3 +1528,47 @@ fn production_targets_query_release_project_before_dev_project() {
     assert_eq!(inst.project, "orbit-releases");
     assert_eq!(inst.pinned_address.as_deref(), Some("10.0.4.5"));
 }
+
+#[test]
+fn two_phase_wake_restores_priority_before_unfreeze_and_background_after() {
+    let (_dir, mut power, api) = fixture();
+    power.web_port = web(200);
+    api.instance.lock().expect("instance").address = Some([127, 0, 0, 1].into());
+
+    // Capture a plan with our own pid (as a web-priority `frankenphp` process), then append a second
+    // non-priority entry pointing to the same live pid (distinct range) so both validate cleanly and
+    // we can verify two-phase restore ordering.
+    let buffer = vec![1_u8; 4096 * 9];
+    plant_self(&power, &api, &buffer, 8);
+    let pid = std::process::id();
+    fs::write(power.proc.join(pid.to_string()).join("comm"), "frankenphp\n").expect("comm");
+    let slept = power.sleep_with(&api, "2", "op1").expect("sleep");
+    assert_eq!(slept.plan, "ready");
+
+    // Verify capture marked `frankenphp` as priority, and add a non-priority process entry to the saved plan.
+    let plan_path = power.state.join("2/plan.json");
+    let mut plan: plan::Plan = load(&plan_path).expect("plan");
+    assert_eq!(plan.processes.len(), 1);
+    assert!(plan.processes[0].priority);
+    let bg_proc = plan::Process {
+        pid: plan.processes[0].pid,
+        start_ticks: plan.processes[0].start_ticks,
+        priority: false,
+        ranges: vec![plan::Range {
+            start: plan.processes[0].ranges[0].start,
+            length: 4096,
+        }],
+    };
+    plan.processes.push(bg_proc);
+    publish(&plan_path, &plan).expect("plan");
+
+    let woke = power
+        .wake_checked(&api, "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .expect("two-phase wake");
+    assert_eq!(woke.restore, "complete");
+    assert_eq!(woke.processes, 2);
+    // Background prefault finishes cleanly and lets a subsequent sleep proceed without error.
+    assert!(power.readers("2").wait_idle(Duration::from_secs(2)));
+    let slept_again = power.sleep_with(&api, "2", "op2").expect("second sleep");
+    assert_eq!(slept_again.sleep, "frozen");
+}

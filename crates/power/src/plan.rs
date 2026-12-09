@@ -20,10 +20,23 @@ pub(crate) struct Range {
     pub start: u64,
     pub length: u64,
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Processes that directly accept the container's web port and should be prefaulted before unfreeze.
+/// Everything else prefaults asynchronously right after unfreeze so unrelated swap pages do not delay the first HTTP
+/// response.
+fn is_web_priority(comm: &str) -> bool {
+    matches!(comm, "frankenphp" | "caddy" | "nginx")
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Process {
     pub pid: u32,
     pub start_ticks: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub priority: bool,
     pub ranges: Vec<Range>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +112,9 @@ fn runs(file: &File, start: u64, end: u64, page: u64, deadline: Instant) -> io::
 fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::Result<Process> {
     let start_ticks = ticks(proc, pid)?;
     let base = proc.join(pid.to_string());
+    let priority = read(&base.join("comm"))
+        .ok()
+        .is_some_and(|comm| is_web_priority(&comm));
     let maps = read(&base.join("maps"))?;
     let pagemap = File::open(base.join("pagemap"))?;
     let mut ranges = Vec::new();
@@ -131,6 +147,7 @@ fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::R
     Ok(Process {
         pid,
         start_ticks,
+        priority,
         ranges,
     })
 }

@@ -175,6 +175,9 @@ pub(crate) fn restore(
         if Instant::now() >= deadline {
             return (pages_read, Some("deadline"));
         }
+        if !alive(&target.pidfd) {
+            return (pages_read, Some("read_failed"));
+        }
         let remaining = &remote[next..];
         let local = libc::iovec {
             iov_base: scratch.as_mut_ptr().cast(),
@@ -420,23 +423,51 @@ impl Power {
             }
         } else {
             let restoring = Instant::now();
+            let restore_deadline = restoring + self.restore_bound;
+            let mut deferred_bg = Vec::new();
             match self.targets(&base, &identity, &instance) {
                 Ok((plan, targets)) => {
                     receipt.processes = plan.processes.len();
-                    let work = items(
-                        targets
-                            .iter()
-                            .map(Arc::clone)
-                            .zip(&plan.processes)
-                            .map(|(t, p)| (t, p.ranges.as_slice()))
-                            .collect(),
-                        self.reader,
-                    );
+                    let pairs: Vec<(Arc<Target>, &plan::Process)> = targets
+                        .iter()
+                        .map(Arc::clone)
+                        .zip(&plan.processes)
+                        .collect();
+                    let split = probe_web != WebProbe::NotConfigured
+                        && pairs.iter().any(|(_, p)| p.priority)
+                        && pairs.iter().any(|(_, p)| !p.priority);
+                    let fg_work = if split {
+                        let (fg, mut bg): (Vec<_>, Vec<_>) =
+                            pairs.into_iter().partition(|(_, p)| p.priority);
+                        // Prefault the largest background processes (such as SSR / Vite Node runtimes) first once
+                        // unfrozen so app-adjacent helpers warm up before idle system daemons.
+                        bg.sort_by_key(|(_, p)| {
+                            std::cmp::Reverse(
+                                p.ranges.iter().map(|r| r.length).fold(0_u64, u64::saturating_add),
+                            )
+                        });
+                        deferred_bg = items(
+                            bg.into_iter().map(|(t, p)| (t, p.ranges.as_slice())).collect(),
+                            self.reader,
+                        );
+                        items(
+                            fg.into_iter().map(|(t, p)| (t, p.ranges.as_slice())).collect(),
+                            self.reader,
+                        )
+                    } else {
+                        items(
+                            pairs
+                                .into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
+                            self.reader,
+                        )
+                    };
                     // A stalled reader outlives this call, harmlessly (see Pool::restore); the target's readers keep a later
                     // sleep or discard of it waiting until the reader returns.
                     let restored =
                         self.pool
-                            .restore(work, restoring + self.restore_bound, &self.readers(id));
+                            .restore(fg_work, restore_deadline, &self.readers(id));
                     receipt.pages_read = restored.pages;
                     receipt.pages_failed = targets
                         .iter()
@@ -458,6 +489,13 @@ impl Power {
             receipt.restore_us = micros(restoring);
             remove(&base.join("plan.json"))?;
             Self::unfreeze(api, id, &instance, &identity, &root)?;
+            if !deferred_bg.is_empty() {
+                self.pool.restore_background(
+                    deferred_bg,
+                    Instant::now() + self.restore_bound,
+                    &self.readers(id),
+                );
+            }
         }
         self.close_wake_limits(&base, &identity)?;
         let observed_address = if probe_web == WebProbe::NotConfigured {

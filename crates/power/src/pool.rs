@@ -29,6 +29,10 @@ pub(crate) const STALL_GRACE: Duration = Duration::from_millis(250);
 /// it, a new stall spawns no replacement: other targets get the working threads that remain.
 pub(crate) const THREAD_CAP: usize = 2;
 
+/// Maximum concurrent background prefault items across the pool. Keeping background prefaulting to one worker avoids
+/// starving the freshly unfrozen container's first HTTP response on small multi-core VMs (especially with zram swap).
+const BG_CONCURRENCY: usize = 1;
+
 /// The least and most threads the role may ask for. Swap-in waits on the device, so the floor is not the CPU count.
 pub const MIN_THREADS: usize = 16;
 /// See [`MIN_THREADS`].
@@ -65,12 +69,15 @@ struct Job {
     _readers: Arc<Readers>,
     items: Vec<Item>,
     deadline: Instant,
+    /// Background jobs run only when the foreground queue is empty and have no caller waiting on their progress.
+    background: bool,
 }
 
 /// The pool's whole mutable state.
 #[derive(Default)]
 struct State {
     queue: VecDeque<Arc<Job>>,
+    bg_queue: VecDeque<Arc<Job>>,
     jobs: HashMap<u64, Progress>,
     /// Running items per target, stalled ones included.
     readers: HashMap<u64, usize>,
@@ -78,6 +85,8 @@ struct State {
     total: usize,
     /// Workers inside an item of a stalled job.
     stalled: usize,
+    /// Workers currently executing a background prefault item.
+    bg_running: usize,
     next_id: u64,
 }
 impl State {
@@ -95,6 +104,26 @@ impl State {
     }
     fn retire(&mut self, job: u64) {
         self.queue.retain(|queued| queued.id != job);
+        self.bg_queue.retain(|queued| queued.id != job);
+    }
+    /// Cancels any unstarted background items belonging to `reader`, retiring jobs whose items are all accounted for.
+    fn cancel_background(&mut self, reader: u64) {
+        let mut remaining = VecDeque::with_capacity(self.bg_queue.len());
+        while let Some(job) = self.bg_queue.pop_front() {
+            if job.reader != reader {
+                remaining.push_back(job);
+                continue;
+            }
+            let total = job.items.len();
+            let progress = self.progress(job.id);
+            let skipped = total - progress.next;
+            progress.next = total;
+            progress.finished += skipped;
+            if progress.finished == total {
+                self.jobs.remove(&job.id);
+            }
+        }
+        self.bg_queue = remaining;
     }
     /// Reserve replacement slots so the working threads are back at `size`, within the cap. The caller spawns that many.
     fn reserve(&mut self, size: usize) -> usize {
@@ -175,9 +204,11 @@ impl std::fmt::Debug for Readers {
     }
 }
 impl Readers {
-    /// Wait until no item of this target runs, at most `bound`. False when one still runs then.
+    /// Cancel any unstarted background items of this target, then wait until no item of this target runs, at most
+    /// `bound`. False when one still runs then.
     pub(crate) fn wait_idle(&self, bound: Duration) -> bool {
-        let state = self.shared.lock();
+        let mut state = self.shared.lock();
+        state.cancel_background(self.id);
         let (state, _) = self
             .shared
             .changed
@@ -299,6 +330,7 @@ impl Pool {
             _readers: Arc::clone(readers),
             items,
             deadline,
+            background: false,
         }));
         self.shared.work.notify_all();
         let mut grace = None;
@@ -378,6 +410,33 @@ impl Pool {
             }
         }
     }
+
+    /// Queue non-critical restore items to prefault asynchronously after a container has already unfrozen. Workers
+    /// pull from background jobs only when no foreground restore job is queued; every running item is tracked under
+    /// `readers` and any unstarted items are cancelled by [`Readers::wait_idle`] before a subsequent sleep or discard.
+    pub(crate) fn restore_background(
+        &self,
+        items: Vec<Item>,
+        deadline: Instant,
+        readers: &Arc<Readers>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut state = self.shared.lock();
+        let id = state.id();
+        state.jobs.insert(id, Progress::default());
+        state.bg_queue.push_back(Arc::new(Job {
+            id,
+            reader: readers.id,
+            _readers: Arc::clone(readers),
+            items,
+            deadline,
+            background: true,
+        }));
+        drop(state);
+        self.shared.work.notify_one();
+    }
 }
 
 fn work(shared: &Arc<Shared>) {
@@ -402,8 +461,53 @@ fn work(shared: &Arc<Shared>) {
                         *count = count.checked_add(1).expect("readers fit in usize");
                         break (job, index);
                     }
+                    // A foreground job's items are all claimed but some still run: the next foreground target waits
+                    // for them, and background work does not contend with it.
+                    state = shared.work.wait(state).expect("restore pool lock poisoned");
+                    continue;
                 }
-                // No front job, or its items are all claimed but some still run: the next target waits for them.
+                let mut claimed = None;
+                if state.bg_running < BG_CONCURRENCY {
+                    while let Some(job) = state.bg_queue.front().map(Arc::clone) {
+                        let total = job.items.len();
+                        let expired = Instant::now() >= job.deadline;
+                        let progress = state.progress(job.id);
+                        if expired {
+                            let skipped = total - progress.next;
+                            progress.next = total;
+                            progress.finished += skipped;
+                            let done = progress.finished == total;
+                            state.bg_queue.pop_front();
+                            if done {
+                                state.jobs.remove(&job.id);
+                                shared.changed.notify_all();
+                            }
+                            continue;
+                        }
+                        if progress.next < total {
+                            let index = progress.next;
+                            progress.next += 1;
+                            if progress.next == total {
+                                state.bg_queue.pop_front();
+                            }
+                            let count = state
+                                .readers
+                                .get_mut(&job.reader)
+                                .expect("a job's reader count lives as long as the job");
+                            *count = count.checked_add(1).expect("readers fit in usize");
+                            state.bg_running = state
+                                .bg_running
+                                .checked_add(1)
+                                .expect("background workers fit in usize");
+                            claimed = Some((job, index));
+                            break;
+                        }
+                        state.bg_queue.pop_front();
+                    }
+                }
+                if let Some(work_item) = claimed {
+                    break work_item;
+                }
                 state = shared.work.wait(state).expect("restore pool lock poisoned");
             }
         };
@@ -414,6 +518,12 @@ fn work(shared: &Arc<Shared>) {
             job.items[index](job.deadline)
         };
         let mut state = shared.lock();
+        if job.background {
+            state.bg_running = state
+                .bg_running
+                .checked_sub(1)
+                .expect("a finishing background worker was counted when it was claimed");
+        }
         let count = state
             .readers
             .get_mut(&job.reader)
@@ -431,8 +541,8 @@ fn work(shared: &Arc<Shared>) {
         let done = progress.finished == job.items.len();
         if done {
             state.retire(job.id);
-            if stalled {
-                // The restore already returned; the last returning worker drops the progress.
+            if stalled || job.background {
+                // No caller waits on a stalled foreground job or a background job; the last worker drops progress.
                 state.jobs.remove(&job.id);
             }
         }
@@ -1093,5 +1203,76 @@ mod tests {
         );
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(monitor.join().expect("monitor: every sample held") > 0);
+    }
+
+    #[test]
+    fn background_restore_yields_to_foreground_and_cancels_on_wait_idle() {
+        let pool = Pool::new(1);
+        let bg_readers = pool.readers();
+        let fg_readers = pool.readers();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let unstarted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unstarted_bg = Arc::clone(&unstarted);
+        let bg_items: Vec<Item> = vec![
+            gated(&gate, entered_tx, None),
+            Box::new(move |_| {
+                unstarted_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (1, None)
+            }),
+            Box::new(move |_| {
+                unstarted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (1, None)
+            }),
+        ];
+        // Background job starts item 0 and blocks on `gate`; items 1 and 2 remain queued.
+        pool.restore_background(bg_items, Instant::now() + START_BOUND, &bg_readers);
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("background item 0 entered");
+        assert_eq!(bg_readers.active(), 1);
+
+        // Queue a foreground restore while the sole worker is busy with background item 0,
+        // then release the gate: the foreground restore must preempt remaining background items.
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let fg_order = Arc::clone(&order);
+        let fg_pool = pool.clone();
+        let fg_handle = std::thread::spawn(move || {
+            let item: Item = Box::new(move |_| {
+                fg_order.lock().expect("order").push("fg");
+                (1, None)
+            });
+            fg_pool.restore(vec![item], Instant::now() + START_BOUND, &fg_readers)
+        });
+        // Wait until the foreground job is in `queue`.
+        let wait_start = Instant::now();
+        while pool.shared.lock().queue.is_empty() {
+            assert!(wait_start.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Now cancel remaining unstarted background items via `wait_idle` on a separate thread
+        // before opening the gate: items 1 and 2 must never run, and wait_idle must wait for item 0.
+        let bg_wait = Arc::clone(&bg_readers);
+        let wait_handle =
+            std::thread::spawn(move || bg_wait.wait_idle(Duration::from_secs(2)));
+        let cancel_start = Instant::now();
+        while !pool.shared.lock().bg_queue.is_empty() {
+            assert!(cancel_start.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Release item 0.
+        {
+            let mut open = gate.0.lock().expect("gate");
+            *open = true;
+            gate.1.notify_all();
+        }
+        assert!(wait_handle.join().expect("wait_idle"));
+        let fg_result = fg_handle.join().expect("fg");
+        assert_eq!(fg_result, Restored { pages: 1, shortfall: None });
+        assert_eq!(*order.lock().expect("order"), ["fg"]);
+        assert_eq!(bg_readers.active(), 0);
+        // Cancelled items never ran and no job entries leaked.
+        assert!(pool.shared.lock().jobs.is_empty());
     }
 }
