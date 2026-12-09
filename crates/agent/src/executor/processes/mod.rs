@@ -88,17 +88,32 @@ fn in_container(
     Ok(node_with(ctx, c.clone(), c))
 }
 
-/// The production Instance's live release container, which must exist and be running, held under
-/// its release lock while the returned guard lives.
+/// The production Instance's live release container, woken if asleep and held under its release
+/// lock while the returned guard lives.
 fn in_release(
     ctx: &Context,
     instance_id: u64,
 ) -> Result<(Node<Container, Container>, instance::Live), ActionError> {
     let live = instance::live(ctx, instance_id)?.ok_or(ProcessError::TargetUnavailable {})?;
+    in_release_with(
+        ctx,
+        instance_id,
+        live,
+        instance::ensure_live_awake,
+        |container| Ok(incus::instance(&container.project, &container.name)?.map(|p| p.status)),
+    )
+}
+
+fn in_release_with(
+    ctx: &Context,
+    instance_id: u64,
+    live: instance::Live,
+    wake: impl FnOnce(&Context, u64, &instance::Live) -> Result<(), String>,
+    status: impl FnOnce(&Container) -> Result<Option<String>, ActionError>,
+) -> Result<(Node<Container, Container>, instance::Live), ActionError> {
+    wake(ctx, instance_id, &live)?;
     let c = Container::new(live.project.clone(), live.name.clone());
-    let found = incus::instance(&c.project, &c.name)?;
-    check_container_running(found.as_ref().map(|p| p.status.as_str()))
-        .map_err(ActionError::from)?;
+    check_container_running(status(&c)?.as_deref()).map_err(ActionError::from)?;
     Ok((node_with(ctx, c.clone(), c), live))
 }
 
@@ -1217,6 +1232,42 @@ mod tests {
             assert_eq!(err.code(), "process.target_inactive", "{inactive}: {err}");
             assert!(err.to_string().contains(inactive), "{inactive}: {err}");
         }
+    }
+
+    #[test]
+    fn in_release_wakes_a_frozen_live_release() {
+        let ctx = crate::executor::tests::ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("release.lock");
+        let lock = orbit_host::lock_exclusive(
+            &orbit_host::NodeSystem::new(),
+            path.to_str().unwrap(),
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
+        let project = "orbit-releases";
+        let name = "instance-7-aaaaaaaaaaaa";
+        let live = instance::Live::new(lock, project.into(), name.into());
+        let state = std::cell::Cell::new("Frozen");
+
+        let (node, _live) = in_release_with(
+            &ctx,
+            7,
+            live,
+            |_, id, live| {
+                assert_eq!(id, 7);
+                assert_eq!(live.name, name);
+                assert_eq!(state.replace("Running"), "Frozen");
+                Ok(())
+            },
+            |container| {
+                assert_eq!(container.name, name);
+                Ok(Some(state.get().to_owned()))
+            },
+        )
+        .unwrap_or_else(|error| panic!("a sleeping release should wake for a Process: {error}"));
+        assert_eq!(node.programs.name, name);
+        assert_eq!(node.programs.project, project);
     }
 
     #[test]
