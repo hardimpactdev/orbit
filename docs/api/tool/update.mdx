@@ -36,6 +36,7 @@ The body is optional. A field you leave out keeps its stored value, so an empty 
 | `repository` | apt only. The name of a `ready` apt repository on the Tool's node, or `null` to take the package from the node's other sources. |
 | `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. Omitting it or passing `null` keeps the stored pin. The agent Tool's pin has no `unit`. |
 | `enabled` | Agent Tool only. Setting `false` returns `409 tool.core`. |
+| `pinned` | When `true`, nightly and on-demand [node maintenance](/concepts/node-maintenance#per-tool-pinned-opt-out) skips this Tool. You can also change `pinned` on its own with [`tool:pin`](/api/tool/pin). |
 
 ## When an update is allowed
 

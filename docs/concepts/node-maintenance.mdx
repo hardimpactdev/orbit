@@ -1,0 +1,98 @@
+---
+title: "Node maintenance"
+description: "How Orbit keeps Core YAML machine pins, Linux OS packages, and Gateway-tracked Tools current without lock contention or surprise reboots."
+---
+
+Orbit separates fleet updates into two tracks under one maintenance model. **Track A** updates the Git-versioned Core YAML machine recipe through an isolated task instance and targeted proofs. **Track B** runs a serialized maintenance pass per managed node from the Gateway to update Linux OS packages and non-pinned Tools, verify node health, and record a structured receipt.
+
+## Two-track model
+
+| Track | What it updates | Where it runs | How it is enabled |
+| --- | --- | --- | --- |
+| **Track A: Core YAML** | Pinned runtime and role artifacts in `crates/core-yaml/core.yaml` | Nightly GitHub Actions workflow on a self-hosted runner with an isolated Orbit task instance | Repository variable `ORBIT_CORE_YAML_NIGHTLY=enabled` |
+| **Track B: Node maintenance** | Linux OS `apt` packages and non-pinned Gateway-tracked Tools | Serialized `node.maintenance` Operation per node under the node write lock | Gateway env `ORBIT_NODE_MAINTENANCE_UTC=HH:MM` (for example `03:00`) or on demand via [`node:maintenance:run`](/api/node/maintenance-run) |
+
+Both tracks are opt-in until enabled for your fleet. You can run Track B on demand for any managed node at any time with [`node:maintenance:run`](/api/node/maintenance-run).
+
+## Track A: Core YAML upgrades
+
+The machine recipe at `crates/core-yaml/core.yaml` pins the runtime downloads and container images that Orbit roles install. Each package entry declares the targeted `proofs` that validate a change to that package.
+
+### Dependency-to-proof mapping
+
+When one or more packages in `core.yaml` change, Orbit resolves the deduplicated union of their declared proofs and always prepends the `node-convergence` and `doctor` baseline proofs. Unknown proof names or packages without proofs are rejected at parse time.
+
+| Package | Targeted proofs | Nightly upstream check |
+| --- | --- | --- |
+| `caddy` | `ingress-tls-routing` | Checked (`caddyserver/caddy` GitHub releases) |
+| `composer` | `app-roles`, `php-runtime` | Checked (`getcomposer.org/versions` stable channel) |
+| `node` | `vite-store`, `js-deploy` | Checked (`nodejs.org/dist/index.json` LTS releases) |
+| `vp` | `vite-store`, `js-deploy` | Checked (`voidzero-dev/vite-plus` GitHub releases) |
+| `conn-server` | `agent-execution` | Checked (`nckrtl/conn` GitHub releases) |
+| `mailpit` | `app-roles` | Checked (`axllent/mailpit` GitHub releases) |
+| `php` | `app-roles`, `php-runtime` | Inventory-only (built by the static-PHP pipeline) |
+| `incus` | `app-roles` | Inventory-only (pinned to `7.0.2` from Orbit's artifact mirror) |
+| `pnpm` | `vite-store`, `js-deploy` | Inventory-only (bundled with `vp`) |
+| `wireguard` | `vpn-peers`, `agent-execution` | Inventory-only (node-managed) |
+| `orbit-agent` | `vpn-peers`, `agent-execution` | Inventory-only (managed as the core agent Tool) |
+| `reverb` | `websocket` | Inventory-only (digest-pinned OCI image) |
+
+### Nightly workflow
+
+The `.github/workflows/core-yaml-nightly.yml` workflow runs daily at `02:00` UTC (and supports manual `workflow_dispatch`) when `github.ref == 'refs/heads/main'` and the repository variable `ORBIT_CORE_YAML_NIGHTLY` is set to `enabled`. It also requires `ORBIT_CORE_YAML_RUNNER_LABEL`, `ORBIT_CORE_YAML_TASK_RUNNER`, and the `ORBIT_CORE_YAML_GITHUB_TOKEN` secret.
+
+1. **Check upstream releases.** The `core-yaml-nightly` binary compares each checked package's version against upstream. Only stable semver upgrades within the same major version (and same minor version for `0.x` packages) are eligible. If nothing changed, the workflow exits cleanly without creating a branch or PR.
+2. **Prove in an isolated task instance.** The task instance is the canary; Orbit uses no fleet canary waves. The workflow publishes the updated `core.yaml` on a candidate branch and invokes the configured task runner, which provisions a disposable task copy, builds the candidate commit, and runs only the resolved proof set.
+3. **Verify workspace Rust checks.** If every targeted proof passes, the workflow runs workspace Rust tests and Clippy against the candidate commit.
+4. **Open and merge or hold.** When all proofs and Rust checks pass, the workflow opens a PR with the version diff and proof summary and merges it automatically. If any proof or check fails, it opens or updates a draft PR with the failure logs and leaves `main` untouched.
+
+## Track B: Gateway node maintenance
+
+Track B updates host OS packages and Gateway-tracked Tools on managed Linux and macOS nodes. Each node runs as its own `node.maintenance` Operation under the Gateway's per-node write lock, so maintenance never collides with deploys, converges, or Tool installs.
+
+### Scheduling and on-demand runs
+
+Set `ORBIT_NODE_MAINTENANCE_UTC` on the Gateway to an `HH:MM` UTC time (such as `03:00`) to enable the nightly scheduler. At each window, the Gateway lists managed Linux and macOS nodes that are currently online and starts a `node.maintenance` Operation for each one. Failures on one node are isolated and never block maintenance on other nodes.
+
+To run maintenance immediately for one node, call [`node:maintenance:run`](/api/node/maintenance-run).
+
+### Linux `apt` ownership
+
+Orbit owns Linux `apt` updates on managed nodes so background system timers never contend for dpkg locks or mutate packages outside Orbit's audit trail.
+
+- **Unattended upgrades disabled.** Linux node convergence and the OS upgrade step stop and disable `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` (skipping any unit that is not installed). Node state reports whether these units are disabled.
+- **Core and Tool pins protected.** During `apt-get update && apt-get upgrade -y`, `orbit-agent` generates a temporary scoped apt preferences file that pins Core `.deb` packages (`caddy`, `incus-base`, `incus-client`) and every Gateway-tracked `apt` Tool on that node to `Pin-Priority: -1`. Those packages are upgraded only through their owning Core YAML or Tool path, never by the OS pass.
+- **Lock draining and non-interactive defaults.** The agent wraps `apt-get` with `flock -w 60 /var/lib/apt/daily_lock`, sets `DEBIAN_FRONTEND=noninteractive` and `NEEDRESTART_MODE=l`, and passes `DPkg::Lock::Timeout=60`, `--force-confdef`, and `--force-confold`.
+
+macOS nodes skip the OS `apt` phase (`os_status: "skipped"`).
+
+### Per-tool `pinned` opt-out
+
+After the OS phase, maintenance runs an update for every registered Tool on the node that is owned by Orbit, not core, not being removed, and not pinned.
+
+Set `pinned: true` on a Tool to opt it out of nightly and on-demand maintenance updates. You can set `pinned` when calling [`tool:install`](/api/tool/install), [`tool:adopt`](/api/tool/adopt), or [`tool:update`](/api/tool/update), or change it on its own with [`tool:pin`](/api/tool/pin) (`PATCH /api/v1/tools/{tool}`). Pinned Tools appear in the maintenance receipt with `status: "skipped_pinned"`.
+
+### Maintenance receipts
+
+Every maintenance run persists a structured receipt in the Gateway database, readable with [`node:maintenance:receipts`](/api/node/maintenance-receipts) (up to 100 completed receipts per node, newest first). Each receipt records:
+
+- `id`, `node_id`, `started_at`, `completed_at`, and overall `status` (`succeeded` or `failed`)
+- `os_status` (`succeeded`, `failed`, or `skipped`)
+- `items`: per-Tool entries with `manager`, `package`, `old_version`, `new_version`, `status` (`updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`), and `error_code`
+- `doctor_status` (`succeeded`, `failed`, or `skipped`)
+- `reboot_required` (`true`, `false`, or `null` if the agent could not confirm it)
+- `errors`: phase-scoped failure codes (`prepare`, `os`, `doctor`, or `interrupted`)
+
+If the Gateway stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
+
+## Reboot detection
+
+Orbit never triggers automatic reboots after maintenance. On Linux nodes, `orbit-agent` checks for `/var/run/reboot-required` during state observation and post-maintenance `doctor` checks.
+
+The `reboot_required` boolean is surfaced in:
+
+- Node status responses ([`node:list`](/api/node/list) and [`node:show`](/api/node/show))
+- Maintenance receipts ([`node:maintenance:receipts`](/api/node/maintenance-receipts))
+- [Orbit HUD](/guides/orbit-hud) in the Nodes list and node inspector
+
+Plan and perform host reboots manually when `reboot_required` is `true`.

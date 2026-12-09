@@ -1,0 +1,30 @@
+---
+title: "tool:pin"
+sidebarTitle: "tool:pin"
+openapi: "/openapi.json PATCH /api/v1/tools/{tool}"
+description: "Set or clear a Tool's maintenance pin to opt it out of nightly and on-demand node maintenance."
+---
+
+Use `tool:pin` to change whether [node maintenance](/concepts/node-maintenance) skips a Tool during nightly and on-demand runs. This updates the Tool record in the Gateway synchronously and returns the updated Tool.
+
+```bash
+curl -X PATCH -H "Content-Type: application/json" \
+  -d '{"pinned": true}' \
+  https://gateway.example/api/v1/tools/7
+```
+
+## Request body
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `pinned` | boolean | Yes | When `true`, nightly and on-demand node maintenance skips this Tool (`skipped_pinned`). |
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No Tool has this ID. |
+| `409` | `node.busy` | Another Operation holds the Tool's node. |
+| `422` | `validation.failed` | Invalid Tool ID, missing `pinned` boolean, or unknown field. |
+| `500` | `internal` | Internal database error. |
