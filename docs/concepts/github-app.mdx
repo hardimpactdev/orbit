@@ -6,7 +6,7 @@ description: "How a Gateway owns a GitHub App through manifest registration or a
 Each Orbit Gateway can own one GitHub App to authenticate with GitHub without putting personal access tokens or standing credentials onto workload nodes. Public repositories need no App.
 
 <Note>
-  **What is built vs. being built:** GitHub App registration and installation ([`github:app:install`](/api/github/app-install), [`github:app:register`](/api/github/app-register), [`github:app:callback`](/api/github/app-callback)), inspection and sync ([`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync)), removal ([`github:app:destroy`](/api/github/app-destroy)), HTTP-only adoption ([`github:app:adopt`](/api/github/app-adopt)), signed webhooks ([`github:webhook`](/api/github/webhook)), short-lived repository tokens ([`github:token`](/api/github/token)), on-demand development Instance Git/gh credentials, encrypted key storage and rotation, and Required check verification (`checks: read`) are built. Repository tokens for Tasks and the coding factory, `gh_cli` source access, and the green-commit walk for automatic deploys are being built.
+  **What is built vs. being built:** GitHub App registration and installation ([`github:app:install`](/api/github/app-install), [`github:app:register`](/api/github/app-register), [`github:app:callback`](/api/github/app-callback)), inspection and sync ([`github:app:show`](/api/github/app-show), [`github:app:sync`](/api/github/app-sync)), removal ([`github:app:destroy`](/api/github/app-destroy)), HTTP-only adoption ([`github:app:adopt`](/api/github/app-adopt)), signed webhooks ([`github:webhook`](/api/github/webhook)), short-lived repository tokens ([`github:token`](/api/github/token)), on-demand development Instance Git/gh credentials, encrypted key storage and rotation, and Required check verification (`checks: read`) are built. Repository tokens for Tasks and the coding factory and `gh_cli` source access are being built.
 </Note>
 
 ## What the App is for
@@ -76,12 +76,16 @@ Webhook configuration and removal wait for the required Route Operations before 
 - **Event routing:**
   - `ping` returns `200 OK` with `handled: "pong"`.
   - `installation`, `installation_repositories`, and `installation_target` re-read all installations from GitHub using the same check as `github:app:sync` and return `200 OK` with `handled: "synced"` and the installation count (or `503 github.unavailable` if GitHub fails, so GitHub marks the delivery failed for redelivery).
-  - Eligible check, status, pull request, and merge group events can schedule task PR merge Operations. The Gateway returns `202 Accepted` with `handled: "scheduled"` or `handled: "ignored"`.
+  - Eligible check, status, pull request, and merge group events can schedule task PR merge Operations. `push`, completed `check_suite` and `check_run`, `status`, and `release` events can also wake deployment or Gateway release automation. The Gateway returns `202 Accepted` with `handled: "scheduled"` when either path queues work, or `handled: "ignored"` when neither does.
   - A repeated successful non-ping delivery with the same `X-GitHub-Delivery` GUID returns `200 OK` with `handled: "duplicate"`.
+
+With a webhook configured, [automatic deployment](/concepts/production-instances#automatic-deploys) responds to pushes and check updates. Local deadlines wake it for retries, failed-gate rechecks, and stall alerts. `gateway:auto-release` responds to successful check suites on `main`, successful runs of the configured release check, and publish, release, or edit events for `builds-main` on the release repository. Both workers check at Gateway startup. Without a webhook, automatic deployment checks every minute and Gateway release automation checks every five minutes.
 
 ### Manage the webhook
 
 Call `PUT /api/v1/github/app/webhook` with a `domain` that resolves to the ingress Node. The managed Route forwards only `/api/v1/github/webhook` over HTTPS to the Gateway's WireGuard address. GitHub receives the URL and signing secret by default.
+
+For an existing App, subscribe to **Push**, **Check suite**, **Check run**, **Commit status**, and **Release** in its GitHub settings and install it on the deployment and release repositories. A new App registered with a webhook already requests these events.
 
 | Field | Required | Behavior |
 | --- | --- | --- |
@@ -117,7 +121,7 @@ Every check resolves to one of four states:
 | `missing` | No run with the required name exists on that commit. |
 | `failed` | A run of the required name came from any GitHub App other than `github-actions`, reported a different `head_sha`, or completed with any conclusion other than `success` (including `skipped` or `failure`). |
 
-Disqualifying runs from any App other than `github-actions` prevents another App with `checks: write` from marking a commit green. The green-commit walk for automatic deploys and repository tokens for Tasks and the coding factory are being built.
+Disqualifying runs from any App other than `github-actions` prevents another App with `checks: write` from marking a commit green.
 
 ## Source fetches
 

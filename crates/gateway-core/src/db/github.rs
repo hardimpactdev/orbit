@@ -126,6 +126,28 @@ pub async fn app() -> Result<Option<App>> {
         .transpose()
 }
 
+/// Whether workers can rely on signed deliveries, without reading either App credential.
+pub async fn webhook_configured() -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM github_app WHERE id = 1 AND webhook_secret IS NOT NULL")?
+            .scalar::<i64>()
+            .await?
+            .is_some(),
+    )
+}
+
+async fn wake_webhook_workers() -> Result<()> {
+    laravel::db::after_commit(|| async {
+        if let Ok(state) = laravel::container::resolve::<crate::AppState>().await
+            && let Some(changed) = state.hooks.github_webhook_changed
+        {
+            changed().await;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Stores the App and drops any pending registration. Answers false when the Gateway already has an App.
 pub async fn insert_app(
     identity: &Identity,
@@ -156,6 +178,7 @@ pub async fn insert_app(
         .update()
         .await?;
         sql("DELETE FROM github_app_registration")?.update().await?;
+        wake_webhook_workers().await?;
         Ok(true)
     })
     .await
@@ -173,6 +196,7 @@ pub async fn delete_app() -> Result<Option<App>> {
             .update()
             .await?;
         sql("DELETE FROM github_app_registration")?.update().await?;
+        wake_webhook_workers().await?;
         Ok(Some(app))
     })
     .await
@@ -240,7 +264,7 @@ async fn write_webhook(
             "GitHub App changed during webhook configuration",
         ));
     }
-    Ok(())
+    wake_webhook_workers().await
 }
 
 /// Whether a signed delivery has already finished successfully.

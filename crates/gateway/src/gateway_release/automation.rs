@@ -3,15 +3,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_gateway_core::state::{GitHubWebhookEvent, GitHubWebhookSignal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio::{
+    sync::Notify,
+    time::{self, Instant, Interval, MissedTickBehavior},
+};
 use uuid::Uuid;
 
 use super::records::{self, Admission, Record, Trigger};
 use super::{Outcome, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
-use crate::github::release::{BRANCH, CHECK_TIMEOUT, Inspection};
+use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection};
 use crate::{AppState, access, github};
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
@@ -173,6 +177,9 @@ pub(crate) async fn change(change: Change) -> Result<Option<State>> {
         if matches!(change, Change::Resume) && updated == 0 {
             return Ok(None);
         }
+        if matches!(change, Change::Enable | Change::Resume) {
+            wake_after_commit().await?;
+        }
         Ok(Some(state().await?))
     })
     .await
@@ -267,11 +274,66 @@ async fn audit(
     Ok(())
 }
 
+pub(super) async fn wake_after_commit() -> Result<()> {
+    laravel::db::after_commit(|| async {
+        if let Ok(release) = super::service().await {
+            release.wake.notify_one();
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn webhook(
+    release: &super::Service,
+    signal: &GitHubWebhookSignal,
+) -> Result<bool> {
+    use GitHubWebhookEvent as Event;
+    if !release.source.matches_repository(&signal.repository) {
+        return Ok(false);
+    }
+    let matches = match &signal.event {
+        Event::CheckSuite {
+            branch, conclusion, ..
+        } => conclusion == "success" && branch.as_deref() == Some(BRANCH),
+        Event::CheckRun {
+            name, conclusion, ..
+        } => conclusion == "success" && name == &release.source.check,
+        Event::Release { tag } => tag == BUILDS_TAG,
+        _ => false,
+    };
+    if matches && state().await?.running() {
+        release.wake.notify_one();
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+async fn wait(wake: &Notify, fallback: &mut Option<Interval>, webhook_configured: bool) {
+    if webhook_configured {
+        *fallback = None;
+        wake.notified().await;
+    } else {
+        let timer = fallback.get_or_insert_with(|| {
+            let mut timer = time::interval_at(Instant::now() + PERIOD, PERIOD);
+            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            timer
+        });
+        tokio::select! {
+            () = wake.notified() => {}
+            _ = timer.tick() => {}
+        }
+    }
+}
+
 pub(crate) async fn run(gateway: AppState, release: super::Service) {
-    let mut timer = time::interval_at(Instant::now() + PERIOD, PERIOD);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut fallback = None;
+    let mut webhook_configured = true;
     loop {
-        timer.tick().await;
+        match db::github::webhook_configured().await {
+            Ok(configured) => webhook_configured = configured,
+            Err(_) => tracing::error!("automatic Gateway releases: read GitHub webhook mode"),
+        }
         let result = tick(
             &gateway,
             || {
@@ -282,14 +344,20 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     .map(|version| version.commit)
             },
             async |commit, failed| {
-                time::timeout(
-                    CHECK_TIMEOUT,
-                    release
-                        .source
-                        .inspect(&gateway.github_api, &commit, &failed),
+                github::retry_webhook_read(
+                    || async {
+                        time::timeout(
+                            CHECK_TIMEOUT,
+                            release
+                                .source
+                                .inspect(&gateway.github_api, &commit, &failed),
+                        )
+                        .await
+                        .unwrap_or(Err(github::GitHubError::Unavailable))
+                    },
+                    |error| webhook_configured && *error == github::GitHubError::Unavailable,
                 )
                 .await
-                .unwrap_or(Err(github::GitHubError::Unavailable))
             },
         )
         .await;
@@ -298,6 +366,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             Ok(None) => {}
             Err(err) => tracing::error!(%err, "check automatic Gateway releases"),
         }
+        wait(&release.wake, &mut fallback, webhook_configured).await;
     }
 }
 
@@ -375,6 +444,9 @@ where
     })
     .await
 }
+
+#[cfg(test)]
+mod webhook_tests;
 
 #[cfg(test)]
 mod tests {

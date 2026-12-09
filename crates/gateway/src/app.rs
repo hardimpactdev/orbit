@@ -9,8 +9,10 @@ use laravel::config::{
     database::{ConnectionConfig, SqliteOptions},
 };
 use laravel::foundation::{ApplicationBuilder, StartupError};
+use orbit_gateway_core::state::GitHubWebhookSignal;
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
+use operations::auto_deploy::AutoDeployWake;
 
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -46,8 +48,10 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                         release::DEFAULT_CHECK.into(),
                     )
                     .expect("valid Gateway release test source"),
+                    wake: Default::default(),
                 })
             });
+            services.singleton(|_| async { Ok(AutoDeployWake::default()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             for extension in crate::extensions::registry().iter() {
                 extension.services(services);
@@ -149,6 +153,7 @@ pub fn serve(
                         )
                         .map_err(|err| laravel::Error::msg(format!("{err:#}")))?,
                         source,
+                        wake: Default::default(),
                     })
                 }
             });
@@ -249,6 +254,15 @@ pub fn serve(
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             crate::api::github::spawn_webhook_catchup((*state).clone());
             operations::resume(&state).await?;
+            let deploys = (*state).clone();
+            let wake = app.resolve::<AutoDeployWake>().await?;
+            laravel::task::spawn(async move {
+                operations::auto_deploy::run(deploys, &wake).await;
+            });
+            laravel::task::spawn(crate::gateway_release::automation::run(
+                (*state).clone(),
+                (*release).clone(),
+            ));
             crate::node_maintenance::recover_receipts().await?;
             laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
             // Extension workflows inspect the final status of interrupted Operations.
@@ -263,10 +277,6 @@ pub fn serve(
                 }
                 std::process::exit(1);
             });
-            laravel::task::spawn(crate::gateway_release::automation::run(
-                (*state).clone(),
-                (*release).clone(),
-            ));
             // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
             laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
             let runs = (*state).clone();
@@ -293,11 +303,6 @@ pub fn serve(
             });
             // Record events only inform clients; a lost publisher loses no state.
             laravel::task::spawn(crate::realtime::run((*state).clone()));
-            let deploys = (*state).clone();
-            laravel::task::spawn(async move {
-                // Automatic deployment of production Instances, every minute at second 30.
-                operations::auto_deploy::run(deploys).await;
-            });
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         });
@@ -339,9 +344,37 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
+        github_webhook_changed: Some(|| {
+            Box::pin(async {
+                if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
+                    wake.all();
+                }
+                if let Ok(release) = crate::gateway_release::service().await {
+                    release.wake.notify_one();
+                }
+            })
+        }),
+        wake_auto_deploy: Some(|id, reason| {
+            Box::pin(async move {
+                if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
+                    wake.instance(id, reason);
+                }
+            })
+        }),
     };
     state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
     state
+}
+
+async fn route_deployment_webhook(signal: GitHubWebhookSignal) -> api::ApiResult<bool> {
+    let deploy = laravel::container::resolve::<AutoDeployWake>().await?;
+    let release = crate::gateway_release::service().await?;
+    let (deploy, release) = tokio::join!(
+        deploy.webhook(&signal),
+        crate::gateway_release::automation::webhook(&release, &signal),
+    );
+    Ok(deploy? | release?)
 }
 
 pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {

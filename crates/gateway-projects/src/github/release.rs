@@ -14,6 +14,7 @@ use super::{Credentials, GitHubError, PAGE_SIZE, Repository, Result, ok_json, re
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
 pub const BRANCH: &str = "main";
+pub const BUILDS_TAG: &str = "builds-main";
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,13 @@ impl Settings {
         Ok(Self {
             repository: Repository::parse(repository)?,
             check,
+        })
+    }
+
+    pub fn matches_repository(&self, repository: &str) -> bool {
+        repository.split_once('/').is_some_and(|(owner, name)| {
+            self.repository.owner.eq_ignore_ascii_case(owner)
+                && self.repository.name.eq_ignore_ascii_case(name)
         })
     }
 
