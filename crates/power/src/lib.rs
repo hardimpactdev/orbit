@@ -9,7 +9,7 @@ mod pool;
 mod resume;
 
 pub use pool::{MAX_THREADS, MIN_THREADS};
-pub use resume::{WakeReceipt, WebProbe};
+pub use resume::{WakeOutcome, WakeReceipt, WebProbe};
 
 use incus::{Api, Incus, Instance};
 use plan::{Plan, cgroup_identity};
@@ -741,6 +741,13 @@ fn valid_id(id: &str) -> bool {
 
 fn is_live_release(id: &str) -> bool {
     target_kind(id) == Some(TargetKind::Release)
+}
+
+pub(crate) fn is_production_target(id: &str) -> bool {
+    matches!(
+        target_kind(id),
+        Some(TargetKind::Release | TargetKind::Preparation)
+    )
 }
 
 pub(crate) fn container_name(id: &str) -> String {

@@ -297,13 +297,41 @@ fn ask(socket: SocketAddr, deadline: Instant) -> Option<u16> {
     std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
 }
 
+/// Connect to the container's web port until accepted or the deadline. Used on frozen visit resumes where the
+/// waiting visitor's own HTTP request follows immediately, avoiding a double application render.
+fn tcp_ready_until(address: IpAddr, port: u16, deadline: Instant) -> bool {
+    let socket = SocketAddr::new(address, port);
+    loop {
+        let Some(left) = left(deadline) else {
+            return false;
+        };
+        if TcpStream::connect_timeout(&socket, left.min(CONNECT_BOUND)).is_ok()
+            && Instant::now() < deadline
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(left));
+    }
+}
+
 /// Whether the resumed container has an app port to check before visitors reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebProbe {
-    /// Require the app to answer.
+    /// Require the app to answer an HTTP request with status below 500.
     Required,
+    /// Require the app's web port to accept a TCP connection without running an HTTP request.
+    TcpReady,
     /// The container has no web unit, or the caller owns readiness.
     NotConfigured,
+}
+
+/// Wake result plus the container's observed `eth0` network details, kept separate from [`WakeReceipt`] so receipts
+/// never serialize addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeOutcome {
+    pub receipt: WakeReceipt,
+    pub address: Option<IpAddr>,
+    pub pinned_address: Option<String>,
 }
 
 impl Power {
@@ -318,7 +346,22 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
-        self.wake_checked(&self.incus, id, probe_web, ready)
+        self.wake_checked_outcome(&self.incus, id, probe_web, ready)
+            .map(|outcome| outcome.receipt)
+    }
+
+    /// Like [`Power::wake`], also returning the container's observed `eth0` address and NIC pin from the wake's Incus
+    /// read so callers can verify the address without issuing extra Incus requests.
+    ///
+    /// # Errors
+    /// Returns a stable power error.
+    pub fn wake_network(
+        &self,
+        id: &str,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeOutcome> {
+        self.wake_checked_outcome(&self.incus, id, probe_web, ready)
     }
 
     #[cfg(test)]
@@ -326,6 +369,7 @@ impl Power {
         self.wake_checked(api, id, WebProbe::Required, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_checked(
         &self,
         api: &dyn Api,
@@ -333,6 +377,17 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
+        self.wake_checked_outcome(api, id, probe_web, ready)
+            .map(|outcome| outcome.receipt)
+    }
+
+    pub(crate) fn wake_checked_outcome(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeOutcome> {
         if !valid_id(id) {
             return Err(invalid("unknown_target"));
         }
@@ -402,32 +457,48 @@ impl Power {
             }
             receipt.restore_us = micros(restoring);
             remove(&base.join("plan.json"))?;
-            Self::unfreeze(api, id, &instance, &root)?;
+            Self::unfreeze(api, id, &instance, &identity, &root)?;
         }
         self.close_wake_limits(&base, &identity)?;
-        if probe_web == WebProbe::Required
-            && !self.web_ready(api, id, &instance, ready.unwrap_or(self.ready_bound))
-        {
-            return Err(invalid("instance.web_unready"));
-        }
+        let observed_address = if probe_web == WebProbe::NotConfigured {
+            instance.address
+        } else {
+            self.web_ready(api, id, &instance, probe_web, ready.unwrap_or(self.ready_bound))
+                .ok_or_else(|| invalid("instance.web_unready"))?
+        };
         receipt.total_us = micros(started);
-        Ok(receipt)
+        Ok(WakeOutcome {
+            receipt,
+            address: observed_address,
+            pinned_address: instance.pinned_address,
+        })
     }
 
     /// Whether the app answers within `bound`. A container without its address yet is read again until the deadline.
-    fn web_ready(&self, api: &dyn Api, id: &str, slept: &Instance, bound: Duration) -> bool {
+    /// Returns the address that answered on success.
+    fn web_ready(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        slept: &Instance,
+        probe_web: WebProbe,
+        bound: Duration,
+    ) -> Option<Option<IpAddr>> {
         let deadline = Instant::now() + bound;
         let mut address = slept.address;
         loop {
             if let Some(address) = address {
-                return ready_until(address, self.web_port, deadline);
+                let ok = match probe_web {
+                    WebProbe::Required => ready_until(address, self.web_port, deadline),
+                    WebProbe::TcpReady => tcp_ready_until(address, self.web_port, deadline),
+                    WebProbe::NotConfigured => true,
+                };
+                return ok.then_some(Some(address));
             }
-            let Some(left) = left(deadline) else {
-                return false;
-            };
+            let left = left(deadline)?;
             std::thread::sleep(Duration::from_millis(100).min(left));
             address = api
-                .instance(id)
+                .instance_in(&slept.project, &slept.name, id)
                 .ok()
                 .flatten()
                 .filter(|live| live.incarnation == slept.incarnation)
@@ -477,19 +548,24 @@ impl Power {
     }
 
     /// Unfreeze through Incus with its short bounds, then wait for the kernel to thaw. A replacement container is never unfrozen.
-    fn unfreeze(api: &dyn Api, id: &str, slept: &Instance, root: &Path) -> io::Result<()> {
-        let live = api.instance(id)?;
-        let Some(live) = live.filter(|l| l.incarnation == slept.incarnation) else {
+    fn unfreeze(
+        api: &dyn Api,
+        id: &str,
+        slept: &Instance,
+        identity: &Identity,
+        root: &Path,
+    ) -> io::Result<()> {
+        if plan::cgroup_identity(root).ok() != Some((identity.device, identity.inode)) {
             return Err(invalid("instance.container_start_failed"));
-        };
-        if live.status == "frozen" {
-            // A lost response is judged by the state read below.
-            let _ = api.change(&live, "unfreeze");
         }
-        let resumed = api.instance(id)?;
-        if !matches!(&resumed, Some(l) if l.incarnation == slept.incarnation && l.status == "running")
-        {
-            return Err(invalid("instance.container_start_failed"));
+        // When Incus confirms the unfreeze operation, check kernel thaw directly without an extra Incus GET; only a
+        // failed or lost change falls back to reading instance state back from Incus.
+        if api.change(slept, "unfreeze").is_err() {
+            let resumed = api.instance_in(&slept.project, &slept.name, id)?;
+            if !matches!(&resumed, Some(l) if l.incarnation == slept.incarnation && l.status == "running")
+            {
+                return Err(invalid("instance.container_start_failed"));
+            }
         }
         // liblxc can report running before the kernel thaw lands; one that never lands is the lost-freeze case.
         let thaw = Instant::now();

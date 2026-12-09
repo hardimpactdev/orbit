@@ -15,10 +15,16 @@ pub(crate) struct Instance {
     pub pid: u32,
     /// The container's global IPv4 address on `eth0`, where the wake's readiness check asks.
     pub address: Option<IpAddr>,
+    /// The IPv4 address reserved on `expanded_devices.eth0`, when pinned.
+    pub pinned_address: Option<String>,
 }
 
 pub(crate) trait Api: Send + Sync {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>>;
+    /// Reads a container whose Incus project and name are already known, avoiding multi-project 404 probes.
+    fn instance_in(&self, _project: &str, _name: &str, id: &str) -> io::Result<Option<Instance>> {
+        self.instance(id)
+    }
     fn change(&self, instance: &Instance, action: &str) -> io::Result<()>;
 }
 
@@ -169,6 +175,9 @@ impl Incus {
             .ok_or_else(|| io::Error::other("missing Incus status"))?;
         let pid =
             u32::try_from(meta["state"]["pid"].as_u64().unwrap_or(0)).map_err(io::Error::other)?;
+        let pinned_address = meta["expanded_devices"]["eth0"]["ipv4.address"]
+            .as_str()
+            .map(str::to_owned);
         Ok(Some(Instance {
             project: project.to_owned(),
             name: name.to_owned(),
@@ -176,6 +185,7 @@ impl Incus {
             incarnation: incarnation.to_owned(),
             pid,
             address: address(&meta["state"]["network"]["eth0"]["addresses"]),
+            pinned_address,
         }))
     }
 }
@@ -183,12 +193,26 @@ impl Incus {
 impl Api for Incus {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
         let name = crate::container_name(id);
-        for project in &self.projects {
-            if let Some(instance) = self.at(project, &name)? {
-                return Ok(Some(instance));
+        // Projects are configured `[dev, prod]`: search in reverse for release/preparation targets so production wakes
+        // hit `orbit-releases` directly instead of taking a 404 on `orbit-instances` first.
+        if crate::is_production_target(id) {
+            for project in self.projects.iter().rev() {
+                if let Some(instance) = self.at(project, &name)? {
+                    return Ok(Some(instance));
+                }
+            }
+        } else {
+            for project in &self.projects {
+                if let Some(instance) = self.at(project, &name)? {
+                    return Ok(Some(instance));
+                }
             }
         }
         Ok(None)
+    }
+
+    fn instance_in(&self, project: &str, name: &str, _id: &str) -> io::Result<Option<Instance>> {
+        self.at(project, name)
     }
 
     fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
