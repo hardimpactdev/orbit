@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use orbit_extension::task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue};
 use orbit_proto::instance_check::Commit;
 use serde::Deserialize;
@@ -63,6 +64,7 @@ struct Pull {
     head: Head,
     #[serde(default)]
     merged: bool,
+    merged_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +208,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             pull.merged.then_some(MergeEvent::Merged {
                 number: pull.number,
                 head: pull.head.sha,
+                merged_at: pull.merged_at,
             })
         }
         ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {

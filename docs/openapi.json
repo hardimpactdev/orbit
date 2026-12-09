@@ -17327,6 +17327,87 @@
         }
       }
     },
+    "/api/v1/task-insights": {
+      "get": {
+        "operationId": "task-insights",
+        "summary": "Show task delivery insights",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Summarizes recorded top-level task completions, failures, and pull request merges per Project in the requested period. Results include Projects with at least one of these events, ordered by Project ID. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "description": "The rolling UTC period ending at the request time.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "default": "30d"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Limit the results to this Project ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task delivery insights by Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectTaskInsights"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Factory extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid filters (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks": {
       "get": {
         "operationId": "task-list",
@@ -25167,6 +25248,95 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "ProjectTaskInsights": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "throughput",
+          "cycle_time_seconds",
+          "review_rounds",
+          "failure_causes"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "throughput": {
+            "type": "object",
+            "required": [
+              "completed",
+              "failed",
+              "merged"
+            ],
+            "properties": {
+              "completed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "failed": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "merged": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "description": "Counts of top-level task completions, task failures, and recorded PR merges in the period. One task can count as both completed and merged."
+          },
+          "cycle_time_seconds": {
+            "type": "object",
+            "required": [
+              "samples",
+              "p50",
+              "p90",
+              "p95"
+            ],
+            "properties": {
+              "samples": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p50": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p90": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "p95": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0
+              }
+            },
+            "description": "Nearest-rank percentiles. Each included task contributes at most one sample from start to its recorded merge in the period, or to completion if its merge is outside the period or absent. Tasks with no valid elapsed time are omitted. Percentiles are null when there are no samples."
+          },
+          "review_rounds": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Review receipts recorded before the end of the period for included tasks and their subtasks."
+          },
+          "failure_causes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "Failed tasks by recorded attention reason. Missing reasons count as unknown."
           }
         }
       },

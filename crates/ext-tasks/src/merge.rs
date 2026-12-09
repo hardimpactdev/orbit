@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult,
@@ -116,6 +117,34 @@ impl TaskReviews for Reviews {
                 .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
                 .collect::<laravel::Result<_>>()
                 .map_err(database_error)
+        })
+    }
+
+    fn record_merge(
+        &self,
+        project: i64,
+        number: u64,
+        merged_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let Ok(number) = i64::try_from(number) else {
+                return Ok(());
+            };
+            store::sql(
+                "UPDATE tasks SET merged_at = ?3
+                 WHERE project_id = ?1 AND parent_id IS NULL AND merged_at IS NULL
+                   AND id IN (
+                       SELECT task_id FROM task_publications
+                       WHERE json_extract(pull_request, '$.number') = ?2
+                   )",
+            )?
+            .bind(project)
+            .bind(number)
+            .bind(store::ts(merged_at))
+            .statement()
+            .await
+            .map_err(database_error)?;
+            Ok(())
         })
     }
 

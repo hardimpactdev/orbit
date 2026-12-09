@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 async-nats.workspace = true
 axum.workspace = true
+chrono.workspace = true
 serde.workspace = true
 uuid.workspace = true
 orbit-proto = { path = "../proto" }

@@ -32,6 +32,7 @@ use laravel::{
 mod api;
 pub use api::{Api, Operation, ToolInput};
 pub mod task_groups;
+pub mod task_insights;
 pub mod task_merge;
 use serde_json::{Map, Value, json};
 

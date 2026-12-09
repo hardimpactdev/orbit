@@ -67,6 +67,52 @@ async fn operations(kind: &str) -> Vec<db::OperationSummary> {
 }
 
 #[tokio::test]
+async fn factory_insights_records_a_signed_merge_with_project_auto_merge_off() {
+    let app = app();
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = create_project(&s).await;
+        record_serving().await;
+        enable_factory(&s).await;
+        store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+        let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+        publication(task, 61, HEAD).await;
+
+        let merged = Utc::now() - TimeDelta::minutes(10);
+        db::sql("UPDATE tasks SET started_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(db::ts(merged - TimeDelta::seconds(42)))
+            .statement()
+            .await
+            .unwrap();
+        let mut event = pull_event("closed", 61, HEAD, true);
+        event["pull_request"]["merged_at"] = json!(merged);
+        assert_eq!(
+            deliver(&s, "pull_request", &event, false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (_, before) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        assert_eq!(before["data"], json!([]));
+
+        accepted(&s, "pull_request", &event, "ignored").await;
+        accepted(&s, "pull_request", &event, "ignored").await;
+        let (status, after) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
+        assert_eq!(status, StatusCode::OK, "{after}");
+        assert_eq!(after["data"][0]["project_id"], project);
+        assert_eq!(
+            after["data"][0]["throughput"],
+            json!({"completed": 0, "failed": 0, "merged": 1})
+        );
+        assert_eq!(
+            after["data"][0]["cycle_time_seconds"],
+            json!({"samples": 1, "p50": 42.0, "p90": 42.0, "p95": 42.0})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_head() {
     let github = MockGitHub::default();
     let app = factory_app(Arc::clone(&github));

@@ -13,6 +13,15 @@ use super::{
 
 pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<usize> {
     let (host, reviews) = resolve_services().await?;
+    if let MergeEvent::Merged {
+        number,
+        merged_at: Some(merged_at),
+        ..
+    } = &event
+        && host.extension_enabled(FACTORY).await?
+    {
+        reviews.record_merge(project, *number, *merged_at).await?;
+    }
     if !enabled(&*host, project).await? {
         return Ok(0);
     }

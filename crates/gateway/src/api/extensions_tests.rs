@@ -10,6 +10,9 @@ use crate::api::tests::{TestState, call, state};
 #[path = "extensions_tests/factory_dependencies.rs"]
 mod factory_dependencies;
 
+#[path = "extensions_tests/factory_insights.rs"]
+mod factory_insights;
+
 #[path = "extensions_tests/factory_merge.rs"]
 mod factory_merge;
 

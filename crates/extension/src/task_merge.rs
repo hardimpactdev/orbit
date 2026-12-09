@@ -1,5 +1,6 @@
 //! Typed services shared by task review and merge-queue drivers.
 
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_proto::instance_check::{Commit, MergeRound};
 
@@ -116,6 +117,8 @@ pub enum MergeEvent {
         number: u64,
         /// The merged pull request's head.
         head: Commit,
+        /// When GitHub recorded the merge, if supplied by the delivery.
+        merged_at: Option<DateTime<Utc>>,
     },
     /// GitHub requested checks for a synthetic merge group that includes this pull request.
     MergeGroup {
@@ -152,6 +155,14 @@ pub trait TaskReviews: Send + Sync + 'static {
         project: i64,
         matching: TaskPublicationMatch,
     ) -> BoxFuture<'_, HostResult<Vec<(i64, u64)>>>;
+
+    /// Records a verified merge for the task published as this pull request in the Project.
+    fn record_merge(
+        &self,
+        project: i64,
+        number: u64,
+        merged_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, HostResult<()>>;
 
     /// Prepares the task Instance and starts a fresh implementer turn while the caller owns the task lock.
     fn start_merge_round<'a>(

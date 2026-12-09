@@ -3280,6 +3280,7 @@ name = "orbit-ext-factory"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "futures",
  "laravel-rust",
  "laravel-rust-core",
@@ -3376,6 +3377,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "axum",
+ "chrono",
  "futures",
  "laravel-rust",
  "orbit-proto",

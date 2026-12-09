@@ -5,6 +5,7 @@ mod dependencies;
 mod dependency;
 mod feedback;
 pub mod github;
+mod insights;
 mod merge;
 mod observe;
 mod routine;
@@ -17,7 +18,7 @@ use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
     Api, Extension, HostResult, Registry, ScheduledWork, task_groups::TaskGroupFinished,
-    task_merge::TaskMergeQueue,
+    task_insights::TaskInsights, task_merge::TaskMergeQueue,
 };
 use serde_json::{Map, Value};
 
@@ -32,7 +33,7 @@ impl Extension for Factory {
     }
 
     fn description(&self) -> &'static str {
-        "Factory: task PR auto-merge and Project maintenance settings."
+        "Factory: task delivery insights, PR auto-merge, and Project maintenance."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -44,6 +45,7 @@ impl Extension for Factory {
     }
 
     fn routes(&self, route: &mut Api<'_>) {
+        route.get("task:insights", "/task-insights", insights::show);
         route.get(
             "project:dependencies:show",
             "/projects/{project}/dependencies",
@@ -82,6 +84,7 @@ impl Extension for Factory {
     }
 
     fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summary));
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
         services.instance_as::<dyn TaskGroupFinished>(Arc::new(routine::Rounds));
     }
