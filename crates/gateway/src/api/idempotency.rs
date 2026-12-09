@@ -278,6 +278,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     ),
     endpoint("POST", "/api/v1/nodes/{}/converge", "node.converge"),
     endpoint("POST", "/api/v1/nodes/converge", "node.converge"),
+    endpoint(
+        "POST",
+        "/api/v1/nodes/{}/maintenance/run",
+        crate::node_maintenance::KIND,
+    ),
     Endpoint {
         method: "POST",
         path: "/api/v1/nodes/{}/firewall-rules",

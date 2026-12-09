@@ -61,15 +61,18 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
-    converge_with(ctx, params, |settings, ports| {
-        disable_unattended_upgrades(std::env::consts::OS, systemctl)?;
-        super::firewall::reconcile(settings, ports)
-    })
+    converge_with(
+        ctx,
+        params,
+        crate::host_maintenance::converge_unattended_upgrades,
+        super::firewall::reconcile,
+    )
 }
 
 pub(super) fn converge_with(
     ctx: &Context,
     params: &Value,
+    configure_apt: impl FnOnce() -> Result<(), String>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
@@ -81,6 +84,7 @@ pub(super) fn converge_with(
             .map_err(|e| format!("invalid settings: {e}"))?;
     }
     let _lock = role::lock(&ctx.roles)?;
+    configure_apt()?;
     let s = role::resolve_settings(&ctx.roles, p.settings)?.with_pki(p.pki)?;
     if let Some(servers) = &p.database_servers {
         let recorded: Vec<(&str, database_server::Recorded)> = servers
@@ -147,64 +151,6 @@ pub(super) fn converge_with(
     Ok(json!({"roles": outcomes, "state": state}))
 }
 
-const UNATTENDED_UNITS: [&str; 2] = ["apt-daily-upgrade.timer", "unattended-upgrades.service"];
-
-/// Whether the managed Linux host has stopped and disabled its unattended upgrade units.
-pub(crate) fn apt_auto_upgrades_disabled() -> Option<bool> {
-    cfg!(target_os = "linux").then(|| {
-        UNATTENDED_UNITS.iter().all(|unit| {
-            let Ok((ok, state)) = systemctl(&[
-                "show",
-                "--property=LoadState,ActiveState,UnitFileState",
-                unit,
-            ]) else {
-                return false;
-            };
-            let has = |value| state.lines().any(|line| line == value);
-            has("LoadState=not-found")
-                || (ok
-                    && has("ActiveState=inactive")
-                    && [
-                        "UnitFileState=disabled",
-                        "UnitFileState=masked",
-                        "UnitFileState=static",
-                    ]
-                    .into_iter()
-                    .any(has))
-        })
-    })
-}
-
-fn systemctl(args: &[&str]) -> Result<(bool, String), String> {
-    let result = std::process::Command::new("systemctl")
-        .args(args)
-        .output()
-        .map_err(|error| format!("could not run systemctl: {error}"))?;
-    Ok((
-        result.status.success(),
-        String::from_utf8_lossy(&result.stdout).trim().into(),
-    ))
-}
-
-fn disable_unattended_upgrades(
-    platform: &str,
-    mut systemctl: impl FnMut(&[&str]) -> Result<(bool, String), String>,
-) -> Result<(), String> {
-    if platform != "linux" {
-        return Ok(());
-    }
-    for unit in UNATTENDED_UNITS {
-        let (loaded, state) = systemctl(&["show", "--property=LoadState", "--value", unit])?;
-        if state == "not-found" {
-            continue;
-        }
-        if !loaded || !systemctl(&["disable", "--now", unit])?.0 {
-            return Err(format!("could not stop and disable {unit}"));
-        }
-    }
-    Ok(())
-}
-
 fn failed_role(error: &ActionError, started: Instant) -> Value {
     json!({
         "status": "failed",
@@ -218,25 +164,6 @@ fn failed_role(error: &ActionError, started: Instant) -> Value {
 mod tests {
     use super::*;
     use crate::executor::tests::ctx;
-
-    #[test]
-    fn disables_present_linux_units_and_ignores_absent_units() {
-        let mut disabled = Vec::new();
-        for _ in 0..2 {
-            disable_unattended_upgrades("linux", |args| match args {
-                ["show", .., "apt-daily-upgrade.timer"] => Ok((true, "loaded".into())),
-                ["show", .., "unattended-upgrades.service"] => Ok((false, "not-found".into())),
-                ["disable", "--now", unit] => {
-                    disabled.push(unit.to_string());
-                    Ok((true, String::new()))
-                }
-                _ => panic!("unexpected systemctl arguments {args:?}"),
-            })
-            .unwrap();
-        }
-        assert_eq!(disabled, ["apt-daily-upgrade.timer"; 2]);
-        disable_unattended_upgrades("macos", |_| panic!("macOS invoked systemctl")).unwrap();
-    }
 
     #[test]
     fn prerequisite_conflict_stops_a_role_before_it_writes_and_reports_the_code() {
@@ -292,7 +219,7 @@ mod tests {
                 "transport_ports": {
                     "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
                 },
-            }), |roles, ports| kernel.configure(roles, ports)).unwrap()
+            }), || Ok(()), |roles, ports| kernel.configure(roles, ports)).unwrap()
         };
         run(4252, 4253, 4254, 51821);
         let before = kernel.ruleset();

@@ -8,7 +8,7 @@ mod accounts;
 pub mod bus;
 pub mod calls;
 mod cancellation;
-pub(crate) mod converge;
+mod converge;
 mod database;
 pub mod firewall;
 pub(crate) mod instance;
@@ -87,6 +87,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             node_remove::node_remove(ctx, &req.params).map_err(ActionError::from)
         }
         action::NODE_SETUP => node_setup::node_setup(ctx, &req.params).map_err(ActionError::from),
+        action::NODE_APT_UPGRADE => {
+            crate::host_maintenance::upgrade(&req.params).map_err(ActionError::from)
+        }
         action::NODE_CONVERGE => converge::converge(ctx, &req.params).map_err(ActionError::from),
         action::PKI_RENEW => pki::renew(ctx, &req.params).map_err(ActionError::from),
         action::CLUSTER_ROUTER_PREPARE => pki::prepare(ctx, &req.params).map_err(ActionError::from),

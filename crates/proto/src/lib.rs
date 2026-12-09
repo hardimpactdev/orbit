@@ -33,6 +33,7 @@ pub mod instance;
 pub mod instance_check;
 pub mod instance_publish;
 pub mod kv;
+pub mod maintenance;
 pub mod metrics;
 pub mod object;
 pub mod pki;
@@ -341,6 +342,7 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
+    pub const NODE_APT_UPGRADE: &str = "node.apt_upgrade";
     /// Params `{"pki": {root, intermediate, key}}`. The node's new intermediate CA under the same Fleet Root CA, before
     /// the old one runs out: the agent records it, writes it into Caddy's storage and has Caddy read it again. Nothing
     /// else on the node changes.
@@ -559,6 +561,7 @@ pub mod action {
         NODE_REMOVE,
         NODE_SETUP,
         NODE_CONVERGE,
+        NODE_APT_UPGRADE,
         PKI_RENEW,
         CLUSTER_ROUTER_PREPARE,
         CLUSTER_CADDY_CONFIGURE,

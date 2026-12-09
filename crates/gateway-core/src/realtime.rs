@@ -600,13 +600,13 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 agent: n.agent != 0,
                 settings: Default::default(),
             };
-            let fresh = state
-                .node_states
-                .newest(&n.name)
+            let newest = state.node_states.newest(&n.name);
+            let fresh = newest
+                .as_ref()
                 .filter(|(_, at)| converge::is_fresh(*at, now));
             let items = converge::items(
                 &converge::desired(&db_node, &[]),
-                fresh.as_ref().map(|(s, _)| s),
+                fresh.map(|(s, _)| s),
                 None,
             );
             let health = converge::health(liveness, &items);
@@ -616,6 +616,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "roles": roles,
                 "online": liveness.is_online(),
                 "health": health,
+                "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "lan_ip": n.lan_ip,

@@ -58,6 +58,10 @@ describe("applyRealtimeEvent", () => {
     s = { ...s, ...applyRealtimeEvent(s, ev("node.updated", "app-dev", { ...node("app-dev", false) })) };
     expect(s.nodes).toHaveLength(1);
     expect(s.nodes[0]!.online).toBe(false);
+    s = { ...s, ...applyRealtimeEvent(s, ev("node.updated", "app-dev", { ...node("app-dev"), reboot_required: true })) };
+    expect(s.nodes[0]!.reboot_required).toBe(true);
+    s = { ...s, ...applyRealtimeEvent(s, ev("node.updated", "app-dev", { ...node("app-dev"), reboot_required: false })) };
+    expect(s.nodes[0]!.reboot_required).toBe(false);
     s = { ...s, ...applyRealtimeEvent(s, ev("node.deleted", "app-dev", { name: "app-dev" })) };
     expect(s.nodes).toEqual([]);
   });

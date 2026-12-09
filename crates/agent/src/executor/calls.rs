@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use orbit_proto::rpc::{
     CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan,
-    DockerProcessState, FirewallList, Handler, ProcessLogs, ProcessLogsReply, QueryRows,
-    SampleNodeMetrics, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics,
-    TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics,
+    DockerProcessState, FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply,
+    QueryRows, SampleNodeMetrics, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames,
+    TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics,
     WebsocketHealth,
 };
 
@@ -76,6 +76,15 @@ impl Handler for Calls {
         call: DependencyScan,
     ) -> Result<orbit_proto::dependencies::Inventory, String> {
         redacted(super::instance::dependencies::scan(&self.0, call))
+    }
+
+    fn node_doctor(&self, _: NodeDoctor) -> Result<orbit_proto::state::NodeState, String> {
+        let ctx = &self.0;
+        Ok(crate::observer::state::observe(
+            &ctx.roles,
+            &ctx.node,
+            &ctx.session_key,
+        ))
     }
 
     fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {

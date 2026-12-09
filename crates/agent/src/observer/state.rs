@@ -86,8 +86,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         })
         .collect();
     NodeState {
-        apt_auto_upgrades_disabled: crate::executor::converge::apt_auto_upgrades_disabled(),
-        reboot_required: reboot_required(
+        apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
+        reboot_required: crate::host_maintenance::reboot_required(
             std::env::consts::OS,
             Path::new("/var/run/reboot-required"),
         ),
@@ -446,21 +446,4 @@ mod tests {
         assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1)));
         fs::remove_dir_all(&s.state).unwrap();
     }
-}
-
-fn reboot_required(platform: &str, marker: &Path) -> bool {
-    platform == "linux" && marker.exists()
-}
-
-#[cfg(test)]
-#[test]
-fn reboot_flag_follows_the_linux_marker() {
-    let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("reboot-required");
-    assert!(!reboot_required("linux", &marker));
-    std::fs::write(&marker, "").unwrap();
-    assert!(reboot_required("linux", &marker));
-    assert!(!reboot_required("macos", &marker));
-    std::fs::remove_file(&marker).unwrap();
-    assert!(!reboot_required("linux", &marker));
 }

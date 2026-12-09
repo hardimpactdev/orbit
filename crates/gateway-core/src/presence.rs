@@ -471,7 +471,17 @@ impl Follower {
                 async move { crate::power_notices::reconcile(&state, &report).await },
             );
         }
+        let reboot_changed = self
+            .state
+            .node_states
+            .newest(&entry.key)
+            .map(|(report, _)| report.reboot_required)
+            .unwrap_or(false)
+            != observed.reboot_required;
         self.state.node_states.record(observed, at);
+        if reboot_changed {
+            node_updated(&entry.key).await;
+        }
     }
 
     /// Seeds the view from both buckets: a node whose presence is in the bucket is online at once.

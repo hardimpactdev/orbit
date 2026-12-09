@@ -105,6 +105,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::NODE_SETUP
         | action::ROLE_ADD
         | action::ROLE_REMOVE
+        | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
         | action::TOOL_CONVERGE
         | action::TOOL_INSTALL

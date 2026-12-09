@@ -242,6 +242,8 @@ pub fn serve(
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             operations::resume(&state).await?;
+            crate::node_maintenance::recover_receipts().await?;
+            laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
             // Extension workflows inspect the final status of interrupted Operations.
             for extension in crate::extensions::registry().iter() {
                 crate::extensions::reconcile_runtime(extension.slug()).await;
@@ -657,6 +659,8 @@ mod tests {
             "ALTER TABLE nodes ADD COLUMN settings_backfilled INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE nodes ADD COLUMN last_seen TEXT".to_owned(),
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
+            "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
+            "DROP TABLE node_maintenance_receipts".to_owned(),
             "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),

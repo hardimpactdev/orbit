@@ -86,6 +86,7 @@ export function NodesView() {
                 {node.health !== "healthy" && node.health !== "offline" && (
                   <Badge tone={toneForStatus(node.health)}>{node.health}</Badge>
                 )}
+                {node.reboot_required && <Badge tone="warning">Reboot required</Badge>}
               </div>
               <Meta>
                 <span className="font-mono">{node.host}</span>

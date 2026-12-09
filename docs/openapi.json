@@ -1803,6 +1803,99 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/maintenance/run": {
+      "post": {
+        "operationId": "node-maintenance-run",
+        "summary": "Run node maintenance",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Queues an Operation under the node lock. Updates Linux OS packages and eligible Tools, checks node health, and stores a receipt. Set `ORBIT_NODE_MAINTENANCE_UTC` to an HH:MM UTC time to schedule this pass nightly for online managed nodes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The maintenance Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is unmanaged or the idempotency key is in use.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/maintenance/receipts": {
+      "get": {
+        "operationId": "node-maintenance-receipts",
+        "summary": "List node maintenance receipts",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Returns up to 100 receipts for the node, newest first.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The node maintenance receipts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/NodeMaintenanceReceipt"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{node}/settings": {
       "patch": {
         "operationId": "node-settings",
@@ -9786,6 +9879,10 @@
                 ],
                 "additionalProperties": false,
                 "properties": {
+                "pinned": {
+                  "type": "boolean",
+                  "description": "Skip this Tool during nightly and on-demand node maintenance."
+                },
                   "node": {
                     "type": "string"
                   },
@@ -10152,6 +10249,10 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                "pinned": {
+                  "type": "boolean",
+                  "description": "Skip this Tool during nightly and on-demand node maintenance."
+                },
                   "desired_version": {
                     "type": [
                       "string",
@@ -10377,6 +10478,10 @@
                 ],
                 "additionalProperties": false,
                 "properties": {
+                "pinned": {
+                  "type": "boolean",
+                  "description": "Skip this Tool during nightly and on-demand node maintenance."
+                },
                   "node": {
                     "type": "string",
                     "description": "Node name."
@@ -10807,6 +10912,78 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "tool-pin",
+        "summary": "Set a Tool maintenance pin",
+        "tags": [
+          "Tools"
+        ],
+        "description": "Changes whether node maintenance skips the Tool.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ToolId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "pinned"
+                ],
+                "properties": {
+                  "pinned": {
+                    "type": "boolean",
+                    "description": "Skip this Tool during nightly and on-demand node maintenance."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The Tool with its updated maintenance policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Tool"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds the node.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -24179,6 +24356,11 @@
           "updated_at"
         ],
         "properties": {
+          "pinned": {
+            "type": "boolean",
+            "description": "Skip this Tool during nightly and on-demand node maintenance.",
+            "default": false
+          },
           "id": {
             "type": "integer",
             "description": "Numeric Tool ID."
@@ -24285,6 +24467,144 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "NodeMaintenanceReceipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "node_id",
+          "started_at",
+          "completed_at",
+          "status",
+          "os_status",
+          "items",
+          "doctor_status",
+          "reboot_required",
+          "errors"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "os_status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed",
+              "skipped"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "manager",
+                "package",
+                "old_version",
+                "new_version",
+                "status",
+                "error_code"
+              ],
+              "properties": {
+                "manager": {
+                  "type": "string"
+                },
+                "package": {
+                  "type": "string"
+                },
+                "old_version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "new_version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "updated",
+                    "unchanged",
+                    "blocked_by_constraint",
+                    "skipped_pinned",
+                    "skipped_core",
+                    "skipped_removing",
+                    "failed"
+                  ]
+                },
+                "error_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "doctor_status": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed",
+              "skipped"
+            ]
+          },
+          "reboot_required": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The post-maintenance reboot flag. Null when the agent could not confirm it."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "phase",
+                "code"
+              ],
+              "properties": {
+                "phase": {
+                  "type": "string",
+                  "enum": [
+                    "prepare",
+                    "os",
+                    "doctor",
+                    "interrupted"
+                  ]
+                },
+                "code": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       },
