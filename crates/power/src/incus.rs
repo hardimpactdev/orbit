@@ -182,7 +182,7 @@ impl Incus {
 
 impl Api for Incus {
     fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
-        let name = format!("instance-{id}");
+        let name = crate::container_name(id);
         for project in &self.projects {
             if let Some(instance) = self.at(project, &name)? {
                 return Ok(Some(instance));

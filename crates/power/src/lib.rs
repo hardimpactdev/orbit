@@ -466,7 +466,7 @@ impl Power {
         let base = self.state.join(id);
         private_dir(&base)?;
         if instance.status == "stopped" {
-            if id.contains('-') {
+            if is_live_release(id) {
                 return Err(invalid("instance.container_inactive"));
             }
             self.discard(id)?;
@@ -629,7 +629,7 @@ impl Power {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.close_limits(base, identity)?;
-        if id.contains('-') {
+        if is_live_release(id) {
             return Err(invalid("instance.container_freeze_failed"));
         }
         api.change(instance, "stop")?;
@@ -705,19 +705,50 @@ fn stopped_receipt(started: Instant) -> Receipt {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    let number = match id.split_once('-') {
-        Some((number, release))
-            if release.len() == 12 && release.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            number
-        }
-        Some(_) => return false,
-        None => id,
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    Dev,
+    Release,
+    Preparation,
+}
+
+fn valid_number(number: &str) -> bool {
     number
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == number)
+}
+
+fn target_kind(id: &str) -> Option<TargetKind> {
+    if let Some(number) = id.strip_prefix("prepare-") {
+        return valid_number(number).then_some(TargetKind::Preparation);
+    }
+    match id.split_once('-') {
+        Some((number, release))
+            if valid_number(number)
+                && release.len() == 12
+                && release.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(TargetKind::Release)
+        }
+        Some(_) => None,
+        None => valid_number(id).then_some(TargetKind::Dev),
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    target_kind(id).is_some()
+}
+
+fn is_live_release(id: &str) -> bool {
+    target_kind(id) == Some(TargetKind::Release)
+}
+
+pub(crate) fn container_name(id: &str) -> String {
+    if let Some(number) = id.strip_prefix("prepare-") {
+        format!("prepare-instance-{number}")
+    } else {
+        format!("instance-{id}")
+    }
 }
 fn number(path: &Path) -> io::Result<u64> {
     read(path)?.parse().map_err(io::Error::other)

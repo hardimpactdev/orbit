@@ -334,6 +334,11 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
             });
         if mine {
             delete_container(None, &project, &name)?;
+            if name == prep_name(id) {
+                super::super::power::discard_preparation(s, id)?;
+            } else {
+                super::super::power::discard_release(s, &name)?;
+            }
             removed.push(name);
         }
     }
@@ -1165,10 +1170,30 @@ impl Releases for Node<'_> {
         let prep = self.prep();
         let op = self.operation()?;
         let pool = instances::pool(self.s(), FLAVOR);
+        let resumed = match self.status(&prep)?.as_deref() {
+            Some("Frozen") => match super::super::power::resume_preparation(self.s(), self.id) {
+                Ok(receipt) => {
+                    tracing::info!(
+                        instance = self.id,
+                        restore = %receipt.restore,
+                        pages_read = receipt.pages_read,
+                        restore_us = receipt.restore_us,
+                        total_us = receipt.total_us,
+                        "resumed frozen preparation container"
+                    );
+                    true
+                }
+                Err(error) if error == "instance.container_stopped" => false,
+                Err(error) => return Err(error.into()),
+            },
+            _ => false,
+        };
         ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
             Ok(create_from_image(self.s(), FLAVOR, &prep).map(drop)?)
         })?;
-        start_container(&self.project, &prep, None)?;
+        if !resumed {
+            start_container(&self.project, &prep, None)?;
+        }
         instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
         Ok(())
     }
@@ -1304,17 +1329,20 @@ impl Releases for Node<'_> {
     }
 
     fn park_preparation(&mut self) -> Result<(), ActionError> {
-        // Orbit freezes preparation into swap (or stops it without swap); slice 6 adds the freeze with the production
-        // power family (ADR 0265). Until then it stops, Orbit's swapless path.
         let prep = self.prep();
-        if self.status(&prep)?.is_some_and(|s| s != "Stopped") {
-            incus::ensure(
-                &self.project,
-                &prep,
-                180,
-                orbit_incus::InstanceState::Stopped,
-            )?;
+        if self.status(&prep)?.is_none() {
+            return Ok(());
         }
+        let receipt = super::super::power::sleep_preparation(self.s(), self.id)?;
+        tracing::info!(
+            instance = self.id,
+            sleep = %receipt.sleep,
+            plan = %receipt.plan,
+            ram_bytes = receipt.ram_bytes,
+            swap_bytes = receipt.swap_bytes,
+            total_us = receipt.total_us,
+            "parked preparation container"
+        );
         Ok(())
     }
 
@@ -1668,6 +1696,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
         stop_release(None, &self.project, &name)?;
+        super::super::power::discard_release(self.s(), &name)?;
         self.queue_schedule_runs(&name)
     }
 
@@ -1682,6 +1711,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             }
             delete_container(None, &self.project, &name)?;
         }
+        super::super::power::discard_release(self.s(), &name)?;
         match fs::remove_file(self.record_path(sha)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

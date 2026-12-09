@@ -1334,3 +1334,65 @@ fn a_missing_address_is_read_again_until_the_bound() {
             .expect("the address appears within the bound");
     });
 }
+
+#[test]
+fn preparation_targets_freeze_wake_and_fall_back_to_stopped_when_swap_is_full() {
+    assert_eq!(container_name("prepare-58"), "prepare-instance-58");
+    assert_eq!(container_name("58"), "instance-58");
+    assert_eq!(container_name("58-012345abcdef"), "instance-58-012345abcdef");
+    assert!(valid_id("prepare-58"));
+    assert!(!valid_id("prepare-0"));
+    assert!(!valid_id("prepare-abc"));
+    assert!(!valid_id("prepare-58-012345abcdef"));
+
+    let (_dir, power, api) = fixture();
+    let prep_root = power
+        .cgroups
+        .join("lxc.payload.orbit-instances_prepare-instance-2");
+    fs::rename(&api.root, &prep_root).expect("rename cgroup for preparation");
+    let api = Fake {
+        instance: Mutex::new(Instance {
+            project: "orbit-instances".to_owned(),
+            name: "prepare-instance-2".to_owned(),
+            status: "running".to_owned(),
+            incarnation: "uuid-prep".to_owned(),
+            pid: 1,
+            address: None,
+        }),
+        root: prep_root,
+        actions: Mutex::new(Vec::new()),
+    };
+
+    let slept = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("freeze preparation");
+    assert_eq!(slept.sleep, "frozen");
+    assert_eq!(api.instance.lock().expect("instance").status, "frozen");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap opened"),
+        "max"
+    );
+
+    let woke = power
+        .wake_checked(&api, "prepare-2", WebProbe::NotConfigured, None)
+        .expect("wake preparation");
+    assert_eq!(woke.restore, "complete");
+    assert_eq!(api.instance.lock().expect("instance").status, "running");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap restored"),
+        "0"
+    );
+
+    // Without enough swap, preparation stops cleanly rather than failing like a live release.
+    fs::write(
+        api.root.join("memory.stat"),
+        format!("anon {}\nfile 0\n", RESIDUAL_ANON + 1),
+    )
+    .expect("anon");
+    let stopped = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("swap-full preparation stops");
+    assert_eq!(stopped.sleep, "stopped");
+    assert_eq!(api.instance.lock().expect("instance").status, "stopped");
+    assert!(!power.state.join("prepare-2/plan.json").exists());
+}

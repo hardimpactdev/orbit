@@ -185,6 +185,72 @@ fn live_power_id(name: &str) -> Result<&str, String> {
         .ok_or_else(|| "invalid live release name".into())
 }
 
+fn prep_power_id(instance_id: u64) -> String {
+    format!("prepare-{instance_id}")
+}
+
+/// Freezes a production preparation container into swap, or stops it when swap is absent or full.
+pub(super) fn sleep_preparation(
+    settings: &Settings,
+    instance_id: u64,
+) -> Result<orbit_power::Receipt, String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .sleep(&id, orbit_proto::action::INSTANCE_DEPLOY)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Resumes a frozen production preparation container and restores its swap limits.
+pub(super) fn resume_preparation(
+    settings: &Settings,
+    instance_id: u64,
+) -> Result<orbit_power::WakeReceipt, String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .wake(&id, WebProbe::NotConfigured, None)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Drops saved power state for a stopped or deleted preparation container.
+pub(super) fn discard_preparation(settings: &Settings, instance_id: u64) -> Result<(), String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .discard_stopped(&id)
+            .map_err(|error| error.to_string())
+    })?;
+    match std::fs::remove_dir(format!("{}/power/{id}", settings.state)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove preparation sleep state: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Drops saved power state for a stopped or deleted release container.
+pub(super) fn discard_release(settings: &Settings, name: &str) -> Result<(), String> {
+    let id = live_power_id(name)?;
+    let power = power(settings)?;
+    locked(power, id, || {
+        power
+            .discard_stopped(id)
+            .map_err(|error| error.to_string())
+    })?;
+    match std::fs::remove_dir(format!("{}/power/{id}", settings.state)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove release sleep state: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Resumes a frozen release and restores its swap limits while the caller holds its release lock.
 pub(super) fn resume_release(
     settings: &Settings,

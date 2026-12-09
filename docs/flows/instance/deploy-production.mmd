@@ -4,10 +4,8 @@ sequenceDiagram
   %% kind: instance.deploy
   %% deviation: HTTP/MCP replaces CLI
   %% deviation: NATS JetStream orders (instance.capacity_read, whole-action instance.deploy with flavor=production, instance.release_read) and journaled receipts replace Swamp workflows over ssh
-  %% deviation: Gateway computes RAM and pool headroom with capacity reservations across parallel deploys; preparation stops between deploys instead of freezing into swap
+  %% deviation: Gateway computes RAM and pool headroom with capacity reservations across parallel deploys; preparation freezes into swap between deploys (stopping when swap is absent or full)
   %% deviation: pre-verification failures switch back and run release_unused; unconditional post-deploy release_read updates Gateway records
-  %% not built yet: swap checks for frozen preparation
-  %% not built yet: freezing preparation container into swap (production sleep and wake)
   %% not built yet: guest-loopback SQL listeners
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -57,15 +55,11 @@ sequenceDiagram
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
     %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
-    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared` (each wake re-checks its role configuration and the shared volume, repairing a partly created preparation container), fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
-    Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12}
+    %%> - `build`: creates, starts, or thaws a frozen `prepare-instance-{id}` with `/srv/shared` (each wake re-checks its role configuration and the shared volume, repairing a partly created preparation container), fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
+    Note over A: Seal, clone candidate, park preparation<br/>built-{op} · instance-{id}-{sha12}
     %%> What it does:
     %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, and deletes `built-{op}`; the clone of the sealed snapshot is not digested again
-    %%> - `park`: stops `prepare-instance-{id}`
-    opt Not built yet (production park)
-      %% not built yet: freezing preparation container into swap (production sleep and wake)
-      Note over A: Freeze preparation into swap<br/>not built yet
-    end
+    %%> - `park`: freezes `prepare-instance-{id}` into swap via `orbit-power` (or stops it when swap is absent or full)
     Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every active Route `Host` within 60 s (`deployment.not_ready`)
