@@ -399,8 +399,6 @@ pub mod action {
     /// Params `{"instance_id", "schedule_id", "cascade"}`. Disables the timer and deletes the
     /// Schedule's files; without `cascade` it refuses while a run is active.
     pub const SCHEDULE_DESTROY: &str = "schedule.destroy";
-    /// Params `{"instance_id", "schedule_id", "lines"}`. The service's newest journal entries.
-    pub const SCHEDULE_LOGS: &str = "schedule.logs";
     /// Params `{"instance_id", "schedules": [{"schedule_id", "working_directory", "calendar",
     /// "command", "timeout_seconds", "desired"}]}`. Installs a new Instance's Schedules and
     /// removes every other Schedule its container holds.
@@ -508,7 +506,6 @@ pub mod action {
         SCHEDULE_DISABLE,
         SCHEDULE_RUN,
         SCHEDULE_DESTROY,
-        SCHEDULE_LOGS,
         SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
         INSTANCE_CONNECTION_ENVIRONMENT,
         INSTANCE_SYNC_ENVIRONMENT,
@@ -751,6 +748,44 @@ pub struct Progress {
     pub detail: Option<String>,
 }
 
+/// The desired state of a Schedule's systemd timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleTimerState {
+    Enabled,
+    Disabled,
+}
+
+impl ScheduleTimerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// One Schedule definition in an installation order or a production release.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleDefinition {
+    pub schedule_id: String,
+    pub working_directory: String,
+    pub calendar: String,
+    /// The secret command goes into the protected Schedule script.
+    pub command: String,
+    pub timeout_seconds: u32,
+    pub desired: ScheduleTimerState,
+}
+
+impl std::fmt::Debug for ScheduleDefinition {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("ScheduleDefinition")
+            .field("schedule_id", &self.schedule_id)
+            .field("desired", &self.desired)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How a Schedule run ended, Orbit's `ScheduleRunStatus`: `success` when systemd's service result is `success`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -782,8 +817,8 @@ pub struct ScheduleRun {
     pub result: String,
     /// The command's exit status when it exited; `None` when a signal or the timeout ended it.
     pub exit_code: Option<i32>,
-    /// The timer after the run: `enabled` when it is enabled and active, else `disabled`.
-    pub timer_state: String,
+    /// The observed timer state. A report recovered from a stopped release has no observation.
+    pub timer_state: Option<ScheduleTimerState>,
 }
 
 /// The Gateway's answer to a [`ScheduleRun`]: `ok` once the run is recorded or needs no record.
@@ -1037,7 +1072,6 @@ mod tests {
         assert_eq!(action::SCHEDULE_DISABLE, "schedule.disable");
         assert_eq!(action::SCHEDULE_RUN, "schedule.run");
         assert_eq!(action::SCHEDULE_DESTROY, "schedule.destroy");
-        assert_eq!(action::SCHEDULE_LOGS, "schedule.logs");
         assert_eq!(
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
             "schedule.install_instance_definitions"

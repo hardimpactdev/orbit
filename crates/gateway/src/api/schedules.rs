@@ -1,20 +1,17 @@
 //! Schedule routes: one shell command on a systemd calendar in an Instance's container.
 //!
-//! Fields, rules and codes follow Orbit's Laravel Gateway (`StoreScheduleRequest`, `ScheduleSpecificationValidator`,
-//! `ScheduleErrorCode`, `CreateScheduleAction`, `ActivateScheduleAction`, `RunScheduleAction`, `DestroyScheduleAction`,
-//! `ShowScheduleLogsAction`, `ScheduleData`). Omega runs Schedules only in Instances, only as systemd timers, and has no
-//! run records yet. The command is a secret: it is stored encrypted, shown only by `schedule:show`, and never in an
-//! Operation, a list or a log.
+//! Schedules run in Instance containers. The command is encrypted at rest and shown by the
+//! HTTP detail endpoint. Lists, MCP results, Operation records and events omit it.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
 };
 use chrono::Utc;
 use laravel::container::Inject;
-use orbit_proto::action;
+use orbit_proto::rpc::{ScheduleLogs, ScheduleLogsReply};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -40,13 +37,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("schedule:list", "/schedules", list);
     route.post("schedule:create", "/schedules", create);
     route.get("schedule:show", "/schedules/{schedule}", show);
-    route.http_only("schedule:show");
     route.delete("schedule:destroy", "/schedules/{schedule}", destroy);
-    route.post(
-        "schedule:activate",
-        "/schedules/{schedule}/activate",
-        activate,
-    );
+    route.post("schedule:enable", "/schedules/{schedule}/enable", enable);
     route.post("schedule:disable", "/schedules/{schedule}/disable", disable);
     route.post("schedule:run", "/schedules/{schedule}/run", run);
     route.get("schedule:logs", "/schedules/{schedule}/logs", logs);
@@ -214,8 +206,8 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     ))
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult {
-    Ok(data(view(&find(&id).await?, true)))
+async fn show(Path(id): Path<String>, tool: Option<Extension<crate::mcp::ToolCall>>) -> ApiResult {
+    Ok(data(view(&find(&id).await?, tool.is_none())))
 }
 
 // ---- create ----
@@ -274,9 +266,6 @@ async fn create(
                 }
                 if s.status == status::REMOVING {
                     return Err(state_invalid("The Schedule is being removed."));
-                }
-                if sdb::busy(&s.id).await? {
-                    return Err(busy(&s));
                 }
                 Schedule {
                     status: status::PROVISIONING.into(),
@@ -387,7 +376,7 @@ fn require_awake(i: &crate::db::instances::Instance) -> ApiResult<()> {
     Ok(())
 }
 
-/// A change of a Schedule (create, activate, disable, run) needs an `active`, awake Instance
+/// A change of a Schedule (create, enable, disable, run) needs an `active`, awake Instance
 /// (Orbit's `ScheduleTargetResolver` with `requireActive`). Logs and destroy follow Orbit's
 /// `forInspection` and `forRemoval` and check only [`require_awake`].
 fn require_active(i: &crate::db::instances::Instance) -> ApiResult<()> {
@@ -412,17 +401,11 @@ async fn admit_active(
     if held.status != status::ACTIVE {
         return Err(state_invalid(refusal));
     }
-    if sdb::busy(&held.id).await? {
-        return Err(busy(&held));
-    }
     wait_for_instance(state, held.instance_id).await?;
     super::transaction(async || {
         let s = find(id).await?;
         if s.status != status::ACTIVE {
             return Err(state_invalid(refusal));
-        }
-        if sdb::busy(&s.id).await? {
-            return Err(busy(&s));
         }
         let i = idb::get(s.instance_id)
             .await?
@@ -435,12 +418,12 @@ async fn admit_active(
     .await
 }
 
-async fn activate(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn enable(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let (s, op) = admit_active(
         &state,
         &id,
         ops::ENABLE,
-        "The Schedule cannot be activated in its current state.",
+        "The Schedule cannot be enabled in its current state.",
     )
     .await?;
     spawn_op(&state, ops::ENABLE, &s, op)
@@ -471,13 +454,13 @@ async fn run(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Respo
 /// Starts schedule.destroy. The Schedule is `removing` until the node has removed its files.
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let held = find(&id).await?;
-    if held.status == status::REMOVING || sdb::busy(&held.id).await? {
+    if held.status == status::REMOVING {
         return Err(busy(&held));
     }
     wait_for_instance(&state, held.instance_id).await?;
     let (s, op) = super::transaction(async || {
         let s = find(&id).await?;
-        if s.status == status::REMOVING || sdb::busy(&s.id).await? {
+        if s.status == status::REMOVING {
             return Err(busy(&s));
         }
         let i = idb::get(s.instance_id)
@@ -523,48 +506,40 @@ async fn logs(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
     require_awake(&i)?;
-    let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
-    let params = ops::placed(&i, params).ok_or_else(|| {
-        ApiError::conflict(
+    if i.is_production() && i.release_live.is_none() {
+        return Err(ApiError::conflict(
             "schedule.target_unavailable",
             format!("production Instance {} has no live release yet", i.id),
-        )
-    })?;
+        ));
+    }
     super::require_named_node_online(&state, &i.node, "schedule.node_unreachable").await?;
-    let out = operations::send_action(&state, &i.node, action::SCHEDULE_LOGS, params)
+    let mut values = redact::values([&i.environment]);
+    values.push(s.command.clone());
+    let instance_id = u64::try_from(i.id).map_err(|_| {
+        ApiError::conflict("schedule.target_unavailable", "The Instance ID is invalid.")
+    })?;
+    let call = ScheduleLogs {
+        instance_id,
+        schedule_id: s.id.clone(),
+        production: i.is_production(),
+        lines,
+        redact: values,
+    };
+    let out = operations::call(&state, &i.node, &call)
         .await
-        .map_err(|m| {
-            let (_, code) = ops::failure(&m, "logs", "schedule.logs_failed");
+        .map_err(|message| {
+            let code = message.split_once(':').map_or("", |(code, _)| code);
             if code == "schedule.target_inactive" {
-                return ApiError::conflict("schedule.target_inactive", m.to_string());
+                return ApiError::conflict("schedule.target_inactive", message);
             }
-            ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m.to_string())
+            ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), message)
         })?;
-    Ok(data(logs_answer(&s, &i.environment, lines, &out)?))
+    Ok(data(logs_answer(&s, lines, out, &call.redact)))
 }
 
-/// The logs answer from the agent's `{unit, output, truncated}`: the output with the Instance's `.env` values and the
-/// command redacted, and Orbit's `truncated`.
-fn logs_answer(
-    s: &Schedule,
-    environment: &serde_json::Map<String, Value>,
-    lines: u32,
-    out: &Value,
-) -> ApiResult<Value> {
-    let (Some(output), Some(truncated)) = (out["output"].as_str(), out["truncated"].as_bool())
-    else {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "schedule.logs_failed",
-            "the node answered without output and truncated",
-        ));
-    };
-    let mut values = redact::values([environment]);
-    values.push(s.command.clone());
-    let output = redact::log_text(output, &values);
-    Ok(
-        json!({"id": s.id, "name": s.name, "lines": lines, "output": output, "truncated": truncated}),
-    )
+fn logs_answer(s: &Schedule, lines: u32, out: ScheduleLogsReply, values: &[String]) -> Value {
+    let output = redact::log_text(&out.output, values);
+    json!({"id": s.id, "name": s.name, "lines": lines, "output": output, "truncated": out.truncated})
 }
 
 /// The static code of an agent failure, from Orbit's `ScheduleErrorCode` and the agent's codes.

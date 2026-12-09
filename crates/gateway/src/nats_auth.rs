@@ -1485,6 +1485,13 @@ pub(crate) mod tests {
                 output: format!("{} lines", call.lines),
             })
         }
+        fn schedule_logs(
+            &self,
+            _: orbit_proto::rpc::ScheduleLogs,
+        ) -> Result<orbit_proto::rpc::ScheduleLogsReply, String> {
+            Err("unexpected Schedule logs call".into())
+        }
+
         fn tool_scan(
             &self,
             _: orbit_proto::rpc::ToolScan,

@@ -438,6 +438,29 @@ fn output_over_the_bound_fails_and_kills() {
 }
 
 #[test]
+fn a_stdout_reader_can_stop_an_exec_at_its_bound() {
+    let fake = Fake::new(Script::Flood);
+    let argv = argv();
+    let output = fake
+        .local()
+        .exec_read_stdout(
+            "p",
+            "instance-7",
+            &command(&argv, None, 1024),
+            Instant::now() + Duration::from_secs(5),
+            |stream| {
+                let mut bytes = vec![0; 1024];
+                stream.read_exact(&mut bytes)?;
+                Ok(bytes)
+            },
+        )
+        .expect("a bounded stdout read");
+    assert_eq!(output.stdout, vec![b'x'; 1024]);
+    assert_eq!(fake.control(), [r#"{"command":"signal","signal":9}"#]);
+    assert_eq!(fake.logs(), Vec::<PathBuf>::new());
+}
+
+#[test]
 fn query_reads_only_paths_under_the_api() {
     let fake = Fake::new(Script::Echo);
     let local = fake.local();

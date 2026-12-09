@@ -54,14 +54,7 @@ pub fn read_newest_within(
     timeout: Duration,
 ) -> std::io::Result<Vec<u8>> {
     let mut child = command
-        .args(["--no-pager", "--quiet"])
-        .arg(format!("--unit={unit}"))
-        .args([
-            "--reverse",
-            &format!("--lines={lines}"),
-            TEXT_FORMAT[0],
-            TEXT_FORMAT[1],
-        ])
+        .args(newest_args(unit, lines))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -128,9 +121,22 @@ pub fn read_newest_within(
     output
 }
 
+/// Arguments shared by the host and the Incus exec journal readers.
+pub fn newest_args(unit: &str, lines: usize) -> [String; 7] {
+    [
+        "--no-pager".into(),
+        "--quiet".into(),
+        format!("--unit={unit}"),
+        "--reverse".into(),
+        format!("--lines={lines}"),
+        TEXT_FORMAT[0].into(),
+        TEXT_FORMAT[1].into(),
+    ]
+}
+
 /// Cuts journalctl's printed lines by [`EntryCut`] into newline-ended lines, and stops after
 /// `max_bytes` bytes.
-fn newest_cut<R: BufRead>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+pub fn newest_cut<R: BufRead>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut cut = EntryCut::default();
     let mut lines = Vec::new();
     let mut output = Vec::new();

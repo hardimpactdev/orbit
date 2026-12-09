@@ -8,7 +8,7 @@ description: "Add a Schedule every new development Instance of a Project gets."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Records the Project schedule in the Gateway database and returns `201 Created` with no node contact and no Operation. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Turn one on with [`schedule:activate`](/api/schedule/activate).
+- **Execution**: Records the Project schedule in the Gateway database and returns `201 Created` with no node contact and no Operation. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Turn one on with [`schedule:enable`](/api/schedule/enable).
 - **Validation** (all fields required; unknown JSON fields are refused with `422 validation_failed`):
   - `name`: 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique within the Project.
   - `environments`: list of 1 or 2 unique values from `production` and `development`. An Instance receives a Schedule only from Project schedules that name `development`.

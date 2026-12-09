@@ -164,6 +164,29 @@ impl Call for ProcessLogs {
     type Reply = ProcessLogsReply;
 }
 
+/// A Schedule's newest journal entries. The request is sealed because the values used to
+/// redact the reply include the Instance's environment and the Schedule command.
+#[derive(Serialize, Deserialize)]
+pub struct ScheduleLogs {
+    pub instance_id: u64,
+    pub schedule_id: String,
+    pub production: bool,
+    pub lines: u32,
+    pub redact: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleLogsReply {
+    pub unit: String,
+    pub output: String,
+    pub truncated: bool,
+}
+
+impl Call for ScheduleLogs {
+    const KIND: &'static str = kind::SCHEDULE_LOGS;
+    type Reply = ScheduleLogsReply;
+}
+
 /// `tool.scan`: each Tool Manager's installed packages on the node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolScan {}
@@ -326,6 +349,7 @@ pub mod kind {
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const INSTANCE_ACTIVITY: &str = "instance.activity";
     pub const PROCESS_LOGS: &str = "process.logs";
+    pub const SCHEDULE_LOGS: &str = "schedule.logs";
     pub const TOOL_SCAN: &str = "tool.scan";
     pub const DATABASE_TABLES: &str = "database.tables";
     pub const DATABASE_SCHEMA: &str = "database.schema";
@@ -337,6 +361,7 @@ pub mod kind {
         FIREWALL_LIST,
         INSTANCE_ACTIVITY,
         PROCESS_LOGS,
+        SCHEDULE_LOGS,
         TOOL_SCAN,
         DATABASE_TABLES,
         DATABASE_SCHEMA,
@@ -360,6 +385,7 @@ pub trait Handler: Send + Sync + 'static {
 
     fn instance_activity(&self, call: InstanceActivity) -> Result<ActivityReply, String>;
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String>;
+    fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String>;
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
     fn database_schema(&self, call: DatabaseSchema) -> Result<SchemaTables, String>;
@@ -442,6 +468,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::INSTANCE_ACTIVITY => run!(InstanceActivity, instance_activity),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
+        kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),
         kind::DATABASE_SCHEMA => run!(DatabaseSchema, database_schema),

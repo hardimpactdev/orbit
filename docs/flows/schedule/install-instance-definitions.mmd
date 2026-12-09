@@ -9,7 +9,7 @@ sequenceDiagram
   participant N as Instance container<br/>systemd · /etc/orbit/schedules
   Note over GW: Record Project schedules for Instance<br/>environments includes development
   %%> What it does:
-  %%> - during `instance.create`, loads Project schedules that name `development`
+  %%> - during `instance.create`, loads Project schedules that name `development` and starts a `schedule.install_instance_definitions` Operation
   %%> - records one Schedule per matching Project schedule with `desired_timer_state: disabled` and `status: provisioning`, adopting prior copies on a resumed create (`schedule.retry_conflict` if another Schedule already uses the name)
   GW->>A: Publish schedule.install_instance_definitions<br/>orbit.agent.{node}.orders
   %%> What it does:
@@ -28,7 +28,7 @@ sequenceDiagram
     A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
     Note over GW: Mark Schedules active<br/>keep timers disabled
     %%> Result:
-    %%> - marks each recorded Schedule `active` with `desired_timer_state: disabled`; activate any with `schedule:activate`
+    %%> - marks each Schedule `active` with its timer disabled and finishes the install Operation
   else agent error or timeout
     N--xA: Install failed
     A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts

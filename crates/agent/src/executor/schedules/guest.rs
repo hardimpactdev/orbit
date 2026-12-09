@@ -1,7 +1,6 @@
 //! The typed file and command calls that install Schedule units in an Instance container.
 
 use std::io;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use orbit_incus::{Executed, FileKind, FileOwner, FilePath, Local, LocalCommand};
@@ -22,6 +21,7 @@ pub struct Prepare {
     pub group: u32,
     pub enabled: bool,
     pub active: bool,
+    pub disabled: bool,
     pub calendar_valid: bool,
 }
 
@@ -75,11 +75,14 @@ pub trait Guest {
             .group_id(&input.context.group)
             .ok_or_else(|| failed("schedule-group"))?;
         let calendar_valid = self.analyze(&["calendar", &input.calendar]);
+        let installed = self.unit_state("is-enabled", unit);
+        let running = self.unit_state("is-active", unit);
         Ok(Prepare {
             calendar_valid,
             group,
-            enabled: self.unit_state("is-enabled", unit) == "enabled",
-            active: self.unit_state("is-active", unit) == "active",
+            enabled: installed == "enabled",
+            active: running == "active",
+            disabled: installed == "disabled" && matches!(running.as_str(), "inactive" | "failed"),
         })
     }
 
@@ -113,6 +116,66 @@ pub trait Guest {
         } else {
             Err(failed("install"))
         }
+    }
+
+    fn start_service(
+        &mut self,
+        user: &str,
+        directory: &str,
+        unit: &str,
+    ) -> Result<(), ScheduleError> {
+        if !self.runnable(user, directory) {
+            return Err(ScheduleError::TargetUnavailable {});
+        }
+        if self.systemctl(&["start", "--no-block", unit]) {
+            Ok(())
+        } else {
+            Err(failed("run"))
+        }
+    }
+
+    fn quiesce(
+        &mut self,
+        paths: &Paths,
+        timer_present: bool,
+        cascade: bool,
+    ) -> Result<(), ScheduleError> {
+        if !self.systemctl(&["disable", "--now", &paths.timer_unit]) && timer_present {
+            return Err(failed("remove"));
+        }
+        if cascade {
+            return Ok(());
+        }
+        match self.unit_state("is-active", &paths.service_unit).as_str() {
+            "" => Err(failed("inspect-service")),
+            "inactive" | "failed" | "unknown" => Ok(()),
+            _ => Err(ScheduleError::Busy {}),
+        }
+    }
+
+    fn finish_removal(&mut self, paths: &Paths) -> Result<(), ScheduleError> {
+        if !self.systemctl(&["daemon-reload"]) {
+            return Err(failed("remove"));
+        }
+        self.systemctl(&["reset-failed", &paths.service_unit]);
+        self.systemctl(&["reset-failed", &paths.timer_unit]);
+        Ok(())
+    }
+
+    fn restore_state(&mut self, timer: &str, state: Option<(bool, bool)>) -> bool {
+        let reloaded = self.systemctl(&["daemon-reload"]);
+        if let Some((enabled, active)) = state {
+            let enabled = self.systemctl(&[if enabled { "enable" } else { "disable" }, timer]);
+            let active = self.systemctl(&[if active { "start" } else { "stop" }, timer]);
+            reloaded && enabled && active
+        } else {
+            self.systemctl(&["reset-failed", timer]);
+            reloaded
+        }
+    }
+
+    fn start_reporter(&mut self, unit: &str) -> bool {
+        self.systemctl(&["daemon-reload"]) && self.systemctl(&["enable", "--now", unit])
     }
 
     /// The unit's newest journal entries, cut as `process.logs` cuts them.
@@ -223,28 +286,14 @@ impl Guest for Container {
         gid: u32,
         mode: u32,
     ) -> io::Result<()> {
-        let directory = format!("{path}.orbit-new-{}", uuid::Uuid::new_v4());
-        // Incus sets a new file's mode after transferring its contents.
         Local::default()
-            .make_dir(
-                self.file(&directory)?,
-                FileOwner {
-                    uid,
-                    gid: 0,
-                    mode: 0o700,
-                },
+            .file_ensure(
+                self.file(path)?,
+                FileOwner { uid, gid, mode },
+                content.as_bytes(),
                 deadline(),
             )
-            .map_err(file_error)?;
-        let staged = format!("{directory}/content");
-        let result = self
-            .stage(&staged, content, uid, gid, mode)
-            .and_then(|()| self.rename(&staged, path));
-        if result.is_err() {
-            let _ = self.remove(&staged);
-        }
-        let _ = self.remove(&directory);
-        result
+            .map_err(file_error)
     }
 
     fn stage(
@@ -386,10 +435,13 @@ printf '%s\n%s\n%s\n%s\n' "$gid" "$enabled" "$active" "$calendar"
                     .next()
                     .and_then(|line| line.parse().ok())
                     .ok_or_else(|| failed("schedule-group"))?;
+                let installed = lines.next().unwrap_or_default();
+                let running = lines.next().unwrap_or_default();
                 Ok(Prepare {
                     group,
-                    enabled: lines.next() == Some("enabled"),
-                    active: lines.next() == Some("active"),
+                    enabled: installed == "enabled",
+                    active: running == "active",
+                    disabled: installed == "disabled" && matches!(running, "inactive" | "failed"),
                     calendar_valid: lines.next() == Some("valid"),
                 })
             }
@@ -441,16 +493,135 @@ mv -f -T -- "$4" "$5" && mv -f -T -- "$6" "$7" && systemctl daemon-reload && set
         }
     }
 
-    fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
-        let mut command = Command::new("incus");
-        command.args([
-            "exec",
-            "--project",
-            &self.project,
-            &self.name,
-            "--",
-            "journalctl",
+    fn start_service(
+        &mut self,
+        user: &str,
+        directory: &str,
+        unit: &str,
+    ) -> Result<(), ScheduleError> {
+        let script = r#"
+runuser -u "$1" -- test -d "$2" || exit 10
+systemctl start --no-block -- "$3"
+"#;
+        match self
+            .run(&["sh", "-c", script, "sh", user, directory, unit])
+            .map(|out| out.code)
+        {
+            Ok(0) => Ok(()),
+            Ok(10) => Err(ScheduleError::TargetUnavailable {}),
+            _ => Err(failed("run")),
+        }
+    }
+
+    fn quiesce(
+        &mut self,
+        paths: &Paths,
+        timer_present: bool,
+        cascade: bool,
+    ) -> Result<(), ScheduleError> {
+        let script = r#"
+systemctl disable --now -- "$1" || [ "$3" = absent ] || exit 10
+[ "$4" = cascade ] && exit 0
+case "$(systemctl is-active -- "$2")" in
+    inactive|failed|unknown) exit 0 ;;
+    "") exit 11 ;;
+    *) exit 12 ;;
+esac
+"#;
+        let result = self.run(&[
+            "sh",
+            "-c",
+            script,
+            "sh",
+            &paths.timer_unit,
+            &paths.service_unit,
+            if timer_present { "present" } else { "absent" },
+            if cascade { "cascade" } else { "standalone" },
         ]);
-        crate::executor::processes::journal::read_newest_with(command, unit, lines, max_bytes)
+        match result.map(|out| out.code) {
+            Ok(0) => Ok(()),
+            Ok(11) => Err(failed("inspect-service")),
+            Ok(12) => Err(ScheduleError::Busy {}),
+            _ => Err(failed("remove")),
+        }
+    }
+
+    fn finish_removal(&mut self, paths: &Paths) -> Result<(), ScheduleError> {
+        let script = r#"
+systemctl daemon-reload || exit 1
+systemctl reset-failed -- "$1" "$2" || :
+"#;
+        self.ok(&[
+            "sh",
+            "-c",
+            script,
+            "sh",
+            &paths.service_unit,
+            &paths.timer_unit,
+        ])
+        .map(drop)
+        .map_err(|_| failed("remove"))
+    }
+
+    fn restore_state(&mut self, timer: &str, state: Option<(bool, bool)>) -> bool {
+        let script = r#"
+status=0
+systemctl daemon-reload || status=1
+if [ "$2" = missing ]; then
+    systemctl reset-failed -- "$1" || :
+else
+    systemctl "$2" -- "$1" || status=1
+    systemctl "$3" -- "$1" || status=1
+fi
+exit "$status"
+"#;
+        let (enable, start) = state.map_or(("missing", ""), |(enabled, active)| {
+            (
+                if enabled { "enable" } else { "disable" },
+                if active { "start" } else { "stop" },
+            )
+        });
+        self.succeeds(&["sh", "-c", script, "sh", timer, enable, start])
+    }
+
+    fn start_reporter(&mut self, unit: &str) -> bool {
+        self.succeeds(&[
+            "sh",
+            "-c",
+            r#"systemctl daemon-reload && systemctl enable --now -- "$1""#,
+            "sh",
+            unit,
+        ])
+    }
+
+    fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
+        use crate::executor::processes::journal;
+        let argv = std::iter::once(journal::JOURNALCTL.to_owned())
+            .chain(journal::newest_args(unit, lines))
+            .collect::<Vec<_>>();
+        let output = Local::default()
+            .exec_read_stdout(
+                &self.project,
+                &self.name,
+                &LocalCommand {
+                    argv: &argv,
+                    uid: 0,
+                    gid: 0,
+                    cwd: "/",
+                    stdin: None,
+                    max_output: max_bytes,
+                },
+                Instant::now() + journal::READ_TIMEOUT,
+                move |reader| journal::newest_cut(reader, max_bytes),
+            )
+            .map_err(file_error)?;
+        if output.code == 0 {
+            Ok(output.stdout)
+        } else {
+            Err(io::Error::other(format!(
+                "journalctl exited with {}",
+                output.code
+            )))
+        }
     }
 }

@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Paths, ScheduleError, failed};
+use super::{Desired, Paths, ScheduleError, failed};
 
 const MARKER: &str = "X-Orbit-Schedule-ID=";
 const CONTEXT: &str = "# X-Orbit-Execution-Context=";
@@ -37,13 +37,6 @@ pub struct Intent {
     pub calendar: String,
     pub command: String,
     pub timeout_seconds: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Desired {
-    Enabled,
-    Disabled,
 }
 
 pub struct Artifacts {

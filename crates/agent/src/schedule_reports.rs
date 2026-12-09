@@ -73,7 +73,7 @@ pub async fn serve(
                     .await
                     .map_err(|error| error.to_string())
                     .and_then(|held| held);
-                    if held.as_ref().is_ok_and(|held| !held.is_empty()) {
+                    if !matches!(&held, Ok(held) if held.is_empty()) {
                         queued.notify_one();
                     }
                     held
@@ -195,9 +195,13 @@ async fn send_queue(client: &async_nats::Client, subject: &str, settings: &Setti
         match tokio::task::spawn_blocking(move || runs::acknowledge(&ended)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(%error, schedule = %id, "remove reported Schedule run")
+                all = false;
+                tracing::warn!(%error, schedule = %id, "remove reported Schedule run");
             }
-            Err(error) => tracing::warn!(%error, schedule = %id, "remove reported Schedule run"),
+            Err(error) => {
+                all = false;
+                tracing::warn!(%error, schedule = %id, "remove reported Schedule run");
+            }
         }
     }
     all

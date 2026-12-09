@@ -47,6 +47,9 @@ pub const EVENT_TYPES: &[&str] = &[
     "process.created",
     "process.updated",
     "process.deleted",
+    "schedule.created",
+    "schedule.updated",
+    "schedule.deleted",
     "operation.created",
     "operation.updated",
     "activity.created",
@@ -125,6 +128,7 @@ pub enum Record<'a> {
     Instance(i64),
     Route(i64),
     Process(i64),
+    Schedule(&'a str),
     Operation(Uuid),
     Activity(i64),
 }
@@ -136,6 +140,7 @@ impl Record<'_> {
             Self::Instance(_) => "instance",
             Self::Route(_) => "route",
             Self::Process(_) => "process",
+            Self::Schedule(_) => "schedule",
             Self::Operation(_) => "operation",
             Self::Activity(_) => "activity",
         }
@@ -143,7 +148,7 @@ impl Record<'_> {
 
     fn id(self) -> String {
         match self {
-            Self::Node(name) => name.to_owned(),
+            Self::Node(name) | Self::Schedule(name) => name.to_owned(),
             Self::Instance(id) | Self::Route(id) | Self::Process(id) | Self::Activity(id) => {
                 id.to_string()
             }
@@ -158,6 +163,7 @@ impl Record<'_> {
             Self::Instance(_) => INSTANCE_SNAPSHOT,
             Self::Route(_) => ROUTE_SNAPSHOT,
             Self::Process(_) => PROCESS_SNAPSHOT,
+            Self::Schedule(_) => SCHEDULE_SNAPSHOT,
             Self::Operation(_) => OPERATION_SNAPSHOT,
             Self::Activity(_) => ACTIVITY_SNAPSHOT,
         }
@@ -178,6 +184,10 @@ impl Record<'_> {
                 "SELECT json_object('id', id, 'name', name, 'node', node, 'instance_id', instance_id)
                  FROM processes WHERE id = ?1"
             }
+            Self::Schedule(_) => {
+                "SELECT json_object('id', s.id, 'name', s.name, 'node', i.node, 'instance_id', s.instance_id)
+                 FROM schedules s JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
+            }
             Self::Operation(_) | Self::Activity(_) => return None,
         })
     }
@@ -185,7 +195,7 @@ impl Record<'_> {
     async fn read(self, statement: &'static str) -> db::Result<Option<String>> {
         let query = db::sql(statement)?;
         let query = match self {
-            Self::Node(name) => query.bind(name.to_owned()),
+            Self::Node(name) | Self::Schedule(name) => query.bind(name.to_owned()),
             Self::Instance(id) | Self::Route(id) | Self::Process(id) | Self::Activity(id) => {
                 query.bind(id)
             }
@@ -227,6 +237,16 @@ const PROCESS_SNAPSHOT: &str = "SELECT json_object(
     'desired_state', p.desired_state, 'status', p.status, 'runtime_status', p.runtime_status,
     'updated_at', p.updated_at)
     FROM processes p WHERE p.id = ?1";
+
+const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
+    'id', s.id, 'node', i.node, 'target_type', 'instance', 'target_id', s.instance_id,
+    'project_schedule_id', s.project_schedule_id, 'name', s.name, 'calendar', s.calendar,
+    'timeout_seconds', s.timeout_seconds, 'desired_timer_state', s.desired_timer_state,
+    'status', s.status, 'failed_step', s.failed_step, 'error_code', s.error_code,
+    'last_run_at', s.last_run_at, 'last_run_status', s.last_run_status,
+    'last_run_exit_code', s.last_run_exit_code, 'timer_state', s.timer_state,
+    'created_at', s.created_at, 'updated_at', s.updated_at)
+    FROM schedules s JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1";
 
 const OPERATION_SNAPSHOT: &str = "SELECT json_object(
     'id', o.id, 'node', o.node, 'kind', o.kind, 'status', o.status, 'error', o.error,
@@ -648,6 +668,13 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "runtime_status": p.runtime_status,
                 "updated_at": parse_ts(&p.updated_at)?,
             }))
+        }
+        "schedule.created" | "schedule.updated" => {
+            let mut s: Value = serde_json::from_str(snapshot).ok()?;
+            for key in ["created_at", "updated_at", "last_run_at"] {
+                s[key] = json!(parse_opt_ts(s[key].as_str()));
+            }
+            Some(s)
         }
         "operation.created" | "operation.updated" => {
             let o: StoredOperation = serde_json::from_str(snapshot).ok()?;
@@ -1109,6 +1136,27 @@ mod tests {
                 "updated_at",
             ],
             "process.deleted" => vec!["id", "name", "node", "instance_id"],
+            "schedule.created" | "schedule.updated" => vec![
+                "id",
+                "node",
+                "target_type",
+                "target_id",
+                "project_schedule_id",
+                "name",
+                "calendar",
+                "timeout_seconds",
+                "desired_timer_state",
+                "status",
+                "failed_step",
+                "error_code",
+                "last_run_at",
+                "last_run_status",
+                "last_run_exit_code",
+                "timer_state",
+                "created_at",
+                "updated_at",
+            ],
+            "schedule.deleted" => vec!["id", "name", "node", "instance_id"],
             "operation.created" | "operation.updated" => vec![
                 "id",
                 "node",
@@ -1143,7 +1191,7 @@ mod tests {
     /// Every core record event carries its fixed envelope and snapshot.
     #[laravel::test(app = crate::app::testing)]
     async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: Application) {
-        use crate::db::{activities, instances, processes, routes};
+        use crate::db::{activities, instances, processes, routes, schedules};
 
         let s = state(&app).await;
         fleet(&s).await;
@@ -1228,6 +1276,41 @@ mod tests {
             .await
             .unwrap();
         expected.push(("process.updated", json!(p.id)));
+
+        let schedule = schedules::Schedule {
+            id: Uuid::new_v4().to_string(),
+            instance_id: i.id,
+            project_schedule_id: None,
+            name: "scheduler".into(),
+            calendar: "minutely".into(),
+            command: "secret schedule command".into(),
+            timeout_seconds: 60,
+            desired_timer_state: schedules::desired::ENABLED.into(),
+            status: schedules::status::ACTIVE.into(),
+            failed_step: None,
+            error_code: None,
+            created_at: now,
+            updated_at: now,
+            last_run: Default::default(),
+        };
+        schedules::save(&schedule).await.unwrap();
+        schedules::record_run(
+            &schedule.id,
+            &schedules::LastRun {
+                last_run_at: Some(now),
+                last_run_status: Some("success".into()),
+                last_run_exit_code: Some(0),
+                timer_state: Some("enabled".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        schedules::delete(&schedule.id).await.unwrap();
+        expected.extend(
+            ["schedule.created", "schedule.updated", "schedule.deleted"]
+                .map(|kind| (kind, json!(schedule.id))),
+        );
 
         // operation.* (record_operation_*, record_operation_progress_*) and activity.created.
         let mut op = crate::operations::record("dev", "node.action", json!({"kind": "ping"}))

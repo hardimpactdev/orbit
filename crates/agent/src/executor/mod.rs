@@ -64,6 +64,8 @@ pub struct Context {
     pub subject_prefix: String,
     /// Enables the registry subscription after the websocket listener comes up.
     pub websocket_enabled: tokio::sync::watch::Sender<bool>,
+    /// Wakes delivery when a Schedule run reaches the durable queue.
+    pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
     /// The node's live log streams.
     pub logs: logs::Hub,
     /// The private DNS server the `vpn` node runs.
@@ -161,7 +163,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::SCHEDULE_DISABLE => schedules::disable_action(ctx, &req.params),
         action::SCHEDULE_RUN => schedules::run_action(ctx, &req.params),
         action::SCHEDULE_DESTROY => schedules::destroy_action(ctx, &req.params),
-        action::SCHEDULE_LOGS => schedules::logs_action(ctx, &req.params),
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
             schedules::install_instance_definitions_action(ctx, &req.params)
         }
@@ -266,6 +267,7 @@ pub(crate) mod tests {
             nats: None,
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             subject_prefix: "orbit".into(),
+            schedule_runs_queued: Default::default(),
             logs: logs::Hub::detached(),
             dns: vpn::dns::Dns::detached(&state),
         }

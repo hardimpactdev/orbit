@@ -370,7 +370,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     // Schedules
     secret_endpoint("POST", "/api/v1/schedules", "schedule.create", &["command"]),
     endpoint("DELETE", "/api/v1/schedules/{}", "schedule.destroy"),
-    endpoint("POST", "/api/v1/schedules/{}/activate", "schedule.enable"),
+    endpoint("POST", "/api/v1/schedules/{}/enable", "schedule.enable"),
     endpoint("POST", "/api/v1/schedules/{}/disable", "schedule.disable"),
     endpoint("POST", "/api/v1/schedules/{}/run", "schedule.run"),
     // Tools & APT repositories

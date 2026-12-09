@@ -131,7 +131,6 @@ mod tests {
             instance_of(action::PROCESS_CREATE, &json!({"process_id": 3})),
             None
         );
-        assert_eq!(instance_of(action::SCHEDULE_LOGS, &i), None);
         assert_eq!(instance_of(action::INSTANCE_LOGS, &i), None);
     }
 

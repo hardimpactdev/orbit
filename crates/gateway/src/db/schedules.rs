@@ -1,6 +1,8 @@
 //! Schedules on Instances and a Project's Project schedules. A Schedule's command is a secret: it is stored encrypted,
 //! and a Project schedule's spec, which holds the command, is too.
 
+use crate::realtime::{self, Record};
+
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde::Serialize;
@@ -154,6 +156,11 @@ pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
 
 /// Inserts the Schedule or replaces every column of the one with its id.
 pub async fn save(s: &Schedule) -> Result<()> {
+    let exists = sql("SELECT EXISTS (SELECT 1 FROM schedules WHERE id = ?1)")?
+        .bind(&s.id)
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false);
     sql(
         "INSERT INTO schedules (id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds,
              desired_timer_state, status, failed_step, error_code, created_at, updated_at)
@@ -178,7 +185,11 @@ pub async fn save(s: &Schedule) -> Result<()> {
     .bind(ts(s.updated_at))
     .statement()
     .await?;
-    Ok(())
+    if exists {
+        realtime::updated(Record::Schedule(&s.id)).await
+    } else {
+        realtime::created(Record::Schedule(&s.id)).await
+    }
 }
 
 /// Sets the status and the failure, if any: `error` is `(failed_step, error_code)`.
@@ -196,7 +207,7 @@ pub async fn set_state(
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Schedule(id)).await
 }
 
 pub async fn set_desired(id: &str, desired: &str, now: DateTime<Utc>) -> Result<()> {
@@ -206,7 +217,7 @@ pub async fn set_desired(id: &str, desired: &str, now: DateTime<Utc>) -> Result<
         .bind(ts(now))
         .update()
         .await?;
-    Ok(())
+    realtime::updated(Record::Schedule(id)).await
 }
 
 /// Records a run that ended at `run.last_run_at`, unless the Schedule is being removed or already holds that run or a
@@ -216,7 +227,7 @@ pub async fn record_run(id: &str, run: &LastRun, now: DateTime<Utc>) -> Result<b
         .last_run_at
         .ok_or_else(|| laravel::Error::msg("a recorded run has its end time"))?;
     let changed = sql(
-        "UPDATE schedules SET last_run_at = ?2, last_run_status = ?3, last_run_exit_code = ?4, timer_state = ?5,
+        "UPDATE schedules SET last_run_at = ?2, last_run_status = ?3, last_run_exit_code = ?4, timer_state = COALESCE(?5, timer_state),
              updated_at = ?6
          WHERE id = ?1 AND status != 'removing' AND (last_run_at IS NULL OR julianday(last_run_at) < julianday(?2))",
     )?
@@ -228,25 +239,22 @@ pub async fn record_run(id: &str, run: &LastRun, now: DateTime<Utc>) -> Result<b
     .bind(ts(now))
     .update()
     .await?;
+    if changed > 0 {
+        realtime::updated(Record::Schedule(id)).await?;
+    }
     Ok(changed > 0)
 }
 
 pub async fn delete(id: &str) -> Result<()> {
-    sql("DELETE FROM schedules WHERE id = ?1")?
-        .bind(id)
-        .delete()
-        .await?;
-    Ok(())
-}
-
-/// Whether an Operation still runs for the Schedule.
-pub async fn busy(id: &str) -> Result<bool> {
-    sql("SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind LIKE 'schedule.%'
-             AND json_extract(params, '$.schedule_id') = ?1)")?
-    .bind(id)
-    .scalar()
-    .await?
-    .ok_or_else(|| laravel::Error::msg("query returned no row"))
+    crate::db::transaction(async |_| {
+        realtime::deleted(Record::Schedule(id)).await?;
+        sql("DELETE FROM schedules WHERE id = ?1")?
+            .bind(id)
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 // ---- Project schedules ----

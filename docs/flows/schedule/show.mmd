@@ -23,9 +23,9 @@ sequenceDiagram
   %%> - no node contact, no Operation, no JetStream order
   alt found
     D-->>G: Schedule row
-    G-->>C: 200 OK<br/>data (includes command)
+    G-->>C: 200 OK<br/>Schedule and latest run
     %%> Returns:
-    %%> - the Schedule record including its decrypted `command`
+    %%> - the Schedule record with its decrypted `command` in the HTTP response
   else refused
     G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:

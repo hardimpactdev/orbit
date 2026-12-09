@@ -14,16 +14,25 @@ use crate::{
 };
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let prefix = state.subject_prefix.clone();
-    let mut sub = state
+    let sub = subscribe(&state).await?;
+    receive(state, sub).await
+}
+
+async fn subscribe(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
+    let sub = state
         .nats
-        .subscribe(subject::schedule_runs_all(&prefix))
+        .subscribe(subject::schedule_runs_all(&state.subject_prefix))
         .await?;
+    state.nats.flush().await?;
+    Ok(sub)
+}
+
+async fn receive(state: AppState, mut sub: async_nats::Subscriber) -> anyhow::Result<()> {
     while let Some(msg) = sub.next().await {
         let Some(reply) = msg.reply.clone() else {
             continue;
         };
-        let answer = answer(&prefix, &msg.subject, &msg.payload).await;
+        let answer = answer(&state.subject_prefix, &msg.subject, &msg.payload).await;
         let payload = serde_json::to_vec(&answer)?;
         if let Err(err) = state.nats.publish(reply, payload.into()).await {
             tracing::warn!(%err, "answer a Schedule run report");
@@ -41,12 +50,12 @@ pub async fn answer(prefix: &str, subject: &str, payload: &[u8]) -> ScheduleRunR
     };
     let run: ScheduleRun = match serde_json::from_slice(payload) {
         Ok(run) => run,
-        Err(err) => {
-            tracing::warn!(%node, %err, "bad Schedule run report");
+        Err(_) => {
+            tracing::warn!(%node, "bad Schedule run report");
             return ScheduleRunReply { ok: false };
         }
     };
-    match record(node, &run).await {
+    match crate::db::transaction(async |_| record(node, &run).await).await {
         Ok(()) => ScheduleRunReply { ok: true },
         Err(err) => {
             tracing::error!(%node, schedule = %run.schedule_id, %err, "record Schedule run");
@@ -56,6 +65,9 @@ pub async fn answer(prefix: &str, subject: &str, payload: &[u8]) -> ScheduleRunR
 }
 
 async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
+    if uuid::Uuid::try_parse(&run.schedule_id).is_err() {
+        return Ok(());
+    }
     let Some(s) = sdb::get(&run.schedule_id).await? else {
         tracing::debug!(%node, schedule = %run.schedule_id, "run of an unknown Schedule dropped");
         return Ok(());
@@ -65,19 +77,11 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         tracing::warn!(%node, schedule = %s.id, "a node that does not host the Schedule reported its run");
         return Ok(());
     }
-    if !matches!(
-        run.timer_state.as_str(),
-        sdb::desired::ENABLED | sdb::desired::DISABLED
-    ) {
-        return Err(laravel::Error::msg(
-            "the timer state is enabled or disabled",
-        ));
-    }
     let last = sdb::LastRun {
         last_run_at: Some(run.finished_at),
         last_run_status: Some(run.status.as_str().to_owned()),
         last_run_exit_code: run.exit_code.map(i64::from),
-        timer_state: Some(run.timer_state.clone()),
+        timer_state: run.timer_state.map(|state| state.as_str().to_owned()),
     };
     sdb::record_run(&s.id, &last, Utc::now()).await?;
     Ok(())
@@ -133,7 +137,7 @@ mod tests {
             }
             .into(),
             exit_code: exit,
-            timer_state: "enabled".into(),
+            timer_state: Some(orbit_proto::ScheduleTimerState::Enabled),
         })
         .unwrap()
     }
@@ -188,5 +192,38 @@ mod tests {
                 .await
                 .ok
         );
+    }
+    #[laravel::test(app = crate::app::testing)]
+    async fn nats_schedule_run_reaches_the_database_before_the_ack(app: laravel::Application) {
+        use crate::api::tests::state;
+        use crate::nats_auth::tests::Live;
+        let key = nkeys::KeyPair::new_user();
+        let Some(live) = Live::start(&[("n1", &key)]).await else {
+            return;
+        };
+        let node = live.node("n1", &key).await;
+        let mut gateway = (*state(&app).await).clone();
+        gateway.nats = live.gateway.clone();
+        gateway.subject_prefix = PREFIX.into();
+        let sub = subscribe(&gateway).await.unwrap();
+        let listener = laravel::task::spawn(receive(gateway, sub));
+
+        let s = schedule().await;
+        let msg = node
+            .request(
+                subject::schedule_runs(PREFIX, "n1"),
+                report(&s, 1_765_000_000, Some(2)).into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            serde_json::from_slice::<ScheduleRunReply>(&msg.payload)
+                .unwrap()
+                .ok
+        );
+        let persisted = sdb::get(&s.id).await.unwrap().unwrap().last_run;
+        assert_eq!(persisted.last_run_exit_code, Some(2));
+        assert_eq!(persisted.last_run_status.as_deref(), Some("error"));
+        listener.abort();
     }
 }

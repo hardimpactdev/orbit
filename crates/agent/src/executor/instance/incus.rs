@@ -94,34 +94,6 @@ pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, Strin
     }))
 }
 
-/// Runs `incus list` for Schedule run collection under `timeout <secs>` and answers its standard output.
-/// Errors include the program, its verb and the tail of standard error.
-pub fn command(secs: u64, argv: &[&str]) -> Result<String, String> {
-    let label = match argv {
-        [program, verb, ..] if !verb.starts_with('-') => format!("{program} {verb}"),
-        [program, ..] => (*program).to_owned(),
-        [] => return Err("no command".into()),
-    };
-    let out = std::process::Command::new("timeout")
-        .arg("--kill-after=10")
-        .arg(secs.to_string())
-        .args(argv)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{label}: {e}"))?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-    if out.status.code() == Some(124) {
-        return Err(format!("{label} did not finish within {secs}s"));
-    }
-    Err(format!(
-        "{label} exited with {}: {}",
-        out.status,
-        tail(&String::from_utf8_lossy(&out.stderr), 5)
-    ))
-}
-
 /// Runs `argv` in the container as root within `secs` and answers its standard output. A command that exits other than 0
 /// fails with the tail of its standard error; its arguments, which may carry a step's command, stay out of the error.
 pub fn exec(project: &str, name: &str, secs: u64, argv: &[&str]) -> Result<String, String> {

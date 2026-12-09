@@ -345,7 +345,10 @@ fn installs_repeatedly_without_changing_files() {
     let mut fixture = Fixture::new();
     fixture.install().unwrap();
     let before = fixture.files();
+    let script_path = fixture.t.guest.at(&fixture.paths().script);
+    let inode = fs::metadata(&script_path).unwrap().ino();
     fixture.install().unwrap();
+    assert_eq!(fs::metadata(&script_path).unwrap().ino(), inode);
     assert_eq!(fixture.files(), before);
     assert_eq!(fixture.state("is-enabled"), "enabled");
     assert_eq!(fixture.state("is-active"), "active");

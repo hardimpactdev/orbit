@@ -6,10 +6,11 @@ use std::sync::Arc;
 use orbit_proto::rpc::{
     ActivityReply, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables,
     FirewallList, Handler, InstanceActivity, ProcessLogs, ProcessLogsReply, QueryRows,
-    SchemaTables, TableNames, ToolScan, ToolScanReply, WebsocketHealth,
+    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, ToolScan, ToolScanReply,
+    WebsocketHealth,
 };
 
-use super::{Context, bus::Running, database, firewall, journal::Journal, processes};
+use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
 
 /// Answers calls with the agent's [`Context`].
 pub struct Calls(pub Arc<Context>, pub Running, pub Journal);
@@ -41,6 +42,10 @@ impl Handler for Calls {
 
     fn process_logs(&self, call: ProcessLogs) -> Result<ProcessLogsReply, String> {
         redacted(processes::logs_call(&self.0, &call))
+    }
+
+    fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String> {
+        redacted(schedules::logs_call(&self.0, &call))
     }
 
     fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {

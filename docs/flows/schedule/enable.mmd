@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% command: schedule:activate
+  %% command: schedule:enable
   %% kind: schedule.enable
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -10,11 +10,11 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>systemd timer
-  C->>GW: schedule:activate<br/>POST /api/v1/schedules/{schedule}/activate
+  C->>GW: schedule:enable<br/>POST /api/v1/schedules/{schedule}/enable
   %%> Request:
-  %%> - `POST /api/v1/schedules/{schedule}/activate`
+  %%> - `POST /api/v1/schedules/{schedule}/enable`
   %%> - path parameter: `schedule` (UUID)
-  %%> - MCP: `tools/call schedule-activate`
+  %%> - MCP: `tools/call schedule-enable`
   Note over GW: Admit active Schedule<br/>schedule.enable Operation
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`)

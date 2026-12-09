@@ -2174,6 +2174,20 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
             let proj = db::projects::get_project("crm").await.unwrap().unwrap();
             let inst = idb::by_name(proj.id, "default").await.unwrap().unwrap();
             assert_eq!(inst.status, idb::status::ACTIVE);
+            let installed = db::list_operations(
+                &db::OperationFilter {
+                    kind: Some(action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS),
+                    ..Default::default()
+                },
+                2,
+            )
+            .await
+            .unwrap();
+            assert_eq!(installed.len(), 1);
+            let install = db::get_operation(installed[0].1.id).await.unwrap().unwrap();
+            assert_eq!(install.status, db::Status::Succeeded);
+            assert_eq!(install.input["instance_id"], inst.id);
+            assert_eq!(install.input["parent_operation_id"], done["id"]);
             let shop_db = ddb::get_database("shop").await.unwrap().unwrap();
             let analytics_db = ddb::get_database("analytics").await.unwrap().unwrap();
             let targets = ddb::targets(inst.id).await.unwrap();

@@ -9973,7 +9973,7 @@
         "tags": [
           "Schedules"
         ],
-        "description": "Returns one Schedule, including its decrypted `command`.",
+        "description": "Returns one Schedule. The HTTP response includes its decrypted `command`. The MCP tool omits the command.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
@@ -10051,9 +10051,9 @@
         }
       }
     },
-    "/api/v1/schedules/{schedule}/activate": {
+    "/api/v1/schedules/{schedule}/enable": {
       "post": {
-        "operationId": "schedule-activate",
+        "operationId": "schedule-enable",
         "summary": "Activate a Schedule",
         "tags": [
           "Schedules"
@@ -10196,7 +10196,7 @@
         "tags": [
           "Schedules"
         ],
-        "description": "Returns the newest journal entries of the Schedule's service, newest first, with Instance `.env` values and the Schedule command redacted.",
+        "description": "Returns the Schedule service journal, newest first, with the Instance’s stored `.env` secrets and Schedule command redacted. This read starts no Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ScheduleId"
@@ -10240,7 +10240,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Schedule is not `active` (`schedule.state_invalid`), or the Instance or its container is asleep (`schedule.target_inactive`). A `failed` Instance still shows its Schedule logs.",
+            "description": "The Schedule is not active (`schedule.state_invalid`), its Instance is asleep (`schedule.target_inactive`), or its production Instance has no live release (`schedule.target_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

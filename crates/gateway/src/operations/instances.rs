@@ -627,9 +627,7 @@ async fn create_phases(
     let schedules = match load_step(STEP_CREATE_SCHEDULES).await? {
         Some(saved) => saved,
         None => {
-            let installed = super::schedules::install_for_instance(state, &i, &p).await?;
-            record_step(STEP_CREATE_SCHEDULES, &installed).await?;
-            installed
+            super::schedules::install_for_instance(state, &i, &p, STEP_CREATE_SCHEDULES).await?
         }
     };
     let schedules_seconds = secs(t);

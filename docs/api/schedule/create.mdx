@@ -43,7 +43,7 @@ During [`instance:create`](/api/instance/create), the Gateway installs the Insta
 1. The Gateway loads the Project's Project schedules whose `environments` include `development` and records one Schedule per match with `desired_timer_state: "disabled"` and `status: "provisioning"`. A resumed create adopts the Schedules it recorded earlier; if another Schedule already holds the name, it refuses with `schedule.retry_conflict`.
 2. It publishes `schedule.install_instance_definitions` with every recorded Schedule (including an empty list) over NATS JetStream.
 3. Inside the container, `orbit-agent` removes every Orbit-managed Schedule not in the list (such as Schedules a copy inherited from its seed) with cascade removal, then installs each recorded Schedule with its timer disabled.
-4. On receipt, the Gateway marks every recorded Schedule `active` (still `disabled` until activated with [`schedule:activate`](/api/schedule/activate)). On failure, it marks them `failed` and fails `instance.create`.
+4. On receipt, the Gateway marks every recorded Schedule `active` (still `disabled` until activated with [`schedule:enable`](/api/schedule/enable)). On failure, it marks them `failed` and fails `instance.create`.
 
 <div className="flow-at" data-chart="schedule/install-instance-definitions"></div>
 

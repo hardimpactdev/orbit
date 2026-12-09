@@ -3369,6 +3369,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tungstenite",
+ "uuid",
 ]
 
 [[package]]

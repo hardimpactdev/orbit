@@ -2,14 +2,14 @@
 title: "schedule:show"
 sidebarTitle: "schedule:show"
 openapi: "/openapi.json GET /api/v1/schedules/{schedule}"
-description: "Show one Schedule with its command."
+description: "Inspect one Schedule and its latest run."
 ---
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. Decrypts and returns `command`, which is a secret shown only to authenticated callers on this endpoint.
-- **Response fields**: `id` (UUID), `target_type` (`instance`), `target_id` (Instance ID), `project_schedule_id` (the [Project schedule](/api/project-schedule/list) it came from, or `null`), `name`, `calendar`, `command`, `timeout_seconds`, `desired_timer_state` (`enabled` or `disabled`), `status` (`provisioning`, `active`, `failed`, or `removing`), `failed_step`, `error_code`, `created_at`, `updated_at`.
+- **Execution**: Reads the Gateway database and returns `200 OK` with no node contact and no Operation. The HTTP response includes the decrypted command. The MCP tool omits the command.
+- **Response fields**: `id` (UUID), `target_type` (`instance`), `target_id` (Instance ID), `project_schedule_id` (the [Project schedule](/api/project-schedule/list) it came from, or `null`), `name`, `calendar`, `command`, `timeout_seconds`, `desired_timer_state` (`enabled` or `disabled`), `status` (`provisioning`, `active`, `failed`, or `removing`), `failed_step`, `error_code`, `last_run_at`, `last_run_status`, `last_run_exit_code`, `timer_state`, `created_at`, `updated_at`.
 
 ## Flow
 

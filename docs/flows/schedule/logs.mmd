@@ -25,22 +25,22 @@ sequenceDiagram
     %%> Failure:
     %%> - contacts no node and starts no Operation
   else node online
-    GW->>A: Publish schedule.logs order<br/>orbit.agent.{node}.orders
+    GW->>A: Request schedule.logs<br/>orbit.agent.{node}.rpc
     %%> What it does:
-    %%> - seals order params to the node's key and publishes `schedule.logs` on NATS JetStream (30-second timeout); starts no Operation
+    %%> - seals the request to the node's key and waits up to 30 seconds for the Core NATS reply
     A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
     %%> What it does:
     %%> - checks the container exists (`schedule.target_unavailable`) and runs (`schedule.target_inactive`, answered as `409`) and the service unit carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
     %%> - reads the newest `lines` entries in reverse order, cutting any entry at 256 KiB and stopping at 1 MiB
     alt log read succeeds
       N-->>A: Journal entries
-      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
-      Note over GW: Redact secrets<br/>Instance .env values · command
+      Note over A: Redact secrets<br/>Instance .env values · command
+      A-->>GW: Reply with redacted output
       %%> Security:
       %%> - replaces the Instance's `.env` secret values and the Schedule's `command` before answering
-      GW-->>C: 200 OK<br/>id · name · lines · output
+      GW-->>C: 200 OK<br/>id · name · lines · output · truncated
     else agent error or timeout
-      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      A--xGW: Error reply or timeout
       GW--xC: 502 Bad Gateway<br/>agent schedule.* code or schedule.logs_failed
     end
   end

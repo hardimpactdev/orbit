@@ -287,7 +287,7 @@ async fn serve() -> anyhow::Result<()> {
         config.subject_prefix.clone(),
         config.node.clone(),
         config.roles.clone(),
-        runs_queued,
+        std::sync::Arc::clone(&runs_queued),
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -318,6 +318,7 @@ async fn serve() -> anyhow::Result<()> {
         }),
         subject_prefix: config.subject_prefix.clone(),
         websocket_enabled,
+        schedule_runs_queued: runs_queued,
         logs,
         dns,
     };

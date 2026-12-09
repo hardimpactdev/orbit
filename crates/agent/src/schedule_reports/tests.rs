@@ -139,7 +139,10 @@ async fn each_ended_run_reaches_the_queue_with_its_status_and_exit_code() {
     assert_eq!(queued[0].instance_id, 9);
     assert_eq!(queued[0].status, ScheduleRunStatus::Success);
     assert_eq!(queued[0].exit_code, Some(0));
-    assert_eq!(queued[0].timer_state, "enabled");
+    assert_eq!(
+        queued[0].timer_state,
+        Some(orbit_proto::ScheduleTimerState::Enabled)
+    );
     assert_eq!(queued[1].schedule_id, OTHER);
     assert_eq!(queued[1].status, ScheduleRunStatus::Error);
     assert_eq!(queued[1].result, "exit-code");

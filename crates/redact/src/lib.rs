@@ -271,6 +271,39 @@ pub fn redact_credentials(text: &str) -> String {
 /// Maximum characters kept by [`redact_tail`].
 const MAX_TAIL_CHARS: usize = 1000;
 
+/// Replaces the union of every occurrence of every value with one marker per covered range.
+/// Replacing value by value would leave the rest of an overlapping value, and could match a
+/// value inside an inserted marker.
+pub fn redact_values(text: &str, values: &[String]) -> String {
+    // ends[start] = the furthest end of a value that starts at byte `start`.
+    let mut ends: std::collections::BTreeMap<usize, usize> = Default::default();
+    for value in values.iter().filter(|v| !v.is_empty()) {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(value.as_str()) {
+            let start = from + found;
+            let end = start + value.len();
+            let e = ends.entry(start).or_insert(end);
+            *e = (*e).max(end);
+            // Step one character, so overlapping occurrences count too.
+            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut covered_to: Option<usize> = None;
+    for (start, end) in ends {
+        if covered_to.is_none_or(|c| start > c) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(REDACTED);
+        }
+        let c = covered_to.map_or(end, |c| c.max(end));
+        covered_to = Some(c);
+        cursor = c;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 /// Redacts `text` with [`redact_credentials`] first, then keeps its last `lines` non-empty
 /// trimmed lines joined with ` | `, capped at 1,000 characters.
 ///

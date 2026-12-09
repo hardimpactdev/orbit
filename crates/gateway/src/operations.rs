@@ -1692,7 +1692,7 @@ mod tests {
             action_timeout(action::SCHEDULE_CREATE),
             PROCESS_ACTION_TIMEOUT
         );
-        assert_eq!(action_timeout(action::SCHEDULE_LOGS), ACTION_TIMEOUT);
+        assert_eq!(call_timeout(rpc::kind::SCHEDULE_LOGS), ACTION_TIMEOUT);
         assert_eq!(
             action_timeout(action::PROCESS_RESTART),
             PROCESS_ACTION_TIMEOUT

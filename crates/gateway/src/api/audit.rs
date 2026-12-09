@@ -134,6 +134,8 @@ const QUERY_FIELDS: &[(&str, &[&str])] = &[
         "operation:list",
         &["limit", "cursor", "node", "kind", "status"],
     ),
+    ("schedule:list", &["target_type", "target_id", "limit"]),
+    ("schedule:logs", &["lines"]),
 ];
 
 fn input_fields(command: &str) -> &'static [&'static str] {

@@ -77,7 +77,7 @@ pub struct ReleaseParams {
     /// Each Schedule as `schedule.install_instance_definitions` takes it; `desired` names whether the live release
     /// runs its timer.
     #[serde(default)]
-    pub schedules: Vec<Value>,
+    pub schedules: Vec<orbit_proto::ScheduleDefinition>,
     /// What the Instance's attachments need each release container to reach, as `instance.connection_environment`
     /// takes it.
     pub access: super::attach::Access,

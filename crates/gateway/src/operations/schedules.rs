@@ -18,10 +18,10 @@
 use crate::operations::JobError;
 
 use chrono::Utc;
-use orbit_proto::action;
+use orbit_proto::{ScheduleDefinition, ScheduleTimerState, action};
 use serde_json::{Value, json};
 
-use super::{Job, JobResult, db_err, require_online, send_action};
+use super::{Job, JobResult, db_err, require_online, send_action, send_step};
 use crate::{
     AppState,
     db::{
@@ -37,9 +37,10 @@ pub const ENABLE: &str = "schedule.enable";
 pub const DISABLE: &str = "schedule.disable";
 pub const RUN: &str = "schedule.run";
 pub const DESTROY: &str = "schedule.destroy";
+pub const INSTALL: &str = action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS;
 
 /// Every kind that changes or runs a Schedule. Each records `instance_id` in its Operation input.
-pub const ALL: [&str; 5] = [CREATE, ENABLE, DISABLE, RUN, DESTROY];
+pub const ALL: [&str; 6] = [CREATE, ENABLE, DISABLE, RUN, DESTROY, INSTALL];
 
 /// The environment of the Instances Omega creates: a Project schedule reaches an Instance when it names it.
 pub const DEVELOPMENT: &str = "development";
@@ -64,15 +65,18 @@ fn pending() -> Value {
 
 /// Every Schedule of `i` that a release installs, as `schedule.install_instance_definitions` takes it. Holds the
 /// commands: secrets.
-pub async fn release_definitions(i: &Instance, p: &Project) -> Result<Vec<Value>, String> {
+pub async fn release_definitions(
+    i: &Instance,
+    p: &Project,
+) -> Result<Vec<ScheduleDefinition>, JobError> {
     let dir = working_directory(i, p);
-    Ok(sdb::for_instance(i.id)
+    sdb::for_instance(i.id)
         .await
         .map_err(db_err)?
         .iter()
         .filter(|s| s.status != status::REMOVING)
         .map(|s| definition(s, &dir))
-        .collect())
+        .collect()
 }
 
 /// Where a Schedule's command runs (Orbit's rule): the application folder for a Laravel source, else the workspace.
@@ -85,15 +89,38 @@ pub fn working_directory(i: &Instance, p: &Project) -> String {
 }
 
 /// The Schedule as `schedule.create` and `schedule.install_instance_definitions` take it. Holds the command: a secret.
-fn definition(s: &Schedule, working_directory: &str) -> Value {
-    json!({
-        "schedule_id": s.id,
-        "working_directory": working_directory,
-        "calendar": s.calendar,
-        "command": s.command,
-        "timeout_seconds": s.timeout_seconds,
-        "desired": s.desired_timer_state,
+fn definition(s: &Schedule, working_directory: &str) -> Result<ScheduleDefinition, JobError> {
+    let desired = match s.desired_timer_state.as_str() {
+        desired::ENABLED => ScheduleTimerState::Enabled,
+        desired::DISABLED => ScheduleTimerState::Disabled,
+        _ => {
+            return Err(JobError::coded(
+                "schedule.invalid",
+                "the desired timer state is invalid",
+            ));
+        }
+    };
+    let timeout_seconds = u32::try_from(s.timeout_seconds).map_err(|_| {
+        JobError::coded(
+            "schedule.timeout_invalid",
+            "the Schedule timeout is invalid",
+        )
+    })?;
+    Ok(ScheduleDefinition {
+        schedule_id: s.id.clone(),
+        working_directory: working_directory.to_owned(),
+        calendar: s.calendar.clone(),
+        command: s.command.clone(),
+        timeout_seconds,
+        desired,
     })
+}
+
+#[derive(serde::Serialize)]
+struct CreateOrder {
+    instance_id: i64,
+    #[serde(flatten)]
+    definition: ScheduleDefinition,
 }
 
 /// Uses the agent's Schedule code when present, or the verb's code for other failures.
@@ -127,7 +154,7 @@ async fn load(id: &str) -> Result<(Schedule, Instance, Project), String> {
     Ok((s, i, p))
 }
 
-/// The job of a Schedule Operation `kind`, for a start or a resume after a Gateway restart.
+/// The in-flight job of a Schedule mutation started by an API request.
 pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
     Some(match kind {
         CREATE => Box::pin(create(state, id)),
@@ -143,8 +170,10 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
 pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
         let (s, i, p) = load(&id).await?;
-        let mut params = definition(&s, &working_directory(&i, &p));
-        params["instance_id"] = json!(i.id);
+        let params = json!(CreateOrder {
+            instance_id: i.id,
+            definition: definition(&s, &working_directory(&i, &p))?,
+        });
         let Some(params) = placed(&i, params) else {
             return Ok(pending());
         };
@@ -309,33 +338,66 @@ pub async fn record_for_production(i: &Instance, p: &Project) -> Result<usize, J
 /// The `instance.create` hook: records the Instance's Schedules, then sends `schedule.install_instance_definitions` with
 /// every one of them, also an empty list, so the agent removes the Schedules a copy brought from its seed. On success
 /// they are `active`; on failure `failed` with the agent's code, and the create fails.
-pub async fn install_for_instance(state: &AppState, i: &Instance, p: &Project) -> JobResult {
-    let schedules = record_for_instance(i, p).await?;
-    let dir = working_directory(i, p);
-    let params = json!({
-        "instance_id": i.id,
-        "schedules": schedules.iter().map(|s| definition(s, &dir)).collect::<Vec<_>>(),
-    });
-    let res = send_action(
-        state,
-        &i.node,
-        action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
-        params,
-    )
-    .await;
-    let (next, error) = match &res {
+pub async fn install_for_instance(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    step: &str,
+) -> JobResult {
+    let (definitions, mut op) = crate::db::transaction(async |_| {
+        // Keep definition capture and its Operation in the same commit.
+        let schedules = record_for_instance(i, p)
+            .await
+            .map_err(|error| laravel::Error::new(409, error))?;
+        let dir = working_directory(i, p);
+        let definitions = schedules
+            .iter()
+            .map(|s| definition(s, &dir))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| laravel::Error::new(409, error))?;
+        let op = super::record(
+            &i.node,
+            INSTALL,
+            json!({
+                "instance_id": i.id,
+                "parent_operation_id": super::current_operation(),
+            }),
+        )
+        .await?;
+        Ok((definitions, op))
+    })
+    .await
+    .map_err(|error| {
+        error
+            .downcast_ref::<JobError>()
+            .cloned()
+            .unwrap_or_else(|| db_err(error).into())
+    })?;
+    let params = json!({"instance_id": i.id, "schedules": definitions});
+    // The durable instance.create owns the order id and cancellation of this step.
+    let outcome = send_step(state, &i.node, INSTALL, step, params).await;
+    let (next, error) = match &outcome {
         Ok(_) => (status::ACTIVE, None),
         Err(e) => (
             status::FAILED,
             Some(failure(e, "install", "schedule.install_failed")),
         ),
     };
-    for s in &schedules {
-        sdb::set_state(&s.id, next, error, Utc::now())
-            .await
-            .map_err(db_err)?;
-    }
-    res
+    crate::db::transaction(async |_| {
+        for definition in &definitions {
+            sdb::set_state(&definition.schedule_id, next, error, Utc::now()).await?;
+        }
+        super::conclude(&mut op, outcome.clone());
+        if let (crate::db::Status::Succeeded, Some(parent), Ok(result)) =
+            (op.status, super::current_operation(), &outcome)
+        {
+            crate::db::put_operation_step(parent, step, result, Utc::now()).await?;
+        }
+        crate::db::finish_operation_in_tx(&op).await
+    })
+    .await
+    .map_err(db_err)?;
+    outcome
 }
 
 #[cfg(test)]

@@ -32,7 +32,10 @@ pub mod spec;
 #[cfg(test)]
 mod tests;
 
-use orbit_proto::ActionError;
+use orbit_proto::{
+    ActionError, ScheduleDefinition as Definition, ScheduleTimerState as Desired,
+    rpc::{ScheduleLogs, ScheduleLogsReply},
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,7 +44,7 @@ use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
 use super::roles::instances;
 use guest::{Container, Guest, Publication};
-use spec::{Desired, ExecutionContext, Intent};
+use spec::{ExecutionContext, Intent};
 
 /// The most lines and bytes one `schedule.logs` read returns, as for `process.logs`.
 pub const MAX_LOG_LINES: u32 = 1000;
@@ -268,9 +271,7 @@ impl<G: Guest> Target<G> {
         if !(changed || !enabled) {
             return Ok(false);
         }
-        if self.guest.systemctl(&["daemon-reload"])
-            && self.guest.systemctl(&["enable", "--now", &unit])
-        {
+        if self.guest.start_reporter(&unit) {
             Ok(true)
         } else {
             Err(failed("reporter"))
@@ -321,24 +322,11 @@ impl<G: Guest> Target<G> {
                 None => self.guest.remove(path).is_ok(),
             };
         }
-        restored &= self.guest.systemctl(&["daemon-reload"]);
-        if previous.timer.is_some() {
-            restored &= self.guest.systemctl(&[
-                if previous.enabled {
-                    "enable"
-                } else {
-                    "disable"
-                },
-                &paths.timer_unit,
-            ]);
-            restored &= self.guest.systemctl(&[
-                if previous.active { "start" } else { "stop" },
-                &paths.timer_unit,
-            ]);
-        } else {
-            self.guest.systemctl(&["reset-failed", &paths.timer_unit]);
-        }
-        restored
+        let state = previous
+            .timer
+            .as_ref()
+            .map(|_| (previous.enabled, previous.active));
+        restored & self.guest.restore_state(&paths.timer_unit, state)
     }
 
     /// Writes the Schedule's units and sets its timer; a repeat with the same intent changes no
@@ -362,8 +350,18 @@ impl<G: Guest> Target<G> {
         if !preparation.calendar_valid {
             return Err(ScheduleError::CalendarInvalid {});
         }
-        self.shared_orbit_directory()?;
         self.ensure_reporter()?;
+        let already_set = match input.desired {
+            Desired::Enabled => preparation.enabled && preparation.active,
+            Desired::Disabled => preparation.disabled,
+        };
+        if already_set
+            && previous.script.as_deref() == Some(artifacts.script.as_str())
+            && previous.service.as_deref() == Some(artifacts.service.as_str())
+            && previous.timer.as_deref() == Some(artifacts.timer.as_str())
+        {
+            return Ok(());
+        }
         let candidates = self.candidates();
         let script = format!("{candidates}/{}.sh", input.id);
         let service = format!("{candidates}/{}", paths.service_unit);
@@ -437,13 +435,9 @@ impl<G: Guest> Target<G> {
             .guest
             .group_id(group)
             .ok_or_else(|| failed("schedule-group"))?;
-        if !self.owned(&paths.script, group, 0o750, &spec::script_marker(id))? {
-            return Err(ScheduleError::NotFound {});
-        }
         let script = self
-            .guest
-            .read(&paths.script)
-            .map_err(|_| failed("inspect-artifacts"))?;
+            .previous_file(&paths.script, group, 0o750, &spec::script_marker(id))?
+            .ok_or(ScheduleError::NotFound {})?;
         let (context, _) = spec::execution(&script, id)?;
         Ok((paths, context))
     }
@@ -451,20 +445,11 @@ impl<G: Guest> Target<G> {
     /// Starts one run without waiting for it.
     pub fn run(&mut self, id: &str, group: &str) -> Result<(), ScheduleError> {
         let (paths, context) = self.installed_context(id, group)?;
-        if !self
-            .guest
-            .runnable(&context.user, &context.working_directory)
-        {
-            return Err(ScheduleError::TargetUnavailable {});
-        }
-        if self
-            .guest
-            .systemctl(&["start", "--no-block", &paths.service_unit])
-        {
-            Ok(())
-        } else {
-            Err(failed("run"))
-        }
+        self.guest.start_service(
+            &context.user,
+            &context.working_directory,
+            &paths.service_unit,
+        )
     }
 
     /// Disables the timer and deletes the files. A cascade removes the Schedule while a run is
@@ -476,24 +461,7 @@ impl<G: Guest> Target<G> {
         let script = self.owned(&paths.script, group, 0o750, &spec::script_marker(id))?;
         let service = self.owned(&paths.service, gid, 0o644, &unit_marker)?;
         let timer_present = self.owned(&paths.timer, gid, 0o644, &unit_marker)?;
-        if !self
-            .guest
-            .systemctl(&["disable", "--now", &paths.timer_unit])
-            && timer_present
-        {
-            return Err(failed("remove"));
-        }
-        if !cascade {
-            match self
-                .guest
-                .unit_state("is-active", &paths.service_unit)
-                .as_str()
-            {
-                "" => return Err(failed("inspect-service")),
-                "inactive" | "failed" | "unknown" => {}
-                _ => return Err(ScheduleError::Busy {}),
-            }
-        }
+        self.guest.quiesce(&paths, timer_present, cascade)?;
         for path in [
             &paths.timer,
             &paths.service,
@@ -505,16 +473,12 @@ impl<G: Guest> Target<G> {
                 return Err(failed("remove"));
             }
         }
-        if !self.guest.systemctl(&["daemon-reload"]) {
-            return Err(failed("remove"));
-        }
-        self.guest.systemctl(&["reset-failed", &paths.service_unit]);
-        self.guest.systemctl(&["reset-failed", &paths.timer_unit]);
+        self.guest.finish_removal(&paths)?;
         Ok(script || service || timer_present)
     }
 
     /// The service's newest `lines` journal entries, newest first, and whether a limit left out older entries.
-    pub fn logs(&mut self, id: &str, lines: u32) -> Result<Logs, ScheduleError> {
+    pub fn logs(&mut self, id: &str, lines: u32) -> Result<ScheduleLogsReply, ScheduleError> {
         let paths = self.paths(id)?;
         if !(1..=MAX_LOG_LINES).contains(&lines) {
             return Err(invalid("the line count is 1 to 1,000"));
@@ -529,7 +493,7 @@ impl<G: Guest> Target<G> {
             .journal(&paths.service_unit, lines as usize + 1, MAX_LOG_BYTES)
             .map_err(|_| failed("logs"))?;
         let (output, truncated) = newest_entries(&bytes, lines as usize, MAX_LOG_BYTES);
-        Ok(Logs {
+        Ok(ScheduleLogsReply {
             unit: paths.service_unit,
             output,
             truncated,
@@ -564,15 +528,6 @@ impl<G: Guest> Target<G> {
     }
 }
 
-/// A `schedule.logs` answer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Logs {
-    pub unit: String,
-    pub output: String,
-    /// Orbit's `truncated`: the line or byte limit left out older entries.
-    pub truncated: bool,
-}
-
 /// The first `entries` journal entries of `bytes` (newest first; a line that starts with a space continues its
 /// entry), and whether more were there or the read stopped at `max_bytes`.
 fn newest_entries(bytes: &[u8], entries: usize, max_bytes: usize) -> (String, bool) {
@@ -587,9 +542,15 @@ fn newest_entries(bytes: &[u8], entries: usize, max_bytes: usize) -> (String, bo
         }
         at += line.len();
     }
+    let truncated = bytes.len() >= max_bytes;
+    let end = if truncated {
+        bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+    } else {
+        bytes.len()
+    };
     (
-        String::from_utf8_lossy(bytes).into_owned(),
-        bytes.len() >= max_bytes,
+        String::from_utf8_lossy(&bytes[..end]).into_owned(),
+        truncated,
     )
 }
 
@@ -624,29 +585,11 @@ fn placed(params: &Value) -> Result<Placed, ActionError> {
     Ok(Placed { production, params })
 }
 
-/// One Schedule as the Gateway sends it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Definition {
-    pub schedule_id: String,
-    /// The folder the command runs in, inside the workspace.
-    pub working_directory: String,
-    /// A systemd calendar (`OnCalendar=`).
-    pub calendar: String,
-    /// One shell line. A secret: it goes only into the script.
-    pub command: String,
-    pub timeout_seconds: u32,
-    pub desired: Desired,
-}
-
 #[derive(Debug, Deserialize)]
 struct CreateParams {
     instance_id: u64,
-    schedule_id: String,
-    working_directory: String,
-    calendar: String,
-    command: String,
-    timeout_seconds: u32,
-    desired: Desired,
+    #[serde(flatten)]
+    definition: Definition,
 }
 
 #[derive(Debug, Deserialize)]
@@ -662,13 +605,6 @@ struct DestroyParams {
     /// Remove the Schedule while a run is active (the Instance goes too).
     #[serde(default)]
     cascade: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct LogsParams {
-    instance_id: u64,
-    schedule_id: String,
-    lines: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -733,18 +669,25 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
             None,
         )
     };
-    let found = incus::instance(&project, &name)?;
-    check_container_running(found.as_ref().map(|c| c.status.as_str()))
-        .map_err(ActionError::from)?;
     Ok(Held {
-        target: Target {
-            guest: Container { project, name },
-            prefix: ctx.roles.prefix.clone(),
-            uid: 0,
-            gid: 0,
-        },
+        target: running_target(ctx, project, name)?,
         path: instances::path(&ctx.roles),
         _live: live,
+    })
+}
+
+fn running_target(
+    ctx: &Context,
+    project: String,
+    name: String,
+) -> Result<Target<Container>, ActionError> {
+    let found = incus::instance(&project, &name)?;
+    check_container_running(found.as_ref().map(|c| c.status.as_str()))?;
+    Ok(Target {
+        guest: Container { project, name },
+        prefix: ctx.roles.prefix.clone(),
+        uid: 0,
+        gid: 0,
     })
 }
 
@@ -789,16 +732,8 @@ fn create<G: Guest>(t: &mut Target<G>, path: &str, d: &Definition) -> Result<Val
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let placed = placed(params)?;
     let p: CreateParams = parse(&placed.params)?;
-    let d = Definition {
-        schedule_id: p.schedule_id,
-        working_directory: p.working_directory,
-        calendar: p.calendar,
-        command: p.command,
-        timeout_seconds: p.timeout_seconds,
-        desired: p.desired,
-    };
     let mut held = container(ctx, p.instance_id, placed.production)?;
-    create(&mut held.target, &held.path, &d).map_err(ActionError::from)
+    create(&mut held.target, &held.path, &p.definition).map_err(ActionError::from)
 }
 
 fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Value, ActionError> {
@@ -847,16 +782,45 @@ pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, ActionErro
         .map_err(ActionError::from)
 }
 
-/// Params [`LogsParams`]. Answers `{unit, output, truncated}`: the newest `lines` entries, newest first, at
-/// most [`MAX_LOG_BYTES`]; `truncated` when a limit left out older entries.
-pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let placed = placed(params)?;
-    let p: LogsParams = parse(&placed.params)?;
-    let mut held = container(ctx, p.instance_id, placed.production)?;
-    let t = &mut held.target;
-    t.logs(&p.schedule_id, p.lines)
-        .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
-        .map_err(ActionError::from)
+/// Reads a Schedule's log over Core NATS. Redact before replying so journal secrets stay off the bus.
+pub fn logs_call(ctx: &Context, call: &ScheduleLogs) -> Result<ScheduleLogsReply, String> {
+    let (project, name) = if call.production {
+        instance::live_name(ctx, call.instance_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?
+    } else {
+        (
+            instance::project(&ctx.roles),
+            instance::container_name(call.instance_id),
+        )
+    };
+    let mut target = running_target(ctx, project, name).map_err(|error| error.to_string())?;
+    let mut reply = target
+        .logs(&call.schedule_id, call.lines)
+        .map_err(|error| error.to_string())?;
+    reply.output =
+        orbit_redact::redact_credentials(&orbit_redact::redact_values(&reply.output, &call.redact));
+    bound_log_reply(&mut reply);
+    Ok(reply)
+}
+
+/// Keep the encoded reply within the standing NATS server's 1 MiB payload limit. Leave space
+/// for the reply envelope, unit name and truncation flag.
+fn bound_log_reply(reply: &mut ScheduleLogsReply) {
+    let mut remaining = MAX_LOG_BYTES - 1024;
+    for (offset, ch) in reply.output.char_indices() {
+        let bytes = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        let Some(left) = remaining.checked_sub(bytes) else {
+            reply.output.truncate(offset);
+            reply.truncated = true;
+            return;
+        };
+        remaining = left;
+    }
 }
 
 fn install_definitions<G: Guest>(
@@ -912,9 +876,8 @@ pub fn install_release_definitions(
     name: &str,
     prefix: &str,
     path: &str,
-    schedules: &[Value],
+    schedules: &[Definition],
 ) -> Result<Vec<(String, bool)>, ActionError> {
-    let definitions: Vec<Definition> = schedules.iter().map(parse).collect::<Result<_, _>>()?;
     let mut t = Target {
         guest: Container {
             project: project.to_owned(),
@@ -924,7 +887,7 @@ pub fn install_release_definitions(
         uid: 0,
         gid: 0,
     };
-    release_definitions(&mut t, path, &definitions).map_err(ActionError::from)
+    release_definitions(&mut t, path, schedules).map_err(ActionError::from)
 }
 
 fn release_definitions<G: Guest>(

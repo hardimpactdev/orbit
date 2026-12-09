@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-pub const REDACTED: &str = "[REDACTED]";
+pub use orbit_redact::{REDACTED, redact_values as redact};
 
 /// A shorter value would blank ordinary words, such as `true` or `local`, out of the log.
 const SHORTEST_VALUE: usize = 8;
@@ -160,39 +160,6 @@ fn sanitize_at(value: &Value, key: Option<&str>, path: &str) -> Value {
         Value::String(s) => Value::String(orbit_redact::redact_text(s)),
         other => other.clone(),
     }
-}
-
-/// Replaces the union of every occurrence of every value with one marker per covered range.
-/// Replacing value by value would leave the rest of an overlapping value, and could match a
-/// value inside an inserted marker.
-pub fn redact(text: &str, values: &[String]) -> String {
-    // ends[start] = the furthest end of a value that starts at byte `start`.
-    let mut ends: std::collections::BTreeMap<usize, usize> = Default::default();
-    for value in values.iter().filter(|v| !v.is_empty()) {
-        let mut from = 0;
-        while let Some(found) = text[from..].find(value.as_str()) {
-            let start = from + found;
-            let end = start + value.len();
-            let e = ends.entry(start).or_insert(end);
-            *e = (*e).max(end);
-            // Step one character, so overlapping occurrences count too.
-            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    let mut covered_to: Option<usize> = None;
-    for (start, end) in ends {
-        if covered_to.is_none_or(|c| start > c) {
-            out.push_str(&text[cursor..start]);
-            out.push_str(REDACTED);
-        }
-        let c = covered_to.map_or(end, |c| c.max(end));
-        covered_to = Some(c);
-        cursor = c;
-    }
-    out.push_str(&text[cursor..]);
-    out
 }
 
 #[cfg(test)]

@@ -542,6 +542,21 @@ impl<'a> Node<'a> {
             .map(|sha| (self.project.clone(), format!("instance-{}-{sha}", self.id))))
     }
 
+    fn queue_schedule_runs(&mut self, parked: &str) -> Result<(), ActionError> {
+        let live = self
+            .live_link()?
+            .map(|sha| self.name(&sha))
+            .filter(|name| name != parked);
+        Ok(schedules::runs::drain_stopped(
+            self.ctx,
+            self.s(),
+            &self.project,
+            parked,
+            self.id,
+            live.as_deref(),
+        )?)
+    }
+
     /// The Instance's release lock (`.release/lock`), held for the whole action.
     pub fn lock(&self) -> Result<Lock, ActionError> {
         lock(&self.paths.private.join("lock"))
@@ -1660,7 +1675,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             && container.config.get("boot.autostart").map(String::as_str) == Some("false");
         if stopped {
             // A retry can find the release stopped before its final run records were queued.
-            schedules::runs::drain_stopped(self.s(), &self.project, &name, self.id)?;
+            self.queue_schedule_runs(&name)?;
         }
         Ok(stopped)
     }
@@ -1675,12 +1690,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
         stop_release(None, &self.project, &name)?;
-        Ok(schedules::runs::drain_stopped(
-            self.s(),
-            &self.project,
-            &name,
-            self.id,
-        )?)
+        self.queue_schedule_runs(&name)
     }
 
     fn discard(&mut self, sha: &str) -> Result<(), ActionError> {

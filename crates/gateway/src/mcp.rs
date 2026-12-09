@@ -41,6 +41,10 @@ const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// The largest HTTP response the MCP adapter buffers for a tool result.
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Marks an internal request from the MCP dispatcher.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolCall;
+
 struct RouteInput {
     key: (&'static str, &'static str),
     path: &'static [&'static str],
@@ -296,6 +300,7 @@ async fn call(
         let mut request = inner_request(operation, arguments)?;
         let caller = audit.caller.ok_or_else(internal)?;
         request.extensions_mut().insert(caller.clone());
+        request.extensions_mut().insert(ToolCall);
         request
             .extensions_mut()
             .insert(orbit_extension::Caller::from(caller));

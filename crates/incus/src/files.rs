@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::api::{DeadlineStream, NodeSystem, API_FAILED, TIMEOUT};
 use crate::exec::{encoded, names, plain_path};
-use crate::{Failure, Local};
+use crate::{Failure, Local, LocalCommand};
 
 const MAX_SYMLINK_TARGET: u64 = 4096;
 const MAX_HEADERS: u64 = 16 * 1024;
@@ -224,6 +224,74 @@ impl Local {
             )?
             .success()
         })
+    }
+
+    /// Replaces a file atomically through a private guest staging directory. The content never
+    /// goes through exec arguments or an Incus output log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when staging or publication fails or the deadline expires.
+    pub fn file_ensure(
+        &self,
+        path: FilePath<'_>,
+        owner: FileOwner,
+        content: &[u8],
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let length = u64::try_from(content.len())
+            .map_err(|_| Failure::new("incus.input_invalid", "instance file length"))?;
+        let directory = format!("{}.orbit-new-{}", path.path, uuid::Uuid::new_v4());
+        let scratch = FilePath {
+            path: &directory,
+            ..path
+        };
+        let staged = format!("{directory}/content");
+        let candidate = FilePath {
+            path: &staged,
+            ..path
+        };
+        // Incus may transfer bytes before applying their final permissions.
+        self.make_dir(
+            scratch,
+            FileOwner {
+                uid: 0,
+                gid: 0,
+                mode: 0o700,
+            },
+            deadline,
+        )?;
+        let result = self
+            .put_file(candidate, owner, length, content, deadline)
+            .and_then(|()| {
+                let argv = ["mv", "-f", "-T", "--", &staged, path.path].map(str::to_owned);
+                let result = self.exec(
+                    path.project,
+                    path.instance,
+                    &LocalCommand {
+                        argv: &argv,
+                        uid: 0,
+                        gid: 0,
+                        cwd: "/",
+                        stdin: None,
+                        max_output: 4096,
+                    },
+                    deadline,
+                )?;
+                if result.code == 0 {
+                    Ok(())
+                } else {
+                    Err(Failure::new(
+                        API_FAILED,
+                        format!("publish {}: exit {}", path.path, result.code),
+                    ))
+                }
+            });
+        if result.is_err() {
+            let _ = self.delete_file(candidate, deadline);
+        }
+        let _ = self.delete_file(scratch, deadline);
+        result
     }
 
     /// Streams `length` bytes from `source` into a guest file in one request.

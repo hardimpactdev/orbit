@@ -5,11 +5,11 @@ description: "How a Schedule runs one shell command on a calendar inside an Inst
 
 A **Schedule** runs one shell command on a calendar inside an [Instance](/concepts/projects-and-instances#instances), for example `php artisan schedule:run` every minute. Orbit installs each Schedule as a systemd timer and a one-shot service in the Instance's container, so runs keep going without the Gateway and each run's output lands in the container's journal.
 
-Manage Schedules with [`schedule:list`](/api/schedule/list), [`schedule:show`](/api/schedule/show), [`schedule:create`](/api/schedule/create), [`schedule:activate`](/api/schedule/activate), [`schedule:disable`](/api/schedule/disable), [`schedule:run`](/api/schedule/run), [`schedule:logs`](/api/schedule/logs), and [`schedule:destroy`](/api/schedule/destroy). Every change is an Operation that sends a sealed order over NATS JetStream (`orbit.agent.{node}.orders`) and records the agent's journaled receipt (`orbit.agent.{node}.receipts`). The command is a secret: the Gateway stores it encrypted with `APP_KEY`, [`schedule:show`](/api/schedule/show) is the only answer that holds it, and no Operation, list, or log does. Each Schedule records its latest ended run (`last_run_at`, `last_run_status`, `last_run_exit_code`, and `timer_state`) as reported by `orbit-agent` from both development Instance containers and production release containers (including parked releases that still hold an uncollected run marker); inspect recent output with [`schedule:logs`](/api/schedule/logs).
+Manage Schedules with [`schedule:list`](/api/schedule/list), [`schedule:show`](/api/schedule/show), [`schedule:create`](/api/schedule/create), [`schedule:enable`](/api/schedule/enable), [`schedule:disable`](/api/schedule/disable), [`schedule:run`](/api/schedule/run), [`schedule:logs`](/api/schedule/logs), and [`schedule:destroy`](/api/schedule/destroy). Every change is an Operation that sends a sealed order over NATS JetStream (`orbit.agent.{node}.orders`) and records the agent's journaled receipt (`orbit.agent.{node}.receipts`). The command is a secret: the Gateway stores it encrypted with `APP_KEY`, the HTTP response for [`schedule:show`](/api/schedule/show) is the only response that holds it. Each Schedule records its latest ended run (`last_run_at`, `last_run_status`, `last_run_exit_code`, and `timer_state`) as reported by `orbit-agent` from both development Instance containers and production release containers (including parked releases that still hold an uncollected run marker); inspect recent output with [`schedule:logs`](/api/schedule/logs).
 
 ## Project schedules
 
-A **Project schedule** is a Schedule every new development Instance of a Project gets. When [`instance:create`](/api/instance/create) makes an Instance, the Gateway records one Schedule per Project schedule that names the `development` environment, with its timer `disabled`, and installs them in the container. The same step removes every other Schedule the container holds, such as those a copy brought from its seed. Turn a Schedule on with [`schedule:activate`](/api/schedule/activate). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), and [`project:schedule:destroy`](/api/project-schedule/destroy); a change reaches only Instances created afterwards.
+A **Project schedule** is a Schedule every new development Instance of a Project gets. When [`instance:create`](/api/instance/create) makes an Instance, the Gateway records one Schedule per Project schedule that names the `development` environment, with its timer `disabled`, and installs them in the container. The same step removes every other Schedule the container holds, such as those a copy brought from its seed. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), and [`project:schedule:destroy`](/api/project-schedule/destroy); a change reaches only Instances created afterwards.
 
 ## What a Schedule holds
 
@@ -35,11 +35,11 @@ The timer sets `Persistent=false` and `DeferReactivation=true`, so cycling a con
 
 When a run ends, the Schedule's service writes how it ended (its result, exit code or signal, and the time) to a small record file in the container. A path unit in the container (`orbit-schedule-reports.path`) starts a reporter as soon as a record appears. The reporter sends the record and the timer's state over a Unix socket that `orbit-agent` serves at `/var/lib/orbit-schedule-reports/reports.sock`, which every Instance container mounts read-only. The Node names the sending container from the kernel's cgroup of the caller, so a container can only report runs of its own Instance.
 
-The Node keeps each run in a queue on its own disk until the Gateway records it as the Schedule's `last_run_at`, `last_run_status`, `last_run_exit_code`, and `timer_state`. The container deletes its record only after the Node holds it:
+The Node keeps each run in a queue on its own disk until the Gateway acknowledges it over NATS. The latest report supplies `last_run_at`, `last_run_status`, and `last_run_exit_code`. Reports from active containers also supply `timer_state`. The container deletes its record only after the Node holds it:
 
 - If `orbit-agent` is not running, the record stays in the container. The agent's next start makes its socket again, which starts every reporter, and the record is sent then.
 - If the Gateway is unreachable, the run waits in the Node's queue. The Node sends it again when the next run arrives, or after a pause that doubles from 5 seconds to 5 minutes.
-- When a production release stops, the Node moves the records it still holds into the queue.
+- When a production release stops, the Node moves its remaining run records into the queue and checks the timers in the live release, if present.
 
 The Node never reads a container on a timer, so an Instance with Schedules costs nothing between runs. Each run's output stays in the container's journal; read it with [`schedule:logs`](/api/schedule/logs).
 
@@ -56,7 +56,7 @@ Schedule Operations (`schedule.create`, `schedule.enable`, `schedule.disable`, `
 | Action | What it does |
 | --- | --- |
 | `schedule.create` | Install the Schedule and set its timer to `desired_timer_state`. |
-| `schedule.enable` | Enable and start the timer (started by [`schedule:activate`](/api/schedule/activate)). |
+| `schedule.enable` | Enable and start the timer (started by [`schedule:enable`](/api/schedule/enable)). |
 | `schedule.disable` | Stop and disable the timer. A run that already started finishes. |
 | `schedule.run` | Start one run now without waiting for completion. The timer keeps its state. |
 | `schedule.logs` | Read the newest 1 to 1,000 journal entries of the Schedule's service, newest first, at most 1 MiB. Each entry is cut at 256 KiB, as for [Process logs](/concepts/processes). |
@@ -69,7 +69,7 @@ Schedule Operations (`schedule.create`, `schedule.enable`, `schedule.disable`, `
 | --- | --- |
 | `schedule.invalid` | A value does not pass its checks, such as an ID that is not a UUID or a working directory outside the workspace. |
 | `schedule.calendar_invalid` | The calendar is invalid, is a cron expression, or systemd does not accept it. |
-| `schedule.target_unavailable` | The Instance is not `active` (for create, activate, disable and run), its container does not exist, or `www-data` cannot enter the working directory. |
+| `schedule.target_unavailable` | The Instance is not `active` (for create, enable, disable and run), its container does not exist, or `www-data` cannot enter the working directory. |
 | `schedule.target_inactive` | The development Instance is asleep, or its container is frozen or stopped. Every Schedule action refuses at admission with `409`, and the node checks again. Logs and destroy accept any Instance lifecycle status, so a `failed` Instance still shows and removes its Schedules. |
 | `schedule.artifact_conflict` | A Schedule file exists that Orbit did not write. |
 | `schedule.not_found` | The Schedule has no units in the container. |

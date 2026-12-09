@@ -127,7 +127,7 @@ async fn a_schedule_is_created_controlled_and_destroyed_through_operations(app: 
     assert_eq!(code(&res), "schedule.retry_conflict");
 
     // Only an active Schedule is enabled, disabled, run or read.
-    for verb in ["activate", "disable", "run"] {
+    for verb in ["enable", "disable", "run"] {
         let (status, res) = post(&s, &format!("{S}/{id}/{verb}"), None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{verb}");
         assert_eq!(code(&res), "schedule.state_invalid", "{verb}");
@@ -140,7 +140,7 @@ async fn a_schedule_is_created_controlled_and_destroyed_through_operations(app: 
         .await
         .unwrap();
     for (verb, kind) in [
-        ("activate", "schedule.enable"),
+        ("enable", "schedule.enable"),
         ("disable", "schedule.disable"),
         ("run", "schedule.run"),
     ] {
@@ -441,47 +441,98 @@ async fn list_and_show_carry_the_last_run(app: Application) {
     }
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Application) {
+const ENV_SECRET: &str = "unlabelled-secret-value";
+
+fn schedule_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            if kind == orbit_proto::rpc::kind::SCHEDULE_LOGS {
+                assert!(
+                    params["redact"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == ENV_SECRET)
+                );
+                return Ok(json!({
+                    "unit": "u",
+                    "output": format!("started\nran run --token={SECRET}\nconfig {ENV_SECRET}\nconnecting to postgres://app:dsn-password@db/app\n"),
+                    "truncated": true,
+                }));
+            }
+            Ok(json!({"enabled": true, "active": true}))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = schedule_agent)]
+async fn schedule_logs_redact_instance_env_and_use_a_sealed_read(app: Application) {
+    let s = state(&app).await;
     let i = instance("shop", instance_status::ACTIVE).await;
-    let now = Utc::now();
-    let sch = sdb::Schedule {
-        id: uuid::Uuid::new_v4().to_string(),
-        instance_id: i,
-        project_schedule_id: None,
-        name: "scheduler".into(),
-        calendar: "minutely".into(),
-        command: format!("run --token={SECRET}"),
-        timeout_seconds: 60,
-        desired_timer_state: "enabled".into(),
-        status: status::ACTIVE.into(),
-        failed_step: None,
-        error_code: None,
-        created_at: now,
-        updated_at: now,
-        last_run: sdb::LastRun::default(),
-    };
-    let env = serde_json::Map::new();
-    let out =
-        json!({"unit": "u", "output": format!("ran run --token={SECRET}\n"), "truncated": true});
-    let answer = super::logs_answer(&sch, &env, 5, &out).unwrap();
-    assert_eq!(answer["truncated"], true);
-    assert_eq!(answer["lines"], 5);
-    assert!(!answer["output"].as_str().unwrap().contains(SECRET));
-    let out = json!({"unit": "u", "output": "", "truncated": false});
-    assert_eq!(
-        super::logs_answer(&sch, &env, 5, &out).unwrap()["truncated"],
-        false
+    let env = json!({"SERVICE_KEY": ENV_SECRET});
+    db::instances::set_environment(i, env.as_object().unwrap(), Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let (_, op) = post(&s, S, Some(body(i))).await;
+    settle(&s, &op["data"]).await;
+    let id = sdb::for_instance(i).await.unwrap()[0].id.clone();
+    let before = operation_count().await;
+    let (status, answer) = call(&s, Method::GET, &format!("{S}/{id}/logs?lines=5"), None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let payload = &answer["data"];
+    assert_eq!(payload["id"], id);
+    assert_eq!(payload["truncated"], true);
+    assert_eq!(payload["lines"], 5);
+    let output = payload["output"].as_str().unwrap();
+    assert!(output.starts_with("started\n"));
+    for secret in [SECRET, ENV_SECRET, "dsn-password"] {
+        assert!(!output.contains(secret), "{output}");
+    }
+    assert_eq!(operation_count().await, before);
+    let wire = agent
+        .wire_orders()
+        .into_iter()
+        .find(|w| w.order.kind == orbit_proto::rpc::kind::SCHEDULE_LOGS)
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&wire.order)
+            .unwrap()
+            .contains(ENV_SECRET)
     );
-    let missing = json!({"unit": "u", "output": ""});
-    assert!(super::logs_answer(&sch, &env, 5, &missing).is_err());
-    // Secrets the Gateway does not store are redacted by their shape.
-    let out = json!({"unit": "u", "truncated": false,
-                     "output": "connecting to postgres://app:dsn-password@db/app\nAuthorization: Bearer abcdefghijklmnopq\n"});
-    let text = super::logs_answer(&sch, &env, 5, &out).unwrap()["output"].clone();
-    let text = text.as_str().unwrap();
-    assert!(!text.contains("dsn-password"), "{text}");
-    assert!(!text.contains("abcdefghijklmnopq"), "{text}");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn schedule_show_is_a_tool_with_a_safe_response(app: Application) {
+    use crate::api::tests::GatewayRequests;
+    let s = state(&app).await;
+    let i = instance("shop", instance_status::ACTIVE).await;
+    let (_, op) = post(&s, S, Some(body(i))).await;
+    settle(&s, &op["data"]).await;
+    let id = sdb::for_instance(i).await.unwrap()[0].id.clone();
+    let response = app
+        .post("/mcp")
+        .json(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "schedule-show", "arguments": {"schedule": id}},
+        }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: Value = serde_json::from_str(&response.text()).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["data"]["name"], "scheduler");
+    assert!(payload["data"].get("command").is_none());
 }
 
 async fn operation_count() -> i64 {
@@ -515,7 +566,7 @@ async fn a_sleeping_instance_refuses_schedule_actions_at_admission(app: Applicat
     other["name"] = json!("second");
     let cases = [
         (Method::POST, S.to_owned(), Some(other)),
-        (Method::POST, format!("{S}/{id}/activate"), None),
+        (Method::POST, format!("{S}/{id}/enable"), None),
         (Method::POST, format!("{S}/{id}/disable"), None),
         (Method::POST, format!("{S}/{id}/run"), None),
         (Method::DELETE, format!("{S}/{id}"), None),
@@ -621,7 +672,7 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     settle(&s, &res["data"]).await;
 
-    // 3. Same wait for activate/disable/run/destroy on an active Schedule.
+    // 3. Same wait for enable/disable/run/destroy on an active Schedule.
     let id = sdb::by_name(i, "scheduler").await.unwrap().unwrap().id;
     sdb::set_state(&id, status::ACTIVE, None, Utc::now())
         .await
@@ -630,18 +681,18 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
         .await
         .unwrap();
     let t = std::time::Instant::now();
-    let (status, res) = post(&s, &format!("{S}/{id}/activate"), None).await;
+    let (status, res) = post(&s, &format!("{S}/{id}/enable"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(code(&res), "operation.target_busy");
     assert!(
         t.elapsed() >= std::time::Duration::from_millis(300),
-        "schedule:activate did not wait for instance.deploy"
+        "schedule:enable did not wait for instance.deploy"
     );
     laravel::task::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         finish_op(&deploy).await;
     });
-    let (status, res) = post(&s, &format!("{S}/{id}/activate"), None).await;
+    let (status, res) = post(&s, &format!("{S}/{id}/enable"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     settle(&s, &res["data"]).await;
 }

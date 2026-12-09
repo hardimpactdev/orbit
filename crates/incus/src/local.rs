@@ -9,7 +9,7 @@
 //!
 //! A websocket's secret never reaches an error detail.
 
-use std::io::ErrorKind;
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
@@ -44,6 +44,8 @@ pub struct LocalCommand<'a> {
     /// The most bytes standard output or standard error may hold; more fails the call and kills the command.
     pub max_output: usize,
 }
+
+type ReadOutput = Box<dyn FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send>;
 
 impl Default for Local {
     fn default() -> Self {
@@ -179,6 +181,35 @@ impl Local {
         command: &LocalCommand<'_>,
         deadline: Instant,
     ) -> Result<Executed, Failure> {
+        self.exec_with(project, name, command, deadline, None)
+    }
+
+    /// Runs an exec and streams stdout through a bounded reader. When the reader returns before
+    /// EOF, Incus stops the command and this returns the captured output with exit code zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command cannot be started, the reader fails, or the deadline
+    /// expires. Stderr remains bounded by the command's output limit.
+    pub fn exec_read_stdout(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+        read: impl FnOnce(&mut dyn BufRead) -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> Result<Executed, Failure> {
+        self.exec_with(project, name, command, deadline, Some(Box::new(read)))
+    }
+
+    fn exec_with(
+        &self,
+        project: &str,
+        name: &str,
+        command: &LocalCommand<'_>,
+        deadline: Instant,
+        read_stdout: Option<ReadOutput>,
+    ) -> Result<Executed, Failure> {
         names(project, name)?;
         if command.argv.is_empty() || command.cwd.is_empty() {
             return Err(Failure::new("incus.input_invalid", "argv or cwd"));
@@ -245,13 +276,13 @@ impl Local {
         let max = command.max_output;
         // Each reader reports once; the first failure kills the command at once, and a reader still blocked ends by the deadline.
         let (sender, results) = std::sync::mpsc::channel();
-        for (fd, socket) in [(1_u8, stdout), (2, stderr)] {
-            let sender = sender.clone();
-            std::thread::spawn(move || {
-                let _ = sender.send((fd, drain(socket, max, deadline)));
-            });
-        }
-        drop(sender);
+        let stdout_sender = sender.clone();
+        std::thread::spawn(move || {
+            let _ = stdout_sender.send((1, read_output(stdout, max, deadline, read_stdout)));
+        });
+        std::thread::spawn(move || {
+            let _ = sender.send((2, read_output(stderr, max, deadline, None)));
+        });
         if let Err(failure) = feed(stdin, command.stdin, deadline) {
             kill(&mut control);
             return Err(failure);
@@ -259,8 +290,16 @@ impl Local {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         for _ in 0..2 {
             match results.recv() {
-                Ok((1, Ok(bytes))) => stdout = bytes,
-                Ok((_, Ok(bytes))) => stderr = bytes,
+                Ok((1, Ok((bytes, false)))) => {
+                    kill(&mut control);
+                    return Ok(Executed {
+                        code: 0,
+                        stdout: bytes,
+                        stderr,
+                    });
+                }
+                Ok((1, Ok((bytes, true)))) => stdout = bytes,
+                Ok((_, Ok((bytes, _)))) => stderr = bytes,
                 Ok((_, Err(failure))) => {
                     kill(&mut control);
                     return Err(failure);
@@ -363,59 +402,98 @@ fn scrub(text: &str, secret: &str) -> String {
     text.replace(secret, "<secret>")
 }
 
-/// Reads one output websocket to its end: binary messages are the output, and a text message, a close or a closed connection
-/// ends it.
-fn drain(
-    mut socket: WebSocket<UnixStream>,
-    max: usize,
+/// A buffered view of the binary messages in one exec websocket.
+struct Output {
+    socket: WebSocket<UnixStream>,
     deadline: Instant,
-) -> Result<Vec<u8>, Failure> {
-    let late = || Failure::new(TIMEOUT, "the command still ran at the deadline");
-    let mut bytes = Vec::new();
-    loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(late)?;
-        socket
-            .get_mut()
-            .set_read_timeout(Some(left))
-            .map_err(|error| Failure::new(API_FAILED, error.to_string()))?;
-        match socket.read() {
-            Ok(Message::Binary(data)) => {
-                if bytes.len() + data.len() > max {
-                    return Err(Failure::new(
-                        API_FAILED,
-                        format!("an output over {max} bytes"),
-                    ));
-                }
-                bytes.extend_from_slice(&data);
-            }
-            Ok(Message::Text(_) | Message::Close(_))
-            | Err(
-                tungstenite::Error::ConnectionClosed
-                | tungstenite::Error::AlreadyClosed
-                | tungstenite::Error::Protocol(
-                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
-                ),
-            ) => break,
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-            {
-                return Err(late());
-            }
-            Err(error) => {
-                return Err(Failure::new(
-                    API_FAILED,
-                    format!("an output websocket: {error}"),
-                ));
+    chunk: io::Cursor<tungstenite::Bytes>,
+    eof: bool,
+}
+
+impl Read for Output {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let read = self.fill_buf()?.read(buf)?;
+        self.consume(read);
+        Ok(read)
+    }
+}
+
+impl BufRead for Output {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while !self.eof && self.chunk.fill_buf()?.is_empty() {
+            let left = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(ErrorKind::TimedOut)?;
+            self.socket.get_mut().set_read_timeout(Some(left))?;
+            match self.socket.read() {
+                Ok(Message::Binary(data)) => self.chunk = io::Cursor::new(data),
+                Ok(Message::Text(_) | Message::Close(_))
+                | Err(
+                    tungstenite::Error::ConnectionClosed
+                    | tungstenite::Error::AlreadyClosed
+                    | tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                    ),
+                ) => self.eof = true,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error)) => return Err(error),
+                Err(error) => return Err(io::Error::other(error)),
             }
         }
+        self.chunk.fill_buf()
     }
-    let _ = socket.close(None);
-    let _ = socket.flush();
-    Ok(bytes)
+
+    fn consume(&mut self, amount: usize) {
+        self.chunk.consume(amount);
+    }
+}
+
+fn read_output(
+    socket: WebSocket<UnixStream>,
+    max: usize,
+    deadline: Instant,
+    read: Option<ReadOutput>,
+) -> Result<(Vec<u8>, bool), Failure> {
+    let mut output = Output {
+        socket,
+        deadline,
+        chunk: io::Cursor::default(),
+        eof: false,
+    };
+    let bytes = if let Some(read) = read {
+        read(&mut output)
+    } else {
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+        output
+            .by_ref()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    }
+    .map_err(|error| {
+        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            Failure::new(TIMEOUT, "the command still ran at the deadline")
+        } else {
+            Failure::new(API_FAILED, format!("an output websocket: {error}"))
+        }
+    })?;
+    if bytes.len() > max {
+        return Err(Failure::new(
+            API_FAILED,
+            format!("an output over {max} bytes"),
+        ));
+    }
+    if output.eof {
+        let _ = output.socket.close(None);
+        let _ = output.socket.flush();
+    }
+    Ok((bytes, output.eof))
 }
 
 /// Sends standard input, then the end-of-input barrier, and closes its websocket.

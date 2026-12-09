@@ -39,7 +39,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         action::INSTANCE_RELEASE_READ => json!({
             "live": "2".repeat(40), "old": null, "address": "10.253.0.9", "artifact": "sha256:0",
         }),
-        orbit_proto::rpc::kind::PROCESS_LOGS | action::SCHEDULE_LOGS => {
+        orbit_proto::rpc::kind::PROCESS_LOGS => {
             json!({"unit": "u", "output": ""})
         }
         _ => json!({"state": "active"}),
@@ -401,7 +401,7 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
     let (_, res) = call(
         &s,
         Method::POST,
-        &format!("/api/v1/schedules/{}/activate", timer.id),
+        &format!("/api/v1/schedules/{}/enable", timer.id),
         None,
     )
     .await;

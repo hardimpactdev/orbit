@@ -7,6 +7,7 @@
 //! acknowledges it. The agent never reads a container on a schedule. Stopping a release moves the records it still holds
 //! into the same queue ([`drain_stopped`]).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -14,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
-use orbit_incus::{FilePath, Local};
-use orbit_proto::{ScheduleRun, ScheduleRunStatus};
+use orbit_incus::{FilePath, Local, LocalCommand};
+use orbit_proto::{ScheduleRun, ScheduleRunStatus, ScheduleTimerState};
 
 use super::super::instance::{self, incus};
 use super::super::roles::{Settings, instances, runtime::Flavor};
@@ -25,11 +26,6 @@ use super::spec;
 const SECS: u64 = 30;
 /// The most run lines one report may carry: one per Schedule of the container.
 pub const MAX_REPORT_LINES: usize = 1000;
-
-/// Prints `<is-enabled> <is-active>` for timer `$1`.
-const TIMER_STATE: &str = r#"e=$(systemctl is-enabled -- "$1" 2>/dev/null)
-a=$(systemctl is-active -- "$1" 2>/dev/null)
-echo "${e:--} ${a:--}""#;
 
 /// The folder of the run records in a container whose names start with `prefix`. `ExecStopPost` writes here.
 pub fn folder(prefix: &str) -> String {
@@ -59,6 +55,14 @@ pub struct Ended {
 #[cfg(test)]
 pub fn parse(instance_id: u64, line: &str) -> Option<Ended> {
     parse_in("", "", instance_id, line)
+}
+
+fn observed_timer_state(enabled: &str, active: &str) -> ScheduleTimerState {
+    if enabled == "enabled" && active == "active" {
+        ScheduleTimerState::Enabled
+    } else {
+        ScheduleTimerState::Disabled
+    }
 }
 
 fn parse_in(project: &str, container: &str, instance_id: u64, line: &str) -> Option<Ended> {
@@ -92,12 +96,7 @@ fn parse_in(project: &str, container: &str, instance_id: u64, line: &str) -> Opt
             } else {
                 None
             },
-            timer_state: if *enabled == "enabled" && *active == "active" {
-                "enabled"
-            } else {
-                "disabled"
-            }
-            .to_owned(),
+            timer_state: Some(observed_timer_state(enabled, active)),
         },
     })
 }
@@ -164,26 +163,14 @@ fn release_instance_id(name: &str) -> Option<u64> {
     valid_sha.then_some(id)
 }
 
-/// Every running or stopped production release container in `list` (`(instance_id, name, running)`).
-fn release_containers(list: &str) -> Vec<(u64, String, bool)> {
-    list.lines()
-        .filter_map(|line| {
-            let (name, status) = line.split_once(',')?;
-            let running = match status {
-                "RUNNING" => true,
-                "STOPPED" => false,
-                _ => return None,
-            };
-            let id = release_instance_id(name)?;
-            Some((id, name.to_owned(), running))
-        })
-        .collect()
-}
-
-/// The Incus calls that move a stopped release's records into the queue. Fakeable in unit tests.
+/// The Incus calls that move a stopped release's records into the queue.
 trait Backend {
-    fn list(&self, project: &str) -> Result<String, String>;
-    fn exec(&self, project: &str, container: &str, argv: &[&str]) -> Result<String, String>;
+    fn timer_states(
+        &self,
+        project: &str,
+        container: &str,
+        units: &[String],
+    ) -> Result<BTreeMap<String, ScheduleTimerState>, String>;
     /// Lists entry names in `dir` inside a container; `Ok(vec![])` when the directory is absent.
     fn list_files(&self, project: &str, container: &str, dir: &str) -> Result<Vec<String>, String>;
     /// Reads a file from a container; `Ok(None)` when absent.
@@ -208,25 +195,60 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(SECS)
 }
 
-impl Backend for Incus {
-    fn list(&self, project: &str) -> Result<String, String> {
-        incus::command(
-            SECS,
-            &[
-                "incus",
-                "list",
-                "--project",
-                project,
-                "--format",
-                "csv",
-                "--columns",
-                "ns",
-            ],
-        )
-    }
+fn timer_states(output: &str) -> BTreeMap<String, ScheduleTimerState> {
+    output
+        .split("\n\n")
+        .filter_map(|unit| {
+            let fields = unit
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect::<BTreeMap<_, _>>();
+            let id = fields.get("Id")?;
+            let enabled = fields.get("UnitFileState")?;
+            let active = fields.get("ActiveState")?;
+            if enabled.is_empty() || active.is_empty() {
+                return None;
+            }
+            Some(((*id).to_owned(), observed_timer_state(enabled, active)))
+        })
+        .collect()
+}
 
-    fn exec(&self, project: &str, container: &str, argv: &[&str]) -> Result<String, String> {
-        incus::exec(project, container, SECS, argv)
+impl Backend for Incus {
+    fn timer_states(
+        &self,
+        project: &str,
+        container: &str,
+        units: &[String],
+    ) -> Result<BTreeMap<String, ScheduleTimerState>, String> {
+        let argv = [
+            "systemctl",
+            "show",
+            "--property=Id,UnitFileState,ActiveState",
+            "--",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(units.iter().cloned())
+        .collect::<Vec<_>>();
+        let output = self
+            .0
+            .exec(
+                project,
+                container,
+                &LocalCommand {
+                    argv: &argv,
+                    uid: 0,
+                    gid: 0,
+                    cwd: "/",
+                    stdin: None,
+                    max_output: MAX_REPORT_LINES * 256,
+                },
+                deadline(),
+            )
+            .map_err(|error| error.code.to_owned())?;
+        let output = String::from_utf8_lossy(&output.stdout);
+        Ok(timer_states(&output))
     }
 
     fn list_files(&self, project: &str, container: &str, dir: &str) -> Result<Vec<String>, String> {
@@ -328,8 +350,28 @@ fn enqueue(queue: &Path, ended: &Ended) -> Result<(), String> {
 
 /// Moves the final Schedule records of a stopped release into the node's durable queue: those `ExecStopPost` wrote and
 /// those its reporter held.
-pub fn drain_stopped(s: &Settings, project: &str, container: &str, id: u64) -> Result<(), String> {
-    drain_with(&Incus::default(), s, &queue(s), project, container, id)
+pub fn drain_stopped(
+    ctx: &crate::executor::Context,
+    settings: &Settings,
+    project: &str,
+    container: &str,
+    id: u64,
+    live: Option<&str>,
+) -> Result<(), String> {
+    let result = drain_with(
+        &Incus::default(),
+        settings,
+        &queue(settings),
+        project,
+        container,
+        id,
+        live,
+    );
+    // A later file read can fail after earlier records have already reached the queue.
+    if !matches!(result, Ok(0)) {
+        ctx.schedule_runs_queued.notify_one();
+    }
+    result.map(|_| ())
 }
 
 fn drain_with(
@@ -339,7 +381,8 @@ fn drain_with(
     project: &str,
     container: &str,
     id: u64,
-) -> Result<(), String> {
+    live: Option<&str>,
+) -> Result<usize, String> {
     let mut found = Vec::new();
     for folder in [folder(&s.prefix), held_folder(&s.prefix)] {
         for entry in backend.list_files(project, container, &folder)? {
@@ -349,36 +392,33 @@ fn drain_with(
         }
     }
     if found.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
-    let live = backend.list(project).ok().and_then(|list| {
-        release_containers(&list)
-            .into_iter()
-            .find(|(instance, _, running)| *instance == id && *running)
-            .map(|(_, name, _)| name)
-    });
+    let timer_name = |entry: &str| format!("{}-schedule-{entry}.timer", s.prefix);
+    let units = found
+        .iter()
+        .map(|(_, entry)| timer_name(entry.as_str()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let states = live
+        .and_then(|live| backend.timer_states(project, live, &units).ok())
+        .unwrap_or_default();
+    let mut count = 0;
     for (path, entry) in found {
         let Some(content) = backend.read_file(project, container, &path)? else {
             continue;
         };
-        let timer = live.as_ref().and_then(|live| {
-            let unit = format!("{}-schedule-{entry}.timer", s.prefix);
-            backend
-                .exec(project, live, &["sh", "-c", TIMER_STATE, "sh", &unit])
-                .ok()
-        });
-        let line = format!(
-            "{entry} {} {}",
-            content.trim(),
-            timer.as_deref().map_or("disabled -", str::trim)
-        );
-        let Some(record) = parse_in(project, container, id, &line) else {
+        let line = format!("{entry} {} - -", content.trim());
+        let Some(mut record) = parse_in(project, container, id, &line) else {
             continue;
         };
+        record.run.timer_state = states.get(&timer_name(&entry)).copied();
         enqueue(queue, &record)?;
         backend.delete_file(project, container, &path)?;
+        count += 1;
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Removes a queued run once the Gateway holds it.
@@ -415,7 +455,7 @@ mod tests {
         assert_eq!(ok.run.finished_at.timestamp(), 1_765_000_000);
         assert_eq!(ok.run.status, ScheduleRunStatus::Success);
         assert_eq!(ok.run.exit_code, Some(0));
-        assert_eq!(ok.run.timer_state, "enabled");
+        assert_eq!(ok.run.timer_state, Some(ScheduleTimerState::Enabled));
 
         let failed = parse(
             7,
@@ -425,7 +465,7 @@ mod tests {
         assert_eq!(failed.run.status, ScheduleRunStatus::Error);
         assert_eq!(failed.run.result, "exit-code");
         assert_eq!(failed.run.exit_code, Some(3));
-        assert_eq!(failed.run.timer_state, "disabled");
+        assert_eq!(failed.run.timer_state, Some(ScheduleTimerState::Disabled));
 
         // A signal or the timeout ends the run without an exit status.
         let killed = parse(
@@ -435,7 +475,7 @@ mod tests {
         .unwrap();
         assert_eq!(killed.run.status, ScheduleRunStatus::Error);
         assert_eq!(killed.run.exit_code, None);
-        assert_eq!(killed.run.timer_state, "disabled");
+        assert_eq!(killed.run.timer_state, Some(ScheduleTimerState::Disabled));
 
         for bad in [
             format!("{ID} 1765000000 success exited 0 enabled"),
@@ -512,7 +552,7 @@ mod tests {
         assert_eq!(queued[0].run.exit_code, Some(0));
         assert_eq!(queued[1].run.status, ScheduleRunStatus::Error);
         assert_eq!(queued[1].run.exit_code, Some(3));
-        assert_eq!(queued[1].run.timer_state, "enabled");
+        assert_eq!(queued[1].run.timer_state, Some(ScheduleTimerState::Enabled));
         // The same run again lands in the same file.
         accept_in(queue.path(), &caller, &report).expect("accept again");
         assert_eq!(read_queue(queue.path()).expect("queue").len(), 2);
@@ -524,51 +564,28 @@ mod tests {
 
     #[test]
     fn only_valid_release_containers_are_matched() {
-        let prod = concat!(
-            "prepare-instance-4,RUNNING\n",
-            "instance-4-abcdef012345,RUNNING\n",
-            "instance-4-0123456789ab,STOPPED\n",
-            "instance-4-short,RUNNING\n",
-            "instance-4-ABCDEF012345,RUNNING\n",
-            "instance-9-fedcba987654,FROZEN\n",
-        );
-        assert_eq!(
-            release_containers(prod),
-            [
-                (4, "instance-4-abcdef012345".into(), true),
-                (4, "instance-4-0123456789ab".into(), false),
-            ]
-        );
+        assert_eq!(release_instance_id("instance-7-aaaaaaaaaaaa"), Some(7));
+        assert_eq!(release_instance_id("prepare-instance-7"), None);
+        assert_eq!(release_instance_id("instance-7-zzzzzzzzzzzz"), None);
     }
 
     #[derive(Default)]
     struct FakeBackend {
-        lists: HashMap<String, Result<String, String>>,
         /// `(project, container) -> path -> content`
         files: RefCell<HashMap<(String, String), HashMap<String, String>>>,
-        /// `(project, container) -> timer_unit -> "enabled active" | "disabled inactive"`
-        timers: HashMap<(String, String), HashMap<String, String>>,
+        timer_reads: RefCell<Vec<Vec<String>>>,
+        timer_output: String,
     }
 
     impl Backend for FakeBackend {
-        fn list(&self, project: &str) -> Result<String, String> {
-            self.lists
-                .get(project)
-                .cloned()
-                .unwrap_or_else(|| Err(format!("project {project} missing")))
-        }
-
-        fn exec(&self, project: &str, container: &str, argv: &[&str]) -> Result<String, String> {
-            if argv.get(2).copied() != Some(TIMER_STATE) {
-                return Err(format!("unexpected exec: {argv:?}"));
-            }
-            let unit = argv.get(4).copied().unwrap_or_default();
-            Ok(self
-                .timers
-                .get(&(project.to_owned(), container.to_owned()))
-                .and_then(|t| t.get(unit))
-                .cloned()
-                .unwrap_or_else(|| "disabled inactive".into()))
+        fn timer_states(
+            &self,
+            _: &str,
+            _: &str,
+            units: &[String],
+        ) -> Result<BTreeMap<String, ScheduleTimerState>, String> {
+            self.timer_reads.borrow_mut().push(units.to_vec());
+            Ok(timer_states(&self.timer_output))
         }
 
         fn list_files(
@@ -617,22 +634,19 @@ mod tests {
         }
     }
 
-    /// A parked release's written and held records go into the queue with the live release's timer state, its partial
-    /// record stays, and the queue keeps them until the Gateway acknowledges them.
+    /// A parked release's written and held records go into the queue, where they stay until acknowledged.
     #[test]
     fn a_stopped_release_queues_its_runs_until_the_gateway_acknowledges_them() {
         let s = crate::executor::tests::ctx().roles;
         let prod = instances::project(&s, Flavor::Production);
-        let live = "instance-7-aaaaaaaaaaaa";
         let parked = "instance-7-bbbbbbbbbbbb";
         let (runs, held) = (folder(&s.prefix), held_folder(&s.prefix));
-        let mut backend = FakeBackend::default();
-        backend.lists.insert(
-            prod.clone(),
-            Ok(format!(
-                "prepare-instance-7,RUNNING\n{live},RUNNING\n{parked},STOPPED\n"
-            )),
-        );
+        let backend = FakeBackend {
+            timer_output: format!(
+                "Id=orbit-schedule-{ID}.timer\nActiveState=inactive\nUnitFileState=\n\nId=orbit-schedule-{OTHER}.timer\nActiveState=active\nUnitFileState=enabled\n"
+            ),
+            ..Default::default()
+        };
         backend.files.borrow_mut().insert(
             (prod.clone(), parked.into()),
             HashMap::from([
@@ -644,27 +658,34 @@ mod tests {
                 (format!("{held}/{ID}"), "1765000050 success exited 0".into()),
             ]),
         );
-        backend.timers.insert(
-            (prod.clone(), live.into()),
-            HashMap::from([(
-                format!("orbit-schedule-{OTHER}.timer"),
-                "enabled active".into(),
-            )]),
-        );
-
         let pending = tempfile::tempdir().expect("queue directory");
-        drain_with(&backend, &s, pending.path(), &prod, parked, 7).expect("queue parked runs");
+        drain_with(
+            &backend,
+            &s,
+            pending.path(),
+            &prod,
+            parked,
+            7,
+            Some("instance-7-aaaaaaaaaaaa"),
+        )
+        .expect("queue parked runs");
+        assert_eq!(
+            *backend.timer_reads.borrow(),
+            [vec![
+                format!("orbit-schedule-{ID}.timer"),
+                format!("orbit-schedule-{OTHER}.timer")
+            ]]
+        );
         let mut queued = read_queue(pending.path()).expect("durable runs");
         queued.sort_by_key(|a| a.run.finished_at);
         assert_eq!(queued.len(), 2, "only complete runs are queued");
         assert_eq!(queued[0].run.schedule_id, ID);
         assert_eq!(queued[0].run.status, ScheduleRunStatus::Success);
-        assert_eq!(queued[0].run.timer_state, "disabled");
+        assert_eq!(queued[0].run.timer_state, None);
         assert_eq!(queued[1].run.schedule_id, OTHER);
         assert_eq!(queued[1].run.instance_id, 7);
         assert_eq!(queued[1].run.exit_code, Some(2));
-        // The live release holds the enabled timer even though the run came from the parked release.
-        assert_eq!(queued[1].run.timer_state, "enabled");
+        assert_eq!(queued[1].run.timer_state, Some(ScheduleTimerState::Enabled));
         let left = backend.files.borrow()[&(prod.clone(), parked.into())].clone();
         assert_eq!(
             left.keys().collect::<Vec<_>>(),
