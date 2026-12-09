@@ -217,3 +217,190 @@ async fn factory_webhook_advances_dependency_group_on_confirmed_merges() {
     })
     .await;
 }
+
+const TRUSTED: &str = "Acme/Probe-Project:91;other/project:92";
+const REQUEST: &str = "Keep the checkout working when the path contains spaces.";
+
+fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        rpc::kind::TASK_TURN => {
+            let prompt = params["prompt"].as_str().unwrap();
+            let thread = if prompt.starts_with("Independently review") {
+                assert!(prompt.contains(MOVED));
+                "reviewer"
+            } else {
+                assert!(prompt.contains(REQUEST));
+                "implementer"
+            };
+            Ok(json!({"thread_id": thread, "run_id": params["request_id"]}))
+        }
+        action::INSTANCE_CHECK => {
+            assert_eq!(params["candidate_commit"], MOVED);
+            assert!(params["merge_round"].is_null());
+            Ok(json!({"exit_code": 0, "output": ""}))
+        }
+        rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        _ => panic!("unexpected order {kind}"),
+    }
+}
+
+async fn feedback_task(s: &TestState, github: &MockGitHub) -> (i64, i64) {
+    let [(task, instance), ..] = group(s, github, Some(SECRET)).await;
+    let now = Utc::now();
+    let node = s.bus.agent().unwrap();
+    db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
+        .await
+        .unwrap();
+    assert!(
+        crate::presence::test_seen(BUILD_NODE, "0.1.0", now)
+            .await
+            .unwrap()
+    );
+    db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
+        .await
+        .unwrap();
+    db::conn::set_environment_id(instance, "factory-feedback", now)
+        .await
+        .unwrap();
+    instances::set_container(
+        instance,
+        "instance-fixture",
+        "10.44.0.42",
+        &format!("{BRANCH}-61"),
+        PENDING,
+        now,
+    )
+    .await
+    .unwrap();
+    db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(task)
+        .bind(json!({
+            "work": task,
+            "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+            "checked_mode": "review_before_pr",
+            "step": {"Approved": HEAD}
+        }).to_string())
+        .statement().await.unwrap();
+    (task, instance)
+}
+
+fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
+    json!({
+        "action": "created",
+        "sender": {"id": 91},
+        "issue": {"number": number, "pull_request": {"url": format!("https://api.github.com/repos/{REPO}/pulls/{number}")}},
+        "comment": {"id": 70, "user": {"id": reviewer}, "body": body,
+            "html_url": format!("https://github.com/{REPO}/pull/{number}#issuecomment-70")}
+    })
+}
+
+async fn subtasks(s: &TestState, task: i64) -> Vec<Value> {
+    let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["subtasks"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn factory_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_green_head() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        let green = completed_check("check_run", 61, HEAD);
+        accepted(&s, "check_run", &green, "scheduled").await;
+        let initial = operations("tasks.pr_merge").await.remove(0);
+        assert_eq!(settled(&app, initial.id, task).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+
+        let feedback = conversation(61, 91, &format!("/fix {REQUEST}"));
+        accepted(&s, "issue_comment", &feedback, "scheduled").await;
+        assert!(github.lock().unwrap().queued.is_empty());
+        accepted(&s, "issue_comment", &feedback, "ignored").await;
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0]["status"], "running");
+        assert_eq!(work[0]["deliverables"][0]["type"], "review");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(brief.contains(REQUEST) && brief.contains("#issuecomment-70"));
+
+        accepted(&s, "check_run", &green, "ignored").await;
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let blocked = run(&app, &*queue, task, 61).await;
+        assert_eq!(blocked.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        let receipt = |head| json!({"candidate_commit": head, "check_results": [], "verification_summary": "Checked the fix"});
+        observe(&s, instance, "implementer", receipt(HEAD)).await;
+        let check = operations("tasks.check").await.remove(0);
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Failed);
+        assert!(!s.bus.agent().unwrap().runs().iter().any(|run| run.kind == action::INSTANCE_CHECK));
+
+        observe(&s, instance, "implementer", receipt(MOVED)).await;
+        let check = operations("tasks.check").await.into_iter().find(|op| op.id != check.id).unwrap();
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        let moved = completed_check("check_run", 61, MOVED);
+        // Model the updated GitHub publication without an object-store or git push fixture.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        publication(task, 61, MOVED).await;
+        accepted(&s, "check_run", &moved, "ignored").await;
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+        })).await;
+        assert_eq!(subtasks(&s, task).await[0]["status"], "completed");
+        accepted(&s, "check_run", &moved, "ignored").await;
+        github.lock().unwrap().moved_green = true;
+        accepted(&s, "check_run", &moved, "scheduled").await;
+        let op = operations("tasks.pr_merge").await.into_iter().find(|op| op.id != initial.id && op.id != blocked.id).unwrap();
+        assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+        accepted(&s, "issue_comment", &feedback, "ignored").await;
+        assert_eq!(github.lock().unwrap().queued, [61]);
+    }).await;
+}
+
+#[tokio::test]
+async fn factory_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on_task_prs() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = feedback_task(&s, &github).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        let command = format!("/fix {REQUEST}");
+        let trusted = conversation(61, 91, &command);
+        assert_eq!(deliver(&s, "issue_comment", &trusted, false).await.0, StatusCode::UNAUTHORIZED);
+        let mut issue = trusted.clone();
+        issue["issue"].as_object_mut().unwrap().remove("pull_request");
+        for ignored in [conversation(61, 92, &command), conversation(44, 91, &command),
+            conversation(61, 91, "This looks good."), issue] {
+            accepted(&s, "issue_comment", &ignored, "ignored").await;
+        }
+        let pull = github.lock().unwrap().pulls[&61].clone();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["user"] = json!({"id": 91, "login": "alice", "type": "User"});
+        accepted(&s, "issue_comment", &trusted, "ignored").await;
+        github.lock().unwrap().pulls.insert(61, pull);
+        let review = |state, commit| json!({
+            "action": "submitted", "pull_request": {"number": 61, "head": {"sha": HEAD}},
+            "review": {"id": 70, "state": state, "commit_id": commit, "user": {"id": 91},
+                "body": REQUEST, "html_url": format!("https://github.com/{REPO}/pull/61#pullrequestreview-70")}
+        });
+        accepted(&s, "pull_request_review", &review("approved", HEAD), "ignored").await;
+        accepted(&s, "pull_request_review", &review("changes_requested", MOVED), "ignored").await;
+        assert!(subtasks(&s, task).await.is_empty());
+        assert!(s.bus.agent().unwrap().runs().is_empty());
+
+        accepted(&s, "pull_request_review", &review("changes_requested", HEAD), "scheduled").await;
+        let inline = json!({
+            "action": "created", "pull_request": {"number": 61, "head": {"sha": HEAD}},
+            "comment": {"id": 70, "commit_id": HEAD, "user": {"id": 91}, "body": command,
+                "html_url": format!("https://github.com/{REPO}/pull/61#discussion_r70"), "path": "src/git.rs", "line": 12}
+        });
+        accepted(&s, "pull_request_review_comment", &inline, "scheduled").await;
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 2);
+        assert_eq!(work[0]["status"], "running");
+        assert_eq!(work[1]["status"], "todo");
+        assert!(work[1]["brief"].as_str().unwrap().contains("src/git.rs:12"));
+        assert!(operations("tasks.pr_merge").await.is_empty());
+    }).await;
+}

@@ -9,6 +9,7 @@ use chrono::Utc;
 use orbit_extension::{
     Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
     live::{self, Audience, LiveEvent, RecordId},
+    task_merge::{FeedbackAdmission, GitHubFeedback},
 };
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, Usage},
@@ -21,7 +22,7 @@ use uuid::Uuid;
 
 use self::store::Receipt;
 use crate::{
-    SLUG, check,
+    SLUG, check, feedback,
     metrics::{self, Pull},
     model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
     publish,
@@ -206,6 +207,8 @@ struct Workflow {
     checked_mode: Option<publish::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_round: Option<MergeRound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback_base: Option<Commit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publish_operation: Option<Uuid>,
     step: Step,
@@ -472,6 +475,7 @@ async fn queue(
         check_failures: 0,
         checked_mode: None,
         merge_round: None,
+        feedback_base: None,
         publish_operation: None,
         step,
     })
@@ -558,6 +562,7 @@ pub(crate) async fn start_merge_round(
         )
         .await?;
         next.merge_round = Some(round);
+        next.feedback_base = current.feedback_base;
         store::save(task, &next).await?;
         changed(task).await
     })
@@ -565,11 +570,84 @@ pub(crate) async fn start_merge_round(
     dispatch(host, task).await
 }
 
-pub(crate) async fn merge_round_allows(task: i64, commit: &Commit) -> HostResult<bool> {
+pub(crate) async fn repair_allows_merge(task: i64, commit: &Commit) -> HostResult<bool> {
+    if feedback::pending(task).await? {
+        return Ok(false);
+    }
     Ok(store::workflow(task).await?.is_none_or(|workflow| {
-        workflow.merge_round.is_none()
+        (workflow.merge_round.is_none() && workflow.feedback_base.is_none())
             || matches!(workflow.step, Step::Approved(approved) if approved == *commit)
     }))
+}
+
+pub(crate) async fn record_feedback(
+    task: i64,
+    input: GitHubFeedback,
+) -> HostResult<FeedbackAdmission> {
+    let Some(current) = store::workflow(task).await? else {
+        return Ok(FeedbackAdmission::Ignored);
+    };
+    let group = tasks::find(task).await?;
+    if !tasks::status_of(&group)?.active() {
+        return Ok(FeedbackAdmission::Ignored);
+    }
+    if let Some(completed) = feedback::completed(task, input.source).await? {
+        return Ok(if completed {
+            FeedbackAdmission::Ignored
+        } else {
+            FeedbackAdmission::Pending
+        });
+    }
+    tasks::transaction(async || {
+        let work = feedback::append(&group, &input).await?;
+        if let Step::Approved(commit) = current.step {
+            let mut next = queue_fixup(&group, &work, current.orchestration, commit).await?;
+            next.merge_round = current.merge_round;
+            store::save(task, &next).await?;
+        }
+        changed(task).await
+    })
+    .await?;
+    Ok(FeedbackAdmission::Recorded)
+}
+
+pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<()> {
+    if let Some(workflow) = store::workflow(task).await?
+        && matches!(
+            workflow.step,
+            Step::Agent(ActiveAgent {
+                turn: Turn::Pending { .. },
+                ..
+            })
+        )
+        && feedback::is_fixup(workflow.work).await?
+    {
+        dispatch(host, task).await?;
+    }
+    Ok(())
+}
+
+async fn queue_fixup(
+    group: &Row,
+    work: &Row,
+    orchestration: TaskOrchestration,
+    base: Commit,
+) -> HostResult<Workflow> {
+    let instruction = format!(
+        "Address the trusted GitHub feedback in this subtask. Preserve the existing work and deliver a new commit after {}.",
+        base.as_str(),
+    );
+    let mut next = queue(
+        group,
+        work,
+        orchestration,
+        Role::Implementer,
+        None,
+        &instruction,
+    )
+    .await?;
+    next.feedback_base = Some(base);
+    Ok(next)
 }
 
 async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
@@ -857,6 +935,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             )
             .await?;
             next.merge_round = workflow.merge_round.take();
+            next.feedback_base = workflow.feedback_base.take();
             *workflow = next;
         }
         Verdict::Approved { .. } => {
@@ -864,15 +943,21 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
             }
             if let Some(next) = next_subtask(task).await? {
-                let mut next = queue(
-                    &group,
-                    &next,
-                    workflow.orchestration,
-                    Role::Implementer,
-                    None,
-                    "Implement the requested work.",
-                )
-                .await?;
+                let mut next = if feedback::is_fixup(next.id).await? {
+                    queue_fixup(&group, &next, workflow.orchestration, receipt.commit).await?
+                } else {
+                    let mut next = queue(
+                        &group,
+                        &next,
+                        workflow.orchestration,
+                        Role::Implementer,
+                        None,
+                        "Implement the requested work.",
+                    )
+                    .await?;
+                    next.feedback_base = workflow.feedback_base.take();
+                    next
+                };
                 next.merge_round = workflow.merge_round.take();
                 *workflow = next;
             } else {
@@ -889,6 +974,7 @@ impl Workflow {
         match &self.step {
             Step::Approved(commit)
                 if self.merge_round.is_some()
+                    || self.feedback_base.is_some()
                     || self.checked_mode == Some(publish::Mode::PrWhenDone) =>
             {
                 Some(commit)
@@ -906,6 +992,7 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
         return Ok(false);
     };
     Ok(workflow.merge_round.is_some()
+        || workflow.feedback_base.is_some()
         || publish::mode(&tasks::find(task).await?).await? == publish::Mode::PrWhenDone)
 }
 
@@ -940,6 +1027,7 @@ pub(crate) struct PendingCheck {
     pub commit: Commit,
     pub operation: Option<Uuid>,
     pub merge_round: Option<MergeRound>,
+    pub feedback_base: Option<Commit>,
 }
 
 pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
@@ -952,12 +1040,14 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
                     operation,
                 },
             merge_round,
+            feedback_base,
             ..
         }) => Some(PendingCheck {
             handoff_id: handoff,
             commit,
             operation,
             merge_round,
+            feedback_base,
         }),
         _ => None,
     })
@@ -999,6 +1089,7 @@ pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<()> {
             ),
             Step::Approved(commit)
                 if (workflow.publish_operation.is_some()
+                    || workflow.feedback_base.is_some()
                     || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
                         && publish::mode(&group).await? == publish::Mode::PrWhenDone))
                     && !publish::pull_request(task)
@@ -1070,6 +1161,7 @@ pub(crate) async fn check_finished(
                     let mut next = queue(&group, &work, workflow.orchestration, Role::Implementer, None, &prompt).await?;
                     next.check_failures = workflow.check_failures + 1;
                     next.merge_round = workflow.merge_round;
+                    next.feedback_base = workflow.feedback_base;
                     store::save(task, &next).await?;
                 } else {
                     check_attention(task, &message).await?;
@@ -1131,6 +1223,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
     .await?;
     next.checked_mode = Some(publish::mode(&group).await?);
     next.merge_round = workflow.merge_round;
+    next.feedback_base = workflow.feedback_base;
     store::save(task, &next).await
 }
 

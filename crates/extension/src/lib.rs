@@ -176,6 +176,9 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Loads application-local configuration for this extension.
+    fn configure(&self, _config: &mut laravel::config::Config, _env: &laravel::config::Env) {}
+
     /// Registers application-local services used by this extension.
     fn services(&self, _services: &mut Registrar) {}
 

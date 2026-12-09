@@ -16,13 +16,22 @@ use crate::{
 mod reactive;
 
 const FACTORY: &str = "factory";
-const TASKS: &str = "tasks";
+pub(super) const TASKS: &str = "tasks";
 
 pub(super) struct Queue;
 
 impl TaskMergeQueue for Queue {
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>> {
-        Box::pin(reactive::github_event(project, event))
+        Box::pin(async move {
+            match event {
+                MergeEvent::Feedback { number, feedback } => {
+                    crate::feedback::handle(project, number, feedback)
+                        .await
+                        .map(usize::from)
+                }
+                event => reactive::github_event(project, event).await,
+            }
+        })
     }
 
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -74,7 +83,7 @@ async fn services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
     Ok((host, reviews))
 }
 
-async fn resolve_services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
+pub(super) async fn resolve_services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(service_error)?;
@@ -160,15 +169,19 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
     Ok(())
 }
 
-struct Repository {
-    github: RepositoryClient,
+pub(super) struct Repository {
+    pub(super) github: RepositoryClient,
     project: i64,
-    name: String,
+    pub(super) name: String,
     app_slug: String,
 }
 
 async fn repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
     auto_merge_enabled(host, project).await?;
+    connected_repository(host, project).await
+}
+
+pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
     let GitHubQueueAccess {
         api,
         repository: name,
@@ -185,7 +198,7 @@ async fn repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
 }
 
 impl Repository {
-    async fn pull(&self, number: u64) -> HostResult<PullRequest> {
+    pub(super) async fn pull(&self, number: u64) -> HostResult<PullRequest> {
         let pull = self
             .github
             .pull_request(number)
@@ -268,7 +281,11 @@ async fn ci_green(repository: &Repository, head: &Commit) -> HostResult<bool> {
     Ok(green_ci(&runs, &statuses))
 }
 
-async fn queued(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<bool> {
+pub(super) async fn queued(
+    repository: &Repository,
+    pull: &PullRequest,
+    head: &Commit,
+) -> HostResult<bool> {
     repository
         .github
         .queued(&pull.node_id, head.as_str())
@@ -372,7 +389,7 @@ fn green_ci(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
         && statuses.iter().all(|status| status.state == "success")
 }
 
-async fn enabled(host: &dyn Host) -> HostResult<()> {
+pub(super) async fn enabled(host: &dyn Host) -> HostResult<()> {
     for extension in [FACTORY, TASKS] {
         if !host.extension_enabled(extension).await? {
             return Err(Refusal::conflict(
@@ -402,7 +419,7 @@ fn outside_task() -> Refusal {
     )
 }
 
-fn github_error(error: crate::github::Error) -> Refusal {
+pub(super) fn github_error(error: crate::github::Error) -> Refusal {
     Refusal::new(502, "tasks.pr_merge.github", error.to_string())
 }
 

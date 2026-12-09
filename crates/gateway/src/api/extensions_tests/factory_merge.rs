@@ -58,6 +58,14 @@ fn app() -> Application {
 }
 
 fn factory_app(github: MockGitHub) -> Application {
+    factory_app_with(github, node_order, None)
+}
+
+fn factory_app_with(
+    github: MockGitHub,
+    node_order: fn(&str, &Value) -> Result<Value, ActionError>,
+    reviewers: Option<&'static str>,
+) -> Application {
     let routes = Router::new()
         .route(
             "/repos/acme/probe-project/installation",
@@ -84,13 +92,16 @@ fn factory_app(github: MockGitHub) -> Application {
     let api = format!("http://{}", listener.local_addr().unwrap());
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    crate::app::testing_mcp_with(move |state| {
+    let builder = crate::app::testing_builder(move |state| {
         state.github_api = api.clone().into();
         state.bus = Arc::new(
             bus::Bus::new(state.nats.clone(), &state.subject_prefix)
                 .with_agent(bus::fake::Agent::new(node_order)),
         );
-    })
+    });
+    crate::app::testing_mcp_from(builder.with_envs(
+        reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),
+    ))
 }
 
 fn app_auth(headers: &HeaderMap) {
@@ -225,6 +236,15 @@ async fn graphql(
             .contains(&number)
             .then(|| json!({"id": format!("MQ_{number}")}));
         return Json(json!({"data":{"node":{"headRefOid": head, "mergeQueueEntry": entry}}}));
+    }
+    if query.contains("dequeuePullRequest") {
+        let number = pr_number(&body["variables"]["id"]);
+        let before = github.queued.len();
+        github.queued.retain(|&pr| pr != number);
+        assert_eq!(github.queued.len(), before - 1);
+        return Json(
+            json!({"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id": format!("MQ_{number}")}}}}),
+        );
     }
     assert!(query.contains("enqueuePullRequest"));
     let input = &body["variables"]["input"];

@@ -3,11 +3,11 @@
 use std::{sync::Arc, time::Duration};
 
 use orbit_extension::{Host, HostResult, OperationStatus, Refusal};
-use orbit_proto::rpc;
+use orbit_proto::{instance_check::Checked, rpc};
 use serde_json::Value;
 
 use crate::{
-    SLUG, store, tasks,
+    SLUG, publish, store, tasks,
     workflow::{self, PendingCheck},
 };
 
@@ -89,16 +89,30 @@ pub(crate) async fn start(
         handoff_id,
         commit,
         merge_round,
+        feedback_base,
         ..
     } = pending;
+    let unchanged = if let Some(base) = feedback_base {
+        commit == base
+            || publish::pull_request(task)
+                .await?
+                .is_some_and(|pr| pr.commit == commit)
+    } else {
+        false
+    };
     let op = host
         .start_internal_operation(
             "tasks.check",
             lock,
             Box::pin(async move {
-                let result = worker
-                    .instance_check(instance, commit.clone(), command, merge_round)
-                    .await;
+                let result = if unchanged {
+                    Ok(Checked {
+                        exit_code: 1,
+                        output: "The fix-up must deliver a new commit. The submitted commit was already reviewed or published.".into(),
+                    })
+                } else {
+                    worker.instance_check(instance, commit.clone(), command, merge_round).await
+                };
                 if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                     return result.map(|_| ());
                 }

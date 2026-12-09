@@ -1,16 +1,19 @@
-use orbit_extension::task_merge::{MergeEvent, TaskMergeQueue};
+use orbit_extension::task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue};
 use orbit_proto::instance_check::Commit;
 use serde::Deserialize;
 
 use super::ApiResult;
 use crate::{db::projects, github::Repository};
 
-pub(super) const EVENTS: [&str; 5] = [
+pub(super) const EVENTS: [&str; 8] = [
     "check_suite",
     "check_run",
     "status",
     "pull_request",
     "merge_group",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "issue_comment",
 ];
 
 #[derive(Deserialize)]
@@ -25,6 +28,9 @@ struct Delivery {
     branches: Vec<BranchName>,
     pull_request: Option<Pull>,
     merge_group: Option<MergeGroup>,
+    review: Option<FeedbackRecord>,
+    comment: Option<FeedbackRecord>,
+    issue: Option<Issue>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +63,77 @@ struct Pull {
     head: Head,
     #[serde(default)]
     merged: bool,
+}
+
+#[derive(Deserialize)]
+struct Issue {
+    number: u64,
+    pull_request: Option<PullLink>,
+}
+
+#[derive(Deserialize)]
+struct PullLink {}
+
+#[derive(Deserialize)]
+struct FeedbackUser {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct FeedbackRecord {
+    id: u64,
+    user: FeedbackUser,
+    html_url: String,
+    body: Option<String>,
+    state: Option<String>,
+    commit_id: Option<Commit>,
+    path: Option<String>,
+    line: Option<u64>,
+}
+
+impl FeedbackRecord {
+    fn into_event(
+        self,
+        number: u64,
+        source: FeedbackSource,
+        repository: String,
+    ) -> Option<MergeEvent> {
+        if number == 0 || self.id == 0 || self.user.id == 0 {
+            return None;
+        }
+        let body = self.body.as_deref()?.trim();
+        let body = match source {
+            FeedbackSource::Review(_) => {
+                if self.state.as_deref() != Some("changes_requested") || self.commit_id.is_none() {
+                    return None;
+                }
+                body
+            }
+            // Conversation and diff comments need an explicit request to start work.
+            _ => {
+                let (command, request) = body.split_once(char::is_whitespace)?;
+                if command != "/fix" {
+                    return None;
+                }
+                request.trim()
+            }
+        };
+        if body.is_empty() {
+            return None;
+        }
+        Some(MergeEvent::Feedback {
+            number,
+            feedback: GitHubFeedback {
+                repository,
+                source,
+                reviewer: self.user.id,
+                url: self.html_url,
+                body: body.to_owned(),
+                location: self.path.map(|path| (path, self.line)),
+                commit: self.commit_id,
+            },
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -134,6 +211,31 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
         ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {
             number: delivery.merge_group?.pull_number()?,
         }),
+        ("pull_request_review", Some("submitted")) => {
+            let review = delivery.review?;
+            let source = FeedbackSource::Review(review.id);
+            review.into_event(
+                delivery.pull_request?.number,
+                source,
+                delivery.repository.full_name,
+            )
+        }
+        ("pull_request_review_comment", Some("created")) => {
+            let comment = delivery.comment?;
+            let source = FeedbackSource::ReviewComment(comment.id);
+            comment.into_event(
+                delivery.pull_request?.number,
+                source,
+                delivery.repository.full_name,
+            )
+        }
+        ("issue_comment", Some("created")) => {
+            let issue = delivery.issue?;
+            issue.pull_request?;
+            let comment = delivery.comment?;
+            let source = FeedbackSource::ConversationComment(comment.id);
+            comment.into_event(issue.number, source, delivery.repository.full_name)
+        }
         _ => None,
     }
 }

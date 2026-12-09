@@ -1,6 +1,7 @@
 //! Factory Project settings and repository-scoped GitHub App API calls.
 
 mod dependency;
+mod feedback;
 pub mod github;
 mod merge;
 mod settings;
@@ -31,6 +32,10 @@ impl Extension for Factory {
 
     fn migrations(&self) -> Migrations {
         factory_migrations()
+    }
+
+    fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
+        config.set(feedback::TrustedReviewers::from_env(env));
     }
 
     fn services(&self, services: &mut Registrar) {

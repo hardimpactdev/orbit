@@ -340,6 +340,7 @@ fn manifest(r: &Registration) -> Value {
     });
     if let Some(url) = &r.webhook_url {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
+        manifest["default_permissions"]["issues"] = json!("read");
         manifest["default_permissions"]["merge_queues"] = json!("read");
         manifest["default_events"] = json!(merge_events::EVENTS);
     }
@@ -590,7 +591,7 @@ const INSTALLATION_EVENTS: [&str; 3] = [
 ];
 
 /// The App's webhook. Every delivery must carry `X-Hub-Signature-256` under the stored webhook secret. Installation
-/// events refresh the installations, `ping` is answered, and task PR events can start merge Operations.
+/// events refresh the installations, `ping` is answered, and task PR events can start merges or fix-ups.
 async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let secret = stored_app()
         .await?

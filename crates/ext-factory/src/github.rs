@@ -234,6 +234,25 @@ impl RepositoryClient {
                 .is_some_and(|entry| !entry.id.is_empty()))
     }
 
+    pub(crate) async fn dequeue(&self, id: &str) -> Result<()> {
+        let body = QueueRequest {
+            query: "mutation Dequeue($id: ID!) {
+                dequeuePullRequest(input: { id: $id }) { mergeQueueEntry { id } }
+            }",
+            variables: QueueVariables { id },
+        };
+        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let (_, reply): (_, GraphQlReply<DequeueData>) = read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        reply
+            .data
+            .and_then(|data| data.dequeue_pull_request)
+            .map(|_| ())
+            .ok_or(Error::Response)
+    }
+
     /// Lists the PR conversation's issue comments. Requires Pull requests read.
     ///
     /// # Errors
@@ -480,6 +499,12 @@ struct EnqueueData {
 #[serde(rename_all = "camelCase")]
 struct EnqueuePayload {
     merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DequeueData {
+    dequeue_pull_request: Option<EnqueuePayload>,
 }
 
 #[derive(Serialize)]

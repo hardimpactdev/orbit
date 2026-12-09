@@ -94,7 +94,7 @@ fn state_of(url: &str) -> String {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn install_registers_through_the_manifest_page_and_the_callback(app: Application) {
+async fn install_registers_the_webhook_manifest_through_the_callback(app: Application) {
     let s = state(&app).await;
     let (status, body) = call(&s, Method::GET, "/api/v1/github/app", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -152,6 +152,7 @@ async fn install_registers_through_the_manifest_page_and_the_callback(app: Appli
         json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
     );
     assert_eq!(manifest["default_permissions"]["checks"], "read");
+    assert_eq!(manifest["default_permissions"]["issues"], "read");
     assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
     assert_eq!(
         manifest["default_events"],
@@ -160,7 +161,10 @@ async fn install_registers_through_the_manifest_page_and_the_callback(app: Appli
             "check_run",
             "status",
             "pull_request",
-            "merge_group"
+            "merge_group",
+            "pull_request_review",
+            "pull_request_review_comment",
+            "issue_comment"
         ])
     );
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;

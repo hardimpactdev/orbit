@@ -26,10 +26,15 @@ laravel::db::migrations!(fn gateway_migrations = "database/migrations");
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 pub(crate) mod schema_migration;
 
-/// The encryption settings, the only variables laravel-rust reads from the process. laravel-rust
+/// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 3] = ["APP_KEY", "APP_CIPHER", "APP_PREVIOUS_KEYS"];
+const PASSED_THROUGH: [&str; 4] = [
+    "APP_KEY",
+    "APP_CIPHER",
+    "APP_PREVIOUS_KEYS",
+    orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
+];
 
 /// The name of the Gateway's SQLite connection, the default one.
 const CONNECTION: &str = "gateway";
@@ -82,9 +87,12 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
     let level = std::env::var("RUST_LOG").ok();
     Application::configure()
         .replace_env(env)
-        .with_config(move |config, _| {
+        .with_config(move |config, env| {
             #[cfg(test)]
             config.set(WireGuardNetwork::testing());
+            for extension in crate::extensions::registry().iter() {
+                extension.configure(config, env);
+            }
             config.app.url = url;
             config.server.host = host;
             config.server.port = port;
@@ -390,7 +398,12 @@ pub fn testing_mcp() -> Application {
 pub fn testing_mcp_with(
     change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
 ) -> Application {
-    let builder = testing_builder(change).with_middleware(|middleware, _| {
+    testing_mcp_from(testing_builder(change))
+}
+
+#[cfg(test)]
+pub(crate) fn testing_mcp_from(builder: ApplicationBuilder) -> Application {
+    let builder = builder.with_middleware(|middleware, _| {
         middleware.prepend(mcp_test_peer);
     });
     with_mcp(builder).expect("build the MCP test Gateway")

@@ -5,6 +5,9 @@ use orbit_proto::instance_check::{Commit, MergeRound};
 
 use crate::{Host, HostResult, OperationFacts, TaskPullRequest};
 
+/// Gateway environment variable for the repository-scoped GitHub account allowlist.
+pub const TRUSTED_REVIEWERS_ENV: &str = "ORBIT_TASKS_GITHUB_REVIEWERS";
+
 /// The Project and source branch reserved for a provisioned task.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TaskBranch {
@@ -31,6 +34,60 @@ pub enum TaskPublicationMatch {
     Number(u64),
     /// The commit recorded when Tasks published the pull request.
     Commit(Commit),
+}
+
+/// A GitHub record that can request a fix-up on an Orbit task pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeedbackSource {
+    /// A submitted pull request review.
+    Review(u64),
+    /// A comment on a pull request diff.
+    ReviewComment(u64),
+    /// A comment in the pull request conversation.
+    ConversationComment(u64),
+}
+
+impl FeedbackSource {
+    /// A stable identity with distinct namespaces for GitHub's record types.
+    pub fn key(self) -> String {
+        match self {
+            Self::Review(id) => format!("review:{id}"),
+            Self::ReviewComment(id) => format!("review_comment:{id}"),
+            Self::ConversationComment(id) => format!("issue_comment:{id}"),
+        }
+    }
+}
+
+/// The actionable content and provenance of a signed GitHub delivery.
+#[derive(Debug, Clone)]
+pub struct GitHubFeedback {
+    /// GitHub repository in owner/name form.
+    pub repository: String,
+    /// Source record used to deduplicate deliveries.
+    pub source: FeedbackSource,
+    /// GitHub account ID of the author.
+    pub reviewer: u64,
+    /// Link to the source review or comment.
+    pub url: String,
+    /// Requested change.
+    pub body: String,
+    /// File and line when the feedback was left on a diff.
+    pub location: Option<(String, Option<u64>)>,
+    /// Commit the review or diff comment targets, when GitHub supplies one.
+    pub commit: Option<Commit>,
+}
+
+/// Result of admitting one feedback source on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FeedbackAdmission {
+    /// The delivery created a fix-up subtask.
+    Recorded,
+    /// This source already has a fix-up that is still in progress.
+    Pending,
+    /// The task is unavailable or the source already has a completed fix-up.
+    Ignored,
 }
 
 /// A GitHub delivery that may change merge eligibility.
@@ -65,6 +122,13 @@ pub enum MergeEvent {
         /// The pull request identified in the merge queue ref.
         number: u64,
     },
+    /// Actionable feedback on a pull request.
+    Feedback {
+        /// Number in the Project's repository.
+        number: u64,
+        /// The request and its GitHub provenance.
+        feedback: GitHubFeedback,
+    },
 }
 
 /// Facts owned by the Tasks extension.
@@ -96,11 +160,25 @@ pub trait TaskReviews: Send + Sync + 'static {
         task: i64,
         round: MergeRound,
     ) -> BoxFuture<'a, HostResult<()>>;
+
+    /// Appends a fix-up and holds merge eligibility. The caller owns the task lock.
+    fn record_feedback(
+        &self,
+        task: i64,
+        feedback: GitHubFeedback,
+    ) -> BoxFuture<'_, HostResult<FeedbackAdmission>>;
+
+    /// Dispatches a pending fix-up after confirming the PR is out of the merge queue.
+    fn dispatch_feedback<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        task: i64,
+    ) -> BoxFuture<'a, HostResult<()>>;
 }
 
 /// The Gateway-internal entry point for requesting a task PR's queue admission.
 pub trait TaskMergeQueue: Send + Sync + 'static {
-    /// Considers eligible task PRs on a verified GitHub delivery and returns the Operations started.
+    /// Processes a verified GitHub delivery and returns the number of tasks acted on.
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>>;
 
     /// Considers a newly published task PR, whose CI may have finished before publication was recorded.

@@ -1,7 +1,10 @@
 use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult,
-    task_merge::{TaskBranch, TaskMergeTarget, TaskPublicationMatch, TaskReviews},
+    task_merge::{
+        FeedbackAdmission, GitHubFeedback, TaskBranch, TaskMergeTarget, TaskPublicationMatch,
+        TaskReviews,
+    },
 };
 use orbit_proto::instance_check::{Commit, MergeRound};
 
@@ -44,7 +47,7 @@ impl TaskReviews for Reviews {
 
     fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
-            if !workflow::merge_round_allows(task, commit).await? {
+            if !workflow::repair_allows_merge(task, commit).await? {
                 return Ok(false);
             }
             let json = store::sql(
@@ -123,5 +126,21 @@ impl TaskReviews for Reviews {
         round: MergeRound,
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(workflow::start_merge_round(host, task, round))
+    }
+
+    fn record_feedback(
+        &self,
+        task: i64,
+        feedback: GitHubFeedback,
+    ) -> BoxFuture<'_, HostResult<FeedbackAdmission>> {
+        Box::pin(workflow::record_feedback(task, feedback))
+    }
+
+    fn dispatch_feedback<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        task: i64,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(workflow::dispatch_feedback(host, task))
     }
 }

@@ -13,6 +13,7 @@
 mod brief;
 mod check;
 mod deliverable;
+mod feedback;
 mod lifecycle;
 mod merge;
 mod metrics;
