@@ -13,7 +13,10 @@ import sys
 TAG = "builds-main"
 CHECK = "Required checks"
 WORKFLOW = ".github/workflows/ci.yml"
-ASSET = re.compile(r"orbit-(?:gateway|agent)-([0-9a-f]{40})-linux-x86_64(?:\.tar\.gz)?(?:\.sha256)?")
+ASSET = re.compile(
+    r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
+    r"-linux-x86_64(?:\.tar\.gz)?(?:\.sha256)?"
+)
 KEEP_BUILDS = 20
 
 
@@ -37,10 +40,15 @@ def proved(tree, base_tree):
     name = proof_name(tree, base_tree)
     for page in pages(f"actions/artifacts?name={name}&per_page=100"):
         for artifact in page["artifacts"]:
+            if artifact["expired"] or artifact["name"] != name:
+                continue
             run_id = artifact["workflow_run"]["id"]
             run = api(f"actions/runs/{run_id}")
-            if (artifact["expired"] or artifact["name"] != name or run["path"] != WORKFLOW
-                    or run["event"] not in {"pull_request", "merge_group"}):
+            head_repository = (run.get("head_repository") or {}).get("full_name")
+            trusted_event = run["event"] == "merge_group" or (
+                run["event"] == "pull_request" and head_repository == os.environ["GITHUB_REPOSITORY"]
+            )
+            if run["path"] != WORKFLOW or not trusted_event:
                 continue
             attempt = run["run_attempt"]
             for jobs in pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
@@ -53,19 +61,27 @@ def assets(release_id):
     return [asset for page in pages(f"releases/{release_id}/assets?per_page=100") for asset in page]
 
 
-def recent_builds(rows):
-    builds = defaultdict(list)
+def prunable_builds(rows, published_commit):
+    """Keep the newest complete binary and checksum pairs for each package."""
+    builds = defaultdict(dict)
     for asset in rows:
         match = ASSET.fullmatch(asset["name"])
         if match and asset["state"] == "uploaded":
-            builds[match[1]].append(asset)
-    complete = []
-    for group in builds.values():
-        names = {asset["name"] for asset in group}
-        binaries = {name for name in names if not name.endswith(".sha256")}
-        if binaries and names == binaries | {f"{name}.sha256" for name in binaries}:
-            complete.append(group)
-    return sorted(complete, key=lambda group: max(a["created_at"] for a in group), reverse=True)
+            pair = builds[match["binary"]].setdefault(match["commit"], {})
+            pair[asset["name"]] = asset
+    for commits in builds.values():
+        complete = []
+        for commit, pair in commits.items():
+            binaries = [name for name in pair if not name.endswith(".sha256")]
+            if len(pair) == 2 and len(binaries) == 1 and f"{binaries[0]}.sha256" in pair:
+                complete.append((commit, list(pair.values())))
+        complete.sort(
+            key=lambda build: (max(asset["created_at"] for asset in build[1]), build[0]),
+            reverse=True,
+        )
+        for commit, pair in complete[KEEP_BUILDS:]:
+            if commit != published_commit:
+                yield pair
 
 
 def rolling_release(repo, sha):
@@ -107,7 +123,7 @@ def publish(directory, sha, packages):
             or names != binaries | {f"{name}.sha256" for name in binaries}):
         raise ValueError("the release needs one asset and checksum for every selected binary")
     for file in files:
-        if not (match := ASSET.fullmatch(file.name)) or match[1] != sha:
+        if not (match := ASSET.fullmatch(file.name)) or match["commit"] != sha:
             raise ValueError(f"unexpected release asset: {file.name}")
     for binary in binaries:
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
@@ -136,9 +152,7 @@ def publish(directory, sha, packages):
         else:
             upload(repo, checksum, old_checksum)
 
-    for group in recent_builds(assets(release_id))[KEEP_BUILDS:]:
-        if any(ASSET.fullmatch(asset["name"])[1] == sha for asset in group):
-            continue
+    for group in prunable_builds(assets(release_id), sha):
         # Drop checksums first so an asset being pruned stops looking deployable.
         for asset in sorted(group, key=lambda a: not a["name"].endswith(".sha256")):
             try:

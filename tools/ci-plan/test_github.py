@@ -12,35 +12,49 @@ class GitHubTests(unittest.TestCase):
         tree, base_tree = "1" * 40, "2" * 40
         name = github.proof_name(tree, base_tree)
         artifact = {"expired": False, "name": name, "workflow_run": {"id": 42}}
-        for event, path, conclusion, expected in [
-            ("pull_request", github.WORKFLOW, "success", True),
-            ("merge_group", github.WORKFLOW, "success", True),
-            ("push", github.WORKFLOW, "success", False),
-            ("pull_request", ".github/workflows/other.yml", "success", False),
-            ("pull_request", github.WORKFLOW, "cancelled", False),
+        repo = "example/orbit"
+        for event, head, path, conclusion, expected in [
+            ("pull_request", repo, github.WORKFLOW, "success", True),
+            ("pull_request", "fork/orbit", github.WORKFLOW, "success", False),
+            ("pull_request", None, github.WORKFLOW, "success", False),
+            ("merge_group", None, github.WORKFLOW, "success", True),
+            ("push", repo, github.WORKFLOW, "success", False),
+            ("pull_request", repo, ".github/workflows/other.yml", "success", False),
+            ("pull_request", repo, github.WORKFLOW, "cancelled", False),
         ]:
-            with self.subTest(event=event, path=path, conclusion=conclusion):
-                run = {"event": event, "path": path, "run_attempt": 2}
+            with self.subTest(event=event, head=head, path=path, conclusion=conclusion):
+                run = {"event": event, "path": path, "run_attempt": 2,
+                       "head_repository": {"full_name": head} if head else None}
                 jobs = {"jobs": [{"name": github.CHECK, "conclusion": conclusion}]}
-                with (patch.object(github, "api", return_value=run),
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
+                      patch.object(github, "api", return_value=run),
                       patch.object(github, "pages", side_effect=[[{"artifacts": [artifact]}], [jobs]]) as pages):
                     self.assertEqual(github.proved(tree, base_tree), expected)
                     self.assertIn(f"name={name}", pages.call_args_list[0].args[0])
                     if pages.call_count == 2:
                         self.assertIn("/attempts/2/jobs", pages.call_args_list[1].args[0])
 
-    def test_retention_counts_commit_sets_with_complete_pairs(self):
-        def row(name, created, state="uploaded"):
-            return {"name": name, "state": state, "created_at": created}
+    def test_retention_keeps_each_binary_when_only_the_other_is_built(self):
+        def pair(binary, commit, created_at):
+            name = f"orbit-{binary}-{commit:040x}-linux-x86_64"
+            if binary == "agent":
+                name += ".tar.gz"
+            return [{"name": file, "created_at": created_at, "state": "uploaded"}
+                    for file in (name, f"{name}.sha256")]
 
-        first = "orbit-gateway-" + "a" * 40 + "-linux-x86_64"
-        second = "orbit-agent-" + "b" * 40 + "-linux-x86_64.tar.gz"
-        partial = "orbit-gateway-" + "c" * 40 + "-linux-x86_64"
-        rows = [row(first, "2026-12-01"), row(second, "2026-12-02"),
-                row(f"{first}.sha256", "2026-12-01"), row(f"{second}.sha256", "2026-12-02"),
-                row(partial, "2026-12-03"), row(f"{partial}.sha256", "2026-12-03", "starter")]
-        self.assertEqual([[asset["name"] for asset in group] for group in github.recent_builds(rows)],
-                         [[second, f"{second}.sha256"], [first, f"{first}.sha256"]])
+        for frequent, rare in [("gateway", "agent"), ("agent", "gateway")]:
+            with self.subTest(frequent=frequent, rare=rare):
+                oldest = pair(frequent, 0, "2026-11-01")
+                # The rare binary can share the same commit with a prunable build.
+                rows = oldest + pair(rare, 0, "2026-11-02")
+                for i in range(1, github.KEEP_BUILDS + 1):
+                    rows.extend(pair(frequent, i, f"2026-12-{i:02}"))
+                partial = pair(frequent, 100, "2026-12-30")
+                partial[1]["state"] = "starter"
+                rows.extend(partial)
+
+                self.assertEqual(list(github.prunable_builds(rows, f"{i:040x}")), [oldest])
+                self.assertEqual(list(github.prunable_builds(rows, f"{0:040x}")), [])
 
     def test_publish_retry_pairs_checksum_with_the_immutable_published_binary(self):
         sha, digest = "a" * 40, "b" * 64

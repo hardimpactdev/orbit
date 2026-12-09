@@ -260,13 +260,17 @@ jobs:
             [[ "$RELEASE" == success && "$PUBLISH" == success ]]
           fi
       - name: Record the tested trees
-        if: github.event_name != 'push'
+        if: >-
+          github.event_name == 'merge_group' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         env:
           TREE: ${{ needs.plan.outputs.tree }}
           BASE_TREE: ${{ needs.plan.outputs.base_tree }}
         run: printf '%s\n%s\n' "$TREE" "$BASE_TREE" > ci-tree
       - name: Publish the tree proof
-        if: github.event_name != 'push'
+        if: >-
+          github.event_name == 'merge_group' ||
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-tree-${{ needs.plan.outputs.tree }}-${{ needs.plan.outputs.base_tree }}
