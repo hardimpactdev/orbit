@@ -3255,6 +3255,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-factory"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "laravel-rust",
+ "laravel-rust-core",
+ "orbit-extension",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "orbit-ext-probe"
 version = "0.1.0"
 dependencies = [
@@ -3370,6 +3385,7 @@ dependencies = [
  "orbit-ext-ai-router",
  "orbit-ext-conn",
  "orbit-ext-documents",
+ "orbit-ext-factory",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-ext-tasks",

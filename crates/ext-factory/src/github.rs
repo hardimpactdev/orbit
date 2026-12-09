@@ -1,0 +1,505 @@
+//! Typed GitHub REST and GraphQL calls made with a repository-scoped App installation token.
+
+use std::{fmt, time::Duration};
+
+use reqwest::{
+    Client, Method, RequestBuilder, Response, StatusCode, Url,
+    header::{AUTHORIZATION, HeaderMap, HeaderValue, LINK},
+};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: usize = 10;
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// A failed GitHub call. Errors carry no tokens, request bodies or provider messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// An API URL, repository, credential or request argument is invalid.
+    Invalid(&'static str),
+    /// The HTTP client could not be built or the request did not complete.
+    Transport,
+    /// GitHub refused the HTTP request.
+    Http(StatusCode),
+    /// GitHub returned a GraphQL error.
+    GraphQl,
+    /// A response was malformed, incomplete or exceeded the read limit.
+    Response,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(field) => write!(f, "invalid GitHub {field}"),
+            Self::Transport => f.write_str("GitHub request failed"),
+            Self::Http(status) => write!(f, "GitHub returned HTTP {}", status.as_u16()),
+            Self::GraphQl => f.write_str("GitHub refused the merge queue mutation"),
+            Self::Response => f.write_str("GitHub did not return a usable response"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App.
+#[derive(Debug, Clone)]
+pub struct RepositoryClient {
+    http: Client,
+    repository: Url,
+    graphql: Url,
+    authorization: HeaderValue,
+}
+
+impl RepositoryClient {
+    /// Binds the client to an API base URL and a repository in `owner/name` form.
+    ///
+    /// The installation token must grant the permissions for the calls the caller will make.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid argument or a client initialization failure.
+    pub fn new(api: &str, repository: &str, installation_token: &str) -> Result<Self> {
+        let api = Url::parse(api).map_err(|_| Error::Invalid("API URL"))?;
+        if !matches!(api.scheme(), "http" | "https")
+            || !api.has_host()
+            || !api.username().is_empty()
+            || api.password().is_some()
+            || api.query().is_some()
+            || api.fragment().is_some()
+        {
+            return Err(Error::Invalid("API URL"));
+        }
+        let (owner, name) = repository
+            .split_once('/')
+            .filter(|(owner, name)| valid_repository_part(owner) && valid_repository_part(name))
+            .ok_or(Error::Invalid("repository"))?;
+        if installation_token.is_empty()
+            || installation_token.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return Err(Error::Invalid("installation token"));
+        }
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {installation_token}"))
+            .map_err(|_| Error::Invalid("installation token"))?;
+        authorization.set_sensitive(true);
+
+        let repository = path(&api, &["repos", owner, name])?;
+        let mut graphql = path(&api, &["graphql"])?;
+        if let Some(prefix) = api.path().trim_end_matches('/').strip_suffix("/api/v3") {
+            graphql.set_path(&format!("{prefix}/api/graphql"));
+        }
+        laravel_core::tls::install_crypto_provider();
+        let http = Client::builder()
+            .user_agent("orbit-gateway")
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            http,
+            repository,
+            graphql,
+            authorization,
+        })
+    }
+
+    /// Reads a pull request, including its author, node ID and current head. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or GitHub cannot supply the PR.
+    pub async fn pull_request(&self, number: u64) -> Result<PullRequest> {
+        let number_arg = pull_number(number)?;
+        let url = path(&self.repository, &["pulls", &number_arg])?;
+        let (_, pull): (_, PullRequest) = read(self.request(Method::GET, url)).await?;
+        if pull.number != number || pull.node_id.is_empty() || !valid_sha(&pull.head.sha) {
+            return Err(Error::Response);
+        }
+        Ok(pull)
+    }
+
+    /// Reads the latest check runs for a full head SHA. Requires Checks read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SHA is invalid or the read cannot be completed.
+    pub async fn check_runs(&self, head_sha: &str) -> Result<Vec<CheckRun>> {
+        ensure_sha(head_sha)?;
+        let url = path(&self.repository, &["commits", head_sha, "check-runs"])?;
+        self.pages(url, |page: CheckRuns| {
+            if page.check_runs.iter().any(|run| run.head_sha != head_sha) {
+                return Err(Error::Response);
+            }
+            Ok((page.check_runs, Some(page.total_count)))
+        })
+        .await
+    }
+
+    /// Reads the latest commit status for each context on a full head SHA. Requires Commit statuses read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SHA is invalid or the read cannot be completed.
+    pub async fn commit_statuses(&self, head_sha: &str) -> Result<Vec<CommitStatus>> {
+        ensure_sha(head_sha)?;
+        let url = path(&self.repository, &["commits", head_sha, "status"])?;
+        self.pages(url, |page: CommitStatuses| {
+            if page.sha != head_sha {
+                return Err(Error::Response);
+            }
+            Ok((page.statuses, Some(page.total_count)))
+        })
+        .await
+    }
+
+    /// Enqueues a PR using the head SHA that GitHub must still see when it applies the mutation.
+    /// Requires Pull requests write. The caller checks the task's eligibility before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a refused mutation or a missing queue entry.
+    pub async fn enqueue(
+        &self,
+        pull_request_id: &str,
+        expected_head_sha: &str,
+    ) -> Result<MergeQueueEntry> {
+        ensure_sha(expected_head_sha)?;
+        if pull_request_id.trim().is_empty() {
+            return Err(Error::Invalid("pull request node ID"));
+        }
+        let body = EnqueueRequest {
+            query: "mutation Enqueue($input: EnqueuePullRequestInput!) {
+                enqueuePullRequest(input: $input) { mergeQueueEntry { id } }
+            }",
+            variables: EnqueueVariables {
+                input: EnqueueInput {
+                    pull_request_id,
+                    expected_head_oid: expected_head_sha,
+                },
+            },
+        };
+        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let (_, reply): (_, EnqueueReply) = read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        reply
+            .data
+            .and_then(|data| data.enqueue_pull_request)
+            .and_then(|enqueue| enqueue.merge_queue_entry)
+            .filter(|entry| !entry.id.is_empty())
+            .ok_or(Error::Response)
+    }
+
+    /// Lists the PR conversation's issue comments. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or the read cannot be completed.
+    pub async fn comments(&self, pull_request: u64) -> Result<Vec<Comment>> {
+        self.pages(
+            self.comments_url(pull_request)?,
+            |comments: Vec<Comment>| Ok((comments, None)),
+        )
+        .await
+    }
+
+    /// Posts a comment in the PR conversation. Requires Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or GitHub does not return the new comment.
+    pub async fn create_comment(&self, pull_request: u64, body: &str) -> Result<Comment> {
+        let request = self
+            .request(Method::POST, self.comments_url(pull_request)?)
+            .json(&NewComment { body });
+        read(request).await.map(|(_, comment)| comment)
+    }
+
+    fn comments_url(&self, pull_request: u64) -> Result<Url> {
+        path(
+            &self.repository,
+            &["issues", &pull_number(pull_request)?, "comments"],
+        )
+    }
+
+    fn request(&self, method: Method, url: Url) -> RequestBuilder {
+        self.http
+            .request(method, url)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
+    async fn pages<Row, Page: DeserializeOwned>(
+        &self,
+        url: Url,
+        unpack: impl Fn(Page) -> Result<(Vec<Row>, Option<usize>)>,
+    ) -> Result<Vec<Row>> {
+        let mut all = Vec::new();
+        let mut total = None;
+        for page in 1..=MAX_PAGES {
+            let request = self
+                .request(Method::GET, url.clone())
+                .query(&[("per_page", PAGE_SIZE), ("page", page)]);
+            let (response, body) = read(request).await?;
+            let (rows, count) = unpack(body)?;
+            let empty = rows.is_empty();
+            if rows.len() > PAGE_SIZE || total.is_some_and(|total| count != Some(total)) {
+                return Err(Error::Response);
+            }
+            all.extend(rows);
+            total = count;
+            let next = has_next(response.headers());
+            if let Some(total) = total {
+                if all.len() > total || (all.len() == total && next) {
+                    return Err(Error::Response);
+                }
+                if all.len() == total {
+                    return Ok(all);
+                }
+            } else if !next {
+                return Ok(all);
+            }
+            if empty {
+                return Err(Error::Response);
+            }
+        }
+        Err(Error::Response)
+    }
+}
+
+/// A pull request as read from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct PullRequest {
+    /// REST pull request number.
+    pub number: u64,
+    /// GraphQL node ID.
+    pub node_id: String,
+    /// GitHub user or bot that opened the PR.
+    pub user: Actor,
+    /// The source branch and its exact head.
+    pub head: Branch,
+    /// The target branch and its head.
+    pub base: Branch,
+    /// The REST state, such as `open` or `closed`.
+    pub state: String,
+    /// Whether this PR is still a draft.
+    pub draft: bool,
+    /// Whether GitHub merged the PR.
+    pub merged: bool,
+    /// Whether GitHub has found the PR mergeable, or absent while it calculates.
+    pub mergeable: Option<bool>,
+}
+
+/// A PR's branch and commit as reported by GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Branch {
+    /// The branch name.
+    #[serde(rename = "ref")]
+    pub name: String,
+    /// The branch head commit SHA.
+    pub sha: String,
+}
+
+/// A GitHub user or bot.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Actor {
+    /// GitHub's numeric account ID.
+    pub id: u64,
+    /// The login, including the `[bot]` suffix for a GitHub App bot.
+    pub login: String,
+    /// GitHub's account type, such as `Bot` or `User`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// A check run as reported by the Checks API.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct CheckRun {
+    /// The name shown on the PR.
+    pub name: String,
+    /// The exact commit the run checked.
+    pub head_sha: String,
+    /// The run state, such as `in_progress` or `completed`.
+    pub status: String,
+    /// The result after completion, such as `success` or `failure`.
+    pub conclusion: Option<String>,
+    /// The GitHub App that reported this run, when GitHub includes it.
+    pub app: Option<CheckApp>,
+}
+
+/// The GitHub App that reported a check run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct CheckApp {
+    /// GitHub's numeric App ID.
+    pub id: u64,
+    /// The GitHub App's slug, if available.
+    pub slug: Option<String>,
+}
+
+/// A status in one context on the requested commit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct CommitStatus {
+    /// The status context shown on GitHub.
+    pub context: String,
+    /// The status state, such as `pending`, `success` or `failure`.
+    pub state: String,
+    /// The status details page, if provided.
+    pub target_url: Option<String>,
+}
+
+/// A PR conversation comment.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Comment {
+    /// The REST comment ID.
+    pub id: u64,
+    /// The comment's author, if GitHub identifies it.
+    pub user: Option<Actor>,
+    /// The comment text.
+    pub body: String,
+    /// The URL that opens the comment on GitHub.
+    pub html_url: String,
+}
+
+/// The GitHub merge queue entry created by an enqueue mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct MergeQueueEntry {
+    /// The GraphQL ID of the entry.
+    pub id: String,
+}
+
+#[derive(Deserialize)]
+struct CheckRuns {
+    total_count: usize,
+    check_runs: Vec<CheckRun>,
+}
+
+#[derive(Deserialize)]
+struct CommitStatuses {
+    sha: String,
+    total_count: usize,
+    statuses: Vec<CommitStatus>,
+}
+
+#[derive(Serialize)]
+struct EnqueueRequest<'a> {
+    query: &'static str,
+    variables: EnqueueVariables<'a>,
+}
+
+#[derive(Serialize)]
+struct EnqueueVariables<'a> {
+    input: EnqueueInput<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueueInput<'a> {
+    pull_request_id: &'a str,
+    expected_head_oid: &'a str,
+}
+
+#[derive(Deserialize)]
+struct EnqueueReply {
+    data: Option<EnqueueData>,
+    #[serde(default)]
+    errors: Vec<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueueData {
+    enqueue_pull_request: Option<EnqueuePayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueuePayload {
+    merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Serialize)]
+struct NewComment<'a> {
+    body: &'a str,
+}
+
+fn path(base: &Url, segments: &[&str]) -> Result<Url> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| Error::Invalid("API URL"))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+fn valid_repository_part(value: &str) -> bool {
+    (1..=100).contains(&value.len())
+        && !matches!(value, "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ensure_sha(sha: &str) -> Result<()> {
+    valid_sha(sha)
+        .then_some(())
+        .ok_or(Error::Invalid("head SHA"))
+}
+
+fn pull_number(number: u64) -> Result<String> {
+    if number == 0 {
+        return Err(Error::Invalid("pull request number"));
+    }
+    Ok(number.to_string())
+}
+
+fn has_next(headers: &HeaderMap) -> bool {
+    // Use GitHub's relation only. The next request always goes to the same API URL.
+    headers.get_all(LINK).iter().any(|value| {
+        value.to_str().is_ok_and(|links| {
+            links.split(',').any(|link| {
+                link.rsplit_once('>').is_some_and(|(_, attrs)| {
+                    attrs.split(';').any(|attr| attr.trim() == "rel=\"next\"")
+                })
+            })
+        })
+    })
+}
+
+async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<(Response, T)> {
+    let mut response = request.send().await.map_err(|_| Error::Transport)?;
+    if !response.status().is_success() {
+        return Err(Error::Http(response.status()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+        if chunk.len() > BODY_LIMIT - bytes.len() {
+            return Err(Error::Response);
+        }
+        bytes.extend(chunk);
+    }
+    let decoded = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
+    Ok((response, decoded))
+}
+
+#[cfg(test)]
+mod tests;

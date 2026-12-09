@@ -1644,3 +1644,101 @@ async fn probe_committed_settings_are_published_to_real_nats(app: Application) {
     publisher.abort();
     assert!(publisher.await.unwrap_err().is_cancelled());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn factory_requires_tasks_to_stay_enabled(app: Application) {
+    let s = state(&app).await;
+    let (_, list) = call(&s, Method::GET, E, None).await;
+    assert_eq!(switch_of(&list, "factory"), false);
+    let (status, body) = switch(&s, "factory", "enable").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.dependency_disabled");
+    assert_eq!(
+        body["error"]["details"],
+        json!({"extension": "factory", "dependency": "tasks"})
+    );
+
+    enable_factory(&s).await;
+    let (status, body) = switch(&s, "tasks", "disable").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.required");
+    assert_eq!(body["error"]["details"]["required_by"], "factory");
+}
+
+async fn enable_factory(s: &TestState) {
+    for slug in ["ai-router", "tasks", "factory"] {
+        let (status, body) = switch(s, slug, "enable").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_project_settings_validate_persist_and_follow_the_switch(app: Application) {
+    let s = state(&app).await;
+    let id = create_project(&s).await;
+    let (status, body) = patch_project(&s, json!({"auto_merge": "on"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.disabled");
+    enable_factory(&s).await;
+
+    let (_, defaults) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(defaults["data"]["auto_merge"], "off");
+    assert_eq!(defaults["data"]["maintenance"], "off");
+
+    for (fields, field) in [
+        (
+            json!({"auto_merge": true, "maintenance": "on"}),
+            "auto_merge",
+        ),
+        (
+            json!({"auto_merge": "on", "maintenance": "ON"}),
+            "maintenance",
+        ),
+        (json!({"maintenance": null}), "maintenance"),
+        (json!({"review_and_merge": "on"}), "body"),
+    ] {
+        let (status, body) = patch_project(&s, fields).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+        assert!(body["error"]["details"][field].is_array(), "{body}");
+    }
+    let (_, after_refusal) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(after_refusal["data"], defaults["data"]);
+
+    let (status, body) = patch_project(&s, json!({"auto_merge": "on", "maintenance": "on"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["auto_merge"], "on");
+    assert_eq!(body["data"]["maintenance"], "on");
+    let (body, is_error) = tool(
+        &s,
+        "project-update",
+        json!({"project": "probe-project", "maintenance": "off"}),
+    )
+    .await;
+    assert!(!is_error, "{body}");
+    assert_eq!(body["data"]["auto_merge"], "on");
+    assert_eq!(body["data"]["maintenance"], "off");
+
+    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    let (_, hidden) = call(&s, Method::GET, PROJECT, None).await;
+    assert!(hidden["data"].get("auto_merge").is_none());
+    assert!(hidden["data"].get("maintenance").is_none());
+    assert_eq!(switch(&s, "factory", "enable").await.0, StatusCode::OK);
+    let (_, restored) = call(&s, Method::GET, PROJECT, None).await;
+    assert_eq!(restored["data"]["auto_merge"], "on");
+    assert_eq!(restored["data"]["maintenance"], "off");
+
+    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    assert_eq!(
+        call(&s, Method::DELETE, PROJECT, None).await.0,
+        StatusCode::OK
+    );
+    let settings =
+        crate::db::sql("SELECT project_id FROM factory_project_settings WHERE project_id = ?1")
+            .unwrap()
+            .bind(id)
+            .scalar::<i64>()
+            .await
+            .unwrap();
+    assert_eq!(settings, None);
+}

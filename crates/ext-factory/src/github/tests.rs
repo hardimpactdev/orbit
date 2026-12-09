@@ -1,0 +1,242 @@
+use axum::{
+    Json, Router,
+    extract::{Query, Request},
+    http::HeaderMap,
+    response::IntoResponse,
+    routing::{any, get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+use super::*;
+
+const HEAD: &str = "0123456789012345678901234567890123456789";
+const STALE: &str = "0000000000000000000000000000000000000000";
+const TOKEN: &str = "ghs_factory_fixture";
+
+struct Server(String, JoinHandle<()>);
+
+impl Server {
+    async fn start(routes: Router) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock GitHub");
+        let address = listener.local_addr().expect("read mock address");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .await
+                .expect("serve mock GitHub");
+        });
+        Self(format!("http://{address}"), task)
+    }
+
+    fn client(&self, prefix: &str) -> RepositoryClient {
+        RepositoryClient::new(&format!("{}{prefix}", self.0), "org/app", TOKEN)
+            .expect("configure mock GitHub client")
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.1.abort();
+    }
+}
+
+fn app_headers(headers: &HeaderMap) {
+    assert_eq!(headers[AUTHORIZATION], "Bearer ghs_factory_fixture");
+    assert_eq!(headers["accept"], "application/vnd.github+json");
+    assert_eq!(headers["x-github-api-version"], "2022-11-28");
+    assert_eq!(headers["user-agent"], "orbit-gateway");
+}
+
+fn actor() -> Value {
+    json!({"id": 11, "login": "orbit[bot]", "type": "Bot"})
+}
+
+#[derive(Deserialize)]
+struct Pagination {
+    page: usize,
+    per_page: usize,
+}
+
+#[tokio::test]
+async fn reads_the_pr_and_pages_checks_and_statuses_for_its_exact_head() {
+    let mock = Server::start(
+        Router::new()
+            .route(
+                "/repos/org/app/pulls/42",
+                get(|headers: HeaderMap| async move {
+                    app_headers(&headers);
+                    Json(json!({
+                        "number": 42, "node_id": "PR_42", "user": actor(),
+                        "head": {"sha": HEAD, "ref": "task/1"},
+                        "base": {"sha": STALE, "ref": "main"},
+                        "state": "open", "draft": false, "merged": false, "mergeable": null
+                    }))
+                }),
+            )
+            .route("/repos/org/app/commits/{sha}/check-runs", get(check_runs))
+            .route("/repos/org/app/commits/{sha}/status", get(statuses)),
+    )
+    .await;
+    let client = mock.client("");
+    let pull = client.pull_request(42).await.expect("read pull request");
+    assert_eq!(pull.user.login, "orbit[bot]");
+    assert_eq!(pull.user.kind, "Bot");
+    assert_eq!(pull.node_id, "PR_42");
+    assert_eq!(pull.head.sha, HEAD);
+
+    let runs = client
+        .check_runs(&pull.head.sha)
+        .await
+        .expect("read checks");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].name, "check-2");
+    assert_eq!(runs[0].conclusion.as_deref(), Some("success"));
+
+    let statuses = client.commit_statuses(HEAD).await.expect("read statuses");
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[1].context, "status-2");
+    assert_eq!(statuses[0].state, "pending");
+}
+
+async fn check_runs(
+    headers: HeaderMap,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+    Query(pagination): Query<Pagination>,
+) -> Json<Value> {
+    app_headers(&headers);
+    assert_eq!(sha, HEAD);
+    assert_eq!(pagination.per_page, PAGE_SIZE);
+    Json(json!({"total_count": 2, "check_runs": [{
+        "name": format!("check-{}", pagination.page), "head_sha": HEAD,
+        "status": "completed", "conclusion": "success",
+        "app": {"id": 1, "slug": "github-actions"}
+    }]}))
+}
+
+async fn statuses(
+    headers: HeaderMap,
+    axum::extract::Path(sha): axum::extract::Path<String>,
+    Query(pagination): Query<Pagination>,
+) -> Json<Value> {
+    app_headers(&headers);
+    assert_eq!(sha, HEAD);
+    assert_eq!(pagination.per_page, PAGE_SIZE);
+    Json(json!({"sha": HEAD, "total_count": 2, "statuses": [{
+        "context": format!("status-{}", pagination.page), "state": "pending", "target_url": null
+    }]}))
+}
+
+#[tokio::test]
+async fn enqueue_binds_the_expected_head_and_refuses_graphql_errors() {
+    let mock = Server::start(Router::new().route(
+        "/api/graphql",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            app_headers(&headers);
+            assert!(
+                body["query"]
+                    .as_str()
+                    .expect("mutation")
+                    .contains("enqueuePullRequest")
+            );
+            let input = &body["variables"]["input"];
+            assert_eq!(input["pullRequestId"], "PR_42");
+            let data = json!({"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_42"}}});
+            match input["expectedHeadOid"].as_str() {
+                Some(HEAD) => Json(json!({"data": data})),
+                Some(STALE) => Json(json!({"data": data, "errors": [{"message": "head changed"}]})),
+                oid => panic!("unexpected expectedHeadOid: {oid:?}"),
+            }
+        }),
+    ))
+    .await;
+    let client = mock.client("/api/v3/");
+    assert!(!format!("{client:?}").contains(TOKEN));
+    let entry = client
+        .enqueue("PR_42", HEAD)
+        .await
+        .expect("enqueue at the approved head");
+    assert_eq!(entry.id, "MQE_42");
+    assert_eq!(client.enqueue("PR_42", STALE).await, Err(Error::GraphQl));
+    assert_eq!(
+        client.enqueue("PR_42", "main").await,
+        Err(Error::Invalid("head SHA"))
+    );
+}
+
+#[tokio::test]
+async fn reads_and_posts_pr_comments_using_the_issue_comments_endpoint() {
+    let mock = Server::start(
+        Router::new().route(
+            "/repos/org/app/issues/42/comments",
+            get(
+                |headers: HeaderMap, Query(pagination): Query<Pagination>| async move {
+                    app_headers(&headers);
+                    let mut response = Json(json!([comment(pagination.page)])).into_response();
+                    if pagination.page == 1 {
+                        response.headers_mut().insert(
+                            LINK,
+                            HeaderValue::from_static(
+                                r#"<https://other.invalid/comments?page=2>; rel="next""#,
+                            ),
+                        );
+                    }
+                    response
+                },
+            )
+            .post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                app_headers(&headers);
+                assert_eq!(body, json!({"body": "Ready for review"}));
+                (StatusCode::CREATED, Json(comment(3)))
+            }),
+        ),
+    )
+    .await;
+    let client = mock.client("");
+    let comments = client.comments(42).await.expect("list comments");
+    assert_eq!(
+        comments
+            .iter()
+            .map(|comment| comment.id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        client
+            .create_comment(42, "Ready for review")
+            .await
+            .expect("post comment")
+            .id,
+        3
+    );
+}
+
+fn comment(id: usize) -> Value {
+    json!({"id": id, "body": "Ready for review", "user": actor(), "html_url": "https://github.com/org/app/pull/42"})
+}
+
+#[tokio::test]
+async fn a_wrong_head_or_incomplete_ci_read_fails_closed() {
+    let mock = Server::start(Router::new().fallback(any(|request: Request| async move {
+        match request.uri().path().rsplit('/').next() {
+            Some("check-runs") => Json(json!({"total_count": 1, "check_runs": [{
+                "name": "check", "head_sha": STALE, "status": "completed", "conclusion": "success"
+            }]}))
+            .into_response(),
+            Some("status") => {
+                Json(json!({"sha": HEAD, "total_count": 1, "statuses": []})).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    })))
+    .await;
+    let client = mock.client("");
+    assert_eq!(client.check_runs(HEAD).await, Err(Error::Response));
+    assert_eq!(client.commit_statuses(HEAD).await, Err(Error::Response));
+    assert_eq!(
+        client.pull_request(42).await,
+        Err(Error::Http(StatusCode::NOT_FOUND))
+    );
+}

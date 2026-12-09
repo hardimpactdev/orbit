@@ -1,0 +1,83 @@
+use laravel::db::default_connection;
+use orbit_extension::{HostResult, Refusal};
+use serde_json::{Map, Value, json};
+
+pub(super) const AUTO_MERGE: &str = "auto_merge";
+pub(super) const MAINTENANCE: &str = "maintenance";
+const OFF: &str = "off";
+
+pub(super) async fn show(project: i64) -> HostResult<Map<String, Value>> {
+    let row = default_connection()
+        .map_err(database_error)?
+        .query("SELECT auto_merge, maintenance FROM factory_project_settings WHERE project_id = ?1")
+        .bind(project)
+        .select_one()
+        .await
+        .map_err(database_error)?;
+    let (auto_merge, maintenance) = match row {
+        Some(row) => (
+            row.try_get::<String>(0).map_err(database_error)?,
+            row.try_get::<String>(1).map_err(database_error)?,
+        ),
+        None => (OFF.to_owned(), OFF.to_owned()),
+    };
+    Ok(Map::from_iter([
+        (AUTO_MERGE.to_owned(), Value::String(auto_merge)),
+        (MAINTENANCE.to_owned(), Value::String(maintenance)),
+    ]))
+}
+
+pub(super) async fn update(project: i64, changes: &Map<String, Value>) -> HostResult<()> {
+    let auto_merge = setting(changes, AUTO_MERGE)?;
+    let maintenance = setting(changes, MAINTENANCE)?;
+    default_connection()
+        .map_err(database_error)?
+        .query(
+            "INSERT INTO factory_project_settings (project_id, auto_merge, maintenance)
+             VALUES (?1, COALESCE(?2, ?4), COALESCE(?3, ?4))
+             ON CONFLICT (project_id) DO UPDATE SET
+                auto_merge = COALESCE(?2, auto_merge),
+                maintenance = COALESCE(?3, maintenance)",
+        )
+        .bind(project)
+        .bind(auto_merge)
+        .bind(maintenance)
+        .bind(OFF)
+        .statement()
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+pub(super) async fn remove(project: i64) -> HostResult<()> {
+    default_connection()
+        .map_err(database_error)?
+        .query("DELETE FROM factory_project_settings WHERE project_id = ?1")
+        .bind(project)
+        .statement()
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+fn setting(changes: &Map<String, Value>, key: &str) -> HostResult<Option<&'static str>> {
+    match changes.get(key) {
+        None => Ok(None),
+        Some(value) => match value.as_str() {
+            Some("on") => Ok(Some("on")),
+            Some(OFF) => Ok(Some(OFF)),
+            _ => Err(
+                Refusal::new(422, "validation.failed", "The request data is invalid.")
+                    .with_details(json!({key: ["Use on or off."]})),
+            ),
+        },
+    }
+}
+
+fn database_error(_: laravel::Error) -> Refusal {
+    Refusal::new(
+        500,
+        "internal",
+        "Could not access Factory Project settings.",
+    )
+}

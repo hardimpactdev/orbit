@@ -1,0 +1,23 @@
+[package]
+name = "orbit-ext-factory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Factory Project settings and GitHub App access for task pull requests."
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+futures.workspace = true
+laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
+laravel-rust.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
