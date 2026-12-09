@@ -33,6 +33,10 @@ mod source;
 mod ssh;
 mod websocket_apps;
 
+#[cfg(test)]
+#[path = "../tests/support/vault.rs"]
+mod vault_tests;
+
 use std::process::ExitCode;
 use std::sync::Arc;
 

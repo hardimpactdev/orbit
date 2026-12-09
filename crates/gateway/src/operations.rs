@@ -448,6 +448,19 @@ where
     spawn(state, op, job(state.clone()));
 }
 
+/// Runs a local job whose external effects must finish before the lock can be released.
+/// It has no cancellable agent orders or steps to resume.
+pub(crate) fn run_local(
+    mut op: Operation,
+    job: impl Future<Output = JobResult> + Send + 'static,
+    lock: orbit_extension::HostLock,
+) {
+    laravel::task::spawn(async move {
+        let _lock = lock;
+        finish(&mut op, job.await).await;
+    });
+}
+
 fn spawn(
     state: &AppState,
     mut op: Operation,

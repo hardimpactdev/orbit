@@ -30,6 +30,15 @@ pub enum Error {
     /// The endpoint must be a URL without embedded credentials, query, or fragment.
     #[error("invalid Vaultwarden server URL")]
     InvalidServer,
+    /// The Gateway is missing its deployment settings for the pinned CLI.
+    #[error("configure ORBIT_BW_PATH and ORBIT_BW_SHA256 on the Gateway")]
+    Deployment,
+    /// The personal API key authenticated a different account.
+    #[error("the Vaultwarden API key belongs to a different account")]
+    AccountMismatch,
+    /// The configured collection is not visible to the account.
+    #[error("the Vaultwarden account cannot access the configured collection")]
+    CollectionUnavailable,
     /// The installed CLI could not be opened or read.
     #[error("cannot read installed bw binary: {0:?}")]
     Binary(io::ErrorKind),
@@ -100,6 +109,12 @@ pub trait Vaultwarden {
     /// Returns an error if unlock fails or the session key is missing.
     fn unlock(&mut self, master_password: &str) -> Result<(), Error>;
 
+    /// Return the account email reported by the authenticated session.
+    ///
+    /// # Errors
+    /// Returns an error if the session has no authenticated account.
+    fn account_email(&mut self) -> Result<Zeroizing<String>, Error>;
+
     /// List visible organization collections.
     ///
     /// # Errors
@@ -113,6 +128,12 @@ pub trait Vaultwarden {
     ///
     /// Returns an error if the vault is locked or the CLI cannot list items.
     fn list(&mut self, collection_id: Uuid) -> Result<Vec<Item>, Error>;
+
+    /// List trashed items in a collection.
+    ///
+    /// # Errors
+    /// Returns an error if the vault is locked or the CLI cannot list the trash.
+    fn list_trash(&mut self, collection_id: Uuid) -> Result<Vec<Item>, Error>;
 
     /// Create a managed database item in an organization collection.
     ///
@@ -317,6 +338,12 @@ impl Session<'_> {
         self.invoke(operation, args, &[("BW_SESSION", key)], input, limit)
     }
 
+    fn list_items(&self, args: &[&str]) -> Result<Vec<Item>, Error> {
+        let output = self.unlocked("list", args, None, MAX_OUTPUT)?;
+        let items: Vec<ItemResponse> = decode(&output, "list")?;
+        Ok(items.into_iter().map(Item::from).collect())
+    }
+
     fn write_item(
         &self,
         operation: &'static str,
@@ -399,15 +426,28 @@ impl Vaultwarden for Session<'_> {
         decode(&output, "list")
     }
 
+    fn account_email(&mut self) -> Result<Zeroizing<String>, Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            user_email: String,
+        }
+        let output = self.unlocked("status", &[], None, MAX_SESSION_OUTPUT)?;
+        let status: Status = decode(&output, "status")?;
+        Ok(Zeroizing::new(status.user_email))
+    }
+
     fn list(&mut self, collection_id: Uuid) -> Result<Vec<Item>, Error> {
-        let output = self.unlocked(
-            "list",
-            &["items", "--collectionid", &collection_id.to_string()],
-            None,
-            MAX_OUTPUT,
-        )?;
-        let items: Vec<ItemResponse> = decode(&output, "list")?;
-        Ok(items.into_iter().map(Item::from).collect())
+        self.list_items(&["items", "--collectionid", &collection_id.to_string()])
+    }
+
+    fn list_trash(&mut self, collection_id: Uuid) -> Result<Vec<Item>, Error> {
+        self.list_items(&[
+            "items",
+            "--collectionid",
+            &collection_id.to_string(),
+            "--trash",
+        ])
     }
 
     fn create(&mut self, collection: Collection, item: &DatabaseItem<'_>) -> Result<Item, Error> {

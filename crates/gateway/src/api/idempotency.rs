@@ -198,6 +198,21 @@ const fn secret_endpoint(
 
 /// Every Operation-starting endpoint under `/api/v1`. Verified against `docs/openapi.json` by test.
 pub(crate) const ENDPOINTS: &[Endpoint] = &[
+    secret_endpoint(
+        "PUT",
+        "/api/v1/vault",
+        "vault.setup",
+        &[
+            "url",
+            "account",
+            "client_id",
+            "client_secret",
+            "master_password",
+            "collection_id",
+        ],
+    ),
+    endpoint("POST", "/api/v1/vault/sync", "vault.sync"),
+    endpoint("DELETE", "/api/v1/vault", "vault.teardown"),
     endpoint(
         "POST",
         "/api/v1/gateway/releases",
@@ -696,6 +711,18 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
     let Some(endpoint) = find_endpoint(http.method().as_str(), &route.0) else {
         return next.run(Request::from_http(http)).await;
     };
+
+    // A replay can return without dispatching to the extension's route middleware.
+    if http.headers().contains_key(HEADER)
+        && let Some(extension) =
+            super::operation(http.method(), &route.0).and_then(|op| op.extension)
+    {
+        match db::extensions::is_enabled(extension).await {
+            Ok(true) => {}
+            Ok(false) => return super::extensions::disabled(extension).into_response(),
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    }
 
     let key = match header_key(http.headers()) {
         Ok(Some(key)) => key.to_owned(),

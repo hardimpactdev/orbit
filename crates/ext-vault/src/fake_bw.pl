@@ -41,6 +41,7 @@ my %expected = (
     config => 'server https://vault.example.test/',
     login => '--apikey',
     unlock => '--passwordenv ORBIT_BW_MASTER_PASSWORD',
+    status => '',
     list => "items --collectionid $collection",
     create => 'item',
     edit => "item $id",
@@ -49,11 +50,12 @@ my %expected = (
     logout => '',
 );
 exit 93 unless $args eq $expected{$command}
-    || ($command eq 'list' && $args eq 'collections');
+    || ($command eq 'list' && ($args eq 'collections' || $args eq "$expected{list} --trash"));
 
 my %secrets = (
     login => { BW_CLIENTID => 'user.test-client', BW_CLIENTSECRET => 'arbitrary API secret ! @' },
     unlock => { ORBIT_BW_MASTER_PASSWORD => 'arbitrary master password ! @' },
+    status => { BW_SESSION => $session },
     list => { BW_SESSION => $session },
     create => { BW_SESSION => $session },
     edit => { BW_SESSION => $session },
@@ -70,6 +72,8 @@ my $item = {
     id => $id,
     organizationId => $org,
     collectionIds => [$collection],
+    type => 2,
+    name => 'database',
     notes => $password,
     fields => [
         { name => 'password', value => $password, type => 1 },
@@ -100,6 +104,8 @@ if ($command eq 'create' || $command eq 'edit') {
         print {$state} 'test app data';
     } elsif ($command eq 'unlock') {
         print "$session\n";
+    } elsif ($command eq 'status') {
+        print encode_json({ userEmail => 'service@vault.example.test' });
     } elsif ($command eq 'list') {
         if ($mode eq 'malformed-list') {
             $item->{id} = $password;

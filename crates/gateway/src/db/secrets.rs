@@ -315,6 +315,52 @@ mod tests {
     }
 
     #[test]
+    fn vault_credentials_rotate_while_the_extension_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let values = [
+            "https://vault.fixture.test",
+            "fixture@vault.fixture.test",
+            "fixture-id",
+            "fixture-client-secret",
+            "fixture-master-password",
+            "00000000-0000-0000-0000-000000000001",
+        ];
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let mut query = sql(
+                "INSERT INTO vault_setups (id, url, account, client_id, client_secret, master_password, collection_id)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            ).unwrap();
+            for value in values {
+                query = query.bind(encrypt(value.to_owned()).await.unwrap());
+            }
+            query.statement().await.unwrap();
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert!(!db::extensions::is_enabled("vault").await.unwrap());
+            assert_eq!(reencrypt().await.unwrap(), values.len());
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let row = sql("SELECT url, account, client_id, client_secret, master_password, collection_id FROM vault_setups")
+                .unwrap().select_one().await.unwrap().unwrap();
+            for (index, plaintext) in values.into_iter().enumerate() {
+                let ciphertext: String = row.try_get(index).unwrap();
+                assert_ne!(ciphertext, plaintext);
+                assert_eq!(row.try_get::<Encrypted<String>>(index).unwrap().into_inner(), plaintext);
+            }
+        }));
+    }
+
+    #[test]
     fn ai_router_credentials_rotate_while_the_extension_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gateway.db");

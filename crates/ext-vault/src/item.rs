@@ -2,6 +2,7 @@ use std::fmt;
 
 use orbit_redact::REDACTED;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -44,6 +45,7 @@ pub struct Item {
     pub revision_date: Option<String>,
     /// Source recorded in Orbit's custom field, when present.
     pub source: Option<String>,
+    contents: Option<[u8; 32]>,
 }
 
 impl Item {
@@ -55,7 +57,16 @@ impl Item {
             collection_ids: Vec::new(),
             revision_date: None,
             source: None,
+            contents: None,
         }
+    }
+
+    pub(super) fn matches(&self, desired: &DatabaseItem<'_>) -> bool {
+        let fields = desired.fields.iter().map(|field| match *field {
+            Field::Text(name, value) => (0, name, value),
+            Field::Hidden(name, value) => (1, name, value),
+        });
+        self.contents == Some(contents(desired.name, desired.notes, fields))
     }
 }
 
@@ -170,6 +181,12 @@ pub(super) struct ItemResponse {
     organization_id: Option<Uuid>,
     collection_ids: Option<Vec<Uuid>>,
     revision_date: Option<String>,
+    #[serde(rename = "type")]
+    item_type: Option<u8>,
+    #[serde(default, deserialize_with = "secret_string")]
+    name: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "secret_string")]
+    notes: Option<Zeroizing<String>>,
     fields: Option<Vec<FieldResponse>>,
 }
 
@@ -177,6 +194,8 @@ pub(super) struct ItemResponse {
 // even if deserializing a later part of the response fails.
 #[derive(Deserialize)]
 struct FieldResponse {
+    #[serde(rename = "type")]
+    field_type: Option<u8>,
     #[serde(default, deserialize_with = "secret_string")]
     name: Option<Zeroizing<String>>,
     #[serde(default, deserialize_with = "secret_string")]
@@ -191,8 +210,29 @@ fn secret_string<'de, D: Deserializer<'de>>(
 
 impl From<ItemResponse> for Item {
     fn from(response: ItemResponse) -> Self {
+        let fields = response.fields.unwrap_or_default();
+        let content = match (response.item_type, response.name, response.notes) {
+            (Some(2), Some(name), Some(notes))
+                if fields.iter().all(|field| {
+                    field.field_type.is_some() && field.name.is_some() && field.value.is_some()
+                }) =>
+            {
+                Some(contents(
+                    &name,
+                    &notes,
+                    fields.iter().filter_map(|field| {
+                        Some((
+                            field.field_type?,
+                            field.name.as_ref()?.as_str(),
+                            field.value.as_ref()?.as_str(),
+                        ))
+                    }),
+                ))
+            }
+            _ => None,
+        };
         let mut source = None;
-        for field in response.fields.into_iter().flatten() {
+        for field in fields {
             if field.name.as_ref().map(|name| name.as_str()) == Some("orbit.source") {
                 source = field.value.map(|source| source.to_string());
             }
@@ -203,6 +243,31 @@ impl From<ItemResponse> for Item {
             collection_ids: response.collection_ids.unwrap_or_default(),
             revision_date: response.revision_date,
             source,
+            contents: content,
         }
     }
+}
+
+// Compare decrypted content within one run. The digest never leaves memory.
+fn contents<'a>(
+    name: &str,
+    notes: &str,
+    fields: impl Iterator<Item = (u8, &'a str, &'a str)>,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    let mut text = |value: &str| {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    };
+    text(name);
+    text(notes);
+    for (field_type, name, value) in fields {
+        // Encode type as a fixed width prefix before the length-prefixed strings.
+        digest.update([field_type]);
+        for value in [name, value] {
+            digest.update(value.len().to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+    }
+    digest.finalize().into()
 }

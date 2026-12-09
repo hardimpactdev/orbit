@@ -28,9 +28,10 @@ pub use api::{Api, Operation};
 use serde_json::{Map, Value, json};
 
 pub use host::{
-    DatabaseConnection, DockerPort, DockerProcess, DockerRestart, DockerVolume, Host, HostLock,
-    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
-    ProjectFacts, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DockerPort, DockerProcess,
+    DockerRestart, DockerVolume, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
+    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

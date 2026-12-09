@@ -144,22 +144,32 @@ fn typed_operations_use_private_appdata_and_env_or_stdin_for_secrets() {
         .run(|vault| {
             assert_eq!(vault.list(COLLECTION.id), Err(Error::Locked));
             login_and_unlock(vault)?;
+            assert_eq!(
+                vault.account_email()?.as_str(),
+                "service@vault.example.test"
+            );
             vault.sync()?;
             assert_eq!(vault.list_collections()?, [COLLECTION]);
             let created = vault.create(COLLECTION, &item)?;
             assert_eq!(created.id, ITEM_ID);
             assert_eq!(created.source.as_deref(), Some("database/7"));
             assert_eq!(created.collection_ids, [COLLECTION.id]);
+            assert!(created.matches(&item));
+            assert!(!created.matches(&DatabaseItem {
+                name: "drift",
+                ..item
+            }));
             assert_eq!(
                 vault.edit(ITEM_ID, COLLECTION.organization_id, &item)?,
                 created
             );
-            assert_eq!(vault.list(COLLECTION.id)?, [created]);
+            assert_eq!(vault.list(COLLECTION.id)?, std::slice::from_ref(&created));
+            assert_eq!(vault.list_trash(COLLECTION.id)?, [created]);
             vault.delete(ITEM_ID)
         })
         .expect("complete typed bw run");
     harness.check_cleanup(&[
-        "login", "unlock", "sync", "list", "create", "edit", "list", "delete",
+        "login", "unlock", "status", "sync", "list", "create", "edit", "list", "list", "delete",
     ]);
     assert_redacted(&format!("{item:?} {fields:?}"));
 }
@@ -243,12 +253,8 @@ fn malformed_item_output_cannot_escape_in_a_parse_error() {
         .expect_err("fake returns a secret instead of a UUID");
     assert_eq!(error, Error::InvalidOutput("list"));
     assert_redacted(&error.to_string());
-    assert_redacted(&format!(
-        "{:?}",
-        Item {
-            source: Some(ITEM_PASSWORD.into()),
-            ..Item::new(ITEM_ID)
-        }
-    ));
+    let mut item = Item::new(ITEM_ID);
+    item.source = Some(ITEM_PASSWORD.into());
+    assert_redacted(&format!("{item:?}"));
     harness.check_cleanup(&["login", "unlock", "list"]);
 }

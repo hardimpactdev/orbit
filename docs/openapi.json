@@ -11666,6 +11666,74 @@
         }
       }
     },
+    "/api/v1/vault": {
+      "get": {
+        "operationId": "vault-status",
+        "summary": "Show Vault configuration and last sync status",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": { "description": "Configuration status, managed item count, last successful sync time, and last sync error code." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled." }
+        }
+      },
+      "put": {
+        "operationId": "vault-setup",
+        "summary": "Verify and store Vaultwarden credentials",
+        "tags": ["Extensions"],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "account", "client_id", "client_secret", "master_password", "collection_id"],
+                "properties": {
+                  "url": { "type": "string", "format": "uri", "description": "Vaultwarden URL as reached from the Gateway." },
+                  "account": { "type": "string", "description": "Email address of the personal API key's Vaultwarden account." },
+                  "client_id": { "type": "string", "writeOnly": true },
+                  "client_secret": { "type": "string", "format": "password", "writeOnly": true },
+                  "master_password": { "type": "string", "format": "password", "writeOnly": true },
+                  "collection_id": { "type": "string", "format": "uuid" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "The vault.setup Operation was started." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled, another Vault Operation is running, or the configured target would change." },
+          "422": { "description": "The setup input is invalid." }
+        }
+      },
+      "delete": {
+        "operationId": "vault-destroy",
+        "summary": "Remove managed Vaultwarden items and stored setup",
+        "tags": ["Extensions"],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "responses": {
+          "202": { "description": "The vault.teardown Operation was started." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled or another Vault Operation is running." }
+        }
+      }
+    },
+    "/api/v1/vault/sync": {
+      "post": {
+        "operationId": "vault-sync",
+        "summary": "Reconcile the Vaultwarden collection and repair drift",
+        "tags": ["Extensions"],
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "responses": {
+          "202": { "description": "The vault.sync Operation was started." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled, setup is missing, or another Vault Operation is running." }
+        }
+      }
+    },
     "/api/v1/ai-router": {
       "get": {
         "operationId": "ai-router-status",

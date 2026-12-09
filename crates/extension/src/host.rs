@@ -72,6 +72,39 @@ pub struct DatabaseConnection {
     pub password: Secret,
 }
 
+/// The stable identity of a credential on a managed database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DatabaseCredentialKind {
+    /// The connection's own login.
+    Owner,
+    /// An additional login on the connection.
+    User,
+}
+
+/// One active SQL database credential that can be shared with an extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseCredential {
+    /// The parent connection's stable ID.
+    pub connection_id: i64,
+    /// The parent connection's slug.
+    pub slug: String,
+    /// Whether this credential belongs to the connection or an additional user.
+    pub kind: DatabaseCredentialKind,
+    /// The database driver.
+    pub driver: String,
+    /// The server's published address.
+    pub host: String,
+    /// The server's port.
+    pub port: u16,
+    /// The database name.
+    pub database: String,
+    /// The login name.
+    pub username: String,
+    /// The login password.
+    pub password: Secret,
+}
+
 /// A Project's identity and source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFacts {
@@ -322,6 +355,8 @@ pub trait Host: Send + Sync + 'static {
         &'a self,
         slug: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>>;
+    /// Takes a snapshot of active, complete SQL database and user credentials.
+    fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// An Instance by ID.
@@ -344,6 +379,14 @@ pub trait Host: Send + Sync + 'static {
     fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Looks up an Operation.
     fn operation(&self, id: Uuid) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+    /// Starts a Gateway-local Operation and returns its standard HTTP 202 response.
+    /// The job stays in memory. Its refusal code and message must be safe to publish.
+    fn start_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
     /// Waits on the Gateway's completion notification until the Operation settles or the deadline expires.
     fn wait_operation(
         &self,

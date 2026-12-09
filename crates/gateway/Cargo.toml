@@ -11,6 +11,7 @@ orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
 orbit-ext-conn = { path = "../ext-conn" }
+orbit-ext-vault = { path = "../ext-vault" }
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }

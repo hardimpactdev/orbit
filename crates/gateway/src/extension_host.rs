@@ -3,11 +3,11 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
-use laravel::db::Connection;
+use laravel::{crypt::Encrypted, db::Connection};
 use orbit_extension::{
-    DatabaseConnection, DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
-    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts,
-    Secret, live::PendingEvent,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DockerProcess, Host, HostLock,
+    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
+    ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -145,6 +145,59 @@ impl Host for GatewayHost {
         })
     }
 
+    fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>> {
+        Box::pin(async {
+            let rows = db::sql(
+                "WITH sql_connections AS (
+                    SELECT c.id, c.slug, c.driver, s.address, s.port, c.database, c.username, c.password
+                    FROM database_connections c JOIN database_servers s ON s.id = c.server_id
+                    WHERE c.status = 'active' AND c.driver IN ('pgsql', 'mysql')
+                      AND s.address <> '' AND c.database <> ''
+                )
+                SELECT id, slug, driver, address, port, database, username, password, 0
+                FROM sql_connections WHERE username <> ''
+                UNION ALL
+                SELECT c.id, c.slug, c.driver, c.address, c.port, c.database, u.username, u.password, 1
+                FROM sql_connections c JOIN database_users u ON u.connection_id = c.id
+                WHERE u.username <> '' AND u.username <> c.username
+                ORDER BY 1, 9, 7",
+            )
+            .map_err(db_error)?
+            .select()
+            .await
+            .map_err(db_error)?;
+            let mut credentials = Vec::with_capacity(rows.len());
+            for row in rows {
+                let password: Encrypted<String> = row.try_get(7).map_err(db_error)?;
+                let password = password.into_inner();
+                if password.is_empty() {
+                    continue;
+                }
+                let port =
+                    u16::try_from(row.try_get::<i64>(4).map_err(db_error)?).map_err(|_| {
+                        Refusal::new(500, "internal", "The database server port is invalid.")
+                    })?;
+                let kind = if row.try_get::<bool>(8).map_err(db_error)? {
+                    DatabaseCredentialKind::User
+                } else {
+                    DatabaseCredentialKind::Owner
+                };
+                credentials.push(DatabaseCredential {
+                    connection_id: row.try_get(0).map_err(db_error)?,
+                    slug: row.try_get(1).map_err(db_error)?,
+                    kind,
+                    driver: row.try_get(2).map_err(db_error)?,
+                    host: row.try_get(3).map_err(db_error)?,
+                    port,
+                    database: row.try_get(5).map_err(db_error)?,
+                    username: row.try_get(6).map_err(db_error)?,
+                    password: Secret::new(password),
+                });
+            }
+            Ok(credentials)
+        })
+    }
+
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
             Ok(instances::get(id)
@@ -239,6 +292,42 @@ impl Host for GatewayHost {
                 .await
                 .map_err(db_error)?
                 .map(operation_facts))
+        })
+    }
+
+    fn start_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+                .await
+                .map_err(db_error)?;
+            crate::operations::run_local(
+                op.clone(),
+                async move {
+                    job.await
+                        .map(|()| serde_json::Value::Null)
+                        .map_err(|error| {
+                            crate::operations::JobError::from_parts(
+                                error.message,
+                                Some(error.code.to_owned()),
+                                None,
+                            )
+                        })
+                },
+                lock,
+            );
+            Ok(api::accepted(op))
         })
     }
 

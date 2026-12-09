@@ -3234,7 +3234,10 @@ dependencies = [
 name = "orbit-ext-vault"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
+ "laravel-rust",
+ "orbit-extension",
  "orbit-redact",
  "plist",
  "rustix",
@@ -3244,6 +3247,7 @@ dependencies = [
  "subprocess",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -3301,6 +3305,7 @@ dependencies = [
  "orbit-ext-conn",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
+ "orbit-ext-vault",
  "orbit-extension",
  "orbit-incus",
  "orbit-proto",

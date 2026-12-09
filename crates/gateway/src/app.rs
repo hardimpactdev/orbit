@@ -133,7 +133,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
 }
 
 /// Installs the application router for MCP dispatch after the HTTP routes are built.
-fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
+pub(crate) fn with_mcp(builder: ApplicationBuilder) -> Result<Application, StartupError> {
     let dispatch = mcp::Dispatch::default();
     let app = builder
         .with_services({
@@ -708,6 +708,8 @@ mod tests {
             "DROP TABLE gateway_release_automation".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE vault_items".to_owned(),
+            "DROP TABLE vault_setups".to_owned(),
             "DROP TABLE probe_project_settings".to_owned(),
             "DROP TABLE probe_secrets".to_owned(),
             "DROP TABLE probe_dependent_secrets".to_owned(),
