@@ -214,6 +214,56 @@ pub mod step_limits {
     pub const MAX_TOTAL_SECONDS: u64 = 3600;
     /// The most steps a list holds.
     pub const MAX_STEPS: usize = 32;
+    /// The most workspace paths a setup step tracks.
+    pub const MAX_SETUP_INPUTS: usize = 32;
+    /// The setup input path length limit in bytes.
+    pub const MAX_SETUP_INPUT_BYTES: usize = 1024;
+    /// The most workspace paths a dev deploy step tracks.
+    pub const MAX_DEV_DEPLOY_INPUTS: usize = 16;
+    /// The dev deploy input path length limit in bytes.
+    pub const MAX_DEV_DEPLOY_INPUT_BYTES: usize = 255;
+
+    /// Validates a workspace-relative Git path and removes one optional trailing slash.
+    #[must_use]
+    pub fn normalize_input(path: &str, max_bytes: usize) -> Option<&str> {
+        if path.len() > max_bytes || path.bytes().any(|b| b.is_ascii_control()) {
+            return None;
+        }
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        Some(path)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{MAX_DEV_DEPLOY_INPUT_BYTES, normalize_input};
+
+        #[test]
+        fn a_single_trailing_slash_is_normalized() {
+            assert_eq!(
+                normalize_input("apps/web/", MAX_DEV_DEPLOY_INPUT_BYTES),
+                Some("apps/web")
+            );
+            for invalid in [
+                "/",
+                "/apps/web",
+                "apps//web",
+                "apps/web//",
+                "apps/../web",
+                "apps/./web",
+                "apps/\nweb",
+            ] {
+                assert_eq!(
+                    normalize_input(invalid, MAX_DEV_DEPLOY_INPUT_BYTES),
+                    None,
+                    "{invalid:?}"
+                );
+            }
+            assert_eq!(normalize_input("apps/web/", 8), None);
+        }
+    }
 }
 
 /// Action kinds the Gateway sends to an agent.

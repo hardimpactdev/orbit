@@ -489,6 +489,86 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
     }
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Application) {
+    record_serving().await;
+    crate::api::instances::tests::instance_on(
+        SERVING_NODE,
+        "shop",
+        "laravel-app",
+        crate::db::instances::status::ACTIVE,
+    )
+    .await;
+
+    let spec =
+        json!({"command": "echo test-only-secret", "calendar": "daily", "timeout_seconds": 30});
+    let calls = [
+        (
+            "project-schedule-create",
+            json!({
+                "name": "daily", "environments": ["development"], "spec": spec
+            }),
+            json!("daily"),
+        ),
+        ("project-schedule-list", json!({}), json!("daily")),
+        (
+            "project-schedule-show",
+            json!({"schedule": "daily"}),
+            json!("daily"),
+        ),
+        (
+            "project-schedule-update",
+            json!({
+                "schedule": "daily", "name": "nightly", "environments": ["production"], "spec": spec
+            }),
+            json!("nightly"),
+        ),
+        (
+            "project-schedule-destroy",
+            json!({"schedule": "nightly"}),
+            json!("nightly"),
+        ),
+        (
+            "project-dev-deploy-step-create",
+            json!({
+                "name": "build", "command": "echo test-only-secret", "inputs": ["apps/web/"]
+            }),
+            json!("build"),
+        ),
+        ("project-dev-deploy-step-list", json!({}), json!("build")),
+        (
+            "project-dev-deploy-step-update",
+            json!({
+                "step": "build", "inputs": ["apps/api/"]
+            }),
+            json!("build"),
+        ),
+        (
+            "project-dev-deploy-step-destroy",
+            json!({"step": "build"}),
+            json!("build"),
+        ),
+    ];
+    for (name, mut arguments, expected_name) in calls {
+        arguments["project"] = json!("shop");
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {reply}");
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        let body = tool_body(&reply);
+        let data = &body["data"];
+        let item = if data.is_array() { &data[0] } else { data };
+        assert_eq!(item["name"], expected_name, "{name}: {body}");
+        assert!(item.get("command").is_none(), "{name}");
+        assert!(item["spec"].get("command").is_none(), "{name}");
+        assert!(!reply.to_string().contains("test-only-secret"), "{name}");
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn github_token_keeps_its_required_query_in_openapi(app: Application) {
     let route = api::catalogue()

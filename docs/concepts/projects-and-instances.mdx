@@ -122,7 +122,7 @@ Storing setup steps as named records on the Project keeps every Instance of that
 
 ## Dev deploy steps
 
-A Project's **dev deploy steps** run in its development `default` each time [`instance:deploy`](/api/instance/deploy) moves it to a new commit, after the checkout and before the Processes start and the seed is taken again. They install changed dependencies and run database schema changes. A step with `inputs`, such as `composer.lock`, runs only when those files or its command changed since its last passed run. A step marked `required: false` may fail: the deploy goes on and records its exit code in `best_effort_steps`. A list holds at most 32 steps of up to 900 seconds each, 3,600 seconds together.
+A Project's **dev deploy steps** run in its development `default` each time [`instance:deploy`](/api/instance/deploy) moves it to a new commit, after the checkout and before the Processes start and the seed is taken again. Steps run as `agent` in the application folder. They install changed dependencies and run database schema changes. A step with `inputs`, such as `composer.lock`, runs only when those files or its command changed since its last passed run. A step marked `required: false` may fail: the deploy goes on and records its exit code in `best_effort_steps`. A list holds at most 32 steps of up to 900 seconds each, 3,600 seconds together. All four MCP tools omit `command` from their results.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -133,7 +133,7 @@ A Project's **dev deploy steps** run in its development `default` each time [`in
 
 ## Teardown steps
 
-A Project's **teardown steps** run in a development Instance when [`instance:destroy`](/api/instance/destroy) removes it: after its Routes are withdrawn, so nothing still writes to the application, and before the container goes. They run in order as `agent` in `/srv/workspace`. A failed step stops the removal and leaves the Instance `failed`; destroying it again runs the steps again. An Instance whose workspace was never checked out runs none. The list follows the setup step rules, without `inputs`.
+A Project's **teardown steps** run in a development Instance when [`instance:destroy`](/api/instance/destroy) removes it: after its Routes are withdrawn, so nothing still writes to the application, and before the container goes. They run in order as `agent` in the application folder. A failed step stops the removal and leaves the Instance `failed`; destroying it again runs the steps again. An Instance whose workspace was never checked out runs none. The list follows the setup step rules, without `inputs`.
 
 | Endpoint | Purpose |
 | --- | --- |

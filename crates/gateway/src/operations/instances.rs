@@ -1083,7 +1083,7 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     Err(e) => return Err(e),
                 }
             }
-            json!({"instance_id": i.id, "teardown_steps": teardown})
+            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown})
         };
         send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await
     }

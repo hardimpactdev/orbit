@@ -12,7 +12,7 @@ description: "Update a named setup step on a Project."
 - **Request body** (send at least one change, else `422` `validation.failed`):
   - `command`: replacement shell command (1 to 4096 characters, no NUL bytes).
   - `timeout_seconds`: integer from `1` to `900`. A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
-  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run.
+  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root, such as `composer.lock` or `package-lock.json`. Replaces the step's whole `inputs` list. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run. Orbit removes a trailing `/` before checking uniqueness and storing each path.
   - `before` / `after`: move the step before or after another existing step (mutually exclusive).
 
 ## Flow

@@ -1168,33 +1168,19 @@ impl Releases for Node<'_> {
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
         let container = release.map_or_else(|| self.prep(), |sha| self.name(sha));
         let p = self.plan()?;
-        let id = self.id.to_string();
-        let env = [
-            ("ORBIT_INSTANCE_ID", id.as_str()),
-            ("ORBIT_INSTANCE_NAME", p.instance_name.as_str()),
-        ];
-        let secs = step.timeout_seconds.to_string();
-        // Standard output is dropped, as in Orbit; a failing step answers the tail of its standard error.
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        Ok(as_agent(
+        super::super::step_command::StepCommand {
+            id: self.id,
+            instance_name: Some(&p.instance_name),
+            application: &p.application,
+            dev_env: None,
+        }
+        .run(
             &self.project,
             &container,
-            &p.application,
-            step.timeout_seconds + 30,
-            &env,
-            &argv,
+            step.timeout_seconds,
+            &step.command,
         )
-        .map(drop)?)
+        .map_err(|error| error.to_string().into())
     }
 
     fn digest(&mut self) -> Result<String, ActionError> {

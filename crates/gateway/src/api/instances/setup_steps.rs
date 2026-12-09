@@ -11,6 +11,7 @@ use axum::{
     extract::{Path, rejection::JsonRejection},
     http::StatusCode,
 };
+use orbit_proto::step_limits::{self, MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -18,7 +19,6 @@ use crate::{
     api::{ApiError, ApiResult, data, projects::find_project},
     db::instances::{self as idb, SetupStep},
 };
-use orbit_proto::step_limits;
 
 pub const DEFAULT_TIMEOUT: i64 = 240;
 /// The longest one step of any list runs, in seconds.
@@ -27,7 +27,6 @@ pub const MAX_TIMEOUT: i64 = step_limits::MAX_TIMEOUT_SECONDS as i64;
 pub const MAX_TOTAL_TIMEOUT: i64 = step_limits::MAX_TOTAL_SECONDS as i64;
 pub const MAX_STEPS: usize = step_limits::MAX_STEPS;
 pub const MAX_COMMAND: usize = 4096;
-pub const MAX_INPUTS: usize = 32;
 const LABEL: &str = "setup step";
 
 pub fn routes(route: &mut crate::api::Api<'_>) {
@@ -111,29 +110,29 @@ fn check_command(c: &str) -> Result<(), ApiError> {
 }
 
 /// At most 32 distinct paths relative to the workspace's root, without `.`, `..`, empty parts or control characters.
-fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
-    let bad = |p: &String| {
-        p.is_empty()
-            || p.len() > 1024
-            || p.starts_with('/')
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-            || p.bytes().any(|b| b.is_ascii_control())
-    };
-    if inputs.len() > MAX_INPUTS
-        || inputs.iter().any(bad)
-        || inputs
-            .iter()
-            .enumerate()
-            .any(|(i, p)| inputs[..i].contains(p))
-    {
-        return Err(ApiError::validation(
+fn check_inputs(inputs: &[String]) -> Result<Vec<String>, ApiError> {
+    let invalid = || {
+        ApiError::validation(
             "inputs",
             format!(
-                "at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
+                "at most {MAX_SETUP_INPUTS} distinct paths relative to the workspace, without . or .. parts"
             ),
-        ));
+        )
+    };
+    if inputs.len() > MAX_SETUP_INPUTS {
+        return Err(invalid());
     }
-    Ok(())
+    let mut normalized = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        let path = normalize_input(path, MAX_SETUP_INPUT_BYTES)
+            .ok_or_else(invalid)?
+            .to_owned();
+        if normalized.contains(&path) {
+            return Err(invalid());
+        }
+        normalized.push(path);
+    }
+    Ok(normalized)
 }
 
 /// One step's timeout: 1 to 900 seconds, for every step list.
@@ -256,12 +255,12 @@ async fn create(
         check_command(&b.command)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
-        check_inputs(&b.inputs)?;
+        let inputs = check_inputs(&b.inputs)?;
         let step = SetupStep {
             name: b.name.clone(),
             command: b.command,
             timeout_seconds: timeout,
-            inputs: b.inputs,
+            inputs,
         };
         let mut steps = idb::setup_steps(p.id).await?;
         place(
@@ -299,9 +298,7 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
-        if let Some(i) = &b.inputs {
-            check_inputs(i)?;
-        }
+        let inputs = b.inputs.as_deref().map(check_inputs).transpose()?;
         let mut steps = idb::setup_steps(p.id).await?;
         let at = steps
             .iter()
@@ -314,7 +311,7 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             step.timeout_seconds = t;
         }
-        if let Some(i) = b.inputs {
+        if let Some(i) = inputs {
             step.inputs = i;
         }
         if b.before.is_none() && b.after.is_none() {

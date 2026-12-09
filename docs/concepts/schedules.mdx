@@ -9,7 +9,7 @@ Manage Schedules with [`schedule:list`](/api/schedule/list), [`schedule:show`](/
 
 ## Project schedules
 
-A **Project schedule** is a Schedule every new development Instance of a Project gets. When [`instance:create`](/api/instance/create) makes an Instance, the Gateway records one Schedule per Project schedule that names the `development` environment, with its timer `disabled`, and installs them in the container. The same step removes every other Schedule the container holds, such as those a copy brought from its seed. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), and [`project:schedule:destroy`](/api/project-schedule/destroy); a change reaches only Instances created afterwards.
+A **Project schedule** gives each new Instance in a matching environment its own Schedule with the timer disabled. Before a development copy starts for the first time, Orbit removes the Schedules it inherited from the seed. Orbit then installs the copy’s own Schedules. Turn a Schedule on with [`schedule:enable`](/api/schedule/enable). Manage Project schedules with [`project:schedule:list`](/api/project-schedule/list), [`project:schedule:show`](/api/project-schedule/show), [`project:schedule:create`](/api/project-schedule/create), [`project:schedule:update`](/api/project-schedule/update), and [`project:schedule:destroy`](/api/project-schedule/destroy); a change reaches only Instances created afterwards. All five MCP tools omit `spec.command` from their results.
 
 ## What a Schedule holds
 

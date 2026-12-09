@@ -1279,6 +1279,55 @@ async fn a_failed_deploy_leaves_the_process_records_unchanged(app: Application) 
     );
 }
 
+fn step_failed_app() -> Application {
+    crate::app::testing_with(|s| {
+        with_agent(s, |kind, params| {
+            if kind == orbit_proto::action::INSTANCE_DEPLOY {
+                assert_eq!(params["application"], "/srv/workspace/apps/web");
+                assert_eq!(params["steps"][0]["inputs"], json!(["apps/web"]));
+                return Err(orbit_proto::ActionError::coded(
+                    "deployment.step_failed",
+                    "step build failed: command exited with status 17",
+                )
+                .in_phase("steps"));
+            }
+            Ok(json!({}))
+        });
+    })
+}
+
+#[laravel::test(app = step_failed_app)]
+async fn a_dev_deploy_uses_the_app_folder_and_preserves_a_required_step_failure(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let project = db::projects::get_project("shop").await.unwrap().unwrap();
+    let mut fields = db::projects::ProjectFields::from(&project);
+    fields.root = Some("apps/web/public".into());
+    db::projects::update_project(project.id, &fields, Utc::now())
+        .await
+        .unwrap();
+    let (st, step) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects/shop/dev-deploy-steps",
+        Some(json!({"name": "build", "command": "exit 17", "inputs": ["apps/web/"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{step}");
+
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(done["error_code"], "deployment.step_failed", "{done}");
+    assert_eq!(
+        done["error"],
+        "steps: deployment.step_failed: step build failed: command exited with status 17",
+        "{done}"
+    );
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn create_refuses_reserved_platform_hostnames_and_invalid_domains(app: Application) {
     let s = state(&app).await;

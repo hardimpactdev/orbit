@@ -32,11 +32,6 @@ fn service_unit(prefix: &str) -> String {
     format!("{prefix}-schedule-reports.service")
 }
 
-/// Every Schedule unit starts with this.
-fn schedule_units(prefix: &str) -> String {
-    format!("{prefix}-schedule-")
-}
-
 /// The reporter, as root: `$1` runs folder, `$2` held folder, `$3` agent socket, `$4` the Schedule units' prefix.
 ///
 /// A complete record (a Schedule id as its name) moves to the held folder; a newer one replaces an older one of the
@@ -87,7 +82,7 @@ pub fn files(prefix: &str) -> [File; 3] {
         runs = runs::folder(prefix),
         held = runs::held_folder(prefix),
         socket = socket(prefix),
-        units = schedule_units(prefix),
+        units = super::unit_prefix(prefix),
     );
     let path = format!(
         "[Unit]\nDescription=Orbit Schedule run reports\n\n[Path]\nDirectoryNotEmpty={runs}\nPathChanged={socket_folder}\nUnit={service}\n\n[Install]\nWantedBy=paths.target\n",

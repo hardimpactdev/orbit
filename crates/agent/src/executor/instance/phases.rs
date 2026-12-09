@@ -58,7 +58,7 @@ impl StepFailure {
         }
     }
 
-    fn exit_code(&self) -> Option<i64> {
+    pub(super) fn exit_code(&self) -> Option<i64> {
         match self {
             Self::Exit(code) => Some(*code),
             Self::Execution(_) => None,
@@ -548,7 +548,10 @@ fn steps(
         if let Err(e) = outcome {
             progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
             if step.required {
-                return Err(format!("step {} failed: {e}", step.name).into());
+                return Err(ActionError::coded(
+                    "deployment.step_failed",
+                    format_args!("step {} failed: {e}", step.name),
+                ));
             }
             // A best-effort step that failed keeps no record, so the next deploy runs it again.
             report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": e.exit_code()}));
@@ -1179,7 +1182,11 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
         let err = create(&mut m, &plan(&steps)).unwrap_err();
-        assert!(err.message().starts_with("steps: step npm failed"), "{err}");
+        assert!(
+            err.message()
+                .starts_with("steps: deployment.step_failed: step npm failed"),
+            "{err}"
+        );
         m.calls.clear();
         let out = create(&mut m, &plan(&steps)).unwrap();
         assert_eq!(
@@ -1605,9 +1612,11 @@ mod tests {
         m.origin = "c5".into();
         m.step_exits.insert("migrate".into(), 3);
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert_eq!(err.code(), "deployment.step_failed");
+        assert_eq!(err.phase(), Some("steps"));
         assert_eq!(
             err.message(),
-            "steps: step migrate failed: command exited with status 3"
+            "steps: deployment.step_failed: step migrate failed: command exited with status 3"
         );
     }
 
@@ -1630,7 +1639,8 @@ mod tests {
             create(&mut m, &plan(&steps)).unwrap_err()
         };
         assert!(
-            err.message().starts_with("steps: step migrate failed"),
+            err.message()
+                .starts_with("steps: deployment.step_failed: step migrate failed"),
             "{err}"
         );
         let seen = seen.lock().expect("seen");

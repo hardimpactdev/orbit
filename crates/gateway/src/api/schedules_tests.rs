@@ -256,14 +256,14 @@ async fn dev_deploy_steps_follow_orbits_list_rules(app: Application) {
         &s,
         url,
         Some(json!({"name": "composer", "command": "composer install",
-        "inputs": ["composer.lock"]})),
+        "inputs": ["composer.lock", "apps/web/"]})),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(
         created["data"],
         json!({"name": "composer", "command": "composer install", "timeout_seconds": 300, "required": true,
-               "inputs": ["composer.lock"]})
+               "inputs": ["composer.lock", "apps/web"]})
     );
     let (status, _) = post(
         &s,
@@ -307,7 +307,28 @@ async fn dev_deploy_steps_follow_orbits_list_rules(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
-    assert_eq!(updated["data"]["inputs"], json!(["composer.lock"]));
+    assert_eq!(
+        updated["data"]["inputs"],
+        json!(["composer.lock", "apps/web"])
+    );
+    let (status, updated) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({"inputs": ["apps/api/"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["inputs"], json!(["apps/api"]));
+    let (status, invalid) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/composer"),
+        Some(json!({"inputs": ["apps/api", "apps/api/"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(invalid["error"]["details"]["inputs"].is_array());
     let (_, updated) = call(
         &s,
         Method::PATCH,

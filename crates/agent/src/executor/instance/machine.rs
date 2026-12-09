@@ -17,8 +17,8 @@ use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
     in_workspace, incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project,
-    pull_file, push_file, remote_head, snapshot, start_container, valid_branch, valid_seed,
-    wait_active, wait_port, write_env,
+    pull_file, push_file, remote_head, snapshot, start_container, step_command::StepCommand,
+    valid_branch, valid_seed, wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -128,8 +128,10 @@ fn check_url(url: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
-fn check_steps(steps: &[Step]) -> Result<(), ActionError> {
-    for step in steps {
+fn check_steps(steps: &mut [Step]) -> Result<(), ActionError> {
+    use orbit_proto::step_limits::{MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
+
+    for step in steps.iter_mut() {
         let name_ok = (1..=63).contains(&step.name.len())
             && step
                 .name
@@ -145,12 +147,26 @@ fn check_steps(steps: &[Step]) -> Result<(), ActionError> {
         if !(1..=orbit_proto::step_limits::MAX_TIMEOUT_SECONDS).contains(&step.timeout_seconds) {
             return Err(format!("step {}: timeout out of range", step.name).into());
         }
-        if step.inputs.len() > 32 || step.inputs.iter().any(|p| !valid_input(p)) {
-            return Err(format!(
-                "step {}: inputs must be at most 32 workspace paths",
-                step.name
+        let invalid = || {
+            ActionError::coded(
+                "params.steps",
+                format_args!(
+                    "step {}: inputs must be at most {MAX_SETUP_INPUTS} distinct workspace paths",
+                    step.name
+                ),
             )
-            .into());
+        };
+        if step.inputs.len() > MAX_SETUP_INPUTS {
+            return Err(invalid());
+        }
+        for i in 0..step.inputs.len() {
+            let path =
+                normalize_input(&step.inputs[i], MAX_SETUP_INPUT_BYTES).ok_or_else(invalid)?;
+            if step.inputs[..i].iter().any(|prior| prior == path) {
+                return Err(invalid());
+            }
+            let len = path.len();
+            step.inputs[i].truncate(len);
         }
     }
     let timeouts = steps.iter().map(|step| step.timeout_seconds);
@@ -165,14 +181,6 @@ fn check_steps(steps: &[Step]) -> Result<(), ActionError> {
     Ok(())
 }
 
-/// A path relative to the workspace's root, without `..` or a control character.
-fn valid_input(p: &str) -> bool {
-    (1..=1024).contains(&p.len())
-        && !p.starts_with('/')
-        && !p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-        && !p.bytes().any(|b| b.is_ascii_control())
-}
-
 fn check_web(web: Option<&Web>) -> Result<(), ActionError> {
     if let Some(w) = web
         && (w.root.as_deref().is_some_and(|r| !in_workspace(r)) || !in_workspace(&w.application))
@@ -184,7 +192,7 @@ fn check_web(web: Option<&Web>) -> Result<(), ActionError> {
 
 /// Params [`CreateParams`]. Answers `{container, address, branch, commit, from, seed, units, processes, phases}`.
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let p: CreateParams = parse(params)?;
+    let mut p: CreateParams = parse(params)?;
     if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
         return Err("params.branch is not a branch name".into());
     }
@@ -210,7 +218,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         return Err("params.application must be inside the workspace".into());
     }
     check_url(&p.repository_url)?;
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     check_web(p.web.as_ref())?;
     p.conn.check()?;
     if let Some(a) = &p.attachments {
@@ -243,7 +251,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 
 /// Params [`DeployParams`]. Answers `{deployed, commit, seed, phases, ...}`.
 pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let p: DeployParams = parse(params)?;
+    let mut p: DeployParams = parse(params)?;
     if !valid_branch(&p.branch) || p.branch == UNBORN {
         return Err("params.branch is not a branch name".into());
     }
@@ -254,7 +262,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         return Err("params.application must be inside the workspace".into());
     }
     check_url(&p.repository_url)?;
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     check_web(p.web.as_ref())?;
     if let Some(a) = &p.attachments {
         a.check()?;
@@ -294,11 +302,11 @@ struct SetupParams {
 /// `instance.setup`: the Project's setup steps in the running container, from the start of the list ([`phases::setup`]).
 /// Answers `{steps, seconds}`.
 pub fn setup(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let p: SetupParams = parse(params)?;
+    let mut p: SetupParams = parse(params)?;
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new());
     m.application = p.application;
     if !incus::exists(&m.project, &m.name)? {
@@ -670,18 +678,6 @@ fn checkout_worktree(
     Ok(after.untracked)
 }
 
-/// The script arrives on stdin. The fixed wrapper exports Orbit's domain file and keeps script output private.
-fn step_argv(id: u64, name: &str, prefix: &str, seconds: u64) -> [String; 16] {
-    [
-        "/usr/sbin/runuser".into(), "-u".into(), "agent".into(), "--".into(),
-        "/usr/bin/env".into(), format!("ORBIT_INSTANCE_ID={id}"), format!("ORBIT_INSTANCE_NAME={name}"),
-        "/usr/bin/timeout".into(), "--kill-after=10".into(), seconds.to_string(),
-        "/bin/bash".into(), "-eu".into(), "-c".into(),
-        r#"exec >/dev/null 2>&1; set -a; if [ -r "$1" ]; then . "$1"; fi; set +a; exec /bin/bash -eu -s"#.into(),
-        "orbit-setup".into(), super::dev_env::path(prefix),
-    ]
-}
-
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, ActionError> {
         Ok(incus::exists(&self.project, &self.name)?)
@@ -716,7 +712,7 @@ impl Machine for Container<'_> {
             // A copy and an adopted seed are still another container's machine: before the first start each gets its
             // own machine id, starts none of the default's units at boot and keeps none of its credentials.
             if stopped {
-                copy::disable_boot_units(
+                copy::prepare_boot_units(
                     &mut copy::Container {
                         project: &self.project,
                         name: &self.name,
@@ -1120,26 +1116,18 @@ impl Machine for Container<'_> {
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
-        let argv = step_argv(
-            self.id,
-            &self.instance_name,
-            &self.ctx.roles.prefix,
+        StepCommand {
+            id: self.id,
+            instance_name: Some(&self.instance_name),
+            application: &self.application,
+            dev_env: Some(&self.ctx.roles.prefix),
+        }
+        .run(
+            &self.project,
+            &self.name,
             step.timeout_seconds,
-        );
-        let command = orbit_incus::LocalCommand {
-            argv: &argv,
-            uid: 0,
-            gid: 0,
-            cwd: &self.application,
-            stdin: Some(step.command.as_bytes()),
-            max_output: 4096,
-        };
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(step.timeout_seconds + 30);
-        let done = orbit_incus::Local::default()
-            .exec(&self.project, &self.name, &command, deadline)
-            .map_err(|error| StepFailure::Execution(error.code.into()))?;
-        StepFailure::check_status(done.code)
+            &step.command,
+        )
     }
 
     fn install_processes(&mut self) -> Result<Value, ActionError> {
@@ -2265,13 +2253,14 @@ mod tests {
     }
 
     #[test]
-    fn inputs_are_workspace_relative_paths() {
-        for ok in ["composer.lock", "apps/web/package.json", ".env.example"] {
-            assert!(valid_input(ok), "{ok}");
-        }
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a\nb"] {
-            assert!(!valid_input(bad), "{bad:?}");
-        }
+    fn action_steps_normalize_directory_inputs_before_looking_up_git_objects() {
+        let mut steps = serde_json::from_value::<Vec<Step>>(json!([
+            {"name": "build", "command": "true", "timeout_seconds": 30, "inputs": ["apps/web/", "composer.lock"]}
+        ])).unwrap();
+        check_steps(&mut steps).unwrap();
+        assert_eq!(steps[0].inputs, ["apps/web", "composer.lock"]);
+        steps[0].inputs.push("apps/web/".into());
+        assert_eq!(check_steps(&mut steps).unwrap_err().code(), "params.steps");
     }
 
     #[test]

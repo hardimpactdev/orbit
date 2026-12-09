@@ -13,7 +13,7 @@ description: "Add a named setup step to a Project."
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
   - `command`: required shell command, 1 to 4096 characters, with no NUL bytes. Commands find PHP, Composer, Node.js (`npm`, `npx`) and Vite+ (`vp`) on the path, and apt works through the node's egress proxy, so `sudo apt-get install …` needs no proxy settings.
   - `timeout_seconds`: optional integer from `1` to `900` (default `240`). A list holds at most 32 steps whose timeouts total at most 3,600 seconds, the limit every step list keeps.
-  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root (each at most 1024 bytes, no leading `/`, no `.` or `..` segments, no control characters), such as `composer.lock` or `package-lock.json`. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run.
+  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root (each at most 1024 bytes, no leading `/`, no `.` or `..` segments, no control characters), such as `composer.lock` or `package-lock.json`. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run. Orbit removes a trailing `/` before checking uniqueness and storing each path.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
 
 ## Flow

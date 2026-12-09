@@ -1,8 +1,8 @@
 //! A stopped copy of a default's seed, readied before its first start. The seed keeps the default's units enabled, so at
 //! boot the copy would run them with the default's settings: a queue worker on the default's database, FrankenPHP on the
 //! default's address, the default's Schedules. Before the first start every unit of the prefix that starts at boot is
-//! disabled: its link in a target's `.wants` folder goes. The unit files stay; the `processes` phase removes the ones the
-//! copy does not keep, and the `processes` and `start` phases enable the copy's own.
+//! disabled: its link in a target's `.wants` folder goes. Inherited Schedule units, scripts and run records also go
+//! before boot. The `processes` and `start` phases install and enable the copy's own Processes and web unit.
 //!
 //! The seed can also hold the default's Conn Server state, with the sessions that server issued. They go too,
 //! so the copy holds only what its own create gives it.
@@ -12,9 +12,11 @@
 use std::time::{Duration, Instant};
 
 use orbit_incus::{FileKind, FilePath, Local};
+use orbit_proto::ActionError;
 
 use super::conn;
 use super::incus::incus_error;
+use crate::executor::schedules;
 
 /// Where systemd links a unit enabled at boot, and the names of the prefix's units it may hold there.
 const BOOT_LINKS: [(&str, &str, &str); 2] = [
@@ -71,6 +73,49 @@ pub fn disable_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<Vec<Str
         }
     }
     Ok(removed)
+}
+
+/// Disables inherited boot units and removes Schedule artifacts while the container is stopped.
+pub fn prepare_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
+    disable_boot_units(fs, prefix)
+        .and_then(|_| purge_schedules(fs, prefix))
+        .map_err(|error| ActionError::coded("schedule.container_clone_cleanup_failed", error))
+}
+
+fn purge_schedules(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
+    let schedule = schedules::unit_prefix(prefix);
+    let stamp = format!("stamp-{schedule}");
+    for (dir, prefix, suffixes) in [
+        (
+            "/etc/systemd/system",
+            schedule.as_str(),
+            [".service", ".timer"].as_slice(),
+        ),
+        (
+            "/var/lib/systemd/timers",
+            stamp.as_str(),
+            [".timer"].as_slice(),
+        ),
+    ] {
+        for name in fs.list(dir)? {
+            if suffixes.iter().any(|suffix| {
+                name.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(suffix))
+                    .is_some_and(schedules::spec::valid_id)
+            }) {
+                fs.remove(&format!("{dir}/{name}"))?;
+            }
+        }
+    }
+    for dir in [
+        schedules::scripts_dir(prefix),
+        schedules::candidates_dir(prefix),
+        schedules::runs::folder(prefix),
+        schedules::runs::held_folder(prefix),
+    ] {
+        fs.remove(&dir)?;
+    }
+    Ok(())
 }
 
 /// A stopped container through the Incus file API: nothing in it runs.
@@ -166,10 +211,12 @@ mod tests {
             Ok(self.dirs.get(dir).cloned().unwrap_or_default())
         }
         fn remove(&mut self, path: &str) -> Result<(), String> {
-            let (dir, name) = path.rsplit_once('/').ok_or("no folder")?;
-            let names = self.dirs.get_mut(dir).ok_or("no such folder")?;
-            let at = names.iter().position(|n| n == name).ok_or("no such link")?;
-            names.remove(at);
+            if self.dirs.remove(path).is_none()
+                && let Some((dir, name)) = path.rsplit_once('/')
+                && let Some(names) = self.dirs.get_mut(dir)
+            {
+                names.retain(|entry| entry != name);
+            }
             Ok(())
         }
     }
@@ -214,6 +261,51 @@ mod tests {
             ["ssh.service", "orbitx.service", "orbit-.service"]
         );
         assert_eq!(fake.dirs[BOOT_LINKS[1].0], ["apt-daily.timer"]);
+    }
+
+    #[test]
+    fn stopped_copy_purges_inherited_schedules_before_boot() {
+        let mut fake = seed();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let timer = format!("orbit-schedule-{id}.timer");
+        let service = format!("orbit-schedule-{id}.service");
+        fake.dirs
+            .get_mut(BOOT_LINKS[1].0)
+            .unwrap()
+            .push(timer.clone());
+        fake.dirs.insert(
+            "/etc/systemd/system".into(),
+            vec![
+                timer.clone(),
+                service,
+                "orbit-schedule-reports.service".into(),
+            ],
+        );
+        fake.dirs.insert(
+            "/var/lib/systemd/timers".into(),
+            vec![format!("stamp-{timer}"), "stamp-apt-daily.timer".into()],
+        );
+        for folder in [
+            schedules::scripts_dir("orbit"),
+            schedules::candidates_dir("orbit"),
+            schedules::runs::folder("orbit"),
+            schedules::runs::held_folder("orbit"),
+        ] {
+            fake.dirs.insert(folder, vec![id.into()]);
+        }
+
+        prepare_boot_units(&mut fake, "orbit").unwrap();
+        prepare_boot_units(&mut fake, "orbit").unwrap();
+        assert_eq!(fake.dirs[BOOT_LINKS[1].0], ["apt-daily.timer"]);
+        assert_eq!(
+            fake.dirs["/etc/systemd/system"],
+            ["orbit-schedule-reports.service"]
+        );
+        assert_eq!(
+            fake.dirs["/var/lib/systemd/timers"],
+            ["stamp-apt-daily.timer"]
+        );
+        assert_eq!(fake.dirs.len(), 4);
     }
 
     #[test]

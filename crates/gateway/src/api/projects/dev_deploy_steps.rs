@@ -8,11 +8,15 @@
 
 use axum::{
     Json,
-    extract::{Path, rejection::JsonRejection},
+    extract::{Extension, Path, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use orbit_proto::step_limits::{
+    MAX_DEV_DEPLOY_INPUT_BYTES, MAX_DEV_DEPLOY_INPUTS, normalize_input,
+};
 use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
 use super::find_project;
 use crate::{
@@ -21,10 +25,10 @@ use crate::{
         instances::setup_steps::{ListStep, check_timeout, place, valid_name},
     },
     db::steps::{self as sdb, DevDeployStep},
+    mcp::ToolCall,
 };
 
 pub const DEFAULT_TIMEOUT: i64 = 300;
-pub const MAX_INPUTS: usize = 16;
 /// The longest command, in bytes.
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const LABEL: &str = "development deploy step";
@@ -50,10 +54,6 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/dev-deploy-steps/{step}",
         destroy,
     );
-    route.http_only("project:dev-deploy-step:list");
-    route.http_only("project:dev-deploy-step:create");
-    route.http_only("project:dev-deploy-step:update");
-    route.http_only("project:dev-deploy-step:destroy");
 }
 
 fn check_command(c: &str) -> Result<(), ApiError> {
@@ -66,35 +66,44 @@ fn check_command(c: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Orbit's `DevelopmentDeployStep::validInputs`: at most 16 unique paths of 1 to 255 bytes relative to the workspace,
-/// without a leading `/`, a glob character (`*`, `?`, `[`), a control or line separator character, or a `..` part. The
-/// agent also refuses empty and `.` parts, so they are refused here.
-fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
-    let bad = |p: &String| {
-        p.is_empty()
-            || p.len() > 255
-            || p.starts_with('/')
-            || p.contains(['*', '?', '['])
-            || p.chars()
-                .any(|c| c.is_ascii_control() || c == '\u{2028}' || c == '\u{2029}')
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-    };
-    if inputs.len() > MAX_INPUTS || inputs.iter().any(bad) {
-        return Err(ApiError::validation(
+/// Paths are unique after removing an optional trailing slash.
+fn check_inputs(inputs: &[String]) -> Result<Vec<String>, ApiError> {
+    let invalid = || {
+        ApiError::validation(
             "inputs",
             format!(
-                "at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
+                "at most {MAX_DEV_DEPLOY_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
             ),
-        ));
+        )
+    };
+    if inputs.len() > MAX_DEV_DEPLOY_INPUTS {
+        return Err(invalid());
     }
-    if inputs
-        .iter()
-        .enumerate()
-        .any(|(i, p)| inputs[..i].contains(p))
-    {
-        return Err(ApiError::validation("inputs", "the paths must be unique"));
+    let mut normalized = Vec::with_capacity(inputs.len());
+    for path in inputs {
+        let path = normalize_input(path, MAX_DEV_DEPLOY_INPUT_BYTES)
+            .filter(|path| !path.contains(['*', '?', '[', '\u{2028}', '\u{2029}']))
+            .ok_or_else(invalid)?
+            .to_owned();
+        if normalized.contains(&path) {
+            return Err(ApiError::validation("inputs", "the paths must be unique"));
+        }
+        normalized.push(path);
     }
-    Ok(())
+    Ok(normalized)
+}
+
+/// Commands are private to the HTTP API.
+fn view(step: &DevDeployStep, tool: Option<&Extension<ToolCall>>) -> Value {
+    if tool.is_none() {
+        return json!(step);
+    }
+    json!({
+        "name": step.name,
+        "timeout_seconds": step.timeout_seconds,
+        "required": step.required,
+        "inputs": step.inputs,
+    })
 }
 
 /// The step list rule every list keeps ([`crate::api::instances::setup_steps::check_list`]).
@@ -143,13 +152,20 @@ fn not_found(name: &str) -> ApiError {
     )
 }
 
-async fn list(Path(project): Path<String>) -> ApiResult {
+async fn list(Path(project): Path<String>, tool: Option<Extension<ToolCall>>) -> ApiResult {
     let p = find_project(&project).await?;
-    Ok(data(sdb::dev_deploy_steps(p.id).await?))
+    let steps = sdb::dev_deploy_steps(p.id).await?;
+    Ok(data(
+        steps
+            .iter()
+            .map(|step| view(step, tool.as_ref()))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 async fn create(
     Path(project): Path<String>,
+    tool: Option<Extension<ToolCall>>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     crate::api::transaction(async move || {
@@ -164,8 +180,7 @@ async fn create(
         check_command(&b.command)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
-        let inputs = b.inputs.flatten().unwrap_or_default();
-        check_inputs(&inputs)?;
+        let inputs = check_inputs(&b.inputs.flatten().unwrap_or_default())?;
         let step = DevDeployStep {
             name: b.name,
             command: b.command,
@@ -183,13 +198,14 @@ async fn create(
         )?;
         check_list(&steps)?;
         sdb::save_dev_deploy_steps(p.id, &steps).await?;
-        Ok((StatusCode::CREATED, data(step)).into_response())
+        Ok((StatusCode::CREATED, data(view(&step, tool.as_ref()))).into_response())
     })
     .await
 }
 
 async fn update(
     Path((project, name)): Path<(String, String)>,
+    tool: Option<Extension<ToolCall>>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
     crate::api::transaction(async move || {
@@ -213,9 +229,10 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
-        if let Some(Some(i)) = &b.inputs {
-            check_inputs(i)?;
-        }
+        let inputs = b
+            .inputs
+            .map(|inputs| check_inputs(&inputs.unwrap_or_default()))
+            .transpose()?;
         let mut steps = sdb::dev_deploy_steps(p.id).await?;
         let at = steps
             .iter()
@@ -231,8 +248,8 @@ async fn update(
         if let Some(r) = b.required {
             step.required = r;
         }
-        if let Some(i) = b.inputs {
-            step.inputs = i.unwrap_or_default();
+        if let Some(i) = inputs {
+            step.inputs = i;
         }
         if b.before.is_none() && b.after.is_none() {
             steps.insert(at, step.clone());
@@ -247,12 +264,15 @@ async fn update(
         }
         check_list(&steps)?;
         sdb::save_dev_deploy_steps(p.id, &steps).await?;
-        Ok(data(step))
+        Ok(data(view(&step, tool.as_ref())))
     })
     .await
 }
 
-async fn destroy(Path((project, name)): Path<(String, String)>) -> ApiResult {
+async fn destroy(
+    Path((project, name)): Path<(String, String)>,
+    tool: Option<Extension<ToolCall>>,
+) -> ApiResult {
     crate::api::transaction(async move || {
         let p = find_project(&project).await?;
         let mut steps = sdb::dev_deploy_steps(p.id).await?;
@@ -262,7 +282,7 @@ async fn destroy(Path((project, name)): Path<(String, String)>) -> ApiResult {
             .ok_or_else(|| not_found(&name))?;
         let removed = steps.remove(at);
         sdb::save_dev_deploy_steps(p.id, &steps).await?;
-        Ok(data(removed))
+        Ok(data(view(&removed, tool.as_ref())))
     })
     .await
 }

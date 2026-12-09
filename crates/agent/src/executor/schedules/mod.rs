@@ -166,13 +166,25 @@ pub struct Target<G> {
 
 const UNITS: &str = "/etc/systemd/system";
 
+pub(super) fn scripts_dir(prefix: &str) -> String {
+    format!("/etc/{prefix}/schedules")
+}
+
+pub(super) fn candidates_dir(prefix: &str) -> String {
+    format!("/etc/{prefix}/schedule-candidates")
+}
+
+pub(super) fn unit_prefix(prefix: &str) -> String {
+    format!("{prefix}-schedule-")
+}
+
 impl<G: Guest> Target<G> {
     fn etc(&self) -> String {
         format!("/etc/{}", self.prefix)
     }
 
     fn scripts(&self) -> String {
-        format!("{}/schedules", self.etc())
+        scripts_dir(&self.prefix)
     }
 
     /// Root's folder for the records of ended runs, one file per Schedule.
@@ -181,12 +193,12 @@ impl<G: Guest> Target<G> {
     }
 
     fn candidates(&self) -> String {
-        format!("{}/schedule-candidates", self.etc())
+        candidates_dir(&self.prefix)
     }
 
     /// Every Schedule unit starts with this.
     fn unit_prefix(&self) -> String {
-        format!("{}-schedule-", self.prefix)
+        unit_prefix(&self.prefix)
     }
 
     pub fn paths(&self, id: &str) -> Result<Paths, ScheduleError> {

@@ -3271,7 +3271,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.destroy` Operation that withdraws Routes first, then removes the Instance on the node and deletes the Gateway record (cascading Processes, Schedules, `.env`, and attachments). On a development Instance it runs Project teardown steps before removing the Incus container, snapshots, ACL, mirror, and sleep traces. On a production Instance it runs no teardown steps and removes every release container (preparation, live, and old), the custom shared volume and its data, the mirror, and the node's release files.",
+        "description": "Starts an `instance.destroy` Operation that withdraws Routes first, then removes the Instance on the node and deletes the Gateway record (cascading Processes, Schedules, `.env`, and attachments). On a development Instance it runs Project teardown steps in the application folder before removing the Incus container, snapshots, ACL, mirror, and sleep traces. On a production Instance it runs no teardown steps and removes every release container (preparation, live, and old), the custom shared volume and its data, the mirror, and the node's release files.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -3397,7 +3397,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches traffic by replacing the file Caddy reads the live release's address from (no reload), checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
+        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs applicable dev deploy steps in the application folder (a required step failure reports `deployment.step_failed`), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches traffic by replacing the file Caddy reads the live release's address from (no reload), checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -3556,7 +3556,7 @@
                       "type": "string",
                       "maxLength": 1024
                     },
-                    "description": "Distinct workspace-relative paths that decide whether a deploy runs the step again."
+                    "description": "Distinct workspace-relative paths that decide whether a deploy runs the step again. Orbit removes one trailing slash before checking uniqueness and storing each path."
                   },
                   "before": {
                     "type": "string",
@@ -3643,7 +3643,7 @@
                       "type": "string",
                       "maxLength": 1024
                     },
-                    "description": "Replaces the step's workspace-relative input path list."
+                    "description": "Replaces the step's workspace-relative input path list. Orbit removes one trailing slash before checking uniqueness and storing each path."
                   },
                   "before": {
                     "type": "string",
@@ -10408,7 +10408,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Creates a Project schedule template for new development Instances.",
+        "description": "Creates a Project schedule template. Each new Instance in a matching environment receives its own Schedule with the timer disabled. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10507,7 +10507,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Returns one Project schedule, including `spec.command`.",
+        "description": "Returns one Project schedule. The HTTP response includes `spec.command`. MCP results omit it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10549,7 +10549,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Replaces a Project schedule's name, environments, and spec.",
+        "description": "Replaces a Project schedule's name, environments, and spec. Existing Instance Schedules keep their values. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10649,7 +10649,7 @@
         "tags": [
           "Project schedules"
         ],
-        "description": "Deletes a Project schedule and returns the deleted record.",
+        "description": "Deletes a Project schedule and returns the deleted record. MCP results omit `spec.command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10693,7 +10693,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Lists a Project's dev deploy steps in run order.",
+        "description": "Lists a Project's dev deploy steps in run order. MCP results omit `command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10735,7 +10735,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Adds a named dev deploy step to a Project.",
+        "description": "Adds a named dev deploy step to a Project. Steps run as `agent` in the application folder. MCP results omit `command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10791,7 +10791,7 @@
                       "minLength": 1,
                       "maxLength": 255
                     },
-                    "description": "Optional list of up to 16 unique workspace-relative paths (`null` is treated as empty)."
+                    "description": "Optional list of up to 16 unique workspace-relative paths (`null` is treated as empty). Orbit removes one trailing slash before checking uniqueness and storing each path."
                   },
                   "before": {
                     "type": "string",
@@ -10844,7 +10844,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Updates one or more fields or moves a named dev deploy step on a Project.",
+        "description": "Updates one or more fields or moves a named dev deploy step on a Project. MCP results omit `command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -10888,7 +10888,7 @@
                       "minLength": 1,
                       "maxLength": 255
                     },
-                    "description": "Replace inputs; omit to keep existing inputs, or send `null` or `[]` to clear."
+                    "description": "Replaces inputs. Omit to keep existing inputs, or send `null` or `[]` to clear. Orbit removes one trailing slash before checking uniqueness and storing each path."
                   },
                   "before": {
                     "type": "string",
@@ -10946,7 +10946,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Deletes a named dev deploy step from a Project and returns the removed step.",
+        "description": "Deletes a named dev deploy step from a Project and returns the removed step. MCP results omit `command`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -18429,7 +18429,7 @@
               "minLength": 1,
               "maxLength": 255
             },
-            "description": "Workspace-relative paths whose Git object IDs decide whether a deploy runs the step again.",
+            "description": "Workspace-relative paths without trailing slashes. Their Git object IDs decide whether a deploy runs the step again.",
             "example": [
               "composer.lock"
             ]
@@ -18456,7 +18456,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 16384,
-            "description": "Shell command run as `agent` in `/srv/workspace` during `instance:destroy`. Stored encrypted at rest.",
+            "description": "Shell command run as `agent` in the application folder during `instance:destroy`. Stored encrypted at rest.",
             "example": "php artisan db:wipe"
           },
           "timeout_seconds": {

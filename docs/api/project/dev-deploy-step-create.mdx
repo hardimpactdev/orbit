@@ -14,7 +14,7 @@ description: "Add a step that runs when a Project's development default deploys.
   - `command`: required, 1 to 16 KiB (16,384 bytes), no NUL bytes. Stored encrypted with `APP_KEY` and shown in full only to authenticated callers.
   - `timeout_seconds`: optional integer from `1` to `900` (default `300`). A list holds at most 32 steps whose timeouts total at most 3,600 seconds.
   - `required`: optional boolean (default `true`). A step with `required: false` may fail: the deploy continues and records its exit code in `best_effort_steps`.
-  - `inputs`: optional array (or `null`) of at most 16 unique paths relative to the workspace, 1 to 255 bytes each, without a leading `/`, glob characters (`*`, `?`, `[`), control or line-separator characters, or empty, `.`, or `..` segments. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run. A step without inputs runs on every new commit.
+  - `inputs`: optional array (or `null`) of at most 16 unique paths relative to the workspace, 1 to 255 bytes each, without a leading `/`, glob characters (`*`, `?`, `[`), control or line-separator characters, or empty, `.`, or `..` segments. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run. A step without inputs runs on every new commit. Orbit removes a trailing `/` before checking uniqueness and storing each path.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
 
 ## Flow

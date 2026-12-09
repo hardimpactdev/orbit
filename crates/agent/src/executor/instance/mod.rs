@@ -34,6 +34,7 @@ mod phpactor;
 mod release;
 pub mod render;
 mod source;
+mod step_command;
 
 use orbit_proto::ActionError;
 
@@ -796,6 +797,8 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
 #[derive(Debug, Deserialize)]
 struct DestroyParams {
     instance_id: u64,
+    /// Required when the destroy runs teardown steps.
+    application: Option<String>,
     /// The Project's teardown steps, run in order before the container goes. Their commands are secrets.
     #[serde(default)]
     teardown_steps: Vec<TeardownStep>,
@@ -810,17 +813,20 @@ struct TeardownStep {
 }
 
 /// A teardown step failure as Orbit codes it: exit 124 is the step's deadline, 127 a command the container lacks.
-fn teardown_error(step: &str, error: &str) -> String {
-    let status = error
-        .split_once("exited with ")
-        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|code| code.parse::<i32>().ok());
-    match status {
-        Some(124) => {
-            format!("command.deadline_exceeded: teardown step {step} ran past its timeout")
-        }
-        Some(127) => format!("instance.teardown_step_unavailable: teardown step {step}: {error}"),
-        _ => format!("instance.teardown_step_failed: teardown step {step} failed: {error}"),
+fn teardown_error(step: &str, error: &phases::StepFailure) -> ActionError {
+    match error.exit_code() {
+        Some(124) => ActionError::coded(
+            "command.deadline_exceeded",
+            format_args!("teardown step {step} ran past its timeout"),
+        ),
+        Some(127) => ActionError::coded(
+            "instance.teardown_step_unavailable",
+            format_args!("teardown step {step}: {error}"),
+        ),
+        _ => ActionError::coded(
+            "instance.teardown_step_failed",
+            format_args!("teardown step {step} failed: {error}"),
+        ),
     }
 }
 
@@ -828,8 +834,8 @@ fn teardown_error(step: &str, error: &str) -> String {
 /// failed step never stays `running`. Answers its seconds.
 fn teardown_step(
     step: &TeardownStep,
-    run: impl FnOnce() -> Result<(), String>,
-) -> Result<f64, String> {
+    run: impl FnOnce() -> Result<(), phases::StepFailure>,
+) -> Result<f64, ActionError> {
     let phase = format!("teardown:{}", step.name);
     progress::report(&phase, "running", None, None);
     let t = Instant::now();
@@ -858,19 +864,29 @@ fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the teardown steps in the Instance's workspace as `agent`, in order, after waking a sleeping or stopped
-/// container through the power path (Orbit: from the repository root). A container whose workspace was never checked
+/// Runs the teardown steps in the application folder as `agent`, in order, after waking a sleeping or stopped
+/// container through the power path. A container whose workspace was never checked
 /// out for this Instance runs none. Answers each step's seconds.
 fn teardown(
     ctx: &Context,
     project: &str,
     name: &str,
-    id: u64,
-    steps: &[TeardownStep],
-) -> Result<Value, String> {
-    if steps.is_empty() {
+    p: &DestroyParams,
+) -> Result<Value, ActionError> {
+    if p.teardown_steps.is_empty() {
         return Ok(json!([]));
     }
+    let application = p
+        .application
+        .as_deref()
+        .filter(|dir| in_workspace(dir))
+        .ok_or_else(|| {
+            ActionError::coded(
+                "params.application",
+                "must be inside the workspace for teardown",
+            )
+        })?;
+    let id = p.instance_id;
     power::ensure_awake(ctx, id, None)?;
     let mark = pull_file(
         project,
@@ -883,33 +899,16 @@ fn teardown(
     if !checked_out {
         return Ok(json!([]));
     }
-    let instance = id.to_string();
-    let env = [("ORBIT_INSTANCE_ID", instance.as_str())];
+    let command = step_command::StepCommand {
+        id,
+        instance_name: None,
+        application,
+        dev_env: None,
+    };
     let mut report = Vec::new();
-    for step in steps {
+    for step in &p.teardown_steps {
         let seconds = teardown_step(step, || {
-            let secs = step.timeout_seconds.to_string();
-            // Standard output is dropped, as for the setup steps; a failure answers the tail of standard error.
-            let argv = [
-                "timeout",
-                "--kill-after=10",
-                &secs,
-                "bash",
-                "-eu",
-                "-c",
-                "exec >/dev/null; eval \"$1\"",
-                "bash",
-                &step.command,
-            ];
-            as_agent(
-                project,
-                name,
-                WORKSPACE,
-                step.timeout_seconds + 30,
-                &env,
-                &argv,
-            )
-            .map(drop)
+            command.run(project, name, step.timeout_seconds, &step.command)
         })?;
         report.push(json!({"name": step.name, "seconds": seconds}));
     }
@@ -930,7 +929,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let name = container_name(p.instance_id);
     let existed = incus::exists(&project, &name)?;
     let torn_down = if existed {
-        teardown(ctx, &project, &name, p.instance_id, &p.teardown_steps)?
+        teardown(ctx, &project, &name, &p)?
     } else {
         json!([])
     };
@@ -1096,9 +1095,9 @@ mod tests {
                 "op.0",
                 Box::new(move |p| seen.lock().expect("seen").push((p.phase, p.state))),
             );
-            teardown_step(&step, || Err("runuser exited with 1: boom".into())).unwrap_err()
+            teardown_step(&step, || Err(phases::StepFailure::Exit(1))).unwrap_err()
         };
-        assert!(err.starts_with("instance.teardown_step_failed:"), "{err}");
+        assert_eq!(err.code(), "instance.teardown_step_failed");
         let seen = seen.lock().expect("seen");
         assert_eq!(
             seen.as_slice(),
@@ -1111,18 +1110,16 @@ mod tests {
 
     #[test]
     fn teardown_failures_carry_orbits_codes() {
-        assert!(
-            teardown_error("a", "runuser exited with 124: ")
-                .starts_with("command.deadline_exceeded:")
-        );
-        assert!(
-            teardown_error("a", "runuser exited with 127: no")
-                .starts_with("instance.teardown_step_unavailable:")
-        );
-        assert!(
-            teardown_error("a", "runuser exited with 1: x")
-                .starts_with("instance.teardown_step_failed:")
-        );
+        for (status, code) in [
+            (124, "command.deadline_exceeded"),
+            (127, "instance.teardown_step_unavailable"),
+            (1, "instance.teardown_step_failed"),
+        ] {
+            assert_eq!(
+                teardown_error("a", &phases::StepFailure::Exit(status)).code(),
+                code
+            );
+        }
         let p: DestroyParams = parse(&json!({"instance_id": 1, "teardown_steps": [
             {"name": "drop", "command": "true", "timeout_seconds": 30}]}))
         .unwrap();

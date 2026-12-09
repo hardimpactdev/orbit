@@ -8,7 +8,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Extension, Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -24,6 +24,7 @@ use crate::{
         schedules::check_spec,
     },
     db::schedules::{self as sdb, ProjectSchedule, ProjectScheduleSpec},
+    mcp::ToolCall,
 };
 
 const ENVIRONMENTS: [&str; 2] = ["production", "development"];
@@ -54,10 +55,6 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
         "/projects/{project}/schedules/{schedule}",
         destroy,
     );
-    route.http_only("project:schedule:create");
-    route.http_only("project:schedule:show");
-    route.http_only("project:schedule:update");
-    route.http_only("project:schedule:destroy");
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,13 +175,17 @@ async fn list(
     ))
 }
 
-async fn show(Path((project, name)): Path<(String, String)>) -> ApiResult {
+async fn show(
+    Path((project, name)): Path<(String, String)>,
+    tool: Option<Extension<ToolCall>>,
+) -> ApiResult {
     let p = find_project(&project).await?;
-    Ok(data(view(&find(p.id, &name).await?, true)))
+    Ok(data(view(&find(p.id, &name).await?, tool.is_none())))
 }
 
 async fn create(
     Path(project): Path<String>,
+    tool: Option<Extension<ToolCall>>,
     body: Result<Json<Body>, JsonRejection>,
 ) -> ApiResult<Response> {
     crate::api::transaction(async move || {
@@ -202,7 +203,7 @@ async fn create(
             spec,
         };
         sdb::save_project_schedule(&d, Utc::now()).await?;
-        Ok((StatusCode::CREATED, data(view(&d, true))).into_response())
+        Ok((StatusCode::CREATED, data(view(&d, tool.is_none()))).into_response())
     })
     .await
 }
@@ -210,6 +211,7 @@ async fn create(
 /// Replaces the name, environments and spec. Schedules already recorded from it keep their values.
 async fn update(
     Path((project, name)): Path<(String, String)>,
+    tool: Option<Extension<ToolCall>>,
     body: Result<Json<Body>, JsonRejection>,
 ) -> ApiResult {
     crate::api::transaction(async move || {
@@ -228,14 +230,20 @@ async fn update(
             spec,
         };
         sdb::save_project_schedule(&d, Utc::now()).await?;
-        Ok(data(view(&d, true)))
+        Ok(data(view(&d, tool.is_none())))
     })
     .await
 }
 
-async fn destroy(Path((project, name)): Path<(String, String)>) -> ApiResult {
-    let p = find_project(&project).await?;
-    let d = find(p.id, &name).await?;
-    sdb::delete_project_schedule(&d.id).await?;
-    Ok(data(view(&d, true)))
+async fn destroy(
+    Path((project, name)): Path<(String, String)>,
+    tool: Option<Extension<ToolCall>>,
+) -> ApiResult {
+    crate::api::transaction(async move || {
+        let p = find_project(&project).await?;
+        let d = find(p.id, &name).await?;
+        sdb::delete_project_schedule(&d.id).await?;
+        Ok(data(view(&d, tool.is_none())))
+    })
+    .await
 }
