@@ -1,0 +1,35 @@
+---
+title: "ai-router:setup"
+sidebarTitle: "ai-router:setup"
+openapi: "/openapi.json POST /api/v1/ai-router"
+description: "Configure AI Router on the Gateway, store encrypted CLIProxyAPI credentials, and start the in-process collector."
+---
+
+Configure AI Router with the CLIProxyAPI endpoint and keys, ensure the `orbit_ai_router_snapshot` NATS KV bucket exists, and trigger an immediate snapshot collection.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/ai-router" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base_url": "https://router.example.com",
+    "management_key": "mgmt-secret",
+    "client_key": "client-secret"
+  }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Encrypted storage**: Stores `management_key` and `client_key` encrypted in `ai_router_setups`. Credentials are covered by `APP_KEY` rotation even while the extension is disabled, and are never returned in responses or Activity records.
+- **Snapshot bucket and collector**: Ensures the NATS KV bucket `orbit_ai_router_snapshot` exists and notifies the in-process collector to collect immediately.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-setup` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `422` | `validation.failed` | Missing or invalid `base_url` or key fields. |
+| `503` | `service_unavailable` | NATS is unreachable. |

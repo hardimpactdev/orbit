@@ -1,0 +1,27 @@
+---
+title: "ai-router:status"
+sidebarTitle: "ai-router:status"
+openapi: "/openapi.json GET /api/v1/ai-router"
+description: "Show the AI Router setup state and latest snapshot timestamp."
+---
+
+Inspect whether AI Router is configured on the Gateway and when the in-process collector last wrote to `orbit_ai_router_snapshot`.
+
+```bash
+curl -s "$GATEWAY/api/v1/ai-router"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Read-only**: Reads Gateway setup metadata and the NATS KV snapshot timestamp directly. Contacts no nodes and starts no Operation.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-status` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `503` | `service_unavailable` | NATS is unreachable. |

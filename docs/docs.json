@@ -83,7 +83,8 @@
               "concepts/github-app",
               "concepts/operations",
               "concepts/live-events",
-              "concepts/extensions"
+              "concepts/extensions",
+              "concepts/ai-router"
             ]
           },
           {
@@ -348,6 +349,20 @@
               "api/extension/list",
               "api/extension/enable",
               "api/extension/disable"
+            ]
+          },
+          {
+            "group": "AI Router",
+            "pages": [
+              "api/ai-router/setup",
+              "api/ai-router/status",
+              "api/ai-router/destroy",
+              "api/ai-router/provider-list",
+              "api/ai-router/provider-show",
+              "api/ai-router/model-list",
+              "api/ai-router/account-enable",
+              "api/ai-router/account-disable",
+              "api/ai-router/usage"
             ]
           },
           {

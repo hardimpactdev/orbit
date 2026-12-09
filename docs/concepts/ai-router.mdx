@@ -1,0 +1,53 @@
+---
+title: "AI Router"
+description: "Gateway extension that collects CLIProxyAPI provider quota and models into NATS KV, exposes status and account switches, and forwards container model traffic."
+---
+
+**AI Router** (`ai-router`) is an Orbit [extension](/concepts/extensions) that connects your fleet to CLIProxyAPI. It runs an in-process collector on the Gateway, publishes typed quota and model snapshots to NATS KV, exposes status and account switches over HTTP and MCP, and drives the container model forwarder on `app-dev` nodes.
+
+## Switch vs. setup and teardown
+
+Like every Orbit extension, AI Router separates its runtime switch from its configuration:
+
+1. **Enable the switch:** Call [`extension:enable`](/api/extension/enable) for `ai-router`. While the switch is off, every `ai-router:*` HTTP route returns `409 extension.disabled` and its MCP tools are omitted from `tools/list`.
+2. **Configure with `ai-router:setup`:** Call [`ai-router:setup`](/api/ai-router/setup) (`POST /api/v1/ai-router`) with the CLIProxyAPI base URL, management key, and client key. The Gateway stores the credentials encrypted in `ai_router_setups`, ensures the NATS KV bucket `orbit_ai_router_snapshot` exists, and signals the in-process collector to collect immediately.
+3. **Disable without losing data:** Calling [`extension:disable`](/api/extension/disable) stops the collector and removes the node forwarder configuration, while keeping `ai_router_setups` intact. `APP_KEY` rotation continues to re-encrypt stored CLIProxyAPI credentials while the extension is off.
+4. **Teardown with `ai-router:destroy`:** Call [`ai-router:destroy`](/api/ai-router/destroy) (`DELETE /api/v1/ai-router`) to delete the setup record, stop the collector, and remove the `orbit_ai_router_snapshot` KV bucket.
+
+## In-process collector and NATS KV snapshot
+
+When `ai-router` is enabled and configured, the Gateway runs the CLIProxyAPI collector in-process inside `crates/ext-ai-router`:
+
+- **Collection:** Fetches provider accounts, quota, and models from CLIProxyAPI, normalizes model aliases, and writes a typed snapshot to the Gateway-owned NATS KV bucket `orbit_ai_router_snapshot`.
+- **On-demand refresh:** Setup and account-switch calls signal the collector immediately over an in-process notification channel (`tokio::sync::Notify`) so snapshots update without waiting for the next cadence interval.
+- **Clean shutdown:** Disabling or destroying the extension, or stopping the Gateway, cancels the collector loop cleanly.
+- **No secrets in snapshots:** CLIProxyAPI management keys, client keys, and account tokens are never written to NATS KV, HTTP responses, or Activity records.
+
+## Reading status, providers, models, and switching accounts
+
+All read endpoints read the typed snapshot from `orbit_ai_router_snapshot` without contacting CLIProxyAPI on the request path:
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`ai-router:status`](/api/ai-router/status) | `ai-router-status` | Show whether AI Router is configured, its endpoint, and the latest snapshot timestamp. |
+| [`ai-router:provider:list`](/api/ai-router/provider-list) | `ai-router-provider-list` | List provider pools with account counts and quota summaries. |
+| [`ai-router:provider:show`](/api/ai-router/provider-show) | `ai-router-provider-show` | Show one provider pool's accounts, status, and quota details. |
+| [`ai-router:model:list`](/api/ai-router/model-list) | `ai-router-model-list` | List available models and normalized aliases. |
+| [`ai-router:usage`](/api/ai-router/usage) | `ai-router-collector-snapshot` | Read the collector snapshot in CodexBar-compatible format (`GET /api/v1/usage`). |
+| [`ai-router:account:enable`](/api/ai-router/account-enable) | `ai-router-account-enable` | Enable one CLIProxyAPI account and trigger an immediate snapshot update. |
+| [`ai-router:account:disable`](/api/ai-router/account-disable) | `ai-router-account-disable` | Disable one CLIProxyAPI account and trigger an immediate snapshot update. |
+
+## Container model forwarder
+
+Each `app-dev` node runs an isolated Rust HTTP reverse forwarder (`orbit-ai-forwarder`, managed under `<prefix>-ai-forwarder.service`) on the bridge-gateway private address (port `8319`) when `ai-router` is enabled and configured with a client key:
+
+- **Placeholder keys in containers:** Development and task containers never hold real CLIProxyAPI keys. They send a container placeholder key to the node forwarder, which authenticates upstream to CLIProxyAPI on their behalf.
+- **Grok CLI support:** The forwarder answers `GET /v1/models` with `200` JSON for a container's model bearer key so Grok CLI (`grok agent stdio`) can list models before running. Containers receive `GROK_MODELS_BASE_URL=http://<forwarder>:8319/v1` and `GROK_AUTH_PROVIDER_COMMAND` reading the container's router token environment variable (never `XAI_API_KEY`).
+- **Node-safe guard push:** Per-instance and task model guard rules are stored in the Gateway-owned NATS KV bucket `<prefix>_ai_router_guards`. Nodes receive live updates over `sub.allow` on `$KV.<prefix>_ai_router_guards.>` and fetch one initial snapshot over Core NATS Request/Reply on startup or reconnect—without granting `$JS.API.*` permissions to nodes.
+- **Switch gating:** Disabling or destroying `ai-router` removes the forwarder's bridge listener and container model environment configuration (`90-orbit-model.conf`) cleanly.
+
+## Next steps
+
+- Enable the extension with [`extension:enable`](/api/extension/enable) and configure it with [`ai-router:setup`](/api/ai-router/setup).
+- Inspect provider pools and models with [`ai-router:provider:list`](/api/ai-router/provider-list) and [`ai-router:model:list`](/api/ai-router/model-list).
+- Read how extension switches and key rotation work in [Extensions](/concepts/extensions).

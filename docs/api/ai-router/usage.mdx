@@ -1,0 +1,27 @@
+---
+title: "ai-router:usage"
+sidebarTitle: "ai-router:usage"
+openapi: "/openapi.json GET /api/v1/usage"
+description: "Read the AI Router collector snapshot in CodexBar-compatible format."
+---
+
+Read the latest `orbit_ai_router_snapshot` payload in the CodexBar-compatible format used by CodexBar and Conn.
+
+```bash
+curl -s "$GATEWAY/api/v1/usage"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Read-only**: Reads the typed snapshot from NATS KV without contacting CLIProxyAPI.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-collector-snapshot` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `503` | `service_unavailable` | NATS or the snapshot is unavailable. |

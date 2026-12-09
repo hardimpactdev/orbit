@@ -1,0 +1,29 @@
+---
+title: "ai-router:account:enable"
+sidebarTitle: "ai-router:account:enable"
+openapi: "/openapi.json POST /api/v1/ai-router/accounts/{account}/enable"
+description: "Enable one CLIProxyAPI account and trigger an immediate snapshot update."
+---
+
+Enable one account in CLIProxyAPI and signal the in-process collector to update `orbit_ai_router_snapshot` immediately.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/ai-router/accounts/account-1/enable"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Immediate update**: Sends the enable request to CLIProxyAPI using the stored encrypted management key, then notifies the collector over `tokio::sync::Notify` so the NATS KV snapshot reflects the change without waiting for the next cadence interval.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-account-enable` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | No CLIProxyAPI account matches `{account}`. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `502` | `bad_gateway` | CLIProxyAPI rejected or failed the request. |
+| `503` | `service_unavailable` | AI Router is not configured or NATS is unreachable. |

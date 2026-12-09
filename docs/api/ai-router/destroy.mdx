@@ -1,0 +1,27 @@
+---
+title: "ai-router:destroy"
+sidebarTitle: "ai-router:destroy"
+openapi: "/openapi.json DELETE /api/v1/ai-router"
+description: "Remove the AI Router setup and its NATS KV snapshot bucket."
+---
+
+Tear down AI Router by stopping the in-process collector, deleting the `ai_router_setups` record, and removing the `orbit_ai_router_snapshot` NATS KV bucket.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/ai-router"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Teardown**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored setup and credentials), `ai-router:destroy` removes the setup record and deletes the `orbit_ai_router_snapshot` bucket.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-destroy` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `503` | `service_unavailable` | NATS is unreachable. |

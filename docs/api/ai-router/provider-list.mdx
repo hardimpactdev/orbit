@@ -1,0 +1,27 @@
+---
+title: "ai-router:provider:list"
+sidebarTitle: "ai-router:provider:list"
+openapi: "/openapi.json GET /api/v1/ai-router/providers"
+description: "List AI Router provider pools from the latest NATS KV snapshot."
+---
+
+List every provider pool recorded in the latest `orbit_ai_router_snapshot` entry, including account counts and quota summaries.
+
+```bash
+curl -s "$GATEWAY/api/v1/ai-router/providers"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Read-only**: Reads the typed snapshot from NATS KV without contacting CLIProxyAPI.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-provider-list` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `ai-router` extension switch is off. |
+| `503` | `service_unavailable` | NATS or the snapshot is unavailable. |
