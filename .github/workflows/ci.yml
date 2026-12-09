@@ -214,7 +214,10 @@ jobs:
   publish:
     name: Publish main builds
     needs: [plan, release-binaries]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-binaries.result == 'success'
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success'
+      && needs.release-binaries.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
