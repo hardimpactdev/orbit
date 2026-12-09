@@ -16,6 +16,7 @@ use crate::operations::JobError;
 use std::time::Instant;
 
 use chrono::Utc;
+use orbit_extension::DatabaseCredentialTarget;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
@@ -697,7 +698,16 @@ impl Attachments {
             idb::set_environment(id, &env, now).await
         })
         .await
-        .map_err(db_err)
+        .map_err(db_err)?;
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .map(|(_, connection_id)| DatabaseCredentialTarget::Owner {
+                connection_id: *connection_id,
+            })
+            .collect();
+        crate::extensions::database_credentials_changed(&targets).await;
+        Ok(())
     }
 }
 

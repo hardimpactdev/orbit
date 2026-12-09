@@ -8,9 +8,10 @@ use laravel::{
     db::{Connection, Row},
 };
 use orbit_extension::{
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseUser, DockerProcess,
-    Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus,
-    ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret, live::PendingEvent,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
+    DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
+    OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret,
+    live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -207,27 +208,42 @@ impl Host for GatewayHost {
         })
     }
 
-    fn database_user_credential<'a>(
+    fn database_credential<'a>(
         &'a self,
-        user: &'a DatabaseUser,
+        target: &'a DatabaseCredentialTarget,
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>> {
         Box::pin(async move {
-            // A connection in the process of being removed still owns its users until deletion commits.
-            let row = db::sql(
-                "SELECT c.id, c.slug, c.driver, s.address, s.port, c.database, u.username, u.password
-                 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                 JOIN database_servers s ON s.id = c.server_id
-                 WHERE u.connection_id = ?1 AND u.username = ?2 AND c.driver IN ('pgsql', 'mysql')
-                   AND s.address <> '' AND c.database <> '' AND u.username <> '' AND u.username <> c.username",
-            )
-            .map_err(db_error)?
-            .bind(user.connection_id)
-            .bind(&user.username)
-            .select_one()
-            .await
-            .map_err(db_error)?;
+            // A connection being removed still owns its credentials until deletion commits.
+            let (query, kind) = match target {
+                DatabaseCredentialTarget::Owner { connection_id } => (
+                    db::sql(
+                        "SELECT c.id, c.slug, c.driver, s.address, s.port, c.database, c.username, c.password
+                         FROM database_connections c JOIN database_servers s ON s.id = c.server_id
+                         WHERE c.id = ?1 AND c.status IN ('active', 'removing') AND c.driver IN ('pgsql', 'mysql')
+                           AND s.address <> '' AND c.database <> '' AND c.username <> ''",
+                    )
+                    .map_err(db_error)?
+                    .bind(*connection_id),
+                    DatabaseCredentialKind::Owner,
+                ),
+                DatabaseCredentialTarget::User { connection_id, username } => (
+                    db::sql(
+                        "SELECT c.id, c.slug, c.driver, s.address, s.port, c.database, u.username, u.password
+                         FROM database_users u JOIN database_connections c ON c.id = u.connection_id
+                         JOIN database_servers s ON s.id = c.server_id
+                         WHERE u.connection_id = ?1 AND u.username = ?2 AND c.driver IN ('pgsql', 'mysql')
+                           AND s.address <> '' AND c.database <> '' AND u.username <> '' AND u.username <> c.username",
+                    )
+                    .map_err(db_error)?
+                    .bind(*connection_id)
+                    .bind(username),
+                    DatabaseCredentialKind::User,
+                ),
+                _ => return Ok(None),
+            };
+            let row = query.select_one().await.map_err(db_error)?;
             match row {
-                Some(row) => credential(&row, DatabaseCredentialKind::User),
+                Some(row) => credential(&row, kind),
                 None => Ok(None),
             }
         })

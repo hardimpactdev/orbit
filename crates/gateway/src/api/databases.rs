@@ -25,7 +25,7 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
-use orbit_extension::DatabaseUser;
+use orbit_extension::DatabaseCredentialTarget;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1486,6 +1486,12 @@ async fn create_job(state: AppState, node: String, slug: String, run: CreateRun)
     ddb::set_database_status(d.id, status, Utc::now())
         .await
         .map_err(db_err)?;
+    if res.is_ok() {
+        crate::extensions::database_credentials_changed(&[DatabaseCredentialTarget::Owner {
+            connection_id: d.id,
+        }])
+        .await;
+    }
     res
 }
 
@@ -1671,7 +1677,7 @@ async fn register_job(
     });
     let out = operations::send_action(&state, &node, action::DATABASE_REGISTER, params).await?;
     let locale = out["locale"].as_str();
-    ddb::insert_registered_database(
+    let connection_id = ddb::insert_registered_database(
         &NewDatabase {
             slug: &spec.slug,
             driver: &server.driver,
@@ -1699,6 +1705,10 @@ async fn register_job(
             ),
         ),
     })?;
+    crate::extensions::database_credentials_changed(&[DatabaseCredentialTarget::Owner {
+        connection_id,
+    }])
+    .await;
     Ok(out)
 }
 
@@ -1898,9 +1908,10 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 /// Drops the database and deletes its record. Shared owners stay on the server.
 async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
     let (server, address, root_password) = server_admin(d.server_id).await?;
-    let users;
+    let mut targets = vec![DatabaseCredentialTarget::Owner {
+        connection_id: d.id,
+    }];
     let params = if d.driver == "redis" {
-        users = Vec::new();
         json!({
             "driver": "redis",
             "server_slug": server.slug,
@@ -1915,13 +1926,10 @@ async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
             .iter()
             .map(|u| json!({"name": u.username, "replication": u.replication}))
             .collect();
-        users = logins
-            .into_iter()
-            .map(|u| DatabaseUser {
-                connection_id: d.id,
-                username: u.username,
-            })
-            .collect();
+        targets.extend(logins.into_iter().map(|u| DatabaseCredentialTarget::User {
+            connection_id: d.id,
+            username: u.username,
+        }));
         let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
             .await
             .map_err(db_err)?;
@@ -1945,7 +1953,7 @@ async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
     let result =
         operations::send_action(state, &server.node, action::DATABASE_DESTROY, params).await?;
     ddb::delete_database(d.id).await.map_err(db_err)?;
-    crate::extensions::database_users_changed(&users).await;
+    crate::extensions::database_credentials_changed(&targets).await;
     Ok(result)
 }
 
@@ -2116,7 +2124,7 @@ async fn user_create_job(
         created_at: Utc::now(),
     };
     ddb::upsert_user(d.id, &user).await.map_err(db_err)?;
-    crate::extensions::database_users_changed(&[DatabaseUser {
+    crate::extensions::database_credentials_changed(&[DatabaseCredentialTarget::User {
         connection_id: d.id,
         username: user.username,
     }])

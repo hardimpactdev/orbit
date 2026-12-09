@@ -28,10 +28,10 @@ pub use api::{Api, Operation, ToolInput};
 use serde_json::{Map, Value, json};
 
 pub use host::{
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseUser, DockerPort,
-    DockerProcess, DockerRestart, DockerVolume, Host, HostLock, HostResult, InstanceFacts,
-    NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, RouteCreate,
-    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
+    DockerPort, DockerProcess, DockerRestart, DockerVolume, Host, HostLock, HostResult,
+    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts,
+    RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 
@@ -163,12 +163,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Notifies an enabled extension after additional SQL users are created, updated, or removed.
+    /// Notifies an enabled extension after changes affecting database credentials.
     /// Treat the identities as invalidations and read current state through [`Host`]. The mutation
     /// has already committed, so a hook failure cannot change the database Operation's outcome.
-    fn database_users_changed<'a>(
+    fn database_credentials_changed<'a>(
         &'a self,
-        _users: &'a [DatabaseUser],
+        _targets: &'a [DatabaseCredentialTarget],
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }

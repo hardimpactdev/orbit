@@ -89,15 +89,17 @@ fn in_collection(items: Vec<Item>, collection: Collection) -> BTreeMap<Uuid, Ite
 fn identity(credential: &DatabaseCredential) -> Option<(String, String)> {
     let id = credential.connection_id;
     match credential.kind {
-        DatabaseCredentialKind::Owner => {
-            Some((format!("database-connection:{id}"), credential.slug.clone()))
-        }
+        DatabaseCredentialKind::Owner => Some((owner_source(id), credential.slug.clone())),
         DatabaseCredentialKind::User => Some((
             user_source(id, &credential.username),
             format!("{} ({})", credential.slug, credential.username),
         )),
         _ => None,
     }
+}
+
+pub(super) fn owner_source(connection_id: i64) -> String {
+    format!("database-connection:{connection_id}")
 }
 
 pub(super) fn user_source(connection_id: i64, username: &str) -> String {

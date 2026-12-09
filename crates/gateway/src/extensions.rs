@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use orbit_extension::{DatabaseUser, Registry};
+use orbit_extension::{DatabaseCredentialTarget, Registry};
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(compose);
 
@@ -21,24 +21,24 @@ pub async fn reconcile_runtime(slug: &str) {
     }
 }
 
-/// Dispatches additional user invalidations after their SQLite write has committed.
-pub async fn database_users_changed(users: &[DatabaseUser]) {
-    if users.is_empty() {
+/// Dispatches database credential invalidations after the SQLite write has committed.
+pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
+    if targets.is_empty() {
         return;
     }
     let enabled = match crate::db::extensions::enabled().await {
         Ok(enabled) => enabled,
         Err(_) => {
-            tracing::warn!("could not read enabled extensions for a database user change");
+            tracing::warn!("could not read enabled extensions for a database credential change");
             return;
         }
     };
     for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
-        if let Err(error) = extension.database_users_changed(users).await {
+        if let Err(error) = extension.database_credentials_changed(targets).await {
             tracing::warn!(
                 extension = extension.slug(),
                 code = error.code,
-                "database user hook failed"
+                "database credential hook failed"
             );
         }
     }

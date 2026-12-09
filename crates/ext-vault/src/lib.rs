@@ -5,6 +5,7 @@
 //! on a blocking worker when integrating it with an async service.
 
 mod api;
+mod credential_sync;
 mod item;
 mod process;
 mod ram;
@@ -12,7 +13,6 @@ mod reconcile;
 mod runner;
 mod setup;
 mod store;
-mod user_sync;
 
 pub use item::{ApiKey, Collection, DatabaseItem, Field, Item};
 pub use runner::{BwRunner, Error, Vaultwarden};
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, DatabaseUser, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry,
+    Api, DatabaseCredentialTarget, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry,
 };
 
 const SLUG: &str = "vault";
@@ -51,14 +51,14 @@ impl Extension for Vault {
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn BwAdapter>(Arc::new(setup::SystemBw));
-        services.instance(user_sync::PendingUsers::default());
+        services.instance(credential_sync::PendingCredentials::default());
     }
 
-    fn database_users_changed<'a>(
+    fn database_credentials_changed<'a>(
         &'a self,
-        users: &'a [DatabaseUser],
+        targets: &'a [DatabaseCredentialTarget],
     ) -> BoxFuture<'a, HostResult<()>> {
-        Box::pin(user_sync::enqueue(users))
+        Box::pin(credential_sync::enqueue(targets))
     }
 
     fn migrations(&self) -> Migrations {

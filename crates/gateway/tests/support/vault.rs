@@ -528,11 +528,11 @@ async fn save_user(s: &TestState, username: &str, password: &str) {
     .await;
 }
 
-async fn destroy_connection(s: &TestState) {
+async fn destroy_connection(s: &TestState, slug: &str) {
     let (status, reply) = call(
         s,
         Method::DELETE,
-        "/api/v1/database-connections/reports",
+        &format!("/api/v1/database-connections/{slug}"),
         None,
     )
     .await;
@@ -558,6 +558,92 @@ async fn synced(app: &Application, fake: &FakeBw, sessions: usize) {
     })
     .await
     .expect("Vault sync finished");
+}
+
+fn owner_requests() -> [(&'static str, &'static str, Value); 2] {
+    [
+        (
+            "/api/v1/database-connections",
+            "database.create",
+            json!({"slug": "new-app", "server": "pg"}),
+        ),
+        (
+            "/api/v1/database-connections/register",
+            "database.register",
+            json!({
+                "slug": "existing-app", "server": "pg", "database": "existing_app",
+                "username": "existing_owner", "password": OWNER_PASSWORD,
+            }),
+        ),
+    ]
+}
+
+async fn provision_owner(
+    s: &TestState,
+    path: &str,
+    kind: &str,
+    body: Value,
+) -> db::databases::Database {
+    let slug = body["slug"].as_str().unwrap().to_owned();
+    let (status, reply) = call(s, Method::POST, path, Some(body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    settled(&s.app, &reply["data"], kind, OperationStatus::Succeeded).await;
+    db::databases::get_database(&slug).await.unwrap().unwrap()
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_owner_lifecycle_syncs_and_deletes_items(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    let fake = app.resolve::<FakeBw>().await;
+    let mut mutations = Vec::new();
+    for (index, (path, kind, body)) in owner_requests().into_iter().enumerate() {
+        let connection = provision_owner(&s, path, kind, body).await;
+        let source = format!("database-connection:{}", connection.id);
+        let sessions = 2 + index * 2;
+        synced(&app, &fake, sessions).await;
+        let item = {
+            let fixture = fake.fixture.lock().unwrap();
+            let id = fixture.find(&source);
+            assert_eq!(fixture.items[&id].1, connection.password.as_str());
+            mutations.push(Mutation::Create(id));
+            assert_eq!(fixture.mutations, mutations);
+            id
+        };
+
+        destroy_connection(&s, &connection.slug).await;
+        synced(&app, &fake, sessions + 1).await;
+        let fixture = fake.fixture.lock().unwrap();
+        assert!(fixture.items.is_empty());
+        mutations.push(Mutation::Delete(item));
+        assert_eq!(fixture.mutations, mutations);
+    }
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_owner_lifecycle_does_nothing_while_disabled(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    assert_eq!(
+        app.post("/api/v1/extensions/vault/disable").await.status(),
+        StatusCode::OK
+    );
+    let fake = app.resolve::<FakeBw>().await;
+    for (path, kind, body) in owner_requests() {
+        let connection = provision_owner(&s, path, kind, body).await;
+        let source = format!("database-connection:{}", connection.id);
+        let id = Uuid::new_v4();
+        {
+            let mut fixture = fake.fixture.lock().unwrap();
+            assert!(fixture.mutations.is_empty());
+            fixture
+                .items
+                .insert(id, (remote_item(id, Some(&source)), OWNER_PASSWORD.into()));
+        }
+        destroy_connection(&s, &connection.slug).await;
+        let mut fixture = fake.fixture.lock().unwrap();
+        assert!(fixture.items.remove(&id).is_some());
+        assert_eq!(fixture.sessions, 1, "only Vault setup opened a session");
+        assert!(fixture.mutations.is_empty());
+    }
 }
 
 #[laravel::test(app = testing)]
@@ -594,16 +680,17 @@ async fn vault_database_user_lifecycle_writes_only_the_changed_item(app: Applica
         );
     }
 
-    destroy_connection(&s).await;
+    destroy_connection(&s, "reports").await;
     synced(&app, &fake, 4).await;
     {
         let fixture = fake.fixture.lock().unwrap();
-        assert_eq!(fixture.items.keys().copied().collect::<Vec<_>>(), [owner]);
+        assert!(fixture.items.is_empty());
         assert_eq!(
             fixture.mutations,
             [
                 Mutation::Create(reader),
                 Mutation::Edit(reader),
+                Mutation::Delete(owner),
                 Mutation::Delete(reader)
             ]
         );
@@ -623,7 +710,7 @@ async fn vault_database_user_lifecycle_does_nothing_while_disabled(app: Applicat
     );
     save_user(&s, "reader", USER_PASSWORD).await;
     save_user(&s, "reader", ROTATED_PASSWORD).await;
-    destroy_connection(&s).await;
+    destroy_connection(&s, "reports").await;
     let fake = app.resolve::<FakeBw>().await;
     let fixture = fake.fixture.lock().unwrap();
     assert_eq!(fixture.sessions, 1, "only Vault setup opened a session");
@@ -683,7 +770,7 @@ async fn vault_database_user_sync_failure_is_visible_until_manual_repair(app: Ap
         id
     };
 
-    destroy_connection(&s).await;
+    destroy_connection(&s, "reports").await;
     synced(&app, &fake, 3).await;
     let status = tool(&app, "vault-status", json!({})).await;
     assert_eq!(status["data"]["last_error"], "vault.bw_failed");

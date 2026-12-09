@@ -105,13 +105,22 @@ pub struct DatabaseCredential {
     pub password: Secret,
 }
 
-/// Identifies an additional database user without carrying its password.
+/// Identifies a database credential without carrying its password.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DatabaseUser {
-    /// The parent connection's ID.
-    pub connection_id: i64,
-    /// The additional login name.
-    pub username: String,
+#[non_exhaustive]
+pub enum DatabaseCredentialTarget {
+    /// The connection's own login.
+    Owner {
+        /// The connection's stable ID.
+        connection_id: i64,
+    },
+    /// An additional login on the connection.
+    User {
+        /// The parent connection's stable ID.
+        connection_id: i64,
+        /// The additional login name.
+        username: String,
+    },
 }
 
 /// A Project's identity and source.
@@ -368,10 +377,10 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>>;
     /// Takes a snapshot of active, complete SQL database and user credentials.
     fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>>;
-    /// Reads the current credential for one additional user, if it still exists and is complete.
-    fn database_user_credential<'a>(
+    /// Reads the current credential for a target, if it still exists and is complete.
+    fn database_credential<'a>(
         &'a self,
-        user: &'a DatabaseUser,
+        target: &'a DatabaseCredentialTarget,
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
