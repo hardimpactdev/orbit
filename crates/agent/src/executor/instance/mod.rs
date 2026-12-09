@@ -700,13 +700,18 @@ fn bridge_gateway(s: &Settings) -> Result<String, String> {
     incus::bridge_address(&bridge)?.ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
 }
 
-fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
-    if units.is_empty() {
-        return Ok(());
-    }
-    let script = r#"
+/// Shell script that waits up to 30s until EVERY listed systemd unit is active (`systemctl is-active` with multiple
+/// arguments returns 0 if ANY one unit is active, so each unit must be checked individually).
+const WAIT_ACTIVE_SCRIPT: &str = r#"
 for i in $(seq 1 600); do
-    if systemctl is-active --quiet -- "$@"; then
+    all=1
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            all=0
+            break
+        fi
+    done
+    if [ "$all" -eq 1 ]; then
         exit 0
     fi
     sleep 0.05
@@ -718,7 +723,12 @@ for u in "$@"; do
     fi
 done
 "#;
-    let mut argv = vec!["sh", "-c", script, "sh"];
+
+fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut argv = vec!["sh", "-c", WAIT_ACTIVE_SCRIPT, "sh"];
     argv.extend(units.iter().map(String::as_str));
     exec(project, name, 45, &argv).map(drop)
 }
@@ -1195,5 +1205,46 @@ mod tests {
             "Failed to connect to system scope bus via local transport: No such file or directory\n"
         ));
         assert!(!systemd_state_ready(""));
+    }
+
+    #[test]
+    fn wait_active_script_requires_all_units_to_be_active() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_systemctl = bin.join("systemctl");
+        // Emulates real `systemctl is-active`: returns 0 if ANY passed unit is `a.service`, non-zero if ONLY `b.service`.
+        std::fs::write(
+            &fake_systemctl,
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"a.service\" ] && exit 0; done\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let short_script = WAIT_ACTIVE_SCRIPT.replace("seq 1 600", "seq 1 2").replace("0.05", "0.01");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+
+        // Single active unit succeeds.
+        let ok = std::process::Command::new("sh")
+            .args(["-c", &short_script, "sh", "a.service"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+
+        // Active + inactive unit MUST fail (not pass because `a.service` is active).
+        let fail = std::process::Command::new("sh")
+            .args(["-c", &short_script, "sh", "a.service", "b.service"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(!fail.status.success());
+        assert!(
+            String::from_utf8_lossy(&fail.stderr).contains("b.service did not become active"),
+            "{}",
+            String::from_utf8_lossy(&fail.stderr)
+        );
     }
 }

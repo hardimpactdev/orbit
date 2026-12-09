@@ -390,13 +390,13 @@ fn forward(
     }
     phases.run("switch", || switch(m, j))?;
     phases.run("public", || public_ready(m, j))?;
-    // Park preparation only after the candidate is serving and verified, keeping it off the switch critical path
-    // and ensuring a park failure never reverses a verified release.
-    if j.action() == Action::Deploy {
-        phases.run("park", || park(m, j))?;
-    }
     if j.action() == Action::Deploy && !plan.after_steps.is_empty() {
         phases.run("after", || after(m, plan, j))?;
+    }
+    // Park preparation only after the candidate is serving, verified, and after-activation steps have finished.
+    // Parking is a resource optimization and never fails an already-verified release.
+    if j.action() == Action::Deploy {
+        let _ = phases.run("park", || Ok(park_best_effort(m, j)));
     }
     Ok(())
 }
@@ -525,13 +525,23 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
     save(m, j).map(Outcome::Done)
 }
 
-fn park(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
+fn park_best_effort(m: &mut impl Releases, j: &mut Journal) -> Outcome<()> {
     if j.parked || !j.preparer_awake {
-        return Ok(Outcome::Skipped(()));
+        return Outcome::Skipped(());
     }
-    m.park_preparation()?;
-    j.parked = true;
-    save(m, j).map(Outcome::Done)
+    match m.park_preparation() {
+        Ok(()) => {
+            j.parked = true;
+            if let Err(error) = save(m, j) {
+                tracing::warn!(%error, "saving parked preparation journal state failed");
+            }
+            Outcome::Done(())
+        }
+        Err(error) => {
+            tracing::warn!(%error, "parking preparation container failed; continuing after verified release");
+            Outcome::Skipped(())
+        }
+    }
 }
 
 fn switch(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, ActionError> {
@@ -720,7 +730,7 @@ fn retire(m: &mut impl Releases, j: &mut Journal) -> Result<(), ActionError> {
     {
         m.discard(&old)?;
     }
-    park(m, j)?;
+    let _ = park_best_effort(m, j);
     j.retired = true;
     save(m, j)
 }
@@ -763,7 +773,7 @@ fn release_unused(
             }
         }
     }
-    park(m, j)?;
+    let _ = park_best_effort(m, j);
     j.cleaned = true;
     save(m, j)
 }

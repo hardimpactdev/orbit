@@ -816,13 +816,20 @@ fn install_definitions<P: Programs, F: Files>(
                 Ok(outcomes) => {
                     for ((p, files), out) in placed.iter().zip(&rendered).zip(outcomes) {
                         let keep = files.environment.as_ref().map(|(path, _)| path.as_str());
-                        let _ = prune_environment_files(
+                        if let Err(error) = prune_environment_files(
                             &mut node.files,
                             environment_dir,
                             p.spec.id,
                             keep,
                             converge_failed,
-                        );
+                        ) {
+                            tracing::warn!(
+                                process_id = p.spec.id,
+                                unit = %files.unit,
+                                %error,
+                                "prune stale process environment files failed"
+                            );
+                        }
                         installed.push(json!({
                             "process_id": p.spec.id,
                             "unit": files.unit,
@@ -840,6 +847,14 @@ fn install_definitions<P: Programs, F: Files>(
                         }
                     }
                     return Err(error);
+                }
+            }
+        } else {
+            for ((wrote, files), _) in written_envs.iter().zip(&rendered).zip(&placed) {
+                if *wrote
+                    && let Some((path, _)) = &files.environment
+                {
+                    drop_unreferenced(node, &files.unit, path);
                 }
             }
         }

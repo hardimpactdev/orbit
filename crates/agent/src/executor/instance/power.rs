@@ -593,14 +593,22 @@ fn wake_container_with_ready(
                 }
                 // Release held visits immediately once the container is awake and web-ready; keep the power and
                 // instance locks while swapping Caddy back and reconciling background config so no sleep can interleave.
+                let released_early = on_ready.is_some();
                 if let Some(cb) = on_ready.as_deref_mut() {
                     cb();
                 }
                 if wake.visitors == Visitors::Release {
                     swap(&ctx.roles, instance_id, false)?;
                 }
-                if how == "resumed" {
-                    super::rebind::sync_running_model_env(ctx, &project, &name)?;
+                if how == "resumed"
+                    && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
+                {
+                    if released_early {
+                        // Visits are already serving and Caddy is swapped; do not suppress the Awake notice.
+                        tracing::warn!(instance_id, %error, "sync running model env after wake failed");
+                    } else {
+                        return Err(error);
+                    }
                 }
                 Ok((how, receipt))
             }

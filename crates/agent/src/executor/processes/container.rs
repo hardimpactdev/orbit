@@ -294,15 +294,8 @@ exec systemctl is-active -- "$2"
             for p in &staged_paths {
                 let _ = node.files.remove(p);
             }
-            // Fall back cleanly or surface exact error for the first unit.
-            return Some(Err(activation_error(
-                output,
-                user,
-                &batch[0].1.unit,
-                false,
-                true,
-                Desired::Stopped,
-            )));
+            // Fall back to the per-unit path so the caller surfaces exact per-unit attribution.
+            return None;
         }
         Some(Ok(batch
             .iter()

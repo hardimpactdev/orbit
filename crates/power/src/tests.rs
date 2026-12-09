@@ -1572,3 +1572,71 @@ fn two_phase_wake_restores_priority_before_unfreeze_and_background_after() {
     let slept_again = power.sleep_with(&api, "2", "op2").expect("second sleep");
     assert_eq!(slept_again.sleep, "frozen");
 }
+
+#[test]
+fn reboot_after_frozen_preparation_clears_stale_limits_and_allows_re_sleep() {
+    let (_dir, power, api) = fixture();
+    let prep_root = power
+        .cgroups
+        .join("lxc.payload.orbit-instances_prepare-instance-2");
+    fs::rename(&api.root, &prep_root).expect("rename cgroup for preparation");
+    let api = Fake {
+        instance: Mutex::new(Instance {
+            project: "orbit-instances".to_owned(),
+            name: "prepare-instance-2".to_owned(),
+            status: "running".to_owned(),
+            incarnation: "uuid-prep".to_owned(),
+            pid: 1,
+            address: None,
+            pinned_address: None,
+        }),
+        root: prep_root,
+        actions: Mutex::new(Vec::new()),
+    };
+    let slept = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("freeze preparation");
+    assert_eq!(slept.sleep, "frozen");
+    assert!(power.state.join("prepare-2/limits.json").exists());
+
+    // Simulate host reboot: new boot_id and preparation container is now Stopped.
+    fs::write(power.proc.join("sys/kernel/random/boot_id"), "boot-2").expect("boot");
+    "stopped".clone_into(&mut api.instance.lock().expect("instance").status);
+
+    // Calling wake on the stopped preparation target discards stale limits/plan and signals boot needed.
+    assert_eq!(
+        power
+            .wake_checked(&api, "prepare-2", WebProbe::NotConfigured, None)
+            .expect_err("stopped after reboot")
+            .to_string(),
+        "instance.container_stopped"
+    );
+    assert!(!power.state.join("prepare-2/limits.json").exists());
+    assert!(!power.state.join("prepare-2/plan.json").exists());
+
+    // After booting the preparation container, a subsequent park/sleep succeeds cleanly without `stale_limits`.
+    "running".clone_into(&mut api.instance.lock().expect("instance").status);
+    fs::write(api.root.join("cgroup.freeze"), "0").expect("unfrozen");
+    fs::write(api.root.join("cgroup.events"), "frozen 0").expect("unfrozen");
+    fs::write(api.root.join("memory.swap.max"), "0").expect("swap");
+    let slept_after_reboot = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("re-freeze after reboot");
+    assert_eq!(slept_after_reboot.sleep, "frozen");
+}
+
+#[test]
+fn tcp_ready_upgrades_to_http_required_when_container_already_running() {
+    // Container is already Running (e.g. after an interrupted boot wake) and its web port answers 503.
+    let (_dir, power, api) = asleep(503);
+    "running".clone_into(&mut api.instance.lock().expect("instance").status);
+    fs::write(api.root.join("cgroup.freeze"), "0").expect("unfrozen");
+    fs::write(api.root.join("cgroup.events"), "frozen 0").expect("unfrozen");
+    assert_eq!(
+        power
+            .wake_checked(&api, "2", WebProbe::TcpReady, Some(Duration::from_millis(120)))
+            .expect_err("already running container must pass full HTTP readiness")
+            .to_string(),
+        "instance.web_unready"
+    );
+}

@@ -1017,23 +1017,30 @@ fn rollback_switch_back_drains_retained_release_only_after_route_switch() {
     assert!(at("stop_web:c1") < at("retire:c1"));
 }
 
-/// Parking preparation after public verification keeps it off the switch critical path; a park failure
-/// after verification never reverses the new live release, and a retry/retire parks preparation cleanly.
+/// Parking preparation runs after `after_activation` and is best-effort: a park failure never fails an
+/// already-verified deploy, never skips `after_activation`, and never blocks journal retirement.
 #[test]
-fn park_runs_after_public_and_its_failure_never_reverses_a_verified_release() {
+fn park_runs_after_after_activation_and_failure_never_fails_a_verified_release() {
     let mut m = node();
     deploy(&mut m, "op1", "c1").unwrap();
     m.calls.clear();
     m.fail_at = Some("park_preparation".into());
-    let err = deploy(&mut m, "op2", "c2").unwrap_err();
-    assert!(err.message().contains("park_preparation broke"), "{err}");
+    let mut p = plan(&mut m, "op2", "c2", Action::Deploy);
+    p.after_steps = vec![Step {
+        name: "warm".into(),
+        command: "php artisan optimize".into(),
+        required: true,
+        timeout_seconds: 60,
+        inputs: Vec::new(),
+    }];
+    let out = run(&mut m, &p).unwrap();
+    assert_eq!(out["artifact"], artifact("c2"));
+    assert!(journal(&m).retired);
     assert_eq!(m.inventory.live.as_deref(), Some("c2"));
     assert_eq!(m.link.as_deref(), Some("c2"));
-    assert_eq!(
-        m.prep,
-        Some(false),
-        "retire parks preparation on its second attempt"
-    );
+    assert!(m.calls.iter().any(|c| c == "step:warm@c2"));
+    let at = |s: &str| m.calls.iter().position(|c| c == s).unwrap();
+    assert!(at("step:warm@c2") < at("park_preparation"));
     assert!(!m.releases["c1"].running, "previous live still retired");
 }
 

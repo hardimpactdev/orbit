@@ -498,11 +498,25 @@ impl Power {
             }
         }
         self.close_wake_limits(&base, &identity)?;
-        let observed_address = if probe_web == WebProbe::NotConfigured {
+        // `TcpReady` is valid only when resuming a container that was frozen (its web server was already initialized).
+        // If the container was already `running` when wake started (for example after a timed-out boot wake), upgrade
+        // to a full HTTP readiness check so visitors never reach an uninitialized app.
+        let effective_probe = if probe_web == WebProbe::TcpReady && instance.status != "frozen" {
+            WebProbe::Required
+        } else {
+            probe_web
+        };
+        let observed_address = if effective_probe == WebProbe::NotConfigured {
             instance.address
         } else {
-            self.web_ready(api, id, &instance, probe_web, ready.unwrap_or(self.ready_bound))
-                .ok_or_else(|| invalid("instance.web_unready"))?
+            self.web_ready(
+                api,
+                id,
+                &instance,
+                effective_probe,
+                ready.unwrap_or(self.ready_bound),
+            )
+            .ok_or_else(|| invalid("instance.web_unready"))?
         };
         receipt.total_us = micros(started);
         Ok(WakeOutcome {

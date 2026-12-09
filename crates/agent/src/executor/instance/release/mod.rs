@@ -148,6 +148,12 @@ fn check(p: &mut ReleaseParams) -> Result<(), String> {
         return Err("params.steps or params.operation is not valid".into());
     }
     for step in &mut p.steps {
+        if !super::machine::valid_step_name(&step.name) {
+            return Err(format!(
+                "step {}: step name is not valid",
+                step.name
+            ));
+        }
         if step.inputs.len() > MAX_SETUP_INPUTS {
             return Err(format!(
                 "step {}: inputs must be at most {MAX_SETUP_INPUTS} distinct workspace paths",
@@ -166,6 +172,14 @@ fn check(p: &mut ReleaseParams) -> Result<(), String> {
             }
             let len = path.len();
             step.inputs[i].truncate(len);
+        }
+    }
+    for step in &p.after_steps {
+        if !super::machine::valid_step_name(&step.name) {
+            return Err(format!(
+                "step {}: step name is not valid",
+                step.name
+            ));
         }
     }
     if p.after_steps.iter().any(|s| !s.inputs.is_empty()) {
@@ -391,6 +405,14 @@ mod tests {
             (
                 "steps",
                 json!([{"name": "s", "command": "true", "timeout_seconds": 30, "inputs": ["../x"]}]),
+            ),
+            (
+                "steps",
+                json!([{"name": "../escape", "command": "true", "timeout_seconds": 30}]),
+            ),
+            (
+                "after_steps",
+                json!([{"name": "../escape", "command": "true", "timeout_seconds": 30}]),
             ),
             (
                 "after_steps",

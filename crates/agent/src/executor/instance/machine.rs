@@ -134,7 +134,7 @@ fn check_url(url: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
-fn valid_step_name(name: &str) -> bool {
+pub(super) fn valid_step_name(name: &str) -> bool {
     (1..=63).contains(&name.len())
         && name
             .bytes()
@@ -1283,6 +1283,10 @@ impl Machine for Container<'_> {
 set -eu
 web_unit=$1 web_changed=$2 web_port=$3
 shift 3
+if [ $# -gt 0 ]; then
+    systemctl enable --no-reload --quiet -- "$@"
+    systemctl start --no-block -- "$@"
+fi
 if [ -n "$web_unit" ]; then
     if [ "$web_changed" = 1 ]; then
         systemctl daemon-reload
@@ -1293,18 +1297,20 @@ if [ -n "$web_unit" ]; then
         fi
     fi
     systemctl enable --no-reload --quiet -- "$web_unit"
-    systemctl restart --no-block -- "$web_unit"
-fi
-if [ $# -gt 0 ]; then
-    systemctl enable --no-reload --quiet -- "$@"
-    systemctl start --no-block -- "$@"
-fi
-if [ -n "$web_unit" ]; then
+    # Blocking restart ensures a redeploy never passes readiness against the old web process.
+    systemctl restart -- "$web_unit"
     set -- "$web_unit" "$@"
 fi
 ok=0
 for i in $(seq 1 600); do
-    if systemctl is-active --quiet -- "$@"; then
+    all=1
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            all=0
+            break
+        fi
+    done
+    if [ "$all" -eq 1 ]; then
         ok=1
         break
     fi

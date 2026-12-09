@@ -318,8 +318,16 @@ done
     if port_in_use(ss, &rows, t.prefix) {
         return Ok(json!({"status": "skipped", "reason": "mail_port_in_use", "units": []}));
     }
+    let link_lines: Vec<&str> = links_out.lines().collect();
+    if link_lines.len() != names.len() {
+        return Err(ActionError::from(format!(
+            "mail probe returned {} link states for {} sockets",
+            link_lines.len(),
+            names.len()
+        )));
+    }
     let mut unlinked = Vec::new();
-    for (socket, found) in names.iter().zip(links_out.lines()) {
+    for (socket, found) in names.iter().zip(link_lines) {
         match enablement(found, socket) {
             Enablement::Linked => {}
             Enablement::Absent => unlinked.push(socket.clone()),

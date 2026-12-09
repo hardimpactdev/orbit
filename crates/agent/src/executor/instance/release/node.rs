@@ -861,30 +861,19 @@ impl<'a> Node<'a> {
             let _ = fs::remove_file(&bundle);
             pushed?;
         }
-        let script = if needs_bundle {
-            r#"[ -d .git ] || git init -q --initial-branch orbit/unborn
-git fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
-git read-tree "$2"
-git update-index -q --refresh >/dev/null 2>&1 || true
-git clean -qffdx -e /vendor/ -e /node_modules/
-git update-ref --no-deref HEAD "$2"
-git reset -q --hard "$2"
-test "$(git rev-parse HEAD)" = "$2""#
-        } else {
-            r#"git read-tree "$2"
-git update-index -q --refresh >/dev/null 2>&1 || true
-git clean -qffdx -e /vendor/ -e /node_modules/
-git update-ref --no-deref HEAD "$2"
-git reset -q --hard "$2"
-test "$(git rev-parse HEAD)" = "$2""#
-        };
+        let rel = p
+            .application
+            .strip_prefix(WORKSPACE)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or_default();
+        let script = checkout_script(needs_bundle);
         let done = as_agent(
             &self.project,
             &prep,
             WORKSPACE,
             600,
             &[],
-            &["bash", "-euc", script, "bash", &p.branch, sha],
+            &["bash", "-euc", script, "bash", &p.branch, sha, rel],
         );
         if needs_bundle {
             incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
@@ -1209,22 +1198,27 @@ impl Releases for Node<'_> {
         let prep = self.prep();
         let op = self.operation()?;
         let pool = instances::pool(self.s(), FLAVOR);
+        // Always pass an existing preparation container through `resume_preparation` so a host reboot that left it
+        // Stopped (or an interrupted unfreeze that left it Running) discards stale `limits.json`/`plan.json` instead
+        // of failing later `park_preparation` calls with `stale_limits`.
         let resumed = match self.status(&prep)?.as_deref() {
-            Some("Frozen") => match super::super::power::resume_preparation(self.s(), self.id) {
-                Ok(receipt) => {
-                    tracing::info!(
-                        instance = self.id,
-                        restore = %receipt.restore,
-                        pages_read = receipt.pages_read,
-                        restore_us = receipt.restore_us,
-                        total_us = receipt.total_us,
-                        "resumed frozen preparation container"
-                    );
-                    true
+            Some("Frozen" | "Stopped" | "Running") => {
+                match super::super::power::resume_preparation(self.s(), self.id) {
+                    Ok(receipt) => {
+                        tracing::info!(
+                            instance = self.id,
+                            restore = %receipt.restore,
+                            pages_read = receipt.pages_read,
+                            restore_us = receipt.restore_us,
+                            total_us = receipt.total_us,
+                            "resumed preparation container"
+                        );
+                        true
+                    }
+                    Err(error) if error == "instance.container_stopped" => false,
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error == "instance.container_stopped" => false,
-                Err(error) => return Err(error.into()),
-            },
+            }
             _ => false,
         };
         ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
@@ -1641,7 +1635,7 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             .map(|u| u.name.clone())
             .collect();
         all.push(self.web_unit());
-        let mut argv = vec!["systemctl", "enable", "--now", "--"];
+        let mut argv = vec!["systemctl", "enable", "--no-reload", "--now", "--"];
         argv.extend(all.iter().map(String::as_str));
         exec(&self.project, &name, 120, &argv)?;
         wait_active(&self.project, &name, &all)?;
@@ -1881,9 +1875,41 @@ if ! runuser -u agent -- php -r "exit(extension_loaded('pcov') || extension_load
 fi
 if ! systemctl is-active --quiet -- "$web"; then echo "READY_ERR:web_inactive" >&2; exit 14; fi"#;
 
+/// Checkout script run inside the preparation container. Preserves `vendor/`, `node_modules/`, and
+/// `bootstrap/cache/` at both the repository root and any subdirectory application path (`$3`) so input-gated
+/// production build steps never skip after their dependency trees were cleaned.
+fn checkout_script(needs_bundle: bool) -> &'static str {
+    if needs_bundle {
+        r#"[ -d .git ] || git init -q --initial-branch orbit/unborn
+git fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
+git read-tree "$2"
+git update-index -q --refresh >/dev/null 2>&1 || true
+clean_args=(-qffdx -e /vendor/ -e /node_modules/ -e /bootstrap/cache/)
+if [ -n "${3:-}" ]; then
+  clean_args+=(-e "/$3/vendor/" -e "/$3/node_modules/" -e "/$3/bootstrap/cache/")
+fi
+git clean "${clean_args[@]}"
+git update-ref --no-deref HEAD "$2"
+git reset -q --hard "$2"
+test "$(git rev-parse HEAD)" = "$2""#
+    } else {
+        r#"git read-tree "$2"
+git update-index -q --refresh >/dev/null 2>&1 || true
+clean_args=(-qffdx -e /vendor/ -e /node_modules/ -e /bootstrap/cache/)
+if [ -n "${3:-}" ]; then
+  clean_args+=(-e "/$3/vendor/" -e "/$3/node_modules/" -e "/$3/bootstrap/cache/")
+fi
+git clean "${clean_args[@]}"
+git update-ref --no-deref HEAD "$2"
+git reset -q --hard "$2"
+test "$(git rev-parse HEAD)" = "$2""#
+    }
+}
+
 /// Lists this release's Process units and Schedule timers with their active and enabled states in one exec.
 /// A Schedule's `.service` is intentionally excluded (only its `.timer` hands over).
-const CAPTURE_WORK_SCRIPT: &str = r#"prefix=$1
+const CAPTURE_WORK_SCRIPT: &str = r#"set -o pipefail
+prefix=$1
 systemctl list-unit-files --plain --no-legend | awk '{print $1}' | while IFS= read -r unit; do
   case "$unit" in
     "${prefix}-process-"*|"${prefix}-schedule-"*.timer)
@@ -1917,7 +1943,8 @@ fn parse_captured_work(output: &str) -> Vec<UnitState> {
 /// Hashes Git HEAD, workspace entries and file contents outside `.git`, `vendor`, and `node_modules`,
 /// plus installed dependency manifests (`vendor/composer/installed.json`, `node_modules/.package-lock.json`,
 /// `node_modules/.modules.yaml`). Links are hashed as links, so the shared volume stays out of the artifact.
-const DIGEST_SCRIPT: &str = r#"ws=$1; rel=${2:-}
+const DIGEST_SCRIPT: &str = r#"set -o pipefail
+ws=$1; rel=${2:-}
 cd "$ws"
 prune=(-path ./.git -o -path ./vendor -o -path ./node_modules)
 bases=(.)
@@ -3170,5 +3197,54 @@ mod tests {
         assert_eq!(parse_prep_git_state("HEAD:not-a-sha\n"), PrepGitState::Fresh);
         assert_eq!(parse_prep_git_state("FRESH\n"), PrepGitState::Fresh);
         assert_eq!(parse_prep_git_state(""), PrepGitState::Fresh);
+    }
+
+    #[test]
+    fn checkout_script_preserves_dependency_and_cache_trees_for_subdirectory_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program)
+                .current_dir(ws)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run("git", &["init", "-q", "-b", "main"]);
+        run("git", &["config", "user.email", "test@orbit.test"]);
+        run("git", &["config", "user.name", "Orbit Test"]);
+        fs::create_dir_all(ws.join("apps/web/vendor/pkg")).unwrap();
+        fs::create_dir_all(ws.join("apps/web/node_modules/pkg")).unwrap();
+        fs::create_dir_all(ws.join("apps/web/bootstrap/cache")).unwrap();
+        fs::write(ws.join("apps/web/index.php"), "<?php echo 1;\n").unwrap();
+        fs::write(
+            ws.join(".gitignore"),
+            "vendor/\nnode_modules/\nbootstrap/cache/*.php\n",
+        )
+        .unwrap();
+        run("git", &["add", ".gitignore", "apps/web/index.php"]);
+        run("git", &["commit", "-q", "-m", "init"]);
+        let sha = run("git", &["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Ignored dependency/cache files in subdirectory app plus an untracked junk file.
+        fs::write(ws.join("apps/web/vendor/pkg/a.php"), "vendor\n").unwrap();
+        fs::write(ws.join("apps/web/node_modules/pkg/a.js"), "nm\n").unwrap();
+        fs::write(ws.join("apps/web/bootstrap/cache/packages.php"), "cache\n").unwrap();
+        fs::write(ws.join("apps/web/untracked.tmp"), "junk\n").unwrap();
+
+        run(
+            "bash",
+            &["-euc", checkout_script(false), "bash", "main", &sha, "apps/web"],
+        );
+        assert!(ws.join("apps/web/vendor/pkg/a.php").exists());
+        assert!(ws.join("apps/web/node_modules/pkg/a.js").exists());
+        assert!(ws.join("apps/web/bootstrap/cache/packages.php").exists());
+        assert!(!ws.join("apps/web/untracked.tmp").exists());
     }
 }
