@@ -6,8 +6,7 @@
 //! back after the agent or the Gateway restarted continues from the last finished phase instead of failing. Phases that
 //! converge (the `.env`, the Process units, the started units) run each time and change only what differs.
 //!
-//! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` (phases `container`, `workspace`, `processes`,
-//! `seed`, `start`, `probe`, `fetch`, `checkout`, `check`) and its deploy step skip (`.git/orbit-deploy-steps`).
+//! The deploy action skips steps whose inputs match the record in `.git/orbit-deploy-steps/done`.
 
 use orbit_proto::ActionError;
 

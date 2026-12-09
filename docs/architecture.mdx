@@ -16,7 +16,6 @@ Each part of Orbit has one clear responsibility in the repository.
 | Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions using ported system crates. |
 | Protocol | `crates/proto` | Shared Rust message types (`Order`, `Receipt`, `Heartbeat`, `NodeState`), role list, and NATS subject, stream, and KV bucket builders. |
 | Executor crates | `crates/{incus,host,git,docker,firewall,proxy,power,redact}` | Focused libraries used by the agent (and shared redaction in the Gateway) to talk directly to Incus, Docker (`bollard`), Linux host primitives, Git, kernel nftables, container egress proxying, container sleep/wake, and secret redaction. |
-| Proof workflows | `swamp/` | Swamp workflows used only for automated proofs, not for operating nodes. |
 
 Orbit has no CLI. Panels, scripts, and coding agents talk directly to the Gateway through the HTTP API or MCP server. Operations start only through the HTTP API, MCP, or the Gateway itself; node agents never start Operations.
 
@@ -133,7 +132,7 @@ Before a machine can talk to the Gateway over NATS, [`node:add`](/api/node/add) 
 4. Waits for the agent's first presence put on `$KV.<prefix>_presence.<node>` after the key was stored (recording `version` and the node's X25519 `seal_key`). The job wakes on each presence change rather than polling.
 5. Sends a sealed `node.setup` order (30-minute timeout) over NATS JetStream so the agent verifies Ubuntu 26.04 (`resolute`) and account/sudoers path safety, installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `wireguard`), and when `harden_ssh` is `true`, closes root SSH login afterwards after verifying `login_user` key access (rolling back if the check fails), records the `setup` phase, and then applies each requested initial role in sorted order under `<operation>.role.add.<role>`.
 
-Every step is idempotent. Once `orbit-agent` is running and putting heartbeats over NATS, SSH is no longer used for day-to-day operations. Swamp (`swamp/`) is kept only for automated proofs, not for operating nodes.
+Every step is idempotent. Once `orbit-agent` is running and putting heartbeats over NATS, SSH is no longer used for day-to-day operations.
 
 ## Nodes and roles
 

@@ -8,7 +8,6 @@ crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 crates/incus, crates/host, crates/git, crates/docker
                  executor libraries ported from the old Orbit agent; the agent's actions call them
-swamp/           proofs (Swamp does not operate the fleet)
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts
@@ -215,15 +214,3 @@ Ported from Orbit's ADR 0271 auth callout, with per-node nkeys in place of the W
 - **Sealed orders.** An order carries `id`, `kind`, `expires_at` and `sealed`: its params as a libsodium sealed box to the node's X25519 seal key, bound to the id, kind, node and expiry (`crates/proto/src/seal.rs`). The agent makes the key on first start (`<state>/seal.key`, mode 0600) and sends the public half in every heartbeat; the Gateway records the first one and never changes it (`nodes.seal_key`). New credentials clear it, so the next heartbeat records the node's current key. An order whose box does not open is refused and never runs.
 - **Restart.** The Gateway resumes every running Operation except `node.converge` and `fleet.converge` (they plan from node reports it keeps in memory), `database.write` and `database.import` (as in Orbit: the SQL is never stored, and the caller runs a read or import again) and the `tool.*` kinds. Each job builds its params from the database again, secrets from their encrypted columns, seals them for the node and sends the same order ids, so the agent's journal answers what already ran.
 - **Not covered yet.** Receipts are not sealed. Objects are not sealed either; the buckets keep them apart.
-
-## Running next to the current Orbit
-
-On nodes shared with the running Orbit, this Orbit uses these config values so no name clashes:
-
-- Install prefix, user and unit names: `orbit-omega` (agent unit `orbit-omega-agent.service`, so `ORBIT_AGENT_UNIT=orbit-omega-agent.service`).
-- node:add on a shared node: the Gateway runs with `ORBIT_NAME_PREFIX=orbit-omega`, so node:add uses `/opt/orbit-omega-agent`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-<login_user>` and `01-orbit-omega.conf`, and writes the prefix and unit into the agent's config. Pass the running Orbit's login user as `login_user` (`orbit`, or `nckrtl` on Sabre and Shark): node:add reuses it and only adds the Gateway's key. Pass `"harden_ssh": false`, because the running Orbit may still reach the node as root, and `http_port` and `https_port` that the running Orbit's Caddy does not use.
-- NATS subjects: `ORBIT_SUBJECT_PREFIX=omega` on the Gateway and every agent.
-- Instance domain suffix: `.omega`.
-- nftables table: the agent derives it from the install prefix, so `orbit-omega` gives `inet orbit_omega_firewall`. It never touches the running Orbit's tables.
-
-When this Orbit replaces the current one, only these values change.

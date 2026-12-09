@@ -9,7 +9,7 @@ are marked `deviation:`.
 Orbit sources read:
 
 - `docs/cli/instance/container/deploy-default.mmd` (copied)
-- `swamp/ansible/tasks/instance-container-phase.yml` (phases `start`, `probe`, `php`, `fetch`, `checkout`, `processes`,
+- The original `instance-container-phase.yml` playbook (phases `start`, `probe`, `php`, `fetch`, `checkout`, `processes`,
   `php_index`, `seed`, `check`; the seed retake through `next-<commit>`)
 - `docs/reference/deployments.md` (automatic policy), `apps/agent` primitives on main
 - `/Users/nckrtl/apps/orbit-omega-panel-old/charts/target/instance/deploy.mmd` (target: orders over NATS, receipts per phase)

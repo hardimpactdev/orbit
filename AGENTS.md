@@ -1,7 +1,7 @@
 # Orbit
 
 - Speed first. Work directly on machines and sync with `dev/`; do not wait on Git pushes, auto-deploys or CI. Proofs follow once things settle.
-- Code and docs use Orbit names. Omega prefixes or suffixes exist only as config values for nodes shared with the running Orbit (see "Running next to the current Orbit" in README.md). Never touch the running Orbit's files, units or Instances.
+- Code and docs use Orbit names. Never touch the running Orbit's files, units or Instances.
 - The Gateway uses SQLite in WAL mode.
 - There is no CLI. Callers use the HTTP API or MCP.
 
@@ -17,7 +17,7 @@ Before building or modifying any subsystem, read **[docs/design/architecture-cha
 
 Reference sources (read-only; never edit, commit, or push there) — use them to check **expected API contracts, edge semantics, and proof coverage**, not to copy legacy plumbing:
 
-1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and `swamp/proof/<family>/*.cases.yaml` in `hardimpactdev/orbit` (`feat/gateway-rust-migration` / `main`).
+1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the original proof cases in `hardimpactdev/orbit` (`feat/gateway-rust-migration` / `main`).
 2. **Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`):** consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` only to verify contract details and domain rules — never copy an old workaround without proving it still applies on Omega's stack.
 
 Every hand-back notes what contract it satisfies and confirms compliance with the Hard Invariants in `docs/design/architecture-charter.md`.

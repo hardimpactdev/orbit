@@ -11,7 +11,7 @@ proof places) are left out. Changes are marked `deviation:`.
 Orbit sources read:
 
 - main: `docs/cli/node/role-add.mmd`, `role-converge.mmd`, `role-remove.mmd`, `docs/reference/node-provisioning.md`
-- `swamp/ansible/tasks/instance-host.yml`, `instance-pool-create.yml`, `instance-image.yml` (the app-dev Instance host:
+- `instance-host.yml`, `instance-pool-create.yml`, `instance-image.yml` (the app-dev Instance host:
   pool, image, ARC cap, shared folders, common ACL), `tasks/production-release-host.yml` (app-prod), `tasks/websocket.yml`
 - branch `feat/gateway-rust-migration`: `apps/gateway-rust/cluster-tool-node-design/node-role-{add,converge,remove}.mmd` and
   their `-review.md`; `src/families/node_tool/roles.rs`, `role_remove.rs`; the branch's `docs/cli/node/role-remove.mmd`

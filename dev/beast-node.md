@@ -18,7 +18,7 @@ Everything Omega creates on Beast uses the `orbit-omega` prefix and the `omega-i
 - Caddy 2.11.7 on `:8480`/`:8444`, driven over `/run/orbit-omega-caddy/admin.sock` (`--resume`). The PKI is the Fleet Root CA with intermediate `Orbit Node CA beast`. The `nckrtl.omega` leaf served on `:8444` was issued at 18:07 UTC by Caddy's own `Orbit` authority, before the node held the PKI. Caddy keeps that cached leaf until it renews it (it expires 2026-12-09 06:07 UTC). Clients reach `*.omega` through running Orbit's Caddy on `:443`, which the Mac trusts.
 - Egress proxy `orbit-omega-proxy.service` on `10.253.2.1:3128`. No Squid. The netlink firewall runs in coexistence mode (ufw is active), so it keeps no table while there is no operator rule. Allow rules answer `firewall_rule.allow_unavailable`, and deny rules go into `inet orbit_omega_firewall`.
 - Database server `beast-pg`: PostgreSQL 18.7 in the container `orbit-omega-db-beast-pg` (bollard), on `10.44.0.7:5432` and `10.253.2.1:5432`. Databases `nckrtl` (owner Instance 11, test pool `nckrtl_test*`), `nckrtl-prod` (attached to the production Instance on Shark), `conn-radar` (attached to 16) and `treadmill` (owner Instance 17, test pool `treadmill_test*`).
-- Instances: `nckrtl.omega` (11, `default`), `nckrtl-feature.omega` (14, copy), `conn-radar.omega` (16, `default`), `feature.conn-radar.omega` (19, copy), `treadmill-website.omega` (17, `default`) and `feature.treadmill-website.omega` (20, copy). 16 and 17 moved here from Sabre, so the Mac reaches them through `:443`. Routes, Processes and databases: "Projects" in `dev/standing-gateway.md`.
+- Instances: `nckrtl.omega` (11, `default`), `nckrtl-feature.omega` (14, copy), `conn-radar.omega` (16, `default`), `feature.conn-radar.omega` (19, copy), `treadmill-website.omega` (17, `default`) and `feature.treadmill-website.omega` (20, copy). 16 and 17 moved here from Sabre, so the Mac reaches them through `:443`. Use the Gateway API to list current Routes, Processes, and databases.
 - NATS WebSocket listener `ws://10.44.0.7:8453` for record events (`ORBIT_REALTIME_URL`).
 
 ## Sudo Needs on Beast
@@ -210,7 +210,7 @@ curl -fsk --resolve "<app>.omega:443:10.44.0.7" https://<app>.omega/
 
 ## Upgrading Beast's Agent and Converging
 
-Sudo is not used on Beast. Roll a new agent out through the agent Tool: publish the build as a pre-release (`orbit-agent-<sha>`), then `POST /api/v1/tools/4/update` with its pin, then `node:converge`. See "Update" and "Rollout to 5022509" in `dev/standing-gateway.md`, including how to swap across a presence or permission change. Since `0f13c6d` the Tool path also updates Sabre and Shark without sudo. The manual steps below need root and are kept only for a host where sudo is allowed:
+Sudo is not used on Beast. Roll a new agent out through the agent Tool: publish the build as a pre-release (`orbit-agent-<sha>`), then `POST /api/v1/tools/4/update` with its pin, then `node:converge`. See the [Tool update endpoint](../docs/api/tool/update.mdx) and the [upgrade contract](upgrade-contract.md). Since `0f13c6d` the Tool path also updates Sabre and Shark without sudo. The manual steps below need root and are kept only for a host where sudo is allowed:
 
 ```sh
 V=$(~/omega-standing/bin/stage)

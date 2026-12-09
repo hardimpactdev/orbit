@@ -170,8 +170,8 @@ restarts the inner Gateway and NATS, and gives every inner node the new agent an
   `10.232.2.1:3128`) and `NO_PROXY` for the inner fleet (`localhost,127.0.0.1,::1,10.232.2.0/24`), reloading and restarting
   only when the file changed. `omega-clone.sh check` verifies the running Gateway process has that proxy in its environment
   and reaches `api.github.com` through it (`gateway-github`).
-- **NATS authentication (main d541cb9):** when the runtime has `orbit-gateway nats-config`, the runtime step follows
-  "Move to NATS authentication and sealed orders" in `dev/standing-gateway.md` inside the inner `gateway`: an
+- **NATS authentication (main d541cb9):** when the runtime has `orbit-gateway nats-config`, the runtime step configures
+  [NATS authentication](../../README.md#nats-authentication-and-sealed-orders) inside the inner `gateway`: an
   `ORBIT_NATS_SEED` in `gateway.env` (never printed), the rendered `/etc/nats/nats-auth.conf` included by `nats.conf`, the old
   JetStream store moved aside, NATS and the Gateway restarted. Anonymous NATS clients then get `Authorization Violation`.
 - **Clone create on a copied base:** the clone keys go on with the copy; base keys are unset only when present; a rerun after a

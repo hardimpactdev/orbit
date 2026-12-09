@@ -1,12 +1,9 @@
 //! One Schedule intent renders its script, service and timer.
 //!
 //! Ported from the old Orbit agent, `apps/agent/src/commands/schedules/spec.rs` (`valid_id`,
-//! `ExecutionContext`, `directive`, `render`, `execution`). The service starts the script the way
-//! Orbit's `directService` template does (`swamp/extensions/behaviors/operations/
-//! processes-schedules/unit-templates.json`): `env -i` with a fixed environment, then the shell
-//! on the script. The old agent ran its own binary instead, which an Instance container does not
-//! have. The command lives only in the script, which its group reads; the service and timer are
-//! world-readable and never hold it.
+//! `ExecutionContext`, `directive`, `render`, `execution`). The service runs the script in a shell with a fixed
+//! environment set by `env -i`. The command lives only in the script, which its group can read. The service and
+//! timer are world-readable.
 
 use serde::{Deserialize, Serialize};
 

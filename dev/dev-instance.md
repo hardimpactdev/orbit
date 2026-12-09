@@ -166,10 +166,7 @@ app nodes: a new agent reaches them through the agent Tool (`tool.update`). A re
 - `/etc/systemd/system/orbit-gateway.service.d/start-limit.conf`: `StartLimitIntervalSec=0`, so the Gateway keeps retrying while
   NATS boots slowly.
 - SQLite at `/var/lib/orbit/gateway.db`, WAL mode (header bytes 18-19 are 2, `-wal` and `-shm` files present).
-- One-time step for the laravel-rust Gateway (`dev/laravel-rust-move.md`, step 2): its schema comes from one baseline
-  migration recorded in a `migrations` table, not `PRAGMA user_version`. A database the rusqlite Gateway made has no
-  `migrations` table, so the new Gateway fails on `CREATE TABLE nodes`. Its rows are test data, so stop
-  `orbit-gateway`, move `gateway.db`, `-wal` and `-shm` aside, and start it again: it builds a fresh database.
+- The Gateway records applied schema migrations in the `migrations` table.
 - Agents on the app nodes use `ORBIT_NATS_URL=nats://10.232.2.11:4222`, `ORBIT_SUBJECT_PREFIX=orbit` and their nkey seed in
   `/etc/orbit/nats.nkey`, all written by node:add.
 - Both units are enabled and came back after `incus restart gateway`.

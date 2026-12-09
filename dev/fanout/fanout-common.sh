@@ -474,9 +474,9 @@ gateway_github_check() {
   ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_GITHUB_CHECK_SH" github "$unit" "10.232.2.0/24"
 }
 
-# NATS authentication (main d541cb9, "Move to NATS authentication and sealed orders" in dev/standing-gateway.md), applied in
-# the inner gateway guest when the runtime has `orbit-gateway nats-config`: ORBIT_NATS_SEED (base64: and 32 random bytes,
-# never printed) in gateway.env, the rendered authorization (public keys only) in /etc/nats/nats-auth.conf included by
+# Set up NATS authentication in the inner gateway guest when the runtime has `orbit-gateway nats-config`.
+# Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in gateway.env and render the authorization
+# (public keys only) in /etc/nats/nats-auth.conf, included by
 # nats.conf, the old JetStream store (account $G) moved aside, NATS and the Gateway restarted. Idempotent: the seed is made
 # once, the authorization re-rendered on every call, the store moved only when the include is added.
 # shellcheck disable=SC2016 # expanded in the inner guest

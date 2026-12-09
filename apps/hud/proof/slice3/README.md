@@ -34,6 +34,6 @@ The checks use read-only Incus metadata and file requests, HTTPS reads, WebSocke
 
 ## References
 
-- `hardimpactdev/orbit` at `feat/gateway-rust-migration`, `apps/gateway-rust/swamp/activity-routing/cases.json`, and the panel review contracts `review/first-pass/activity/{list,show}.json` informed [run.ts](run.ts). The harness carries forward HTTP list/show, filtering and audit assertions using the current response shape.
-- `dev/standing-gateway.md`, `dev/hud-api.md`, and the database and Vite decisions in `docs/design/architecture-charter.md` informed [beast.ts](beast.ts) and the NATS proof. The code reuses the HUD's pinned NATS client, reads standing Instance records, and verifies migration evidence where it exists.
+- The activity-routing cases in `hardimpactdev/orbit` at `feat/gateway-rust-migration` and the panel review contracts `review/first-pass/activity/{list,show}.json` informed [run.ts](run.ts). The harness carries forward HTTP list/show, filtering and audit assertions using the current response shape.
+- The [HUD API contract](../../../../dev/hud-api.md) and the database and Vite decisions in the [architecture charter](../../../../docs/design/architecture-charter.md) informed [beast.ts](beast.ts) and the NATS proof. The code reuses the HUD's pinned NATS client, reads standing Instance records, and verifies migration evidence where it exists.
 - `scripts/check-endpoint.ts` and `scripts/mig-proof.sh` in the panel reference repo use the old proof runner and clone setup. The live checks run directly from Bun and use standing data so they can be repeated without a fixture reset.

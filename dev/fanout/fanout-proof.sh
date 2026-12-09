@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run one proof in an Omega fan-out clone, in the foreground, from the Mac (or the clone's host).
 #
-#   dev/fanout/fanout-proof.sh --host beast omega-beast-1 node-bootstrap -- python3 -m pytest swamp/tests/test_node_bootstrap.py
+#   dev/fanout/fanout-proof.sh --host beast omega-beast-1 node-bootstrap -- cargo test --locked -p orbit-gateway node_add_bootstraps_over_ssh
 #   dev/fanout/fanout-proof.sh --host shark --reset omega-shark-1 gateway-api -- cargo test --locked -p orbit-gateway
 #
 # Adapted from orbit-omega-panel-old scripts/mig-proof.sh (the migration weekend). Same contract: the host guard first (exit 11

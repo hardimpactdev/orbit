@@ -1,8 +1,5 @@
 """Check that the static PHP CLI and FrankenPHP of one build load exactly the definition's extensions, the CLI its CLI-only ones,
-and that both have mbstring's regex functions.
-
-Ported from hardimpactdev/orbit's swamp/ansible/library/orbit_static_php.py (66bd35c), without its Ansible module; the mb_split
-check is new."""
+and that both have mbstring's regex functions."""
 import os
 import subprocess
 import tempfile

@@ -24,10 +24,10 @@ Orbit sources read:
 
 - `docs/cli/instance/container/create-production.mmd`, `deploy-production.mmd`, `rollback-production.mmd` (copied)
 - `docs/reference/production-containers.md` (states, deploy, rollback, capacity, codes)
-- `swamp/workflows/workflow-production-release.yaml`, `workflow-production-release-activate.yaml` (step order, guards)
-- `swamp/ansible/files/instance-release-phase.py` (phases `build`, `clone`, `park-preparation`, `ready`, `switch`,
+- `workflow-production-release.yaml`, `workflow-production-release-activate.yaml` (step order, guards)
+- `instance-release-phase.py` (phases `build`, `clone`, `park-preparation`, `ready`, `switch`,
   `public-ready`, `switch-back`, `after`, `quiesce`, `retire`, `release-unused`, `readback`)
-- `swamp/scripts/release-container.py` (`candidate`, `wake`, `sleep`, `rest`, `stop`, `address`, `forget`)
+- `release-container.py` (`candidate`, `wake`, `sleep`, `rest`, `stop`, `address`, `forget`)
 - branch `feat/gateway-rust-migration`: `apps/gateway-rust/instance-release-power/deploy.mmd`, `rollback.mmd`,
   `rollback-review.md`, `src/families/instance/rollback.rs` (the retained-container rollback as a receipt plan)
 - `apps/agent` primitives on main

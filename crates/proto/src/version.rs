@@ -3,9 +3,8 @@
 //! Ported from Orbit:
 //! - [`normalize_semver`] is `SemverVersionNormalizer` and [`normalize_debian`] is `DebianVersionNormalizer`
 //!   (`apps/gateway/app/Domain/Tools/`): an apt version compares by its upstream part, without epoch and revision.
-//! - [`Constraint`] is `constraintMatches` in `swamp/extensions/behaviors/operations/tools/constraints.ts`: Composer
-//!   numeric ranges (`^1.2`, `~1.2`, `>=1.2 <2`, `1.2.*`, `1.0 - 2.0`, `!=1.3`, `||` alternatives) with node-semver's
-//!   comparison, prereleases included. A version below a range's lower bound never matches through a prerelease: Orbit
+//! - [`Constraint`] supports Composer numeric ranges (`^1.2`, `~1.2`, `>=1.2 <2`, `1.2.*`, `1.0 - 2.0`, `!=1.3`,
+//!   `||` alternatives) with node-semver comparison, including prereleases. A version below a range's lower bound never matches through a prerelease: Orbit
 //!   rewrites `>=1.2.3` to `>=1.2.3-0` and `<2.0.0` to `<2.0.0-0`.
 
 use std::cmp::Ordering;

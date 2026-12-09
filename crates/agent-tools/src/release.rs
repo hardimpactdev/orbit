@@ -2,7 +2,7 @@
 //! Gateway sends the pinned version, the tarball URL, its SHA-256, the binary's path in the tarball and, for a service,
 //! its systemd unit.
 //!
-//! Ported from Orbit's `swamp/ansible/tool-release.yml` (hardimpactdev/orbit `main`, ADR 0274 release Tools):
+//! Release Tool behavior follows Orbit ADR 0274.
 //! - The Tool's folder is `/opt/<prefix>/tools/<package>`, each version in `<version>-<run>` with Orbit's markers
 //!   (`.orbit-version`, `.orbit-binary`), and the link is `/opt/<prefix>/tools/bin/<binary>`.
 //! - A link that already points at the pinned version is `unchanged`. A link that is not Orbit's refuses
