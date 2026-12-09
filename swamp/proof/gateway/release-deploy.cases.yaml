@@ -19,3 +19,54 @@ cases:
           expect: {status: 422, code: gateway.release_commit_invalid, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: checksum-refusal-and-unhealthy-release-rolls-back
+    batch: fresh-fleet
+    exclusive: true
+    covers: [checksum, sqlite-backup, transient-unit, health-rollback, automation-pause]
+    timeout: 240
+    summary: The managed updater rejects a bad digest, then backs up SQLite and restores the previous Gateway after an unhealthy release.
+    setup:
+      - managed_gateway: {as: previous}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: gateway/releases
+              body: {commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}
+              save: {data.phases.run.operation_id: checksum_op}
+              expect: {status: 202}
+        expect:
+          - gateway_release_result: {operation: '${checksum_op}', outcome: failed, code: gateway.release_prepare_failed}
+          - node_sh:
+              on: gateway
+              cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}" && test ! -e /opt/orbit-gateway/aaaaaaaaaaaa'
+      - act:
+          - api:
+              method: POST
+              path: gateway/releases
+              body: {commit: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}
+              save: {data.phases.run.operation_id: release_op}
+              expect: {status: 202}
+        expect:
+          - gateway_release_result: {operation: '${release_op}', outcome: switched_back, code: gateway.release_switched_back}
+          - node_sh:
+              on: gateway
+              cmd: >-
+                test "$(readlink /opt/orbit-gateway/current)" = "${previous}" &&
+                python3 -c 'import sqlite3, sys; conn = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True);
+                assert conn.execute("PRAGMA quick_check").fetchone() == ("ok",)'
+                '/opt/orbit-gateway/${previous}/backups/${release_op}/gateway.db'
+          - api:
+              method: GET
+              path: gateway/release-automation
+              expect:
+                status: 200
+                json:
+                  - {path: data.paused, equals: true}
+                  - {path: data.pause.reason, equals: release_failed}
+                  - {path: data.current_release, equals: '${previous}'}
+          - api:
+              method: POST
+              path: gateway/release-automation/resume
+              expect: {status: 200, json: [{path: data.paused, equals: false}]}

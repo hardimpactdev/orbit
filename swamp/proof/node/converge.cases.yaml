@@ -1,8 +1,3 @@
-# Proof cases for Slice 5 `node` family: `node:converge` (`node.converge`).
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/node/converge.cases.yaml)
-# and orbit-omega-panel-old (review/first-pass/node/converge.json), adapted to Omega's fast converge
-# (POST /api/v1/nodes/{node}/converge and POST /api/v1/nodes/converge, state-digest skip rule,
-# Gateway -> NATS -> agent; no ufw, base scope, force flag, CLI numeric IDs, or old executor relay cases).
 command: node:converge
 chart: node/converge
 target: app-dev
@@ -184,3 +179,36 @@ cases:
                   - {path: status, equals: failed}
         expect:
           - agent_state: {on: app-prod, state: online}
+
+  - id: failing-core-agent-canary-rolls-back-and-holds-peer
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [core-agent, canary-first, rollback, hold-peer]
+    timeout: 180
+    summary: A bad core agent release rolls back the canary and holds the second node's change.
+    setup:
+      - node_sh: {on: app-dev, cmd: readlink /opt/orbit-agent/current, save_stdout: canary_previous}
+      - node_sh: {on: app-prod, cmd: readlink /opt/orbit-agent/current, save_stdout: peer_previous}
+      - bad_agent_pins: {}
+    act:
+      - api:
+          method: POST
+          path: nodes/converge
+          body: {nodes: [app-dev, app-prod]}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: tool.agent_health_check_failed}
+              - {path: error, contains: 'app-prod: not converged: the agent change failed on node app-dev first'}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            test "$(readlink /opt/orbit-agent/current)" = "${canary_previous}" &&
+            systemctl is-active --quiet orbit-agent && test -d /opt/orbit-agent/s5-bad-release
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            test "$(readlink /opt/orbit-agent/current)" = "${peer_previous}" &&
+            systemctl is-active --quiet orbit-agent && test ! -e /opt/orbit-agent/s5-bad-release

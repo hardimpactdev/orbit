@@ -1,8 +1,11 @@
 """Clone fixtures for the Slice 5 contracts."""
 
 import json
+import re
 import shlex
+import subprocess
 import time
+from pathlib import Path
 
 import fleet as fleet_module
 import registry
@@ -147,4 +150,159 @@ def caddy_fleet_ca(run, args):
         return [f'{node}: Caddy uses a different root certificate']
     digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
     run.evidence_text('caddy-fleet-root.json', json.dumps({'node': node, 'sha256': digest}))
+    return []
+
+
+@registry.step('managed_gateway', ('setup',), {'as'}, lock='global',
+               binds=lambda args: (args['as'],))
+def managed_gateway(run, args):
+    """Use a commit-stamped build of the proof runtime as the managed previous release."""
+    if not getattr(run.fleet, 'slice5_clone', False):
+        raise steps.Infra('managed_gateway requires the disposable slice5 runner')
+    source = Path('/home/agent/s5-gateway-build')
+    commit = Path('/srv/omega-runtime/current/VERSION').read_text().splitlines()[0].removeprefix('commit=')
+    if not source.is_file() or not re.fullmatch(r'[a-f0-9]{40}', commit):
+        return ['prepare /home/agent/s5-gateway-build from the running clone runtime commit']
+    staged = subprocess.run(run.fleet._incus_cmd('file', 'push', str(source), 'gateway/run/s5-gateway-build'),
+                            capture_output=True, text=True, timeout=60)
+    if staged.returncode:
+        return ['could not stage the commit-stamped binary inside the clone Gateway']
+    script = r'''
+import hashlib, json, os, shutil, subprocess, sys
+from pathlib import Path
+
+commit = sys.argv[1]
+root = Path('/opt/orbit-gateway')
+binary = root / commit[:12] / 'bin/orbit-gateway'
+binary.parent.mkdir(parents=True)
+shutil.copyfile('/run/s5-gateway-build', binary)
+binary.chmod(0o755)
+with binary.open('rb') as file:
+    digest = hashlib.file_digest(file, 'sha256').hexdigest()
+(binary.parent.parent / 'release.json').write_text(json.dumps({'commit': commit, 'sha256': digest}))
+(root / 'current').symlink_to(commit[:12])
+for candidate in ('a' * 40, 'b' * 40):
+    directory = root / 'artifacts' / candidate
+    directory.mkdir(parents=True)
+    shutil.copyfile('/bin/false', directory / 'orbit-gateway')
+    with (directory / 'orbit-gateway').open('rb') as file:
+        candidate_digest = hashlib.file_digest(file, 'sha256').hexdigest()
+    (directory / 'sha256').write_text(('0' * 64 if candidate.startswith('a') else candidate_digest) + '\n')
+dropin = Path('/etc/systemd/system/orbit-gateway.service.d/99-slice5-managed.conf')
+dropin.parent.mkdir(exist_ok=True)
+dropin.write_text('[Service]\nUser=root\nReadWritePaths=/opt/orbit-gateway\n'
+                  'ExecStart=\nExecStart=/opt/orbit-gateway/current/bin/orbit-gateway\n')
+subprocess.run(['systemctl', 'daemon-reload'], check=True)
+subprocess.run(['systemctl', 'restart', 'orbit-gateway.service'], check=True)
+'''
+    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script, commit]), timeout=60)
+    if done.returncode:
+        return [f'could not start managed Gateway fixture: {done.stderr.strip()[-240:]}']
+    ready = run.fleet.wait_gateway_ready()
+    if ready['version'] != commit:
+        return ['managed Gateway health did not report the proof runtime commit']
+    run.names[args['as']] = commit[:12]
+    return []
+
+
+@registry.step('gateway_release_result', ('expect',), {'operation', 'outcome', 'code'}, set(), lock='global')
+def gateway_release_result(run, args):
+    operation, error = run.fleet.follow_operation(args['operation'], seconds=120, gateway_restart=True)
+    steps.record_evidence(run, 'gateway-release', {'operation': args['operation']}, operation)
+    if error:
+        return [error]
+    return steps.check_json(operation, [
+        {'path': 'status', 'equals': 'failed'},
+        {'path': 'error_code', 'equals': args['code']},
+        {'path': 'result.outcome', 'equals': args['outcome']},
+    ])
+
+
+TLS_SERVER = r'''
+import http.server, os, socket, ssl, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = (root / 'agent.tar.gz').read_bytes() if self.path == '/agent.tar.gz' else self.headers['Host'].encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[2])), Fixture) as server:
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / 'server.crt', root / 'server.key')
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        address = os.environ['NOTIFY_SOCKET']
+        notify.sendto(b'READY=1', '\0' + address[1:] if address.startswith('@') else address)
+    server.serve_forever()
+'''
+
+
+def start_tls_fixture(run, node, purpose, port, prepare):
+    if not getattr(run.fleet, 'slice5_clone', False):
+        raise steps.Infra('TLS fixture requires the disposable slice5 runner')
+    directory = f'/run/slice5-{purpose}'
+    unit = f'slice5-{purpose}.service'
+    options = ['systemd-run', '--quiet', '--collect', '--unit', unit,
+               '--property=Type=notify', '--property=TimeoutStartSec=10',
+               'python3', directory + '/server.py', directory, str(port)]
+    command = f'umask 077; install -d {directory} && cat > {directory}/server.py && cd {directory} && '
+    done = run.fleet.sh(node, command + prepare + ' && ' + shlex.join(options), stdin_text=TLS_SERVER, timeout=30)
+    run.background.append(fleet_module.Background(
+        run.fleet, node, f'systemctl stop {unit}; rm -rf {directory}'))
+    if done.returncode:
+        raise steps.Infra(f'{node}: could not start the {purpose} TLS fixture: {done.stderr.strip()[-240:]}')
+    return directory
+
+
+@registry.step('legacy_tls_backend', ('setup', 'act'), set(), set(), lock='global')
+def legacy_tls_backend(run, _args):
+    authority = '/var/lib/orbit/caddy/orbit-ca'
+    start_tls_fixture(
+        run, 'app-prod', 'legacy', 28443,
+        "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc "
+        "-subj /CN=deep.app.s5-proof -addext subjectAltName=DNS:deep.app.s5-proof "
+        "-keyout server.key -out server.csr && "
+        f"openssl x509 -req -in server.csr -CA {authority}/intermediate.crt "
+        f"-CAkey {authority}/intermediate.key -set_serial 1 -days 1 -copy_extensions copy -out server.crt && "
+        f"cat {authority}/intermediate.crt >> server.crt",
+    )
+    return []
+
+
+@registry.step('bad_agent_pins', ('setup',), set(), set(), lock='global')
+def bad_agent_pins(run, _args):
+    node = 'app-dev'
+    directory = start_tls_fixture(
+        run, node, 'agent-download', 28444,
+        "openssl req -x509 -newkey rsa:2048 -noenc -subj /CN=Slice5-agent-fixture "
+        "-addext subjectAltName=IP:127.0.0.1 -days 1 -keyout server.key -out server.crt && "
+        "install -m 0644 server.crt /usr/local/share/ca-certificates/slice5-agent-fixture.crt && "
+        "update-ca-certificates >/dev/null && cp /bin/false orbit-agent && tar czf agent.tar.gz orbit-agent",
+    )
+    digest = run.fleet.sh(node, f'sha256sum {directory}/agent.tar.gz')
+    if digest.returncode:
+        return ['could not hash the candidate agent archive']
+    # Plant the desired pins normally left by a failed update. Starting an update
+    # here would perform the swap before this case can observe canary ordering.
+    pin = {'url': 'https://127.0.0.1:28444/agent.tar.gz', 'source': 'orbit-agent',
+           'sha256': digest.stdout.split()[0]}
+    script = r'''
+import json, sqlite3, sys
+with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=10) as connection:
+    changed = connection.execute(
+        "UPDATE tools SET desired_version = 's5-bad-release', release = ? "
+        "WHERE manager = 'agent' AND package = 'orbit-agent' AND node IN ('app-dev', 'app-prod')",
+        (json.dumps(json.load(sys.stdin)),),
+    )
+    assert changed.rowcount == 2, 'expected exactly two core agent Tools'
+'''
+    done = run.fleet.sh('gateway', shlex.join(['python3', '-c', script]), stdin_text=json.dumps(pin))
+    if done.returncode:
+        return [f'could not stage the two desired agent pins: {done.stderr.strip()[-240:]}']
     return []

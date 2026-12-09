@@ -220,11 +220,17 @@ class Fleet:
                 )
         return answer
 
-    def follow_operation(self, op_id, seconds=OPERATION_SECONDS, source=None):
+    def follow_operation(self, op_id, seconds=OPERATION_SECONDS, source=None, gateway_restart=False):
         deadline = time.monotonic() + seconds
         last = None
         while True:
-            reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}', 'as': source}, timeout=30)
+            try:
+                reply = self.api({'method': 'GET', 'path': f'/api/v1/operations/{op_id}', 'as': source}, timeout=5 if gateway_restart else 30)
+            except FleetError:
+                if not gateway_restart or time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)
+                continue
             doc = reply.get('body')
             if reply['status'] != 200 or not isinstance(doc, dict) or not isinstance(doc.get('data'), dict):
                 return last, f'operation-show {op_id}: HTTP {reply["status"]}'

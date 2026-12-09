@@ -1,7 +1,4 @@
-# Swamp proof cases for Slice 2 `database` family: `database:query`.
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/query.cases.yaml.
-# GET /api/v1/database-connections/{database}/tables and
-# read-only POST /api/v1/database-connections/{database}/query return results over NATS request/reply.
+# Catalog and read-only SQL use synchronous requests.
 command: database:query
 chart: database/query
 target: app-dev
@@ -11,7 +8,7 @@ parallel: 1
 
 cases:
   - id: unknown-database-and-bad-params-refused
-    batch: standing-fixture
+    batch: fresh-fleet
     read_only: true
     covers: [refused, not-found, validation]
     summary: Unknown database returns 404; bad tables include param, invalid write flag, or unknown field returns 422 with no Operation.

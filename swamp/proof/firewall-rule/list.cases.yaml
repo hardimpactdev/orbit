@@ -1,7 +1,3 @@
-# Proof cases for Slice 5 `firewall-rule` family: `firewall-rule:list`.
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/list.cases.yaml)
-# and orbit-omega-panel-old (review/first-pass/firewall/list.json), adapted to Omega's GET /api/v1/firewall-rules
-# with stored drift, narrow-first ordering, and live nftables inspection via NATS -> agent.
 command: firewall-rule:list
 chart: firewall-rule/list
 target: app-dev
@@ -89,7 +85,7 @@ cases:
     covers: [managed, live, drift]
     summary: >-
       With node, managed=true and live=true, the response includes Orbit's protected ports, online agent status,
-      in_sync drift for applied rules, and unmatched entries for rules added directly to nftables.
+      in_sync drift for the applied kernel rule.
     setup:
       - api:
           method: POST

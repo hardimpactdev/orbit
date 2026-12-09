@@ -1,7 +1,4 @@
-# Swamp proof cases for Slice 2 `database` family: `database:server:create`.
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-create.cases.yaml.
-# Adapted to Orbit Omega: POST/GET /api/v1/database-servers (PostgreSQL 18, MySQL 8.4, Valkey 8.1 on Docker,
-# node names not ids, NATS -> agent); drops PHP admission quirks and signed-order plumbing.
+# Managed database server creation on a disposable clone.
 command: database:server:create
 chart: database/server-create
 target: app-dev
@@ -11,10 +8,15 @@ parallel: 1
 
 cases:
   - id: list-and-show-servers
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
     covers: [read, list, show]
     summary: GET /api/v1/database-servers and GET /api/v1/database-servers/{slug} return active PostgreSQL server facts without secrets.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-read-pg, node: app-dev, port: 15431}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
     act:
       - api:
           method: GET
@@ -43,7 +45,7 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: unknown-server-and-node-refused
-    batch: standing-fixture
+    batch: fresh-fleet
     read_only: true
     covers: [refused, not-found]
     summary: Unknown server show and creating a server on an unknown node return 404 not_found with no Operation.
@@ -61,7 +63,7 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: invalid-slug-driver-port-and-unknown-field-refused
-    batch: standing-fixture
+    batch: fresh-fleet
     read_only: true
     covers: [refused, validation]
     summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation.failed with no Operation.
@@ -90,10 +92,15 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   - id: missing-database-role-and-slug-conflict-refused
-    batch: standing-fixture
-    read_only: true
+    batch: service-fleet
     covers: [refused, conflict]
-    summary: Creating on a node without active database role returns 409 database.node_role_missing; duplicate slug returns 409 database.server_slug_conflict.
+    summary: Creating on a node without the active database role or reusing a slug with a different port returns 409.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-duplicate-pg, node: app-dev, port: 15432}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
     act:
       - api:
           method: POST
@@ -103,7 +110,7 @@ cases:
       - api:
           method: POST
           path: database-servers
-          body: {slug: app-dev-pg, node: app-dev}
+          body: {slug: proof-duplicate-pg, node: app-dev, port: 15433}
           expect: {status: 409, code: database.server_slug_conflict, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -196,3 +203,57 @@ cases:
               - {path: data.status, equals: active}
               - {path: data.default_open, equals: false}
               - {path: data.node, equals: app-dev}
+
+  - id: postgres-kept-volume-resets-admin-password
+    batch: service-fleet
+    exclusive: true
+    covers: [pgsql, kept-volume, password-reset]
+    timeout: 600
+    summary: Recreating the PostgreSQL server keeps the data and replaces the previous admin login with the Gateway's new password.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-kept-pg, node: app-dev, port: 15434}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: docker exec -i --user postgres orbit-db-proof-kept-pg psql -X -v ON_ERROR_STOP=1 -d postgres
+          stdin: |
+            CREATE TABLE proof_keep (id integer PRIMARY KEY);
+            INSERT INTO proof_keep VALUES (9342);
+            ALTER ROLE postgres PASSWORD 'slice5-fixture-only';
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            docker exec -i orbit-db-proof-kept-pg sh -c 'read -r PGPASSWORD; export PGPASSWORD;
+            exec psql -h 127.0.0.1 -U postgres -At -c "SELECT id FROM proof_keep"'
+          stdin: "slice5-fixture-only\n"
+          contains: ['9342']
+    act:
+      - api:
+          method: DELETE
+          path: database-servers/proof-kept-pg
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-kept-pg, node: app-dev, port: 15434}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: docker exec --user postgres orbit-db-proof-kept-pg psql -X -At -d postgres -c 'SELECT id FROM proof_keep'
+          contains: ['9342']
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            docker exec -i orbit-db-proof-kept-pg sh -c 'read -r PGPASSWORD; export PGPASSWORD;
+            exec psql -h 127.0.0.1 -U postgres -At -c "SELECT 1"'
+          stdin: "slice5-fixture-only\n"
+          expect_exit: 2
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-new-login, server: proof-kept-pg}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

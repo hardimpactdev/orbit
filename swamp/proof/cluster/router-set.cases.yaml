@@ -45,3 +45,61 @@ cases:
             json: [{path: meta.skipped, equals: cluster.router_unchanged}]
     expect:
       - caddy_fleet_ca: {on: app-prod}
+
+  - id: legacy-multi-label-host-rewrites-host-and-tls-name
+    batch: prod-fleet
+    exclusive: true
+    covers: [legacy-forwarding, tls, multi-label, active-unset-refusal]
+    timeout: 600
+    summary: The active Router serves a multi-label old domain over Fleet TLS and forwards to the same name with the old label removed.
+    setup:
+      - api:
+          method: PATCH
+          path: vpn
+          body: {address: 10.232.2.12/24}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: nodes/app-dev/roles
+          body: {role: vpn}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: vpn/converge
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-legacy-router, tld: s5-proof, old_orbit_upstream: '127.0.0.1:28443'}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - legacy_tls_backend: {}
+    act:
+      - api:
+          method: POST
+          path: 'clusters/${cluster}/activate'
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    expect:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            curl --fail --silent --show-error --noproxy '*'
+            --cacert /var/lib/orbit/caddy/orbit-ca/root.crt
+            --resolve deep.app.old.s5-proof:443:127.0.0.1 https://deep.app.old.s5-proof/
+          contains: [deep.app.s5-proof]
+          lacks: [deep.app.old.s5-proof]
+      - api:
+          method: DELETE
+          path: 'clusters/${cluster}/router'
+          body: {force: true}
+          expect: {status: 409, code: cluster.active_router_required, request: none}

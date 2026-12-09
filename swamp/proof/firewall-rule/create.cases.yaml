@@ -1,8 +1,3 @@
-# Proof cases for Slice 5 `firewall-rule` family: `firewall-rule:create` (`firewall.allow`, `firewall.deny`).
-# Ported from hardimpactdev/orbit (feat/gateway-rust-migration: swamp/proof/firewall/allow.cases.yaml & deny.cases.yaml)
-# and orbit-omega-panel-old (review/first-pass/firewall/allow.json & deny.json), adapted to Omega's unified
-# firewall-rule resource (POST /api/v1/nodes/{node}/firewall-rules, native nftables via NATS -> agent,
-# firewall_rule.* error codes; no ufw, CLI prompts, Idempotency-Key, MCP-only, or executor-report cases).
 command: firewall-rule:create
 chart: firewall-rule/create
 target: app-dev
@@ -213,7 +208,7 @@ cases:
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
-          body: {action: allow, port: "019420:019425", protocol: tcp, source: "10.232.2.13"}
+          body: {action: allow, port: "019420:19425", protocol: tcp, source: "10.232.2.13"}
           save: {data.input.rule_id: range_id}
           expect:
             status: 202
@@ -248,36 +243,42 @@ cases:
             operation:
               - {path: status, equals: succeeded}
 
-  - id: allow-on-protected-port-repeats-protected-access
+  - id: allow-on-protected-port-applies-with-managed-access
     batch: enrolled-nodes
     covers: [protected, allow]
     variants:
       - {name: ssh-port, port: "22", protocol: tcp, source: any}
       - {name: ssh-contained-range, port: "22:22", protocol: any, source: "10.232.2.13"}
-    summary: >-
-      An allow contained within protected SSH port 22 returns an immediately succeeded Operation with protected: true
-      and outcome: rule_exists without inserting an operator rule.
+    summary: A positive SSH rule is managed through the operator-rule Operation; removing it keeps protected SSH access.
     act:
       - api:
           method: POST
           path: nodes/app-dev/firewall-rules
           body: {action: allow, port: "${port}", protocol: "${protocol}", source: "${source}"}
+          save: {data.input.rule_id: rule_id}
           expect:
             status: 202
             json:
               - {path: data.kind, equals: firewall.allow}
-              - {path: data.status, equals: succeeded}
-              - {path: data.result.outcome, equals: rule_exists}
-              - {path: data.result.protected, equals: true}
-              - {path: data.result.rule_id, is_null: true}
+              - {path: data.input.port, equals: "22"}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: DELETE
+          path: "nodes/app-dev/firewall-rules/${rule_id}"
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
     expect:
       - api:
           method: GET
           path: firewall-rules
-          query: {node: app-dev}
+          query: {node: app-dev, managed: "true", live: "true"}
           expect:
             status: 200
             json:
+              - {path: data.0.live.status, equals: present}
+              - {path: data.0.managed, min_len: 1}
               - {path: data.0.rules, len: 0}
 
   - id: range-beyond-protected-port-is-normal-allow
