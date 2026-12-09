@@ -12,6 +12,7 @@ mod reconcile;
 mod runner;
 mod setup;
 mod store;
+mod user_sync;
 
 pub use item::{ApiKey, Collection, DatabaseItem, Field, Item};
 pub use runner::{BwRunner, Error, Vaultwarden};
@@ -19,10 +20,14 @@ pub use setup::BwAdapter;
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
-use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry};
+use orbit_extension::{
+    Api, DatabaseUser, EncryptedColumn, EncryptedTable, Extension, HostResult, Registry,
+};
 
 const SLUG: &str = "vault";
+const LOCK: &str = "collection";
 
 laravel::db::migrations!(fn vault_migrations = "database/migrations");
 
@@ -46,6 +51,14 @@ impl Extension for Vault {
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn BwAdapter>(Arc::new(setup::SystemBw));
+        services.instance(user_sync::PendingUsers::default());
+    }
+
+    fn database_users_changed<'a>(
+        &'a self,
+        users: &'a [DatabaseUser],
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(user_sync::enqueue(users))
     }
 
     fn migrations(&self) -> Migrations {

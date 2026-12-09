@@ -105,6 +105,15 @@ pub struct DatabaseCredential {
     pub password: Secret,
 }
 
+/// Identifies an additional database user without carrying its password.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DatabaseUser {
+    /// The parent connection's ID.
+    pub connection_id: i64,
+    /// The additional login name.
+    pub username: String,
+}
+
 /// A Project's identity and source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFacts {
@@ -359,6 +368,11 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseConnection>>>;
     /// Takes a snapshot of active, complete SQL database and user credentials.
     fn database_credentials(&self) -> BoxFuture<'_, HostResult<Vec<DatabaseCredential>>>;
+    /// Reads the current credential for one additional user, if it still exists and is complete.
+    fn database_user_credential<'a>(
+        &'a self,
+        user: &'a DatabaseUser,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// An Instance by ID.
@@ -401,6 +415,12 @@ pub trait Host: Send + Sync + 'static {
     ///
     /// Returns `extension.busy` if another caller holds the key.
     fn try_lock(&self, extension: &'static str, key: &str) -> HostResult<HostLock>;
+    /// Waits for an extension-scoped claim. Call outside a SQLite transaction.
+    fn lock<'a>(
+        &'a self,
+        extension: &'static str,
+        key: &str,
+    ) -> BoxFuture<'a, HostResult<HostLock>>;
     /// Whether an extension's switch is on.
     fn extension_enabled<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<bool>>;
     /// The enabled extensions that depend on the named extension.

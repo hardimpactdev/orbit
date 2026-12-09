@@ -25,6 +25,7 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, http::middleware::Timeout};
+use orbit_extension::DatabaseUser;
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1897,7 +1898,9 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 /// Drops the database and deletes its record. Shared owners stay on the server.
 async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
     let (server, address, root_password) = server_admin(d.server_id).await?;
+    let users;
     let params = if d.driver == "redis" {
+        users = Vec::new();
         json!({
             "driver": "redis",
             "server_slug": server.slug,
@@ -1907,11 +1910,17 @@ async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
             "owner": d.username,
         })
     } else {
-        let users: Vec<Value> = ddb::list_users(d.id)
-            .await
-            .map_err(db_err)?
-            .into_iter()
+        let logins = ddb::list_users(d.id).await.map_err(db_err)?;
+        let drop_users: Vec<Value> = logins
+            .iter()
             .map(|u| json!({"name": u.username, "replication": u.replication}))
+            .collect();
+        users = logins
+            .into_iter()
+            .map(|u| DatabaseUser {
+                connection_id: d.id,
+                username: u.username,
+            })
             .collect();
         let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
             .await
@@ -1930,12 +1939,13 @@ async fn destroy_job(state: &AppState, d: &Database) -> JobResult {
             "owner": d.username,
             "drop_owner": !owner_shared,
             "test_prefix": test_prefix,
-            "users": users,
+            "users": drop_users,
         })
     };
     let result =
         operations::send_action(state, &server.node, action::DATABASE_DESTROY, params).await?;
     ddb::delete_database(d.id).await.map_err(db_err)?;
+    crate::extensions::database_users_changed(&users).await;
     Ok(result)
 }
 
@@ -2106,6 +2116,11 @@ async fn user_create_job(
         created_at: Utc::now(),
     };
     ddb::upsert_user(d.id, &user).await.map_err(db_err)?;
+    crate::extensions::database_users_changed(&[DatabaseUser {
+        connection_id: d.id,
+        username: user.username,
+    }])
+    .await;
     Ok(out)
 }
 

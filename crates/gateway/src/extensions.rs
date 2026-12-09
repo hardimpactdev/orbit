@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use orbit_extension::Registry;
+use orbit_extension::{DatabaseUser, Registry};
 
 static REGISTRY: LazyLock<Registry> = LazyLock::new(compose);
 
@@ -18,6 +18,29 @@ pub async fn reconcile_runtime(slug: &str) {
         && let Err(error) = extension.reconcile_runtime().await
     {
         tracing::warn!(extension = slug, code = %error.code, "extension runtime could not be reconciled");
+    }
+}
+
+/// Dispatches additional user invalidations after their SQLite write has committed.
+pub async fn database_users_changed(users: &[DatabaseUser]) {
+    if users.is_empty() {
+        return;
+    }
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!("could not read enabled extensions for a database user change");
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.database_users_changed(users).await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "database user hook failed"
+            );
+        }
     }
 }
 

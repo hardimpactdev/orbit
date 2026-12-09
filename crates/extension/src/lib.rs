@@ -28,10 +28,10 @@ pub use api::{Api, Operation, ToolInput};
 use serde_json::{Map, Value, json};
 
 pub use host::{
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DockerPort, DockerProcess,
-    DockerRestart, DockerVolume, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
-    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, RouteCreate, RouteFacts,
-    RoutePublication, RouteTarget, Secret, StartProcess,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseUser, DockerPort,
+    DockerProcess, DockerRestart, DockerVolume, Host, HostLock, HostResult, InstanceFacts,
+    NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, RouteCreate,
+    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 
@@ -160,6 +160,16 @@ pub trait Extension: Send + Sync + 'static {
     /// Reconciles background work against the committed switch. The Gateway calls this at boot
     /// and after switch changes, outside the switch transaction.
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Notifies an enabled extension after additional SQL users are created, updated, or removed.
+    /// Treat the identities as invalidations and read current state through [`Host`]. The mutation
+    /// has already committed, so a hook failure cannot change the database Operation's outcome.
+    fn database_users_changed<'a>(
+        &'a self,
+        _users: &'a [DatabaseUser],
+    ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

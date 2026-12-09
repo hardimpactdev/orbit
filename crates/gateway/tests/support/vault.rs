@@ -5,17 +5,22 @@ use std::{
 };
 
 use axum::http::{Method, StatusCode};
+use chrono::Utc;
 use laravel::{Application, crypt::Encrypted, model::FillValue};
 use orbit_ext_vault::{
     ApiKey, BwAdapter, Collection, DatabaseItem, Error, Field, Item, Vaultwarden,
 };
 use orbit_extension::{Host, OperationStatus};
 use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    api::tests::{GatewayRequests, SERVING_NODE, assert_operations_hold_none_of, call, state},
+    api::tests::{
+        GatewayRequests, SERVING_NODE, TestState, assert_operations_hold_none_of, call, state,
+    },
+    bus::{Bus, fake::Agent},
     db,
 };
 
@@ -31,6 +36,7 @@ const MASTER_PASSWORD: &str = "fixture-master-password";
 const OWNER_PASSWORD: &str = "fixture-owner-password";
 const USER_PASSWORD: &str = "fixture-user-password";
 const ROTATED_PASSWORD: &str = "fixture-rotated-user-password";
+const READER: &str = "database-user:1:reader";
 const FIXTURE_SECRETS: &[&str] = &[
     URL,
     ACCOUNT,
@@ -47,10 +53,28 @@ struct Fixture {
     items: BTreeMap<Uuid, (Item, String)>,
     trash: BTreeMap<Uuid, Item>,
     fail_delete: Option<Uuid>,
+    sessions: usize,
+    mutations: Vec<Mutation>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mutation {
+    Create(Uuid),
+    Edit(Uuid),
+    Delete(Uuid),
 }
 
 #[derive(Clone, Default)]
-struct FakeBw(Arc<Mutex<Fixture>>);
+struct FakeBw {
+    fixture: Arc<Mutex<Fixture>>,
+    finished: Arc<Notify>,
+    pause: Arc<Mutex<Option<Pause>>>,
+}
+
+struct Pause {
+    entered: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
 
 impl BwAdapter for FakeBw {
     fn run(
@@ -59,7 +83,15 @@ impl BwAdapter for FakeBw {
         work: &mut dyn FnMut(&mut dyn Vaultwarden) -> Result<(), Error>,
     ) -> Result<(), Error> {
         assert_eq!(server, URL);
-        work(&mut *self.0.lock().unwrap())
+        if let Some(pause) = self.pause.lock().unwrap().take() {
+            pause.entered.send(()).unwrap();
+            pause.resume.blocking_recv().unwrap();
+        }
+        let mut fixture = self.fixture.lock().unwrap();
+        let result = work(&mut *fixture);
+        fixture.sessions += 1;
+        self.finished.notify_one();
+        result
     }
 }
 
@@ -136,7 +168,9 @@ impl Vaultwarden for Fixture {
 
     fn create(&mut self, collection: Collection, item: &DatabaseItem<'_>) -> Result<Item, Error> {
         assert_eq!(collection, COLLECTION);
-        Ok(self.write(Uuid::new_v4(), item))
+        let id = Uuid::new_v4();
+        self.mutations.push(Mutation::Create(id));
+        Ok(self.write(id, item))
     }
 
     fn edit(
@@ -147,6 +181,7 @@ impl Vaultwarden for Fixture {
     ) -> Result<Item, Error> {
         assert_eq!(organization, COLLECTION.organization_id);
         assert!(self.items.contains_key(&id));
+        self.mutations.push(Mutation::Edit(id));
         Ok(self.write(id, item))
     }
 
@@ -156,6 +191,7 @@ impl Vaultwarden for Fixture {
             return Err(Error::Timeout("delete"));
         }
         assert!(self.items.remove(&id).is_some() || self.trash.remove(&id).is_some());
+        self.mutations.push(Mutation::Delete(id));
         Ok(())
     }
 
@@ -166,7 +202,11 @@ impl Vaultwarden for Fixture {
 
 fn testing() -> Application {
     crate::app::with_mcp(
-        crate::app::testing_builder(|_| {}).with_services(|services| {
+        crate::app::testing_builder(|s| {
+            let agent = Agent::new(|_, _| Ok(json!({})));
+            s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        })
+        .with_services(|services| {
             let fake = FakeBw::default();
             services.instance(fake.clone());
             services.instance_as::<dyn BwAdapter>(Arc::new(fake));
@@ -181,16 +221,27 @@ async fn encrypted(value: &str) -> Encrypted<String> {
         .unwrap()
 }
 
-async fn seed_database() {
+async fn seed_connection() {
     db::sql("INSERT INTO database_servers (id, slug, driver, node, tag, port, status, created_at, updated_at, address)
-             VALUES (1, 'pg', 'pgsql', ?1, '18', 5432, 'active', 't', 't', 'db.fixture.test')")
-        .unwrap().bind(SERVING_NODE).statement().await.unwrap();
+             VALUES (1, 'pg', 'pgsql', ?1, '18', 5432, 'active', ?2, ?2, 'db.fixture.test')")
+        .unwrap().bind(SERVING_NODE).bind(db::ts(Utc::now())).statement().await.unwrap();
     db::sql("INSERT INTO database_connections (id, slug, driver, server_id, database, username, password, status, created_at, updated_at)
-             VALUES (1, 'reports', 'pgsql', 1, 'reports', 'owner', ?1, 'active', 't', 't')")
-        .unwrap().bind(encrypted(OWNER_PASSWORD).await).statement().await.unwrap();
+             VALUES (1, 'reports', 'pgsql', 1, 'reports', 'owner', ?1, 'active', ?2, ?2)")
+        .unwrap().bind(encrypted(OWNER_PASSWORD).await).bind(db::ts(Utc::now())).statement().await.unwrap();
+}
+
+async fn seed_database() {
+    seed_connection().await;
     db::sql("INSERT INTO database_users (connection_id, username, password, read_only, replication, created_at)
              VALUES (1, 'reader', ?1, 1, 0, 't')")
         .unwrap().bind(encrypted(USER_PASSWORD).await).statement().await.unwrap();
+}
+
+fn setup_body() -> Value {
+    json!({
+        "url": URL, "account": ACCOUNT, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+        "master_password": MASTER_PASSWORD, "collection_id": COLLECTION.id,
+    })
 }
 
 async fn mcp(app: &Application, method: &str, params: Value) -> Value {
@@ -227,10 +278,7 @@ async fn settled(app: &Application, body: &Value, kind: &str, status: OperationS
 #[laravel::test(app = testing)]
 async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: Application) {
     let state = state(&app).await;
-    let body = json!({
-        "url": URL, "account": ACCOUNT, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
-        "master_password": MASTER_PASSWORD, "collection_id": COLLECTION.id,
-    });
+    let body = setup_body();
     for (method, path, input) in [
         (Method::PUT, "/api/v1/vault", Some(body.clone())),
         (Method::GET, "/api/v1/vault", None),
@@ -282,7 +330,7 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
 
     let fake = app.resolve::<FakeBw>().await;
     let recovered = Uuid::from_u128(5);
-    fake.0.lock().unwrap().items.insert(
+    fake.fixture.lock().unwrap().items.insert(
         recovered,
         (
             remote_item(recovered, Some("database-connection:1")),
@@ -320,7 +368,7 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
     let unrelated = Uuid::from_u128(3);
     let orphan = Uuid::from_u128(4);
     let (owner, user) = {
-        let mut fixture = fake.0.lock().unwrap();
+        let mut fixture = fake.fixture.lock().unwrap();
         let owner = fixture.find("database-connection:1");
         assert_eq!(owner, recovered);
         let user = fixture.find("database-user:1:reader");
@@ -356,7 +404,7 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
     )
     .await;
     {
-        let mut fixture = fake.0.lock().unwrap();
+        let mut fixture = fake.fixture.lock().unwrap();
         assert_eq!(fixture.find("database-connection:1"), owner);
         assert_eq!(fixture.items[&owner].1, OWNER_PASSWORD);
         assert!(!fixture.trash.contains_key(&user));
@@ -392,7 +440,7 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
     )
     .await;
     assert_eq!(
-        fake.0
+        fake.fixture
             .lock()
             .unwrap()
             .items
@@ -429,4 +477,234 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
         assert!(!configured.to_string().contains(secret));
         assert!(!setup.to_string().contains(secret));
     }
+}
+
+async fn lifecycle_setup(app: &Application) -> TestState {
+    let s = state(app).await;
+    assert_eq!(
+        app.post("/api/v1/extensions/vault/enable").await.status(),
+        StatusCode::OK
+    );
+    let setup = tool(app, "vault-setup", setup_body()).await;
+    settled(
+        app,
+        &setup["operation"],
+        "vault.setup",
+        OperationStatus::Succeeded,
+    )
+    .await;
+    seed_connection().await;
+    db::set_role(SERVING_NODE, "database", "active", Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key(SERVING_NODE, &agent.seal_key(SERVING_NODE))
+        .await
+        .unwrap();
+    crate::presence::test_seen(SERVING_NODE, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::databases::root_password(1, "fixture-admin-secret")
+        .await
+        .unwrap();
+    s
+}
+
+async fn save_user(s: &TestState, username: &str, password: &str) {
+    let (status, reply) = call(
+        s,
+        Method::POST,
+        "/api/v1/database-connections/reports/users",
+        Some(json!({"username": username, "password": password})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    settled(
+        &s.app,
+        &reply["data"],
+        "database_user.create",
+        OperationStatus::Succeeded,
+    )
+    .await;
+}
+
+async fn destroy_connection(s: &TestState) {
+    let (status, reply) = call(
+        s,
+        Method::DELETE,
+        "/api/v1/database-connections/reports",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    settled(
+        &s.app,
+        &reply["data"],
+        "database.destroy",
+        OperationStatus::Succeeded,
+    )
+    .await;
+}
+
+async fn synced(app: &Application, fake: &FakeBw, sessions: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fake.fixture.lock().unwrap().sessions < sessions {
+            fake.finished.notified().await;
+        }
+        // The adapter returns before the worker commits its mappings and status.
+        let host = app.resolve::<dyn Host>().await;
+        let _lock = host.lock("vault", "collection").await.unwrap();
+        assert_eq!(fake.fixture.lock().unwrap().sessions, sessions);
+    })
+    .await
+    .expect("Vault sync finished");
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_user_lifecycle_writes_only_the_changed_item(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    let fake = app.resolve::<FakeBw>().await;
+    let owner = Uuid::from_u128(5);
+    fake.fixture.lock().unwrap().items.insert(
+        owner,
+        (
+            remote_item(owner, Some("database-connection:1")),
+            OWNER_PASSWORD.into(),
+        ),
+    );
+
+    save_user(&s, "reader", USER_PASSWORD).await;
+    synced(&app, &fake, 2).await;
+    let reader = {
+        let fixture = fake.fixture.lock().unwrap();
+        let id = fixture.find(READER);
+        assert_eq!(fixture.items[&id].1, USER_PASSWORD);
+        assert_eq!(fixture.mutations, [Mutation::Create(id)]);
+        id
+    };
+
+    save_user(&s, "reader", ROTATED_PASSWORD).await;
+    synced(&app, &fake, 3).await;
+    {
+        let fixture = fake.fixture.lock().unwrap();
+        assert_eq!(fixture.items[&reader].1, ROTATED_PASSWORD);
+        assert_eq!(
+            fixture.mutations,
+            [Mutation::Create(reader), Mutation::Edit(reader)]
+        );
+    }
+
+    destroy_connection(&s).await;
+    synced(&app, &fake, 4).await;
+    {
+        let fixture = fake.fixture.lock().unwrap();
+        assert_eq!(fixture.items.keys().copied().collect::<Vec<_>>(), [owner]);
+        assert_eq!(
+            fixture.mutations,
+            [
+                Mutation::Create(reader),
+                Mutation::Edit(reader),
+                Mutation::Delete(reader)
+            ]
+        );
+    }
+    let status = tool(&app, "vault-status", json!({})).await;
+    assert_eq!(status["data"]["items"], 0);
+    assert!(status["data"]["last_synced_at"].is_string());
+    assert_operations_hold_none_of(FIXTURE_SECRETS).await;
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_user_lifecycle_does_nothing_while_disabled(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    assert_eq!(
+        app.post("/api/v1/extensions/vault/disable").await.status(),
+        StatusCode::OK
+    );
+    save_user(&s, "reader", USER_PASSWORD).await;
+    save_user(&s, "reader", ROTATED_PASSWORD).await;
+    destroy_connection(&s).await;
+    let fake = app.resolve::<FakeBw>().await;
+    let fixture = fake.fixture.lock().unwrap();
+    assert_eq!(fixture.sessions, 1, "only Vault setup opened a session");
+    assert!(fixture.mutations.is_empty());
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_user_mutations_coalesce_during_a_sync(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    let fake = app.resolve::<FakeBw>().await;
+    let (entered, waiting) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *fake.pause.lock().unwrap() = Some(Pause {
+        entered,
+        resume: paused,
+    });
+    save_user(&s, "reader", USER_PASSWORD).await;
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, reply) = call(&s, Method::POST, "/api/v1/vault/sync", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["code"], "extension.busy");
+    save_user(&s, "reader", "fixture-intermediate-password").await;
+    save_user(&s, "reader", ROTATED_PASSWORD).await;
+    save_user(&s, "viewer", USER_PASSWORD).await;
+    resume.send(()).unwrap();
+
+    synced(&app, &fake, 3).await;
+    let fixture = fake.fixture.lock().unwrap();
+    let reader = fixture.find(READER);
+    let viewer = fixture.find("database-user:1:viewer");
+    assert_eq!(fixture.items[&reader].1, ROTATED_PASSWORD);
+    assert_eq!(fixture.items[&viewer].1, USER_PASSWORD);
+    assert_eq!(
+        fixture.mutations,
+        [
+            Mutation::Create(reader),
+            Mutation::Edit(reader),
+            Mutation::Create(viewer)
+        ]
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn vault_database_user_sync_failure_is_visible_until_manual_repair(app: Application) {
+    let s = lifecycle_setup(&app).await;
+    let fake = app.resolve::<FakeBw>().await;
+    save_user(&s, "reader", USER_PASSWORD).await;
+    synced(&app, &fake, 2).await;
+    let id = {
+        let mut fixture = fake.fixture.lock().unwrap();
+        let id = fixture.find(READER);
+        fixture.fail_delete = Some(id);
+        id
+    };
+
+    destroy_connection(&s).await;
+    synced(&app, &fake, 3).await;
+    let status = tool(&app, "vault-status", json!({})).await;
+    assert_eq!(status["data"]["last_error"], "vault.bw_failed");
+    assert_eq!(status["data"]["items"], 1);
+
+    let retry = tool(&app, "vault-sync", json!({})).await;
+    settled(
+        &app,
+        &retry["operation"],
+        "vault.sync",
+        OperationStatus::Succeeded,
+    )
+    .await;
+    synced(&app, &fake, 4).await;
+    let status = tool(&app, "vault-status", json!({})).await;
+    assert!(status["data"]["last_error"].is_null());
+    assert_eq!(status["data"]["items"], 0);
+    let fixture = fake.fixture.lock().unwrap();
+    assert!(fixture.items.is_empty());
+    assert_eq!(
+        fixture.mutations,
+        [Mutation::Create(id), Mutation::Delete(id)]
+    );
 }

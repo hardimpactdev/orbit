@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use laravel::{crypt::Encrypted, db::Connection, model::FillValue};
 use orbit_extension::{HostResult, Refusal};
@@ -95,9 +95,23 @@ pub(super) async fn mappings(db: &Connection) -> HostResult<Mappings> {
         .collect()
 }
 
-pub(super) async fn record_sync(db: &Connection, mappings: Mappings) -> HostResult<()> {
+pub(super) async fn record_sync(
+    db: &Connection,
+    mappings: Mappings,
+    targets: Option<BTreeSet<String>>,
+) -> HostResult<()> {
     db.transaction(async |tx| {
-        tx.query("DELETE FROM vault_items").statement().await?;
+        let full = targets.is_none();
+        if let Some(targets) = targets {
+            for source in targets {
+                tx.query("DELETE FROM vault_items WHERE source = ?1")
+                    .bind(source)
+                    .statement()
+                    .await?;
+            }
+        } else {
+            tx.query("DELETE FROM vault_items").statement().await?;
+        }
         for (source, id) in mappings {
             tx.query("INSERT INTO vault_items (source, item_id) VALUES (?1, ?2)")
                 .bind(source)
@@ -105,9 +119,14 @@ pub(super) async fn record_sync(db: &Connection, mappings: Mappings) -> HostResu
                 .statement()
                 .await?;
         }
-        tx.query("UPDATE vault_setups SET last_synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), last_error = NULL WHERE id = 1")
-            .statement()
-            .await?;
+        // A targeted success does not resolve a failure for another source. Full sync repairs the collection.
+        tx.query(
+            "UPDATE vault_setups SET last_synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                  last_error = CASE WHEN ?1 THEN NULL ELSE last_error END WHERE id = 1",
+        )
+        .bind(full)
+        .statement()
+        .await?;
         Ok(())
     })
     .await
@@ -137,7 +156,7 @@ async fn encrypt(value: String) -> HostResult<Encrypted<String>> {
         .map_err(database_error)
 }
 
-fn database_error(_: laravel::Error) -> Refusal {
+pub(super) fn database_error(_: laravel::Error) -> Refusal {
     storage_error()
 }
 

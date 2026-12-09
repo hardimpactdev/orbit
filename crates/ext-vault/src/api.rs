@@ -4,12 +4,10 @@ use orbit_extension::{Host, HostResult, Refusal};
 use serde::Serialize;
 
 use crate::{
-    SLUG, reconcile,
+    LOCK, SLUG, reconcile,
     setup::{BwAdapter, Setup},
     store,
 };
-
-const LOCK: &str = "collection";
 
 #[derive(Serialize)]
 pub(super) struct Data<T> {
@@ -71,10 +69,10 @@ pub(super) async fn sync(
                 let mapped = store::mappings(&db).await?;
                 let (_, synced) = setup
                     .run(adapter, move |bw, collection| {
-                        reconcile::sync(bw, collection, credentials, &mapped)
+                        reconcile::sync(bw, collection, credentials, &mapped, None)
                     })
                     .await?;
-                store::record_sync(&db, synced).await
+                store::record_sync(&db, synced, None).await
             }
             .await;
             if let Err(error) = &result {

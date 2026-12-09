@@ -224,3 +224,21 @@ fn no_core_node_role_names_an_extension_workload() {
         );
     }
 }
+
+#[test]
+fn vault_sync_uses_no_polling_timers() {
+    let mut files = Vec::new();
+    sources(&crates_dir().join("ext-vault/src"), &mut files);
+    files.push(crates_dir().join("gateway/src/extensions.rs"));
+    for path in files {
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            for timer in ["sleep", "sleep_until", "interval", "interval_at"] {
+                assert!(
+                    !names(line, timer),
+                    "{} names {timer}: {line}",
+                    path.display()
+                );
+            }
+        }
+    }
+}

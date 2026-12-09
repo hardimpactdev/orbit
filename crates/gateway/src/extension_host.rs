@@ -3,11 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
-use laravel::{crypt::Encrypted, db::Connection};
+use laravel::{
+    crypt::Encrypted,
+    db::{Connection, Row},
+};
 use orbit_extension::{
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DockerProcess, Host, HostLock,
-    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
-    ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret, live::PendingEvent,
+    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseUser, DockerProcess,
+    Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus,
+    ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -30,6 +33,27 @@ impl GatewayHost {
 
 fn db_error(error: laravel::Error) -> Refusal {
     api::ApiError::from(error).into()
+}
+
+fn credential(row: &Row, kind: DatabaseCredentialKind) -> HostResult<Option<DatabaseCredential>> {
+    let password: Encrypted<String> = row.try_get(7).map_err(db_error)?;
+    let password = password.into_inner();
+    if password.is_empty() {
+        return Ok(None);
+    }
+    let port = u16::try_from(row.try_get::<i64>(4).map_err(db_error)?)
+        .map_err(|_| Refusal::new(500, "internal", "The database server port is invalid."))?;
+    Ok(Some(DatabaseCredential {
+        connection_id: row.try_get(0).map_err(db_error)?,
+        slug: row.try_get(1).map_err(db_error)?,
+        kind,
+        driver: row.try_get(2).map_err(db_error)?,
+        host: row.try_get(3).map_err(db_error)?,
+        port,
+        database: row.try_get(5).map_err(db_error)?,
+        username: row.try_get(6).map_err(db_error)?,
+        password: Secret::new(password),
+    }))
 }
 
 fn operation_facts(op: db::Operation) -> OperationFacts {
@@ -172,33 +196,40 @@ impl Host for GatewayHost {
             .map_err(db_error)?;
             let mut credentials = Vec::with_capacity(rows.len());
             for row in rows {
-                let password: Encrypted<String> = row.try_get(7).map_err(db_error)?;
-                let password = password.into_inner();
-                if password.is_empty() {
-                    continue;
-                }
-                let port =
-                    u16::try_from(row.try_get::<i64>(4).map_err(db_error)?).map_err(|_| {
-                        Refusal::new(500, "internal", "The database server port is invalid.")
-                    })?;
                 let kind = if row.try_get::<bool>(8).map_err(db_error)? {
                     DatabaseCredentialKind::User
                 } else {
                     DatabaseCredentialKind::Owner
                 };
-                credentials.push(DatabaseCredential {
-                    connection_id: row.try_get(0).map_err(db_error)?,
-                    slug: row.try_get(1).map_err(db_error)?,
-                    kind,
-                    driver: row.try_get(2).map_err(db_error)?,
-                    host: row.try_get(3).map_err(db_error)?,
-                    port,
-                    database: row.try_get(5).map_err(db_error)?,
-                    username: row.try_get(6).map_err(db_error)?,
-                    password: Secret::new(password),
-                });
+                credentials.extend(credential(&row, kind)?);
             }
             Ok(credentials)
+        })
+    }
+
+    fn database_user_credential<'a>(
+        &'a self,
+        user: &'a DatabaseUser,
+    ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>> {
+        Box::pin(async move {
+            // A connection in the process of being removed still owns its users until deletion commits.
+            let row = db::sql(
+                "SELECT c.id, c.slug, c.driver, s.address, s.port, c.database, u.username, u.password
+                 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
+                 JOIN database_servers s ON s.id = c.server_id
+                 WHERE u.connection_id = ?1 AND u.username = ?2 AND c.driver IN ('pgsql', 'mysql')
+                   AND s.address <> '' AND c.database <> '' AND u.username <> '' AND u.username <> c.username",
+            )
+            .map_err(db_error)?
+            .bind(user.connection_id)
+            .bind(&user.username)
+            .select_one()
+            .await
+            .map_err(db_error)?;
+            match row {
+                Some(row) => credential(&row, DatabaseCredentialKind::User),
+                None => Ok(None),
+            }
         })
     }
 
@@ -372,6 +403,24 @@ impl Host for GatewayHost {
                     "Another request holds this extension resource.",
                 )
             })
+    }
+
+    fn lock<'a>(
+        &'a self,
+        extension: &'static str,
+        key: &str,
+    ) -> BoxFuture<'a, HostResult<HostLock>> {
+        let key = Key::new(ResourceKind::Extension(extension), key);
+        Box::pin(async move {
+            outside_transaction()?;
+            let claim = self
+                .state
+                .locks
+                .claim([key], None)
+                .await
+                .expect("an untimed extension claim waits until free");
+            Ok(HostLock::new(claim))
+        })
     }
 
     fn extension_enabled<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {

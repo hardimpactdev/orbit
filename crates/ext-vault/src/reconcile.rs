@@ -12,13 +12,17 @@ pub(super) fn sync(
     collection: Collection,
     credentials: Vec<DatabaseCredential>,
     mapped: &Mappings,
+    targets: Option<&BTreeSet<String>>,
 ) -> Result<Mappings, Error> {
     let active = in_collection(bw.list(collection.id)?, collection);
     let trash = in_collection(bw.list_trash(collection.id)?, collection);
-    let mapped_ids: BTreeSet<_> = mapped.values().copied().collect();
+    let mapped_sources: BTreeMap<_, _> = mapped
+        .iter()
+        .map(|(source, id)| (*id, source.as_str()))
+        .collect();
     let mut candidates = BTreeMap::new();
     for (id, item) in &active {
-        if !mapped_ids.contains(id)
+        if !mapped_sources.contains_key(id)
             && let Some(source) = item.source.as_deref().filter(|source| managed(source))
         {
             candidates.entry(source).or_insert(*id);
@@ -42,8 +46,12 @@ pub(super) fn sync(
 
     let kept: BTreeSet<_> = synced.values().copied().collect();
     for (id, item) in active.into_iter().chain(trash) {
+        let source = mapped_sources
+            .get(&id)
+            .copied()
+            .or_else(|| item.source.as_deref().filter(|source| managed(source)));
         if !kept.contains(&id)
-            && (mapped_ids.contains(&id) || item.source.as_deref().is_some_and(managed))
+            && source.is_some_and(|source| targets.is_none_or(|targets| targets.contains(source)))
         {
             bw.delete(id)?;
         }
@@ -85,11 +93,15 @@ fn identity(credential: &DatabaseCredential) -> Option<(String, String)> {
             Some((format!("database-connection:{id}"), credential.slug.clone()))
         }
         DatabaseCredentialKind::User => Some((
-            format!("database-user:{id}:{}", credential.username),
+            user_source(id, &credential.username),
             format!("{} ({})", credential.slug, credential.username),
         )),
         _ => None,
     }
+}
+
+pub(super) fn user_source(connection_id: i64, username: &str) -> String {
+    format!("database-user:{connection_id}:{username}")
 }
 
 fn managed(source: &str) -> bool {
