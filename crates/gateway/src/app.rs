@@ -247,6 +247,7 @@ pub fn serve(
             presence::start(&state)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
+            crate::api::github::spawn_webhook_catchup((*state).clone());
             operations::resume(&state).await?;
             crate::node_maintenance::recover_receipts().await?;
             laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
@@ -326,6 +327,18 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         withdraw_mailpit: Some(|state, node, out| {
             Box::pin(crate::api::routes::mailpit::withdraw(state, node, out))
         }),
+        create_github_webhook_route: Some(|state, domain, node, gateway| {
+            Box::pin(crate::api::routes::github_webhook::ensure(
+                state, domain, node, gateway,
+            ))
+        }),
+        restore_github_webhook_route: Some(|state, previous| {
+            Box::pin(crate::api::routes::github_webhook::restore(state, previous))
+        }),
+        destroy_github_webhook_routes: Some(|state, cleanup| {
+            Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
+        }),
+        catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
     };
     state.access_hooks = Arc::new(vec![Arc::new(operations::conn::AccessRemoval)]);
     state
@@ -667,7 +680,12 @@ mod tests {
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
+            "DROP TABLE github_webhook_deliveries".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
             "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
+            "ALTER TABLE routes DROP COLUMN github_webhook".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite_known INTEGER NOT NULL DEFAULT 0".to_owned(),
             "ALTER TABLE processes ADD COLUMN rendered_projection TEXT".to_owned(),

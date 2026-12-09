@@ -386,12 +386,21 @@ mod tests {
                 db::github::insert_app(
                     &github_identity(),
                     "app-key-plain",
-                    Some("hook-plain"),
+                    None,
                     chrono::Utc::now()
                 )
                 .await
                 .unwrap()
             );
+            db::github::set_webhook(
+                github_identity().app_id,
+                "hook-plain",
+                "hooks.example.com",
+                1,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
             let raw: String = sql("SELECT private_key FROM github_app")
                 .unwrap()
                 .scalar()

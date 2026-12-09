@@ -29,9 +29,12 @@ pub struct Route {
     /// Whether the app-dev role owns this Route.
     #[serde(skip)]
     pub mailpit: bool,
-    /// Path filter and TLS identity for an extension-managed proxy.
+    /// Path filter and TLS identity for a managed proxy.
     #[serde(skip)]
     pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
+    /// Owned by the GitHub App webhook lifecycle, including unbound Routes awaiting cleanup.
+    #[serde(skip)]
+    pub github_webhook: bool,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -52,6 +55,7 @@ fn row(r: &Row) -> Result<Route> {
             .map(|value| serde_json::from_str(&value))
             .transpose()
             .map_err(|error| laravel::Error::msg(error.to_string()))?,
+        github_webhook: r.try_get::<i64>(12)? != 0,
     })
 }
 
@@ -116,11 +120,30 @@ pub async fn restrict_proxy(id: i64, policy: &orbit_proto::ingress::RestrictedPr
     Ok(())
 }
 
+/// Marks a Route as owned by the GitHub App webhook, in the transaction that creates it.
+pub async fn mark_github_webhook(id: i64) -> Result<()> {
+    sql("UPDATE routes SET github_webhook = 1 WHERE id = ?1")?
+        .bind(id)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Lists Routes owned by the GitHub App webhook, including ones no longer referenced by the App.
+pub async fn github_webhook_route_ids() -> Result<Vec<i64>> {
+    sql("SELECT id FROM routes WHERE github_webhook = 1 ORDER BY id")?
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect()
+}
+
 /// Keeps the projections that decode a Route in the same column order.
 macro_rules! select_routes {
     ($tail:literal) => {
         concat!(
-            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, restricted_proxy FROM routes ",
+            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, restricted_proxy, github_webhook FROM routes ",
             $tail
         )
     };

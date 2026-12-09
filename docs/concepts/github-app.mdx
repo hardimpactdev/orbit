@@ -13,14 +13,15 @@ Each Orbit Gateway can own one GitHub App to authenticate with GitHub without pu
 
 A Gateway owns at most one public GitHub App. Its API calls go to `ORBIT_GITHUB_API_URL`, which defaults to `https://api.github.com` (and can point to another GitHub API origin when needed).
 
-When Orbit registers a new App through a manifest, it requests seven permissions:
+When Orbit registers a new App through a manifest, it requests these permissions:
 
 - `actions: read`
-- `administration: read`
+- `administration: write`
 - `checks: read`
 - `contents: write`
 - `metadata: read`
 - `pull_requests: write`
+- `statuses: read`
 - `workflows: write`
 
 Rather than handing out broad credentials, the Gateway signs a 9-minute RS256 App JWT in memory and mints a short-lived installation token (at most 1 hour) narrowed to one repository and only the permissions that step needs. Any token GitHub returns with extra permissions, a write permission when read-only was requested, or a lifetime longer than 1 hour is rejected and never used.
@@ -56,13 +57,16 @@ To move an existing GitHub App onto this Gateway without creating a new App or r
 | [`github:app:sync`](/api/github/app-sync) | `github-app-sync` | yes | List up to 10 pages of 100 installations from GitHub and update `observed_at`. |
 | [`github:app:adopt`](/api/github/app-adopt) | — | yes (secrets redacted) | Adopt an existing App over HTTP with its current key. |
 | [`github:app:destroy`](/api/github/app-destroy) | `github-app-destroy` | yes | Forget this Gateway's copy of the App and return its GitHub `settings_url`. |
+| `PUT /api/v1/github/app/webhook` | — | yes (secrets redacted) | Configure the public webhook Route and signing secret. |
+| `DELETE /api/v1/github/app/webhook` | `github-app-webhook-delete` | yes | Withdraw the managed Route and clear the Gateway's webhook configuration. |
+| `POST /api/v1/github/app/webhook/catchup` | `github-app-webhook-catchup` | yes | Ask GitHub to retry eligible failed deliveries. |
 | [`github:webhook`](/api/github/webhook) | — | no | Receive signed GitHub App webhooks. |
 
-None of these endpoints contact a node or start an Operation; each answers within the request.
+Webhook configuration and removal wait for the required Route Operations before responding.
 
 [`github:app:show`](/api/github/app-show) reports `installations_status` as `"unknown"` before the first sync, `"current"` for 5 minutes after `observed_at`, and `"stale"` after 5 minutes. When [`github:app:sync`](/api/github/app-sync) cannot reach GitHub or rejects a malformed installation row, it returns `503 github.unavailable` and keeps the previous stored list intact.
 
-[`github:app:destroy`](/api/github/app-destroy) deletes only this Gateway's copy of the App, its encrypted key and webhook secret, its installations, and any pending registration. GitHub offers no API to delete an App registration, so the response returns `settings_url` where the owner can delete it on GitHub when no longer needed.
+[`github:app:destroy`](/api/github/app-destroy) withdraws the managed webhook Route and deletes the Gateway's copy of the App, its credentials, installations, delivery history, and any pending registration. GitHub offers no API to delete an App registration, so the response returns `settings_url` where the owner can delete it on GitHub when no longer needed.
 
 ## Webhook
 
@@ -72,7 +76,29 @@ None of these endpoints contact a node or start an Operation; each answers withi
 - **Event routing:**
   - `ping` returns `200 OK` with `handled: "pong"`.
   - `installation`, `installation_repositories`, and `installation_target` re-read all installations from GitHub using the same check as `github:app:sync` and return `200 OK` with `handled: "synced"` and the installation count (or `503 github.unavailable` if GitHub fails, so GitHub marks the delivery failed for redelivery).
-  - All other events return `202 Accepted` with `handled: "ignored"` without contacting GitHub, because the Gateway reads checks and commits on demand.
+  - Eligible check, status, pull request, and merge group events can schedule task PR merge Operations. The Gateway returns `202 Accepted` with `handled: "scheduled"` or `handled: "ignored"`.
+  - A repeated successful non-ping delivery with the same `X-GitHub-Delivery` GUID returns `200 OK` with `handled: "duplicate"`.
+
+### Manage the webhook
+
+Call `PUT /api/v1/github/app/webhook` with a `domain` that resolves to the ingress Node. The managed Route forwards only `/api/v1/github/webhook` over HTTPS to the Gateway's WireGuard address. GitHub receives the URL and signing secret by default.
+
+| Field | Required | Behavior |
+| --- | --- | --- |
+| `domain` | Yes | Lowercase public DNS hostname. Fleet and Cluster suffixes and IP literals are rejected. |
+| `node` | No | Online Node with the active `ingress` role. Defaults to the single active ingress Node. |
+| `webhook_secret` | When `sync_github` is false | Use 16–256 printable ASCII characters without spaces. With GitHub sync enabled, the Gateway generates 48 random characters when omitted. |
+| `sync_github` | No | Defaults to `true`. Set to `false` when you configure the same URL and secret in GitHub yourself. |
+
+PUT returns the public App view with `webhook_domain`, `webhook_url`, and `webhook_route_id`. The response has `Cache-Control: no-store`. If GitHub rejects the update, the Gateway restores the previous configuration and returns `502 github.unavailable`. With `sync_github: false`, a missing signing secret returns `422 validation_failed` with details for `webhook_secret`.
+
+Call `DELETE /api/v1/github/app/webhook` to withdraw the Route and clear the signing secret and webhook fields on the Gateway. The response is the updated public App view. PUT and DELETE both return `404 github.app_missing` for a valid request when the Gateway has no App.
+
+### Catch up on deliveries
+
+Call `POST /api/v1/github/app/webhook/catchup` to run a pass immediately. The Gateway also runs a pass at startup and when an ingress Node comes online. It checks up to five pages of GitHub deliveries since the later of 24 hours ago and the initial webhook configuration time. A secret rotation or Route move preserves that time.
+
+A pass skips deliveries the Gateway has already handled, deliveries with a successful GitHub attempt, and deliveries with at least three failed attempts. It asks GitHub to retry up to 50 eligible deliveries, oldest first. The response's `data` contains `checked`, `redelivered`, and `skipped` counts by delivery GUID. All three are zero when the Gateway has no App or signing secret.
 
 ## Required checks
 
@@ -126,7 +152,7 @@ The Gateway keeps a 45-minute in-RAM installation-token cache keyed by installat
 | `github.signature_invalid` | `401` | Webhook `X-Hub-Signature-256` header is missing, malformed, or does not match. |
 | `github.key_invalid` | `500` | The stored App private key cannot sign an RS256 JWT. |
 | `github.not_installed` | `409` | The App is not installed on the target repository. |
-| `github.unavailable` | `503` | GitHub could not be reached, rejected the App JWT, or returned a malformed or oversized response. |
+| `github.unavailable` | `502` or `503` | GitHub failed during webhook setup or catch-up (`502`) or installation sync (`503`). |
 | `source.github_app_denied` | Operation error | An Instance action's repository is private and the App is not installed on it. |
 
 ## Why it works this way

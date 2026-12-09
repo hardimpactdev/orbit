@@ -138,6 +138,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
         json!({"url": "https://hooks.example/api/v1/github/webhook", "active": true})
     );
     assert_eq!(manifest["default_permissions"]["checks"], "read");
+    assert_eq!(manifest["default_permissions"]["administration"], "write");
     assert_eq!(manifest["default_permissions"]["issues"], "read");
     assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
     assert_eq!(
@@ -150,7 +151,8 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
             "merge_group",
             "pull_request_review",
             "pull_request_review_comment",
-            "issue_comment"
+            "issue_comment",
+            "push"
         ])
     );
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;
@@ -477,6 +479,16 @@ async fn deliver(
     body: &str,
     signature: Option<String>,
 ) -> (StatusCode, Value) {
+    deliver_with_guid(s, event, body, signature, None).await
+}
+
+async fn deliver_with_guid(
+    s: &TestState,
+    event: &str,
+    body: &str,
+    signature: Option<String>,
+    guid: Option<&str>,
+) -> (StatusCode, Value) {
     let mut req = s
         .app
         .request(Method::POST, "/api/v1/github/webhook")
@@ -485,6 +497,9 @@ async fn deliver(
         .body(body.to_owned());
     if let Some(sig) = signature {
         req = req.header("x-hub-signature-256", sig);
+    }
+    if let Some(guid) = guid {
+        req = req.header("x-github-delivery", guid);
     }
     let res = req.await;
     (
@@ -541,6 +556,48 @@ async fn webhooks_are_signature_checked_and_installation_events_sync(app: Applic
     let _http = client::fake().with("api.github.com/*", client::failed_connection());
     let (status, _) = deliver(&s, "installation", body, Some(signature(body.as_bytes()))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn delivery_guid_deduplicates_successes_and_allows_retries(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
+    let http = client::fake()
+        .with(
+            "api.github.com/app/installations?*",
+            client::sequence().push(503).push(installations_page()),
+        )
+        .prevent_stray_requests();
+    let guid = "630e8e7c-643b-403e-ad05-fc8de806ddad";
+    let deliver = |event| deliver_with_guid(&s, event, "{}", Some(signature(b"{}")), Some(guid));
+
+    for _ in 0..2 {
+        let (status, body) = deliver("ping").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["handled"], "pong");
+    }
+    assert!(!gdb::has_delivery(guid).await.unwrap());
+
+    let (status, _) = deliver("installation").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!gdb::has_delivery(guid).await.unwrap());
+
+    let (a, b) = tokio::join!(deliver("installation"), deliver("installation"));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    let handles = [
+        a.1["data"]["handled"].clone(),
+        b.1["data"]["handled"].clone(),
+    ];
+    assert!(handles.contains(&json!("synced")));
+    assert!(handles.contains(&json!("duplicate")));
+    assert!(gdb::has_delivery(guid).await.unwrap());
+    http.assert_sent_count(2);
+
+    let (status, _) = deliver_with_guid(&s, "installation", "{}", None, Some(guid)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = deliver("ping").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["handled"], "pong");
 }
 
 fn check_runs(runs: Value) -> Value {

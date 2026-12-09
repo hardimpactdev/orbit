@@ -910,21 +910,9 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             outside_transaction()?;
-            let mut releases = self.state.locks.releases(Some(timeout));
-            loop {
-                let operation = self.operation(id).await?.ok_or_else(|| {
-                    Refusal::new(404, "not_found", format!("Operation {id} not found."))
-                })?;
-                if operation.status != OperationStatus::Running {
-                    return Ok(operation);
-                }
-                if !releases.next().await {
-                    return Err(Refusal::conflict(
-                        "operation.running",
-                        "The Operation is still running.",
-                    ));
-                }
-            }
+            Ok(operation_facts(
+                crate::operations::wait_settled(&self.state, id, timeout).await?,
+            ))
         })
     }
 

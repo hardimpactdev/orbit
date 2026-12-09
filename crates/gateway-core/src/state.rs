@@ -209,6 +209,9 @@ const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_se
 pub struct AppState {
     pub nats: async_nats::Client,
     pub hooks: Hooks,
+    /// Accepted GitHub redeliveries awaiting a new attempt in GitHub's history.
+    pub github_webhook_replays:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
     /// The orders and receipts streams.
     pub bus: Arc<bus::Bus>,
     /// The NATS subject prefix shared with every agent.
@@ -278,6 +281,7 @@ impl AppState {
             .context("load the Gateway's SSH key (<ORBIT_SSH_KEY_DIR>/gateway)")?;
         Ok(Self {
             hooks: Hooks::default(),
+            github_webhook_replays: Arc::default(),
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
@@ -327,6 +331,7 @@ impl AppState {
             .expect("a retrying client connects lazily");
         Self {
             hooks: Hooks::default(),
+            github_webhook_replays: Arc::default(),
             bus: Arc::new(bus::Bus::new(
                 nats.clone(),
                 orbit_proto::DEFAULT_SUBJECT_PREFIX,
@@ -375,6 +380,10 @@ pub struct Hooks {
     pub rebind_bridge: Option<RebindBridge>,
     pub publish_mailpit: Option<PublishMailpit>,
     pub withdraw_mailpit: Option<WithdrawMailpit>,
+    pub create_github_webhook_route: Option<CreateGitHubWebhookRoute>,
+    pub restore_github_webhook_route: Option<RestoreGitHubWebhookRoute>,
+    pub destroy_github_webhook_routes: Option<DestroyGitHubWebhookRoutes>,
+    pub catchup_github_webhooks: Option<fn(AppState)>,
 }
 
 use crate::db;
@@ -393,6 +402,39 @@ pub type PublishMailpit =
     for<'a> fn(&'a AppState, &'a db::Node) -> BoxFuture<'a, Result<(), JobError>>;
 pub type WithdrawMailpit =
     for<'a> fn(&'a AppState, &'a str, &'a serde_json::Value) -> BoxFuture<'a, Result<(), JobError>>;
+
+/// The Route and the Operation that must settle before saving a webhook binding.
+#[derive(Debug)]
+pub struct GitHubWebhookRoute {
+    pub id: i64,
+    pub operation: Option<db::Operation>,
+    /// The original projection when the existing hostname is republished in place.
+    pub previous: Option<db::routes::Route>,
+}
+
+/// Publishes or reuses the public Route for the App webhook.
+pub type CreateGitHubWebhookRoute = fn(
+    &AppState,
+    String,
+    String,
+    std::net::IpAddr,
+) -> BoxFuture<'_, api::ApiResult<GitHubWebhookRoute>>;
+
+/// Restores the previous projection of a republished webhook Route.
+pub type RestoreGitHubWebhookRoute =
+    fn(&AppState, db::routes::Route) -> BoxFuture<'_, api::ApiResult<()>>;
+
+/// Selects managed webhook Routes to withdraw after a rollback, configuration change or deletion.
+#[derive(Clone, Copy, Debug)]
+pub enum GitHubWebhookCleanup {
+    Only(i64),
+    Except(i64),
+    All,
+}
+
+/// Withdraws the selected managed webhook Routes.
+pub type DestroyGitHubWebhookRoutes =
+    fn(&AppState, GitHubWebhookCleanup) -> BoxFuture<'_, api::ApiResult<()>>;
 
 pub async fn refresh_vpn_after_commit() -> db::Result<()> {
     laravel::db::after_commit(|| async {

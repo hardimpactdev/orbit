@@ -64,6 +64,10 @@ pub enum ResourceKind {
     WebsocketRegistry,
     /// An app's attachment, rotation or removal.
     WebsocketApp,
+    /// Mutations of the singleton GitHub App webhook binding.
+    GitHubWebhook,
+    /// One in-flight handler for a signed GitHub delivery GUID.
+    GitHubDelivery,
     /// A claim scoped to an extension-owned resource.
     Extension(&'static str),
 }

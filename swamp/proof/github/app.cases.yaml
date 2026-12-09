@@ -1,5 +1,5 @@
 # GitHub App manifest registration, browser callback, adoption, status show, installation sync,
-# teardown, and HMAC-authenticated webhook receiver.
+# teardown, webhook management, catch-up, and HMAC-authenticated webhook receiver.
 command: github:app:show
 commands:
   - github:app:install
@@ -8,6 +8,9 @@ commands:
   - github:app:sync
   - github:app:adopt
   - github:app:destroy
+  - github:app:webhook:set
+  - github:app:webhook:delete
+  - github:app:webhook:catchup
   - github:webhook
 chart: github/app
 target: gateway
@@ -54,6 +57,52 @@ cases:
             status: 404
             code: github.webhook_unconfigured
             request: none
+    expect: []
+
+  - id: manage-and-catch-up-on-webhooks-without-an-app
+    batch: fresh-fleet
+    read_only: true
+    covers:
+      - "PUT /api/v1/github/app/webhook rejects a manual configuration without a signing secret and refuses a valid request when the App is missing"
+      - "DELETE /api/v1/github/app/webhook refuses when the App is missing"
+      - "POST /api/v1/github/app/webhook/catchup returns zero delivery counts when the App is missing"
+    summary: Check webhook configuration validation and missing-App behavior without starting Route Operations.
+    act:
+      - api:
+          method: PUT
+          path: github/app/webhook
+          body: {domain: hooks.example.com, sync_github: false}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+            json:
+              - path: error.details.webhook_secret
+                equals: ["Provide webhook_secret when sync_github is false."]
+      - api:
+          method: PUT
+          path: github/app/webhook
+          body: {domain: hooks.example.com}
+          expect:
+            status: 404
+            code: github.app_missing
+            request: none
+      - api:
+          method: DELETE
+          path: github/app/webhook
+          expect:
+            status: 404
+            code: github.app_missing
+            request: none
+      - api:
+          method: POST
+          path: github/app/webhook/catchup
+          expect:
+            status: 200
+            request: none
+            json:
+              - path: data
+                equals: {checked: 0, redelivered: 0, skipped: 0}
     expect: []
 
   - id: install-starts-pending-registration-and-serves-manifest

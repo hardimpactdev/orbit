@@ -26,6 +26,9 @@ use crate::db::github::{self as gdb, App, Registration};
 use crate::github::{self, Credentials, GitHubError};
 
 mod merge_events;
+mod webhook_management;
+
+pub use webhook_management::{catchup_webhooks, spawn_webhook_catchup};
 
 /// How long a registration waits for GitHub's redirect: GitHub's one-time code is good for an hour.
 const REGISTRATION_LIFETIME: TimeDelta = TimeDelta::hours(1);
@@ -44,6 +47,22 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.get("github:app:show", "/github/app", show);
     route.post("github:app:sync", "/github/app/sync", sync);
     route.delete("github:app:destroy", "/github/app", destroy);
+    route.put(
+        "github:app:webhook:set",
+        "/github/app/webhook",
+        webhook_management::set,
+    );
+    route.http_only("github:app:webhook:set");
+    route.delete(
+        "github:app:webhook:delete",
+        "/github/app/webhook",
+        webhook_management::delete,
+    );
+    route.post(
+        "github:app:webhook:catchup",
+        "/github/app/webhook/catchup",
+        webhook_management::catchup,
+    );
 }
 
 /// The routes whose browser state or webhook signature identifies the caller.
@@ -135,6 +154,7 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
             "status": "pending",
             "name": null, "slug": null, "app_id": null, "owner": null, "url": null, "settings_url": null,
             "webhook_configured": false,
+            "webhook_domain": null, "webhook_url": null, "webhook_route_id": null,
             "installations": [], "installations_status": "unknown", "observed_at": null,
         });
     };
@@ -148,6 +168,9 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
         "url": id.url,
         "settings_url": settings_url(id),
         "webhook_configured": app.webhook_secret.is_some(),
+        "webhook_domain": app.webhook_domain.as_deref(),
+        "webhook_url": app.webhook_domain.as_deref().map(webhook_management::webhook_url),
+        "webhook_route_id": app.webhook_route_id,
         "installations": app.installations.clone().unwrap_or_default(),
         "installations_status": installations_status(app.observed_at, now),
         "observed_at": observed(app.observed_at),
@@ -326,7 +349,7 @@ fn manifest(r: &Registration) -> Value {
         "public": true,
         "default_permissions": {
             "actions": "read",
-            "administration": "read",
+            "administration": "write",
             "checks": "read",
             "contents": "write",
             "metadata": "read",
@@ -339,7 +362,8 @@ fn manifest(r: &Registration) -> Value {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
         manifest["default_permissions"]["issues"] = json!("read");
         manifest["default_permissions"]["merge_queues"] = json!("read");
-        manifest["default_events"] = json!(merge_events::EVENTS);
+        let events: Vec<_> = merge_events::EVENTS.into_iter().chain(["push"]).collect();
+        manifest["default_events"] = json!(events);
     }
     manifest
 }
@@ -569,12 +593,24 @@ pub async fn sync_data(state: &AppState) -> ApiResult<Value> {
 
 /// `github:app:destroy`: deletes the App's identity, key, webhook secret and installation list from the Gateway.
 /// GitHub offers no API that deletes an App registration, so the answer carries the page where the owner deletes it.
-async fn destroy() -> ApiResult {
-    Ok(data(destroy_data().await?))
+async fn destroy(state: Inject<AppState>) -> ApiResult {
+    Ok(data(destroy_data(&state).await?))
 }
 
-pub async fn destroy_data() -> ApiResult<Value> {
-    let app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+pub async fn destroy_data(state: &AppState) -> ApiResult<Value> {
+    let _claim = webhook_management::configure_claim(state)?;
+    let app = stored_app().await?.ok_or_else(app_missing)?;
+    if app.webhook_route_id.is_some() || state.hooks.destroy_github_webhook_routes.is_some() {
+        webhook_management::destroy_routes(
+            state,
+            orbit_gateway_core::state::GitHubWebhookCleanup::All,
+        )
+        .await?;
+    }
+    let mut app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+    app.webhook_secret = None;
+    app.webhook_domain = None;
+    app.webhook_route_id = None;
     github::read_cache::resolve()
         .await
         .map_err(github_error)?
@@ -624,14 +660,40 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     if event == "ping" {
         return Ok(data(json!({"event": event, "handled": "pong"})).into_response());
     }
-    if INSTALLATION_EVENTS.contains(&event.as_str()) {
-        let count = refresh(&state).await?;
+    let guid = headers
+        .get("x-github-delivery")
+        .and_then(|value| value.to_str().ok())
+        .filter(|guid| !guid.trim().is_empty());
+    let _delivery = if let Some(guid) = guid {
+        use crate::locks::{Key, ResourceKind};
+        let claim = state
+            .locks
+            .claim([Key::new(ResourceKind::GitHubDelivery, guid)], None)
+            .await
+            .map_err(|_| ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR))?;
+        if gdb::has_delivery(guid).await? {
+            return Ok(data(json!({"event": event, "handled": "duplicate"})).into_response());
+        }
+        Some(claim)
+    } else {
+        None
+    };
+    let response = handle_delivery(&state, &event, &body).await?;
+    if let Some(guid) = guid {
+        gdb::record_delivery(guid, None, &event, Utc::now()).await?;
+    }
+    Ok(response)
+}
+
+async fn handle_delivery(state: &AppState, event: &str, body: &[u8]) -> ApiResult<Response> {
+    if INSTALLATION_EVENTS.contains(&event) {
+        let count = refresh(state).await?;
         return Ok(
             data(json!({"event": event, "handled": "synced", "installations": count}))
                 .into_response(),
         );
     }
-    let started = merge_events::handle(&event, &body).await?;
+    let started = merge_events::handle(event, body).await?;
     let handled = if started > 0 { "scheduled" } else { "ignored" };
     Ok((
         StatusCode::ACCEPTED,

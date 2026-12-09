@@ -13,6 +13,7 @@ pub mod release;
 pub mod repository;
 pub mod runners;
 pub mod task_pr;
+pub mod webhooks;
 
 pub mod token;
 
