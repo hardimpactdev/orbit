@@ -2331,7 +2331,7 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
         const GIB: u64 = 1 << 30;
         Ok(match kind {
             action::INSTANCE_CAPACITY_READ => json!({
-                "mem_available": 8 * GIB, "swap_free": 0, "swap": false,
+                "mem_available": 8 * GIB,
                 "pool": {"total": 100 * GIB, "used": 85 * GIB},
                 "preparation": null, "live": null, "live_build_bytes": null,
             }),

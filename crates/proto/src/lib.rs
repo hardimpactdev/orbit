@@ -15,6 +15,7 @@ pub mod health_check;
 pub mod kv;
 pub mod object;
 pub mod pki;
+pub mod production;
 pub mod role_settings;
 pub mod rpc;
 pub mod seal;

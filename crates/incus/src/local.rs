@@ -143,6 +143,27 @@ impl Local {
         }
     }
 
+    /// Lists instance names in one project without fetching each instance's configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the project name is invalid or Incus cannot list its instances.
+    pub fn instance_names(&self, project: &str, deadline: Instant) -> Result<Vec<String>, Failure> {
+        crate::resources(&[project])?;
+        let project = encoded(project);
+        let path = format!("/1.0/instances?project={project}");
+        let listed: Vec<String> = self.query(&path, deadline)?;
+        let suffix = format!("?project={project}");
+        Ok(listed
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.strip_prefix("/1.0/instances/")?;
+                let name = name.strip_suffix(&suffix).unwrap_or(name);
+                (!name.is_empty() && !name.contains(['/', '?'])).then(|| name.to_owned())
+            })
+            .collect())
+    }
+
     /// `GET <path>`: the metadata of a sync answer, as `incus query <path>` prints it.
     ///
     /// # Errors

@@ -81,7 +81,6 @@ pub fn base(s: &Settings) -> Base {
         storage: format!("{}/caddy", s.lib()),
         http_port: s.http_port,
         https_port: s.https_port,
-        production: crate::executor::route::production(&s),
         authority: authority(&s),
     }
 }

@@ -96,7 +96,7 @@ pub use instance::{
 pub use local::{Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;
-pub use pool::{pool_ensure, pool_read, PoolRead};
+pub use pool::{pool_ensure, pool_read, PoolRead, PoolSpace};
 pub use pool::{EnsureInput as PoolRequest, Input as PoolQuery};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use profile::{EnsureInput as ProfileRequest, ReadInput as ProfileQuery};

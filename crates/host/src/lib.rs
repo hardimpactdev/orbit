@@ -50,7 +50,9 @@ pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::{file_ensure, read_file_source, FileEnsure};
 pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed, PackageEnsure};
-pub use probe::{probe, probe_status, ProbeHeader, ProbeRequest, ProbeResponse, ProbeStatus};
+pub use probe::{
+    probe, probe_once, probe_status, ProbeHeader, ProbeRequest, ProbeResponse, ProbeStatus,
+};
 pub use publish::{file_publish, FileMode};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure, ManagerEnsure, UnitEnsure, UnitState};

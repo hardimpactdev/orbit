@@ -57,7 +57,7 @@ pub struct ReleaseParams {
     pub branch: String,
     /// The Route domains the release answers for, with their publication.
     pub routes: Vec<RouteSpec>,
-    /// `/up` for a Laravel app, else `/`.
+    /// The production readiness path.
     pub health_path: String,
     pub application: String,
     pub web: Web,
@@ -123,13 +123,8 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     {
         return Err("params.application and params.web must be inside the workspace".into());
     }
-    if !p.health_path.starts_with('/')
-        || !p
-            .health_path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._~%=-".contains(&b))
-    {
-        return Err("params.health_path is not a path".into());
+    if p.health_path != orbit_proto::production::HEALTH_PATH {
+        return Err("params.health_path must be /up".into());
     }
     if p.routes.is_empty()
         || p.routes.iter().any(|r| {
@@ -349,7 +344,7 @@ mod tests {
             ("branch", json!("-x")),
             ("repository_url", json!("ssh://git.test/x")),
             ("application", json!("/etc")),
-            ("health_path", json!("up")),
+            ("health_path", json!("/")),
             ("routes", json!([])),
             (
                 "routes",

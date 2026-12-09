@@ -1,11 +1,12 @@
 //! The node's release containers and files as [`Releases`]: every Incus operation goes through `orbit-incus` over its
 //! Unix socket (`instance_create`, `instance_ensure`, `instance_read`, `config_ensure`, `device_ensure`,
-//! `snapshot_ensure`, `volume_ensure`, `acl_ensure`, `Local::query`, `Inner::exec_as`), and HTTP probes, file writes
+//! `snapshot_ensure`, `volume_ensure`, `acl_ensure`, `Local` file, pool and exec methods), and HTTP probes, file writes
 //! and locks go through `orbit-host` (`probe`, `probe_status`, `file_publish`, `lock_exclusive`). Ported from Orbit's
 //! `release-container.py` (`candidate`, `wake`, `rest`, `resume`, `retire`, `address`) and `instance-release-guest.py`
 //! (`checkout`, `links`, `digest`).
 
 use orbit_proto::ActionError;
+use orbit_proto::production::{Capacity, Memory, Pool};
 
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -141,46 +142,6 @@ fn lock(path: &Path) -> Result<Lock, ActionError> {
         ),
         _ => format!("lock {path_str}: {f}").into(),
     })
-}
-
-fn local(socket: Option<&str>) -> orbit_incus::Local {
-    socket.map_or_else(orbit_incus::Local::default, orbit_incus::Local::at)
-}
-
-/// Lists the container names in `project` through `GET /1.0/instances?project=<project>`.
-fn list_containers(socket: Option<&str>, project: &str) -> Result<Vec<String>, ActionError> {
-    let url = format!("/1.0/instances?project={project}");
-    let listed: Vec<String> = local(socket)
-        .query(&url, Instant::now() + Duration::from_secs(60))
-        .map_err(incus::incus_error)?;
-    let suffix = format!("?project={project}");
-    Ok(listed
-        .iter()
-        .filter_map(|entry| {
-            let rest = entry.strip_prefix("/1.0/instances/")?;
-            let name = if project == "default" {
-                rest
-            } else {
-                rest.strip_suffix(suffix.as_str()).unwrap_or(rest)
-            };
-            (!name.is_empty() && !name.contains(['/', '?'])).then(|| name.to_owned())
-        })
-        .collect())
-}
-
-/// Reads storage pool space resources through `GET /1.0/storage-pools/<pool>/resources`.
-fn pool_resources(socket: Option<&str>, pool: &str) -> Result<Value, ActionError> {
-    local(socket)
-        .query(
-            &format!("/1.0/storage-pools/{pool}/resources"),
-            Instant::now() + Duration::from_secs(30),
-        )
-        .map_err(|f| {
-            ActionError::coded(
-                "deployment.node_capacity",
-                format_args!("{}", incus::incus_error(f)),
-            )
-        })
 }
 
 /// Ensures the given configuration keys on `name` through [`orbit_incus::config_ensure`].
@@ -363,7 +324,10 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
     let project = project(s);
     let release = format!("instance-{id}-");
     let mut removed = Vec::new();
-    for name in list_containers(None, &project)? {
+    for name in Local::default()
+        .instance_names(&project, Instant::now() + Duration::from_secs(60))
+        .map_err(incus::incus_error)?
+    {
         let mine = name == prep_name(id)
             || name.strip_prefix(&release).is_some_and(|rest| {
                 rest.len() == 12 && rest.bytes().all(|b| b.is_ascii_hexdigit())
@@ -412,101 +376,103 @@ fn mirror(s: &Settings, id: u64) -> String {
     format!("{}/release-repositories/{id}.git", s.lib())
 }
 
-/// `instance.capacity_read`: the node's free memory and pool space and what its release containers really hold, for the
-/// Gateway's capacity check. A running container's memory is its cgroup's charge less its file cache, plus its swap; a
-/// stopped one holds none.
+/// Reports the host, pool and cgroup measurements that the Gateway uses to admit a deploy.
 pub fn capacity_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let id = params["instance_id"]
         .as_u64()
         .filter(|i| *i > 0)
         .ok_or("params.instance_id is required")?;
-    let s = &ctx.roles;
-    let meminfo = fs::read_to_string("/proc/meminfo")
+    let figures = capacity_figures(&ctx.roles, id)
         .map_err(|e| ActionError::coded("deployment.node_capacity", format_args!("{e}")))?;
-    let field = |key: &str| -> Result<u64, ActionError> {
-        meminfo
-            .lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-            .map(|kb| kb * 1024)
-            .ok_or_else(|| {
-                ActionError::coded(
-                    "deployment.node_capacity",
-                    format_args!("no {key} in /proc/meminfo"),
-                )
-            })
-    };
-    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
-    let pool = instances::pool(s, FLAVOR);
-    let resources = pool_resources(None, &pool)?;
-    let inventory: Inventory =
-        read_json(&Paths::new(s, id).private.join("inventory.json"))?.unwrap_or_default();
-    let project = project(s);
+    serde_json::to_value(figures).map_err(|e| ActionError::from(e.to_string()))
+}
 
-    let measure = |name: &str| -> Result<Value, ActionError> {
-        let Some(c) = incus::instance(&project, name)? else {
-            return Ok(Value::Null);
-        };
-        if c.status == "Stopped" {
-            return Ok(json!({"status": "Stopped", "held": 0, "swap": 0}));
-        }
-        let group = format!("/sys/fs/cgroup/lxc.payload.{project}_{name}");
-        let read =
-            |f: &str| fs::read_to_string(format!("{group}/{f}")).map_err(|e| format!("{f}: {e}"));
-        let stat = read("memory.stat").map_err(|e| {
-            ActionError::coded(
-                "deployment.node_capacity",
-                format_args!("cannot measure {name}: {e}"),
-            )
-        })?;
-        let stat_of = |k: &str| {
-            stat.lines()
-                .find_map(|l| {
-                    l.strip_prefix(k)?
-                        .strip_prefix(' ')?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-                .unwrap_or(0)
-        };
-        let current: u64 = read("memory.current")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .ok_or_else(|| {
-                ActionError::coded(
-                    "deployment.node_capacity",
-                    format_args!("cannot measure {name}"),
-                )
-            })?;
-        let swap: u64 = read("memory.swap.current")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        let held = current.saturating_sub(stat_of("active_file") + stat_of("inactive_file"));
-        Ok(json!({"status": c.status, "held": held, "swap": swap}))
-    };
-    let live = match &inventory.live {
-        Some(sha) => measure(&release_name(id, sha))?,
-        None => Value::Null,
-    };
-    let record: Option<Record> = match &inventory.live {
-        Some(sha) => read_json(
-            &Paths::new(s, id)
-                .private
-                .join(format!("{}.json", release_name(id, sha))),
-        )?,
+fn capacity_figures(s: &Settings, id: u64) -> Result<Capacity, ActionError> {
+    let meminfo = fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
+    let mem_available = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .ok_or("cannot read MemAvailable from /proc/meminfo")?;
+    let pool = instances::pool(s, FLAVOR);
+    let space = Local::default()
+        .pool_space(&pool, Instant::now() + Duration::from_secs(30))
+        .map_err(incus::incus_error)?;
+    let paths = Paths::new(s, id);
+    let inventory: Inventory =
+        read_json(&paths.private.join("inventory.json"))?.unwrap_or_default();
+    let project = project(s);
+    let preparation_name = prep_name(id);
+    let preparation = match incus::instance(&project, &preparation_name)? {
+        Some(container) => container_memory(&project, &preparation_name, &container.status)?,
         None => None,
     };
-    Ok(json!({
-        "mem_available": field("MemAvailable")?,
-        "swap_free": field("SwapFree")?,
-        "swap": swaps.lines().count() > 1,
-        "pool": {"total": resources["space"]["total"], "used": resources["space"]["used"]},
-        "preparation": measure(&prep_name(id))?,
-        "live": live,
-        "live_build_bytes": record.map(|r| r.build_bytes),
-    }))
+    let (live, live_build_bytes) = match &inventory.live {
+        Some(sha) => {
+            let name = release_name(id, sha);
+            let container = incus::instance(&project, &name)?
+                .ok_or_else(|| format!("the live release {name} is missing"))?;
+            let memory = container_memory(&project, &name, &container.status)?;
+            let record: Record = read_json(&paths.private.join(format!("{name}.json")))?
+                .ok_or_else(|| format!("the live release {name} has no build record"))?;
+            (memory, Some(record.build_bytes))
+        }
+        None => (None, None),
+    };
+    Ok(Capacity {
+        mem_available,
+        pool: Pool {
+            total: space.total,
+            used: space.used,
+        },
+        preparation,
+        live,
+        live_build_bytes,
+    })
+}
+
+fn container_memory(
+    project: &str,
+    name: &str,
+    status: &str,
+) -> Result<Option<Memory>, ActionError> {
+    if status == "Stopped" {
+        return Ok(None);
+    }
+    let group = PathBuf::from(format!("/sys/fs/cgroup/lxc.payload.{project}_{name}"));
+    read_memory(&group)
+        .map(Some)
+        .map_err(|e| format!("cannot measure {name}: {e}").into())
+}
+
+fn read_memory(group: &Path) -> Result<Memory, String> {
+    let read =
+        |file: &str| fs::read_to_string(group.join(file)).map_err(|e| format!("{file}: {e}"));
+    let counter = |file: &str| {
+        read(file)?
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("{file}: {e}"))
+    };
+    let stat = read("memory.stat")?;
+    let stat_of = |key: &str| {
+        stat.lines()
+            .find_map(|line| {
+                line.strip_prefix(key)?
+                    .strip_prefix(' ')?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .ok_or_else(|| format!("cannot read {key} from memory.stat"))
+    };
+    Ok(Memory {
+        current: counter("memory.current")?,
+        active_file: stat_of("active_file")?,
+        inactive_file: stat_of("inactive_file")?,
+        swap: counter("memory.swap.current")?,
+    })
 }
 
 /// One production Instance's release containers and files, for one action.
@@ -967,7 +933,7 @@ fn probe_ready(
                 break;
             }
             let order = readiness_probe_order(address, health_path, &r.domain, left_ms.min(5_000));
-            if let Err(failure) = orbit_host::probe(system, &order) {
+            if let Err(failure) = orbit_host::probe_once(system, &order) {
                 last = format!("{} ({})", r.domain, failure.detail);
                 round = false;
                 break;
@@ -1087,6 +1053,22 @@ fn observe_public_statuses(
                 })
         })
         .collect()
+}
+
+fn check_candidate_identity(
+    container: &incus::Present,
+    identity: &[(String, &str)],
+) -> Result<(), ActionError> {
+    if identity
+        .iter()
+        .any(|(key, value)| container.config.get(key).map(String::as_str) != Some(*value))
+    {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "the candidate differs from the sealed build",
+        ));
+    }
+    Ok(())
 }
 
 impl Releases for Node<'_> {
@@ -1219,8 +1201,7 @@ impl Releases for Node<'_> {
             (format!("{KEY}commit"), sha),
             (format!("{KEY}artifact"), artifact),
         ];
-        let present = incus::instance(&self.project, &name)?;
-        if present.is_none() {
+        if incus::instance(&self.project, &name)?.is_none() {
             let held = incus::instance(&self.project, &prep)?.ok_or_else(|| {
                 ActionError::coded("deployment.selection_invalid", "preparation is gone")
             })?;
@@ -1257,33 +1238,17 @@ impl Releases for Node<'_> {
             })
             .map_err(incus::incus_error)?;
         }
-        // The copy carries the seal's identity; it becomes the candidate here, also when a crash came between.
-        let mut held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
-        let key = |k: &str| held.config.get(&format!("{KEY}{k}")).map(String::as_str);
-        if key("role") != Some("candidate")
-            && key("commit") == Some(sha)
-            && key("operation") == Some(op)
-        {
+        let held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
+        check_candidate_identity(&held, &identity)?;
+        if held.config.get(&format!("{KEY}role")).map(String::as_str) != Some("candidate") {
             self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
-            held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
-        }
-        if held.config.get(&format!("{KEY}commit")).map(String::as_str) != Some(sha)
-            || held.config.get(&format!("{KEY}role")).map(String::as_str) != Some("candidate")
-        {
-            return Err(ActionError::coded(
-                "deployment.selection_invalid",
-                "the candidate's identity differs",
-            ));
         }
         if held.status != "Running" {
-            // A copy gets its own machine id before its first start, and its files shifted back by preparation's map:
-            // Incus copies them as they are on disk but drops the copy's record of the map (as a development clone).
-            if held.config.contains_key("volatile.last_state.power") {
-                self.start(&name)?;
-            } else {
+            if !held.config.contains_key("volatile.last_state.power") {
                 own_machine_id(&self.project, &name)?;
-                start_container(&self.project, &name, Some(&prep))?;
             }
+            // Incus preserves the disk ID map on local copies. Its native start handles the ZFS and btrfs mappings.
+            self.start(&name)?;
         }
         // The copy owns its root disk now: the seal goes, also on a resumed run.
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
@@ -1470,42 +1435,27 @@ impl Releases for Node<'_> {
         live: Option<&str>,
     ) -> Result<(), ActionError> {
         let caddy = crate::caddy::node(self.s());
-        let switch = |dial: Option<crate::caddy::Dial>| {
-            crate::caddy::block_on(caddy.switch_release(self.id, dial))?.map(drop)
-        };
-        let saved = crate::caddy::block_on(caddy.release(self.id))??;
-        let saved_link = fs::read_link(self.paths.root.join("live")).ok();
-        let link = |target: Option<PathBuf>| -> Result<(), ActionError> {
-            let path = self.paths.root.join("live");
-            match target {
-                None => match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("remove the live link: {e}").into()),
-                },
-                Some(target) => {
-                    let next = self.paths.root.join(".live.next");
-                    let _ = fs::remove_file(&next);
-                    symlink(&target, &next).map_err(|e| format!("link: {e}"))?;
-                    fs::rename(&next, &path).map_err(|e| format!("link: {e}"))?;
-                }
+        crate::caddy::block_on(
+            caddy.switch_release(self.id, upstream.map(crate::caddy::Dial::http)),
+        )??;
+        // The release journal restores the previous route and link together if publishing this link fails.
+        let path = self.paths.root.join("live");
+        match live {
+            None => match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove the live link: {e}").into()),
+            },
+            Some(sha) => {
+                let next = self.paths.root.join(".live.next");
+                let _ = fs::remove_file(&next);
+                symlink(self.name(sha), &next).map_err(|e| format!("link: {e}"))?;
+                fs::rename(&next, &path).map_err(|e| format!("link: {e}"))?;
             }
-            Ok(File::open(&self.paths.root)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| e.to_string())?)
-        };
-        // Caddy switches first, in one PATCH per site under the admin mutex; then the link follows what serves.
-        switch(upstream.map(crate::caddy::Dial::http))?;
-        if let Err(e) = link(live.map(|sha| PathBuf::from(self.name(sha)))) {
-            let restored = switch(saved)
-                .map_err(ActionError::from)
-                .and_then(|()| link(saved_link));
-            return Err(match restored {
-                Ok(()) => e,
-                Err(r) => format!("{e}; putting the previous upstream back failed too: {r}").into(),
-            });
         }
-        Ok(())
+        Ok(File::open(&self.paths.root)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?)
     }
 
     fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), ActionError> {
@@ -2628,19 +2578,76 @@ mod tests {
             json!({"space": {"total": 1000, "used": 250}}),
         );
         assert_eq!(
-            list_containers(Some(&socket), "orbit-releases").expect("list"),
+            Local::at(&socket)
+                .instance_names("orbit-releases", Instant::now() + Duration::from_secs(30))
+                .expect("list"),
             vec!["prepare-instance-4", "instance-4-aaaaaaaaaaaa"]
         );
-        let res = pool_resources(Some(&socket), "orbit-releases").expect("pool resources");
-        assert_eq!(res["space"]["total"], 1000);
-        assert_eq!(res["space"]["used"], 250);
+        let res = Local::at(&socket)
+            .pool_space("orbit-releases", Instant::now() + Duration::from_secs(30))
+            .expect("pool resources");
+        assert_eq!(res.total, 1000);
+        assert_eq!(res.used, 250);
+    }
+
+    #[test]
+    fn candidate_identity_requires_the_sealed_artifact() {
+        let identity = [
+            (format!("{KEY}commit"), "revision"),
+            (format!("{KEY}artifact"), "artifact"),
+        ];
+        let mut candidate = incus::Present {
+            status: String::from("Stopped"),
+            config: identity
+                .iter()
+                .map(|(key, value)| (key.clone(), (*value).to_owned()))
+                .collect(),
+            snapshots: Vec::new(),
+        };
+        check_candidate_identity(&candidate, &identity).unwrap();
+        candidate
+            .config
+            .insert(format!("{KEY}artifact"), "different".into());
+        assert_eq!(
+            check_candidate_identity(&candidate, &identity)
+                .unwrap_err()
+                .code(),
+            "deployment.selection_invalid"
+        );
+    }
+
+    #[test]
+    fn memory_measurement_reports_raw_counters_and_rejects_missing_file_cache_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path();
+        fs::write(group.join("memory.current"), "1000\n").unwrap();
+        fs::write(group.join("memory.swap.current"), "20\n").unwrap();
+        fs::write(
+            group.join("memory.stat"),
+            "inactive_file 250\nactive_file 50\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_memory(group).unwrap(),
+            Memory {
+                current: 1000,
+                swap: 20,
+                inactive_file: 250,
+                active_file: 50
+            }
+        );
+        fs::write(group.join("memory.stat"), "inactive_file 250\n").unwrap();
+        assert!(read_memory(group).unwrap_err().contains("active_file"));
     }
 
     #[test]
     fn probe_ready_uses_host_probe_for_three_consecutive_200_rounds() {
-        // First route gets 500 across its 5s probe window, resetting streak; then 3 clean rounds of 200 across 2 routes.
-        let mut replies = vec![(Some(0), b"500".to_vec()); 25];
-        replies.extend(std::iter::repeat_n((Some(0), b"200".to_vec()), 6));
+        // The second round fails on its second route. It resets the first successful round.
+        let replies = [
+            "200", "200", "200", "204", "200", "200", "200", "200", "200", "200",
+        ]
+        .map(|code| (Some(0), code.as_bytes().to_vec()))
+        .into();
         let system = FakeProbeSystem::new(replies);
         let routes = vec![route("a.orbit", "private"), route("b.orbit", "public")];
         probe_ready(
@@ -2652,7 +2659,7 @@ mod tests {
         )
         .expect("3 rounds of 200");
         let curls = system.curls();
-        assert!(!curls.is_empty());
+        assert_eq!(curls.len(), 10);
         for argv in &curls {
             assert_eq!(argv[0], "/usr/bin/curl");
             assert_eq!(argv[1], "-q");
@@ -2667,10 +2674,10 @@ mod tests {
                 Some("http://10.253.0.41:8080/up")
             );
         }
-        // A 302 redirect never satisfies exact 200.
-        let redirect = FakeProbeSystem::new(vec![(Some(0), b"302".to_vec()); 100]);
+        // A non-200 success status never satisfies readiness.
+        let other_success = FakeProbeSystem::new(vec![(Some(0), b"204".to_vec()); 100]);
         let err = probe_ready(
-            &redirect,
+            &other_success,
             "10.253.0.41",
             "/up",
             &[route("a.orbit", "private")],
@@ -2678,7 +2685,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message().starts_with("deployment.not_ready:"), "{err}");
-        assert!(!redirect.curls().is_empty());
+        assert!(!other_success.curls().is_empty());
     }
 
     #[test]

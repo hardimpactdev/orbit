@@ -63,6 +63,39 @@ pub fn pool_read(input: &Input) -> Result<PoolRead, Failure> {
     Ok(PoolRead { driver, config })
 }
 
+/// Bytes reported for an Incus storage pool by its storage driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct PoolSpace {
+    /// Total space the driver reports for this pool.
+    pub total: u64,
+    /// Space the driver reports in use.
+    pub used: u64,
+}
+
+impl crate::Local {
+    /// Reads the pool's byte counts with `GET /1.0/storage-pools/<pool>/resources`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pool name is invalid or Incus cannot report its space.
+    pub fn pool_space(
+        &self,
+        pool: &str,
+        deadline: std::time::Instant,
+    ) -> Result<PoolSpace, Failure> {
+        #[derive(Deserialize)]
+        struct PoolResources {
+            space: PoolSpace,
+        }
+
+        resources(&[pool])?;
+        let path = format!("/1.0/storage-pools/{}/resources", encode(pool));
+        let resources: PoolResources = self.query(&path, deadline)?;
+        Ok(resources.space)
+    }
+}
+
 fn default_driver() -> String {
     "btrfs".to_owned()
 }

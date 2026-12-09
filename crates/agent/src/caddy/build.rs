@@ -3,7 +3,7 @@
 //! Instance's swapped upstream), the websocket role's servers and the certificate authority of private sites.
 //!
 //! A development site dials its container or the agent's `wake.sock` while it sleeps. A production site reads its
-//! live release from `{file.<production>/<id>/upstream}`. A full load from the Gateway only replaces the sites,
+//! live release from the agent state. A full load from the Gateway only replaces the sites,
 //! preserving sleeping swaps and live releases.
 //!
 //! Caddy counts each host's requests (`metrics.per_host`), which date an Instance's last visit ([`super::metrics`]).
@@ -40,9 +40,6 @@ pub struct Base {
     pub storage: String,
     pub http_port: u16,
     pub https_port: u16,
-    /// The folder of the development sites' upstream files; `route-<id>` holds the address site `id` proxies to.
-    /// The folder of the production Instances' files; `<id>/upstream` holds the live release's address.
-    pub production: String,
     /// The Fleet Root CA and the node's intermediate, as files Caddy reads. Without them Caddy makes its own
     /// [`AUTHORITY`].
     pub authority: Option<Authority>,
@@ -87,7 +84,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut private = Vec::new();
     let mut public = Vec::new();
     for site in &sites {
-        let inner = site_routes(base, state, site);
+        let inner = site_routes(state, site);
         https.push(Route {
             id: Some(route_id(site.id)),
             matches: vec![host(&site.domain)],
@@ -243,11 +240,6 @@ pub fn without_handlers(config: &Config, ids: &[i64]) -> Config {
     out
 }
 
-/// The file that holds production Instance `instance_id`'s live release address, which Caddy reads on each request.
-pub fn release_file(base: &Base, instance_id: u64) -> String {
-    format!("{}/{instance_id}/upstream", base.production)
-}
-
 fn host(domain: &str) -> Matcher {
     Matcher {
         host: vec![domain.to_owned()],
@@ -255,37 +247,17 @@ fn host(domain: &str) -> Matcher {
     }
 }
 
-/// What Caddy dials for `site`: a production release's upstream file, a local wake socket, or the site's own URL.
-pub fn upstream(base: &Base, state: &State, site: &Site) -> Option<Dial> {
+/// What Caddy dials for this site.
+pub fn upstream(state: &State, site: &Site) -> Option<Dial> {
+    if let Some(id) = site.release {
+        return state.releases.get(&id).cloned();
+    }
     if let Some(swap) = site.instance_id.and_then(|id| state.sleeping.get(&id)) {
         return Some(swap.clone());
     }
-    match (site.release, &site.upstream) {
-        (Some(id), _) => state
-            .releases
-            .contains_key(&id)
-            .then(|| Dial::http(format!("{{file.{}}}", release_file(base, id)))),
-        (None, Some(url)) => Dial::from_url(url).ok(),
-        (None, None) => None,
-    }
-}
-
-/// The upstream files Caddy reads for production releases.
-pub fn upstream_files(base: &Base, state: &State) -> BTreeMap<String, String> {
-    let mut files = BTreeMap::new();
-    for site in state.sites.values() {
-        if let Some(file) = upstream_file(base, state, site) {
-            files.insert(file.0, file.1);
-        }
-    }
-    files
-}
-
-/// The upstream file of one site and what it holds, when Caddy reads the site's upstream from a file.
-pub fn upstream_file(base: &Base, state: &State, site: &Site) -> Option<(String, String)> {
-    let id = site.release?;
-    let live = state.releases.get(&id)?;
-    Some((release_file(base, id), live.address.clone()))
+    site.upstream
+        .as_deref()
+        .and_then(|url| Dial::from_url(url).ok())
 }
 
 /// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release). A development
@@ -296,8 +268,8 @@ pub fn ingress_check_path(id: uuid::Uuid) -> String {
     format!("/__orbit/ingress/{id}")
 }
 
-fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
-    let application = match upstream(base, state, site) {
+fn site_routes(state: &State, site: &Site) -> Vec<Route> {
+    let application = match upstream(state, site) {
         Some(dial) => proxy(&dial),
         None => Handler::StaticResponse {
             status_code: 503,
@@ -344,8 +316,10 @@ fn proxy(dial: &Dial) -> Handler {
 
 fn transport(dial: &Dial, long: bool) -> Transport {
     Transport {
-        protocol: "http",
-        network_proxy: NetworkProxy { from: "none" },
+        protocol: "http".into(),
+        network_proxy: NetworkProxy {
+            from: "none".into(),
+        },
         read_timeout: long.then_some(HOUR),
         response_header_timeout: long.then_some(HOUR),
         tls: dial.tls.then_some(TransportTls {}),

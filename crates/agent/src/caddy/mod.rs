@@ -8,12 +8,9 @@
 //! - The Gateway's set of sites ([`Caddy::reconcile`]) replaces the agent's, except the sites it names as kept (another
 //!   Operation changes them). Every change keeps what only the agent knows (the merge rule in [`build`]): a sleeping
 //!   Instance's swapped upstream and each production Instance's live release.
-//! - A change that touches only some sites' handlers (a custom Route's new target, a production Instance's first
-//!   release) is one `PATCH /id/route-<id>` per touched route. Any other change (a new or removed Route, a new domain,
-//!   another publication) is one `POST /load` of the whole configuration, since it also changes the TLS policies or
-//!   the server list. [`Caddy::bootstrap`] always loads the whole configuration.
-//! - Development power and address changes patch the affected routes. Caddy reads a production release's upstream
-//!   from its file ([`build::upstream_files`]), so a switch between releases only replaces that file.
+//! - Production release switches and switch-backs use `PATCH /id/route-<id>` for each affected route. Development
+//!   power and address changes also patch routes. A new or removed site can change TLS policy or the listener list,
+//!   so site reconciliation can use `POST /load`. [`Caddy::bootstrap`] always loads the whole configuration.
 //!
 //! Caddy saves every applied configuration and starts from the last one (`caddy run --resume`), so a reboot serves
 //! the same routes before the agent runs.
@@ -190,33 +187,95 @@ impl Caddy {
         held.commit(next, &touched).await
     }
 
-    /// The live release of production Instance `instance_id`.
+    /// Returns the recorded live release after checking Caddy's installed routes.
     pub async fn release(&self, instance_id: u64) -> Result<Option<Dial>, String> {
-        Ok(self
-            .hold()
-            .await?
-            .state()
-            .releases
-            .get(&instance_id)
-            .cloned())
+        let held = self.hold().await?;
+        let state = held.state();
+        let routes = build::config(&self.base(), state);
+        for (id, expected) in release_routes(&routes, state, instance_id) {
+            if self.admin.route(&id).await.map_err(|e| e.to_string())? != expected {
+                return Err(format!(
+                    "caddy.release_mismatch: {id} differs from the recorded release"
+                ));
+            }
+        }
+        Ok(state.releases.get(&instance_id).cloned())
     }
 
-    /// Switches production Instance `instance_id`'s sites to `release` (`None`: they answer 503). Caddy reads the live
-    /// release's address from the Instance's file on each request, so a switch between releases replaces that file
-    /// and reloads nothing; only the first release and the last one change the configuration (`PATCH /id/route-<id>`).
+    /// Sets the upstream of the Instance's published routes (`None` serves 503).
     pub async fn switch_release(
         &self,
         instance_id: u64,
         release: Option<Dial>,
     ) -> Result<Applied, String> {
         let mut held = self.hold().await?;
-        let mut state = held.state().clone();
-        let touched = state.sites_of(instance_id);
+        let mut next = held.state().clone();
+        let serving = release.is_some();
         match release {
-            Some(dial) => state.releases.insert(instance_id, dial),
-            None => state.releases.remove(&instance_id),
+            Some(dial) => next.releases.insert(instance_id, dial),
+            None => next.releases.remove(&instance_id),
         };
-        held.commit(state, &touched).await
+
+        let config = build::config(&self.base(), &next);
+        let routes = release_routes(&config, &next, instance_id);
+        if serving && routes.is_empty() {
+            return Err("deployment.route_unavailable: no production route to switch".into());
+        }
+
+        // Read every affected object before writing. Retrying after a crash uses Caddy's actual config, even if the
+        // change reached Caddy before we could save the new state.
+        let mut changes = Vec::new();
+        for (id, route) in routes {
+            let previous = self.admin.route(&id).await.map_err(|e| e.to_string())?;
+            if previous != route {
+                changes.push((id, previous, route));
+            }
+        }
+        let cached = held.guard.applied.take();
+        let mut attempted = 0;
+        let mut state_write_attempted = false;
+        let result = async {
+            for (id, _, route) in &changes {
+                attempted += 1;
+                self.admin
+                    .patch_id(id, route)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if held.state() != &next {
+                state_write_attempted = true;
+                next.write(&self.state_path)?;
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+
+        if let Err(mut error) = result {
+            // A lost response can mean a patch took effect. Restore even the last attempted object.
+            for (id, previous, _) in changes[..attempted].iter().rev() {
+                if let Err(failure) = self.admin.patch_id(id, previous).await {
+                    error.push_str(&format!("; restoring {id} failed: {failure}"));
+                }
+            }
+            // Publishing the state may fail at the directory sync after the rename has already happened.
+            if state_write_attempted
+                && State::read(&self.state_path).is_ok_and(|on_disk| on_disk == next)
+                && let Err(failure) = held.state().write(&self.state_path)
+            {
+                error.push_str(&format!("; restoring the saved routes failed: {failure}"));
+            }
+            return Err(error);
+        }
+        held.guard.state = Some(next);
+        // A release switch only verifies its own objects, so it cannot initialize the whole-config cache.
+        if cached.is_some() {
+            held.guard.applied = Some(config);
+        }
+        Ok(if changes.is_empty() {
+            Applied::Unchanged
+        } else {
+            Applied::Patched
+        })
     }
 
     /// Swaps Instance `instance_id`'s sites to `upstream` while it sleeps (`Some`), or back to their own (`None`). It
@@ -269,28 +328,8 @@ impl Held<'_> {
     ) -> Result<Applied, String> {
         let base = self.caddy.base();
         let after = build::config(&base, &next);
-        let staged = build::upstream_files(&base, &next);
-        // A newly loaded route can read its upstream file as soon as Caddy starts serving it.
-        let applied = match write_files(&staged) {
-            Ok(()) => self.apply_config(&after, touched, reread).await,
-            Err(error) => Err(error),
-        };
-        let applied = match applied {
-            Ok(applied) => applied,
-            Err(error) => {
-                let previous = build::upstream_files(&base, self.state());
-                let restore = write_files(&previous);
-                let remove = remove_files(&staged, &previous);
-                let mut error = error;
-                for failure in [restore, remove].into_iter().filter_map(Result::err) {
-                    error.push_str(&format!("; restoring upstream files failed: {failure}"));
-                }
-                return Err(error);
-            }
-        };
+        let applied = self.apply_config(&after, touched, reread).await?;
         if self.state() != &next {
-            // Caddy no longer dials the files of gone sites and releases.
-            remove_files(&build::upstream_files(&base, self.state()), &staged)?;
             next.write(&self.caddy.state_path)?;
             self.guard.state = Some(next);
         }
@@ -363,44 +402,18 @@ impl Held<'_> {
     }
 }
 
-/// Replaces each upstream file whose content differs, whole, readable by Caddy. Reads every file first, so a file
-/// that is missing or stale (an agent that starts after an upgrade) is written even when the state did not change.
-fn write_files(files: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
-    for (path, address) in files {
-        let file = std::path::Path::new(path);
-        if std::fs::read(file).is_ok_and(|now| now == address.as_bytes()) {
-            continue;
-        }
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        orbit_host::file_publish(
-            file,
-            address.as_bytes(),
-            orbit_host::FileMode {
-                owner: None,
-                mode: 0o644,
-            },
-        )
-        .map_err(|e| format!("write {}: {e}", file.display()))?;
-    }
-    Ok(())
-}
-
-/// Removes the files in `before` that `after` no longer has.
-fn remove_files(
-    before: &std::collections::BTreeMap<String, String>,
-    after: &std::collections::BTreeMap<String, String>,
-) -> Result<(), String> {
-    for path in before.keys().filter(|p| !after.contains_key(*p)) {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("remove {path}: {e}")),
-        }
-    }
-    Ok(())
+/// The HTTPS routes and coexistence twins of this production Instance.
+fn release_routes(
+    config: &config::Config,
+    state: &State,
+    instance_id: u64,
+) -> Vec<(String, config::Route)> {
+    state
+        .sites
+        .values()
+        .filter(|site| site.release == Some(instance_id))
+        .flat_map(|site| build::site_objects(config, site.id))
+        .collect()
 }
 
 /// The domain two sites share, if any.

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The whole configuration `POST /load` takes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -86,39 +86,39 @@ pub struct TrustedProxies {
 }
 
 /// One route: its matchers and handlers. `@id` names the Route's top-level routes.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Route {
     #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    #[serde(rename = "match", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "match", default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<Matcher>,
     pub handle: Vec<Handler>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
 }
 
 /// A matcher set: every set field must match.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Matcher {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<Matcher>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteIp {
     pub ranges: Vec<String>,
 }
 
 /// The handlers Orbit uses.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "handler", rename_all = "snake_case")]
 pub enum Handler {
     Subroute {
@@ -127,7 +127,7 @@ pub enum Handler {
     ReverseProxy(Box<ReverseProxy>),
     StaticResponse {
         status_code: u16,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<String>,
@@ -135,7 +135,7 @@ pub enum Handler {
 }
 
 /// `reverse_proxy`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ReverseProxy {
     pub upstreams: Vec<Upstream>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,16 +144,16 @@ pub struct ReverseProxy {
     pub flush_interval: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upstream {
     pub dial: String,
 }
 
 /// The HTTP transport. `network_proxy` `none` keeps every upstream request off any `HTTP_PROXY` the node's
 /// environment names: upstreams are the node's containers, its own ports or fleet addresses, never the internet.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transport {
-    pub protocol: &'static str,
+    pub protocol: String,
     pub network_proxy: NetworkProxy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_timeout: Option<u64>,
@@ -163,13 +163,13 @@ pub struct Transport {
     pub tls: Option<TransportTls>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetworkProxy {
-    pub from: &'static str,
+    pub from: String,
 }
 
 /// TLS to the upstream, with the system's trust.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransportTls {}
 
 /// The TLS app's managed certificates and their issuers.
