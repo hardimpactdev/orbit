@@ -312,7 +312,7 @@ async fn create(
     let db = host.database()?;
     let project = project_id(&*host, &slug).await?;
     let record = if let Some(content) = content {
-        let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
+        let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
         let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
         create_file(&db, &http.0, project, entry, content, author, async || {
             check_project(&*host, &slug, project).await
