@@ -3,7 +3,7 @@ pub(super) mod stats;
 use std::{net::SocketAddr, time::Duration};
 
 use orbit_extension::{Host, HostResult, Refusal, Secret};
-use reqwest::{Certificate, Client, Method, Response, StatusCode, redirect::Policy};
+use reqwest::{Certificate, Client, StatusCode, redirect::Policy};
 use serde::Serialize;
 
 use crate::store::Stack;
@@ -38,7 +38,13 @@ impl Plausible {
     }
 
     pub(super) async fn exists(&self, domain: &str) -> HostResult<bool> {
-        let response = self.site(Method::GET, domain).await?;
+        let response = self
+            .client
+            .get(format!("{}/api/v1/sites/{domain}", self.origin))
+            .bearer_auth(self.key.expose())
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
         match response.status() {
             StatusCode::OK => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
@@ -60,24 +66,6 @@ impl Plausible {
             .await
             .map_err(|_| unavailable())?;
         Ok(response.status())
-    }
-
-    pub(super) async fn remove(&self, domain: &str) -> HostResult<()> {
-        let status = self.site(Method::DELETE, domain).await?.status();
-        if status.is_success() || status == StatusCode::NOT_FOUND {
-            Ok(())
-        } else {
-            Err(rejected(status))
-        }
-    }
-
-    async fn site(&self, method: Method, domain: &str) -> HostResult<Response> {
-        self.client
-            .request(method, format!("{}/api/v1/sites/{domain}", self.origin))
-            .bearer_auth(self.key.expose())
-            .send()
-            .await
-            .map_err(|_| unavailable())
     }
 }
 

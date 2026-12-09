@@ -481,6 +481,32 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
     wait_for(&app, &started.json()["data"], "analytics.enable").await;
     let sites = Arc::new(std::sync::Mutex::new(PlausibleSites::default()));
     let server = mock_plausible(&app, plausible_sites(Arc::clone(&sites))).await;
+
+    sites.lock().unwrap().reject_create = true;
+    let started = app.post(&url).await;
+    started.assert_status(202);
+    let id = started.json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let host = app.resolve::<dyn Host>().await;
+    assert_eq!(
+        host.wait_operation(id, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .status,
+        OperationStatus::Failed
+    );
+    let failed = db::get_operation(id).await.unwrap().unwrap();
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("analytics.plausible_refused")
+    );
+    assert!(!failed.error.unwrap().contains(API_KEY));
+    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
+    sites.lock().unwrap().reject_create = false;
+
     let instance_args = json!({"instance": production});
     let enable = || app.post(&url).header("Idempotency-Key", "track-shop");
     let started = enable().await;
@@ -546,13 +572,7 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         let disabled = tool(&app, "instance-analytics-disable", instance_args.clone()).await;
         wait_for(&app, &disabled["operation"], "instance_analytics.disable").await;
     }
-    assert_eq!(
-        sites.lock().unwrap().writes,
-        [
-            (Method::POST, DOMAIN.into()),
-            (Method::DELETE, DOMAIN.into())
-        ]
-    );
+    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
     assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
     assert!(
         recent_sites()
@@ -565,36 +585,23 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         .await
         .assert_ok()
         .assert_json_path("data.enabled", false)
+        .assert_json_path("data.dashboard_url", Value::Null)
         .assert_json_path("data.hosts", json!([]));
-
-    sites.lock().unwrap().reject_create = true;
-    let started = app.post(&url).await;
-    started.assert_status(202);
-    let id = started.json()["data"]["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let host = app.resolve::<dyn Host>().await;
-    assert_eq!(
-        host.wait_operation(id, Duration::from_secs(5))
-            .await
-            .unwrap()
-            .status,
-        OperationStatus::Failed
-    );
-    let failed = db::get_operation(id).await.unwrap().unwrap();
-    assert_eq!(
-        failed.error_code.as_deref(),
-        Some("analytics.plausible_refused")
-    );
-    assert!(!failed.error.unwrap().contains(API_KEY));
-    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
-    sites.lock().unwrap().reject_create = false;
 
     let started = app.post(&url).await;
     started.assert_status(202);
     wait_for(&app, &started.json()["data"], "instance_analytics.enable").await;
+    app.get(&url)
+        .await
+        .assert_ok()
+        .assert_json_path("data.enabled", true);
+    assert_eq!(
+        sites.lock().unwrap().writes,
+        [(Method::POST, DOMAIN.into()), (Method::POST, DOMAIN.into())]
+    );
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
     app.post("/api/v1/extensions/analytics/disable")
         .await
         .assert_ok();
@@ -605,7 +612,15 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
     wait_for(&app, &destroyed.json()["data"], "instance.destroy").await;
     assert!(db::instances::get(production).await.unwrap().is_none());
     assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
-    assert!(sites.lock().unwrap().domains.is_empty());
+    assert!(
+        db::sql("SELECT 1 FROM analytics_tracking WHERE instance_id = ?1")
+            .unwrap()
+            .bind(production)
+            .select_one()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
     assert_operations_hold_none_of(&[API_KEY]).await;
-    server.abort();
 }

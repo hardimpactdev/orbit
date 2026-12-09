@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use orbit_proto::ingress::RestrictedProxy;
+
 use super::config::{
     Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, FileCaPool, Handler,
     HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics, NetworkProxy, Pki,
@@ -478,9 +480,7 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
             &dial,
             base.authority.as_ref(),
-            site.restricted_proxy
-                .as_ref()
-                .map(|policy| policy.tls_server_name.as_str()),
+            site.restricted_proxy.as_ref(),
         ),
         _ => Handler::StaticResponse {
             status_code: Some(503),
@@ -596,8 +596,13 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
-fn proxy(dial: &Dial, authority: Option<&Authority>, server_name: Option<&str>) -> Handler {
+fn proxy(
+    dial: &Dial,
+    authority: Option<&Authority>,
+    restricted: Option<&RestrictedProxy>,
+) -> Handler {
     let mut transport = transport(dial, true);
+    let server_name = restricted.map(|policy| policy.tls_server_name.as_str());
     let headers = server_name.or_else(|| dial.production_host()).map(|name| {
         transport.tls = Some(TransportTls {
             server_name: Some(name.into()),
@@ -606,12 +611,22 @@ fn proxy(dial: &Dial, authority: Option<&Authority>, server_name: Option<&str>) 
                 pem_files: vec![authority.root.certificate.clone()],
             }),
         });
-        ProxyHeaders {
-            request: HeaderOperations {
-                set: BTreeMap::from([("Host".into(), vec![name.into()])]),
-                delete: Vec::new(),
-            },
+        let mut request = HeaderOperations {
+            set: BTreeMap::from([("Host".into(), vec![name.into()])]),
+            delete: Vec::new(),
+        };
+        if restricted.is_some() {
+            // The stack's proxy sees this node as its peer. Carry the visitor IP resolved here.
+            request.set.insert(
+                "X-Plausible-IP".into(),
+                vec!["{http.request.client_ip}".into()],
+            );
+            request.delete = ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         }
+        ProxyHeaders { request }
     });
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream {

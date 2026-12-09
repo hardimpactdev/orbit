@@ -195,6 +195,34 @@ fn the_fleet_authority_signs_private_sites() {
 }
 
 #[test]
+fn restricted_proxy_passes_caddys_client_ip_to_plausible() {
+    let mut b = base(80, 443);
+    b.authority = Some(Authority {
+        root: KeyPair {
+            certificate: "/var/lib/orbit/pki/root.crt".into(),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: None,
+    });
+    let sites = state(&[json!({
+        "id": 8, "domain": "analytics.shop.example", "publication": "public",
+        "upstream": "https://10.44.0.9:443",
+        "restricted_proxy": {"tls_server_name": "analytics.orbit", "paths": ["/js/*", "/api/event"]},
+    })]);
+    let config = json_of(&config(&b, &sites));
+    let proxy = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"][0]
+        ["handle"][0];
+    assert_eq!(
+        proxy["headers"]["request"],
+        json!({
+            "set": {"Host": ["analytics.orbit"], "X-Plausible-IP": ["{http.request.client_ip}"]},
+            "delete": ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"],
+        })
+    );
+}
+
+#[test]
 fn private_production_sites_admit_loopback_health_checks_beside_cluster_traffic() {
     let b = base(80, 443);
     let mut st = state(&[json!({

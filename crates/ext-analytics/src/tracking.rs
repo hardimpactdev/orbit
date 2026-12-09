@@ -182,27 +182,21 @@ async fn provision(
     binding: Option<Tracking>,
     plausible: &Plausible,
 ) -> HostResult<()> {
-    match binding {
-        Some(binding) if binding.provisioned => return Ok(()),
-        // Reconcile an earlier attempt whose response or database commit did not reach us.
-        Some(_) if plausible.exists(&domain).await? => {
-            return store::mark_provisioned(db, id).await;
-        }
-        Some(_) => (),
-        None => {
-            if plausible.exists(&domain).await? {
-                return Err(Refusal::conflict(
-                    "analytics.site_taken",
-                    "A Plausible site already uses the Instance domain.",
-                ));
-            }
-            let binding = Tracking {
-                domain: domain.clone(),
-                host: tracking_host.into(),
-                provisioned: false,
-            };
-            store::begin_tracking(db, id, &binding).await?;
-        }
+    if binding.as_ref().is_some_and(|binding| binding.provisioned) {
+        return Ok(());
+    }
+    let exists = plausible.exists(&domain).await?;
+    if binding.is_none() {
+        let binding = Tracking {
+            domain: domain.clone(),
+            host: tracking_host.into(),
+            provisioned: false,
+        };
+        store::begin_tracking(db, id, &binding).await?;
+    }
+    // Reuse a site kept by disable or created by an earlier attempt.
+    if exists {
+        return store::mark_provisioned(db, id).await;
     }
     let status = plausible.create(&domain).await?;
     if status.is_success() {
@@ -226,7 +220,7 @@ pub(super) async fn disable(host: Inject<dyn Host>, Path(id): Path<i64>) -> Host
         lock,
         Box::pin(async move {
             let _instance_lock = instance_lock;
-            remove(&*job_host, &db, id).await
+            withdraw(&*job_host, &db, id).await
         }),
     )
     .await
@@ -237,10 +231,10 @@ pub(super) async fn teardown(id: i64) -> HostResult<()> {
         .await
         .map_err(|_| store::storage_error())?;
     let _lock = host.lock(SLUG, &instance_lock_key(id)).await?;
-    remove(&*host, &host.database()?, id).await
+    withdraw(&*host, &host.database()?, id).await
 }
 
-async fn remove(host: &dyn Host, db: &Connection, id: i64) -> HostResult<()> {
+async fn withdraw(host: &dyn Host, db: &Connection, id: i64) -> HostResult<()> {
     let Some(tracking) = store::tracking(db, id).await? else {
         return Ok(());
     };
@@ -249,8 +243,6 @@ async fn remove(host: &dyn Host, db: &Connection, id: i64) -> HostResult<()> {
     {
         stack::settled(host, host.route_destroy(route.id).await?).await?;
     }
-    let (_, plausible) = connect(host, db).await?;
-    plausible.remove(&tracking.domain).await?;
     store::remove_tracking(db, id).await
 }
 

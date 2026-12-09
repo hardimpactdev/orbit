@@ -17365,7 +17365,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts an `instance_analytics.enable` Operation. It registers the Instance domain through the Plausible Sites API and publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. The Plausible deployment must expose the Sites API and its encrypted API key must allow site lookup, creation and deletion. The default Plausible Community Edition image does not expose this API.",
+        "description": "Starts an `instance_analytics.enable` Operation. It reuses the Plausible site for the Instance domain or creates one if needed. It publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. The Plausible deployment must expose the Sites API and its encrypted API key must allow site lookup and creation. The default Plausible Community Edition image does not expose this API.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -17409,7 +17409,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts an `instance_analytics.disable` Operation. It withdraws the tracking Route and deletes the site from Plausible, including its analytics data. Repeating the request after successful removal succeeds without another Plausible call.",
+        "description": "Starts an `instance_analytics.disable` Operation. It withdraws the tracking Route and removes the Instance's tracking binding. Plausible retains the site and its visitor history. The Operation can run repeatedly and requires no Plausible API access.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
