@@ -218,18 +218,28 @@ pub async fn guard_ingress_route_addition(node: &str, publication: &str) -> ApiR
     Ok(())
 }
 
-/// A Cluster member can serve its Cluster's private domain as well as the fleet suffix.
+/// A Cluster member can serve its Cluster's private domain as well as the fleet suffix
+/// (and any explicit multi-label private hostname carried over in `vpn.imported_domains`,
+/// such as `executor.nckrtl.com`).
 pub async fn private_domain(domain: &str, suffix: &str, node: &str) -> db::Result<bool> {
     let under = |suffix: &str| {
         domain
             .strip_suffix(suffix)
             .is_some_and(|prefix| prefix.ends_with('.'))
     };
-    Ok(under(suffix)
+    if under(suffix)
         || db::clusters::for_member(node)
             .await?
             .and_then(|cluster| cluster.tld)
-            .is_some_and(|suffix| under(&suffix)))
+            .is_some_and(|suffix| under(&suffix))
+    {
+        return Ok(true);
+    }
+    Ok(db::vpn::settings().await?.is_some_and(|vpn| {
+        vpn.imported_domains
+            .iter()
+            .any(|allowed| allowed.contains('.') && (domain == allowed || under(allowed)))
+    }))
 }
 
 async fn require_private_domain(domain: &str, suffix: &str, node: &str) -> ApiResult<()> {
