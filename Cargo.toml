@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "dev/fanout/slice6"]
 
 [workspace.package]
 edition = "2024"

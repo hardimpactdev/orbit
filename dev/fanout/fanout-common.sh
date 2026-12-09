@@ -339,13 +339,13 @@ runtime_install() { # runtime_install <ct> [force]
   fi
   [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/omega-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
   say "$ct: building the runtime (${reason:-forced})"
-  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" cargo build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
+  [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
   # shellcheck source=dev/fanout/fanout-slots.sh
   . "$FANOUT_HERE/fanout-slots.sh"
   jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
   mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
   as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 nice -n 10 \
-    cargo build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
+    dev/cargo.sh build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   gateway_env_ensure "$ct"
   gateway_proxy_ensure "$ct"
