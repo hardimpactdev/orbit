@@ -1,0 +1,28 @@
+---
+title: "task:start"
+sidebarTitle: "task:start"
+openapi: "/openapi.json POST /api/v1/tasks/{task}/start"
+description: "Start a task by kicking off tasks.provision and the Conn Server event loop."
+---
+
+Start a `todo` task. The Gateway admits a `tasks.provision` Operation and returns HTTP `202 Accepted` with `poll_after_seconds`.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns `202 Accepted` with a running `tasks.provision` Operation.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-start` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task is not startable. |
+| `422` | `validation.failed` | Invalid request. |

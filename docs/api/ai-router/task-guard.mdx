@@ -1,0 +1,30 @@
+---
+title: "ai-router:task-guard"
+sidebarTitle: "ai-router:task-guard"
+openapi: "/openapi.json POST /api/v1/ai-router/task-guard"
+description: "Write, replace, or remove a development Instance's task model guard."
+---
+
+Write, replace, or remove a task model guard for a development Instance via an `ai_router.task_guard` Operation. Guards are pushed to `orbit-ai-forwarder` on `app-dev` nodes over NATS KV (`<prefix>_ai_router_guards`).
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/ai-router/task-guard" \
+  -H "Content-Type: application/json" \
+  -d '{ "instance_id": 12, "allowed_models": ["claude-opus"] }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `ai-router` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running `ai_router.task_guard` Operation and `poll_after_seconds`. Updating a policy preserves admitted request counts; Instance teardown removes the guard and its usage.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ai-router-task-guard` when `ai-router` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `extension.disabled` or `operation.target_busy` | The `ai-router` extension switch is off, or another Operation holds the Instance. |
+| `422` | `validation.failed` | Invalid guard policy payload. |

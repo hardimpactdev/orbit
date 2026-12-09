@@ -1,0 +1,26 @@
+---
+title: "task:agent:list"
+sidebarTitle: "task:agent:list"
+openapi: "/openapi.json GET /api/v1/tasks/{task}/agents"
+description: "List agent runs for a task with pull-only token usage, cost, and line-diff stats."
+---
+
+List every Orbit-managed agent run recorded for a task, including pull-only token usage, computed cost from [`model-price:list`](/api/model-price/list), and line-diff totals.
+
+```bash
+curl -s "$GATEWAY/api/v1/tasks/1/agents"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Pull-only usage**: Usage is pulled from Conn Server through `orbit-agent` on demand or at turn boundaries—no periodic blind polling.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-agent-list` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |

@@ -1,0 +1,48 @@
+---
+title: "Tasks"
+description: "Gateway extension that drives coding tasks from todo to an open pull request through Conn Server events, receipt gates, pull-only usage, and zero-credential task containers."
+---
+
+**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that orchestrates coding tasks in isolated development Instances from `todo` to an open, ready-for-review pull request.
+
+## Trust boundary and zero-credential containers
+
+A task container holds **zero Gateway credentials**:
+
+- Coding agents inside a task Instance container never authenticate to the Gateway API and never receive a Gateway token or GitHub write key on disk.
+- Model traffic flows through the node's [`ai-router`](/concepts/ai-router) forwarder (`orbit-ai-forwarder`) using only a placeholder key, constrained by the task's per-Instance model guard ([`ai-router:task-guard`](/api/ai-router/task-guard)).
+- The Gateway drives every task turn from the outside through Conn Server events and Gateway-owned Operations.
+
+## Event loop, receipt gate, and `task_orchestration`
+
+The Gateway orchestrates each active task through `task_orchestration`, reacting to Conn Server events and verifying structured receipts at each gate:
+
+1. **`tasks.provision`:** Creates or prepares the task's development Instance, applies the task model guard (`ai-router:task-guard`), and starts the delivery agent thread.
+2. **Delivery receipt gate:** When the delivery agent finishes, the Gateway verifies its delivery receipt before advancing.
+3. **`tasks.check`:** Runs automated checks and starts the review gate.
+4. **Review receipt gate:** Verifies the review receipt before publishing.
+5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and marks the pull request ready for review.
+6. **`tasks.cancel`:** Cancels an active task and tears down its task-owned resources cleanly.
+
+If a gate cannot proceed automatically, the task transitions to `needs_attention` so an operator can inspect it and intervene.
+
+## Pull-only usage and model pricing
+
+Usage and line-diff metrics are **pull-only**—the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`task:list`](/api/task/list) | `task-list` | List tasks and subtasks. |
+| [`task:create`](/api/task/create) | `task-create` | Create a task or append a subtask. |
+| [`task:show`](/api/task/show) | `task-show` | Show one task or subtask. |
+| [`task:update`](/api/task/update) | `task-update` | Update a task or subtask. |
+| [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
+| [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
+| [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
+| [`task:complete`](/api/task/complete) | `task-complete` | Complete a task. |
+| [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
+| [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
+| [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
+| [`ai-router:task-guard`](/api/ai-router/task-guard) | `ai-router-task-guard` | Write, replace, or remove a task's model guard. |

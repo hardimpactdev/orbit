@@ -1,0 +1,28 @@
+---
+title: "task:complete"
+sidebarTitle: "task:complete"
+openapi: "/openapi.json POST /api/v1/tasks/{task}/complete"
+description: "Mark a task completed and clean up task resources."
+---
+
+Complete a task and clean up its task-owned Instance and model guard.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task cannot be completed in its current state. |
+| `422` | `validation.failed` | Invalid task identifier. |

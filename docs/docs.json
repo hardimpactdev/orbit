@@ -88,7 +88,8 @@
               "concepts/vault",
               "concepts/documents",
               "concepts/conn",
-              "concepts/clusters"
+              "concepts/clusters",
+              "concepts/tasks"
             ]
           },
           {
@@ -396,7 +397,8 @@
               "api/ai-router/model-list",
               "api/ai-router/account-enable",
               "api/ai-router/account-disable",
-              "api/ai-router/usage"
+              "api/ai-router/usage",
+              "api/ai-router/task-guard"
             ]
           },
           {
@@ -426,6 +428,22 @@
               "api/project-document/destroy",
               "api/project-document/version-list",
               "api/project-document/restore-version"
+            ]
+          },
+          {
+            "group": "Tasks",
+            "pages": [
+              "api/task/list",
+              "api/task/create",
+              "api/task/show",
+              "api/task/update",
+              "api/task/destroy",
+              "api/task/start",
+              "api/task/cancel",
+              "api/task/complete",
+              "api/task/agent-list",
+              "api/model-price/list",
+              "api/model-price/create"
             ]
           },
           {

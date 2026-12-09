@@ -1,0 +1,26 @@
+---
+title: "task:list"
+sidebarTitle: "task:list"
+openapi: "/openapi.json GET /api/v1/tasks"
+description: "List tasks and subtasks."
+---
+
+List tasks registered on the Gateway with optional Project and status filters.
+
+```bash
+curl -s "$GATEWAY/api/v1/tasks"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-list` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `422` | `validation.failed` | Invalid query filters. |

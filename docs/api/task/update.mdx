@@ -1,0 +1,29 @@
+---
+title: "task:update"
+sidebarTitle: "task:update"
+openapi: "/openapi.json PATCH /api/v1/tasks/{task}"
+description: "Update a task or subtask."
+---
+
+Update a task or subtask's title, description, or metadata.
+
+```bash
+curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
+  -H "Content-Type: application/json" \
+  -d '{ "title": "Add /up health endpoint" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-update` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task cannot be modified in its current state. |
+| `422` | `validation.failed` | Invalid update payload. |

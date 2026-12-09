@@ -1,0 +1,28 @@
+---
+title: "task:cancel"
+sidebarTitle: "task:cancel"
+openapi: "/openapi.json POST /api/v1/tasks/{task}/cancel"
+description: "Cancel a running task via a tasks.cancel Operation."
+---
+
+Cancel an active task and tear down its task-owned resources via a `tasks.cancel` Operation.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running `tasks.cancel` Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-cancel` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task is already terminal. |
+| `422` | `validation.failed` | Invalid task identifier. |

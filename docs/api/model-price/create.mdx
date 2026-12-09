@@ -1,0 +1,28 @@
+---
+title: "model-price:create"
+sidebarTitle: "model-price:create"
+openapi: "/openapi.json POST /api/v1/model-prices"
+description: "Create a model price record for task cost tracking."
+---
+
+Record per-million-token pricing for a model used by task agents.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/model-prices" \
+  -H "Content-Type: application/json" \
+  -d '{ "model": "claude-opus", "input_per_million": 15.0, "output_per_million": 75.0 }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `model-price-create` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a conflicting price entry exists. |
+| `422` | `validation.failed` | Invalid pricing payload. |

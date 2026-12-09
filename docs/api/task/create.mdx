@@ -1,0 +1,28 @@
+---
+title: "task:create"
+sidebarTitle: "task:create"
+openapi: "/openapi.json POST /api/v1/tasks"
+description: "Create a task or append a subtask."
+---
+
+Create a new task for a Project, or append a subtask to an existing parent task.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{ "project": "acme", "title": "Add health endpoint" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a task state conflict occurred. |
+| `422` | `validation.failed` | Missing or invalid task fields. |
