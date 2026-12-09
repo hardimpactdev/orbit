@@ -1,0 +1,303 @@
+//! The tasks extension (`tasks`, which needs `ai-router`): task and subtask records, the todo brief contract,
+//! `needs_attention` and the `task_orchestration` Project setting.
+//!
+//! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
+//!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - MCP tools: `task-list`, `task-create`, `task-show`, `task-update` and `task-destroy`, with the same JSON.
+//! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
+//! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
+//!   history goes with it.
+
+mod brief;
+mod deliverable;
+mod model;
+mod store;
+mod tasks;
+
+use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use futures::future::BoxFuture;
+use laravel::db::Migrations;
+use orbit_extension::{Api, Extension, HostResult, Refusal, Registry};
+use serde_json::{Map, Value, json};
+
+pub use model::{AgentScope, AttentionReason, TaskOrchestration};
+
+const SLUG: &str = "tasks";
+
+laravel::db::migrations!(fn tasks_migrations = "database/migrations");
+
+#[derive(Debug)]
+struct Tasks;
+
+impl Extension for Tasks {
+    fn slug(&self) -> &'static str {
+        SLUG
+    }
+
+    fn description(&self) -> &'static str {
+        "Tasks: records with subtasks and deliverables, the todo brief contract, needs_attention and the task_orchestration Project setting."
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &["ai-router"]
+    }
+
+    fn routes(&self, route: &mut Api<'_>) {
+        route.get("task:list", "/tasks", list_route);
+        route.post("task:create", "/tasks", create_route);
+        route.get("task:show", "/tasks/{task}", show_route);
+        route.patch("task:update", "/tasks/{task}", update_route);
+        route.delete("task:destroy", "/tasks/{task}", destroy_route);
+    }
+
+    fn migrations(&self) -> Migrations {
+        tasks_migrations()
+    }
+
+    fn project_settings(&self) -> &'static [&'static str] {
+        &[TaskOrchestration::NAME]
+    }
+
+    fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
+        Box::pin(async move {
+            let current = store::orchestration(project).await?;
+            Ok(Map::from_iter([(
+                TaskOrchestration::NAME.to_owned(),
+                current.view(),
+            )]))
+        })
+    }
+
+    fn update_project_settings(
+        &self,
+        project: i64,
+        changes: Map<String, Value>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            if let Some(value) = changes.get(TaskOrchestration::NAME) {
+                let next = store::orchestration(project).await?.changed(value)?;
+                store::set_orchestration(project, next, Utc::now()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            if store::open_tasks(project).await? > 0 {
+                return Err(Refusal::conflict(
+                    "project.has_task_groups",
+                    "The Project still has tasks that have not ended. Cancel or complete them first.",
+                ));
+            }
+            // The Project foreign keys cascade the deletion of task history and settings.
+            Ok(())
+        })
+    }
+}
+
+/// Adds the tasks extension to the Gateway's registry.
+pub fn register(registry: &mut Registry) {
+    registry.register(Tasks);
+}
+
+/// A Project's `task_orchestration`, the default when it has none of its own.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn task_orchestration(project: i64) -> HostResult<TaskOrchestration> {
+    Ok(store::orchestration(project).await?)
+}
+
+/// Marks a task as needing attention and records the reason.
+/// A new reason preserves the time the task first needed attention.
+/// Returns false unless the ID identifies a top-level task.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn flag_attention(
+    task: i64,
+    reason: AttentionReason,
+    message: Option<&str>,
+) -> HostResult<bool> {
+    Ok(store::flag(task, reason, message, Utc::now()).await?)
+}
+
+/// Clears a task's `needs_attention`. Returns whether it needed attention.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn clear_attention(task: i64) -> HostResult<bool> {
+    Ok(store::clear(task, Utc::now()).await?)
+}
+
+// ---- HTTP ----
+
+fn data(value: Value) -> Json<Value> {
+    Json(Value::Object(Map::from_iter([("data".to_owned(), value)])))
+}
+
+/// Removes the whitespace characters that the task text contract treats as blank.
+fn trim_text(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
+}
+
+fn validation(message: impl Into<String>) -> Refusal {
+    Refusal::new(422, "validation_failed", message)
+}
+
+fn database_error(_: laravel::Error) -> Refusal {
+    Refusal::new(500, "internal", "Could not access task records.")
+}
+
+async fn list_route(
+    query: Result<Query<Map<String, Value>>, QueryRejection>,
+) -> Result<Json<Value>, Refusal> {
+    let Query(query) = query.map_err(|e| validation(e.body_text()))?;
+    Ok(Json(tasks::list(&tasks::ListArgs::parse(&query)?).await?))
+}
+
+async fn create_route(body: Result<Json<Value>, JsonRejection>) -> Result<Response, Refusal> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    Ok((StatusCode::CREATED, data(tasks::create(&body).await?)).into_response())
+}
+
+async fn show_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
+    Ok(data(tasks::show(tasks::task_id(&json!(task))?).await?))
+}
+
+async fn update_route(
+    Path(task): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, Refusal> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    Ok(data(
+        tasks::update(tasks::task_id(&json!(task))?, &body).await?,
+    ))
+}
+
+async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
+    Ok(data(tasks::destroy(tasks::task_id(&json!(task))?).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+    use laravel::config::{Env, database::ConnectionConfig};
+
+    use super::*;
+
+    laravel::db::migrations!(fn test_migrations = "database/test_migrations");
+
+    /// An in-memory database with the extension's tables and the Project columns it reads.
+    fn app() -> Application {
+        let mut migrations = test_migrations();
+        migrations.add(Tasks.migrations());
+        Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing".to_owned())]))
+            .with_config(|config, _| {
+                config
+                    .database
+                    .add_connection("tasks", ConnectionConfig::new("sqlite::memory:"));
+                config.database.default = "tasks".into();
+            })
+            .with_migrations(migrations)
+            .refresh_database()
+            .create()
+    }
+
+    async fn task(parent: Option<(i64, i64)>) -> i64 {
+        store::insert(
+            &store::New {
+                project_id: 1,
+                parent,
+                title: "t",
+                brief: "b",
+                status: "backlog",
+                deliverables: None,
+                issue: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[laravel::test(app = app)]
+    async fn attention_is_flagged_with_a_reason_and_cleared(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let id = task(None).await;
+        let subtask = task(Some((id, 1))).await;
+
+        assert!(
+            flag_attention(id, AttentionReason::AgentQuestion, Some("Which table?"))
+                .await
+                .unwrap()
+        );
+        let first = store::get(id).await.unwrap().unwrap().attention.unwrap();
+        assert_eq!(first.reason, AttentionReason::AgentQuestion);
+        assert_eq!(first.message.as_deref(), Some("Which table?"));
+
+        // A new reason keeps the time the task first needed attention.
+        assert!(
+            flag_attention(id, AttentionReason::TurnFailed, None)
+                .await
+                .unwrap()
+        );
+        let second = store::get(id).await.unwrap().unwrap().attention.unwrap();
+        assert_eq!(second.reason, AttentionReason::TurnFailed);
+        assert_eq!(second.message, None);
+        assert_eq!(second.since, first.since);
+
+        // Attention is the task's, never a subtask's.
+        assert!(
+            !flag_attention(subtask, AttentionReason::Approval, None)
+                .await
+                .unwrap()
+        );
+        assert!(clear_attention(id).await.unwrap());
+        assert!(store::get(id).await.unwrap().unwrap().attention.is_none());
+        assert!(!clear_attention(id).await.unwrap());
+    }
+
+    #[laravel::test(app = app)]
+    async fn task_orchestration_defaults_and_stores(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            task_orchestration(1).await.unwrap(),
+            TaskOrchestration::default()
+        );
+        let per_group = TaskOrchestration {
+            implementer_agent: AgentScope::PerTaskGroup,
+            reviewer_agent: AgentScope::PerTaskGroup,
+        };
+        store::set_orchestration(1, Some(per_group), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(task_orchestration(1).await.unwrap(), per_group);
+        store::set_orchestration(1, None, Utc::now()).await.unwrap();
+        assert_eq!(
+            task_orchestration(1).await.unwrap(),
+            TaskOrchestration::default()
+        );
+    }
+}

@@ -3256,6 +3256,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-tasks"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "laravel-rust",
+ "orbit-extension",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "orbit-ext-vault"
 version = "0.1.0"
 dependencies = [
@@ -3332,6 +3346,7 @@ dependencies = [
  "orbit-ext-documents",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
+ "orbit-ext-tasks",
  "orbit-ext-vault",
  "orbit-extension",
  "orbit-incus",

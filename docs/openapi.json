@@ -2540,6 +2540,30 @@
                     "type": "string",
                     "maxLength": 255
                   },
+                  "task_orchestration": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "properties": {
+                      "implementer_agent": {
+                        "type": "string",
+                        "enum": [
+                          "per_subtask",
+                          "per_task_group"
+                        ]
+                      },
+                      "reviewer_agent": {
+                        "type": "string",
+                        "enum": [
+                          "per_subtask",
+                          "per_task_group"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false,
+                    "description": "Requires the Tasks extension. Omitted members keep their current values. Use null to reset to the defaults."
+                  },
                   "instructions": {
                     "type": [
                       "string",
@@ -2580,7 +2604,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, or `project.root_in_use`).",
+            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2590,7 +2614,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`, `project.update_required`, or `project.code_update_separate`).",
+            "description": "Validation failed (`validation.failed`, `project.update_required`, `project.code_update_separate`, or `validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2607,7 +2631,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Deletes a Project, its Project processes, and its setup steps if the Project has no Instances.",
+        "description": "Deletes a Project, its Project processes, its setup steps, and its task history. The Project must have no Instances or open tasks.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -2639,7 +2663,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Project still has Instances (`project.has_instances`).",
+            "description": "The Project still has Instances (`project.has_instances`) or open tasks (`project.has_task_groups`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -13992,6 +14016,661 @@
           }
         }
       }
+    },
+    "/api/v1/tasks": {
+      "get": {
+        "operationId": "task-list",
+        "summary": "List tasks",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Returns top-level tasks, newest first. Filter by Project, status, or whether the task needs attention.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "The Project ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "The task status.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "backlog",
+                "todo",
+                "running",
+                "reviewing",
+                "waiting_for_review",
+                "completed",
+                "failed",
+                "cancelled"
+              ]
+            }
+          },
+          {
+            "name": "needs_attention",
+            "in": "query",
+            "description": "Use true for tasks that need attention or false for tasks that do not.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum tasks to return.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The previous page’s `meta.next_cursor` value.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of tasks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Task"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Tasks extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid filters (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "task-create",
+        "summary": "Create a task or append a subtask",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "title",
+                  "brief"
+                ],
+                "properties": {
+                  "project_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Required for a top-level task. If supplied with parent_id, it must match the parent’s Project."
+                  },
+                  "parent_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The parent task ID when appending a subtask."
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  },
+                  "brief": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8000
+                  },
+                  "deliverables": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/TaskDeliverable"
+                    },
+                    "description": "Each deliverable ID must be unique within its list."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "backlog",
+                      "todo"
+                    ]
+                  },
+                  "issue": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 2147483647,
+                    "description": "The GitHub issue the task’s pull request closes."
+                  },
+                  "subtasks": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "title",
+                        "brief"
+                      ],
+                      "properties": {
+                        "title": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 160
+                        },
+                        "brief": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 8000
+                        },
+                        "deliverables": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/TaskDeliverable"
+                          },
+                          "description": "Each deliverable ID must be unique within its list."
+                        }
+                      },
+                      "additionalProperties": false
+                    },
+                    "maxItems": 50,
+                    "description": "Subtasks of a new task. Use this field only when the task has no deliverables of its own."
+                  }
+                },
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "required": [
+                      "project_id"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "parent_id"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The created task or subtask.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Task"
+                        },
+                        {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/TaskSubtask"
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "project"
+                              ],
+                              "properties": {
+                                "project": {
+                                  "type": "object",
+                                  "required": [
+                                    "id",
+                                    "slug",
+                                    "name",
+                                    "code"
+                                  ],
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "minimum": 1
+                                    },
+                                    "slug": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "code": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is off or the parent cannot accept subtasks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The task or subtask ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "task-show",
+        "summary": "Show a task or subtask",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`.",
+        "responses": {
+          "200": {
+            "description": "The task or subtask.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Task"
+                        },
+                        {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/TaskSubtask"
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "project"
+                              ],
+                              "properties": {
+                                "project": {
+                                  "type": "object",
+                                  "required": [
+                                    "id",
+                                    "slug",
+                                    "name",
+                                    "code"
+                                  ],
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "minimum": 1
+                                    },
+                                    "slug": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "code": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Tasks extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "task-update",
+        "summary": "Update a task or subtask",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Update a task’s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task’s own deliverables in backlog or todo. A subtask’s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  },
+                  "brief": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 8000
+                  },
+                  "deliverables": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/TaskDeliverable"
+                    },
+                    "description": "Each deliverable ID must be unique within its list."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "backlog",
+                      "todo"
+                    ]
+                  },
+                  "position": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The new subtask position. Positions start at 1."
+                  }
+                },
+                "additionalProperties": false,
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated task or subtask.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Task"
+                        },
+                        {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/TaskSubtask"
+                            },
+                            {
+                              "type": "object",
+                              "required": [
+                                "project"
+                              ],
+                              "properties": {
+                                "project": {
+                                  "type": "object",
+                                  "required": [
+                                    "id",
+                                    "slug",
+                                    "name",
+                                    "code"
+                                  ],
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "minimum": 1
+                                    },
+                                    "slug": {
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "code": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off or the requested fields are locked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "task-destroy",
+        "summary": "Delete a subtask",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Deletes a subtask while its parent task is in backlog and moves later subtasks up one position.",
+        "responses": {
+          "200": {
+            "description": "The deleted subtask.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/TaskSubtask"
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "project"
+                          ],
+                          "properties": {
+                            "project": {
+                              "type": "object",
+                              "required": [
+                                "id",
+                                "slug",
+                                "name",
+                                "code"
+                              ],
+                              "properties": {
+                                "id": {
+                                  "type": "integer",
+                                  "minimum": 1
+                                },
+                                "slug": {
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "code": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off, the record is a top-level task, or its parent has left backlog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -15429,6 +16108,9 @@
             "type": "string",
             "format": "date-time",
             "description": "UTC timestamp when the Project was last updated."
+          },
+          "task_orchestration": {
+            "$ref": "#/components/schemas/TaskOrchestration"
           },
           "instructions": {
             "type": [
@@ -19239,6 +19921,453 @@
             "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
           }
         }
+      },
+      "TaskOrchestration": {
+        "type": "object",
+        "required": [
+          "implementer_agent",
+          "reviewer_agent"
+        ],
+        "properties": {
+          "implementer_agent": {
+            "type": "string",
+            "enum": [
+              "per_subtask",
+              "per_task_group"
+            ],
+            "default": "per_subtask"
+          },
+          "reviewer_agent": {
+            "type": "string",
+            "enum": [
+              "per_subtask",
+              "per_task_group"
+            ],
+            "default": "per_task_group"
+          }
+        },
+        "description": "Present on project:show and project:update while the Tasks extension is enabled."
+      },
+      "Task": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "brief",
+          "deliverables",
+          "started_at",
+          "ended_at",
+          "created_at",
+          "updated_at",
+          "parent_id",
+          "project",
+          "status",
+          "issue",
+          "needs_attention",
+          "attention",
+          "subtasks",
+          "todo_readiness",
+          "ready_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "brief": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "deliverables": {
+            "oneOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TaskDeliverable"
+                },
+                "description": "Each deliverable ID must be unique within its list."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "parent_id": {
+            "type": "null"
+          },
+          "project": {
+            "type": "object",
+            "required": [
+              "id",
+              "slug",
+              "name",
+              "code"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "slug": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              }
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "backlog",
+              "todo",
+              "running",
+              "reviewing",
+              "waiting_for_review",
+              "completed",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "issue": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "needs_attention": {
+            "type": "boolean"
+          },
+          "attention": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAttention"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subtasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskSubtask"
+            }
+          },
+          "todo_readiness": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskTodoReadiness"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Readiness is present while the task is in backlog."
+          },
+          "ready_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "TaskSubtask": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "brief",
+          "deliverables",
+          "started_at",
+          "ended_at",
+          "created_at",
+          "updated_at",
+          "parent_id",
+          "position",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "brief": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "deliverables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskDeliverable"
+            },
+            "description": "Each deliverable ID must be unique within its list."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "parent_id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "todo",
+              "running",
+              "reviewing",
+              "completed",
+              "failed",
+              "cancelled"
+            ]
+          }
+        }
+      },
+      "TaskAttention": {
+        "type": "object",
+        "required": [
+          "reason",
+          "message",
+          "since"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "enum": [
+              "agent_question",
+              "approval",
+              "missing_receipt",
+              "turn_failed",
+              "check_failed"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "TaskTodoReadiness": {
+        "type": "object",
+        "required": [
+          "ready",
+          "issues"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "code",
+                "message"
+              ],
+              "properties": {
+                "code": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "TaskDeliverable": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "type",
+              "description",
+              "path",
+              "change"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "type": {
+                "const": "file"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "description": "A repository-relative path or glob."
+              },
+              "change": {
+                "type": "string",
+                "enum": [
+                  "created",
+                  "modified",
+                  "any"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "type",
+              "description",
+              "command"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "type": {
+                "const": "command"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              "directory": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "default": ".",
+                "description": "A repository-relative working directory."
+              },
+              "fails_on_base": {
+                "type": "boolean",
+                "description": "Require the command to fail on the base commit with the listed files applied."
+              },
+              "paths": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "maxItems": 100,
+                "description": "Repository-relative test files. At least one is required when fails_on_base is true."
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "type",
+              "description"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+              },
+              "type": {
+                "const": "review"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
       }
     }
   }

@@ -49,6 +49,7 @@ fn compose() -> Registry {
     orbit_ext_ai_router::register(&mut registry);
     orbit_ext_conn::register(&mut registry);
     orbit_ext_documents::register(&mut registry);
+    orbit_ext_tasks::register(&mut registry);
     orbit_ext_vault::register(&mut registry);
     // Test-only extensions that prove the switch.
     #[cfg(test)]
