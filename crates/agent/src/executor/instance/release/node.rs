@@ -1225,12 +1225,13 @@ impl Releases for Node<'_> {
 
     fn digest(&mut self) -> Result<String, ActionError> {
         let name = self.prep();
-        // Names, types, modes and link targets, then each file's content; links are hashed as links, so the shared
-        // volume does not belong to the artifact (Orbit's `content_digest`).
-        let script = r#"cd /srv/workspace
-{ LC_ALL=C find . -path ./.git -prune -o -printf '%P %y %m %l\n' | LC_ALL=C sort
-  LC_ALL=C find . -path ./.git -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum; } | sha256sum | cut -d' ' -f1"#;
-        let hex = self.sh(&name, 600, script, &[])?;
+        let rel = self
+            .plan()?
+            .application
+            .strip_prefix(WORKSPACE)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or_default();
+        let hex = self.sh(&name, 600, DIGEST_SCRIPT, &[WORKSPACE, rel])?;
         Ok(format!("sha256:{}", hex.trim()))
     }
 
@@ -1765,6 +1766,28 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             })
     }
 }
+
+/// Hashes Git HEAD, workspace entries and file contents outside `.git`, `vendor`, and `node_modules`,
+/// plus installed dependency manifests (`vendor/composer/installed.json`, `node_modules/.package-lock.json`,
+/// `node_modules/.modules.yaml`). Links are hashed as links, so the shared volume stays out of the artifact.
+const DIGEST_SCRIPT: &str = r#"ws=$1; rel=${2:-}
+cd "$ws"
+prune=(-path ./.git -o -path ./vendor -o -path ./node_modules)
+bases=(.)
+if [ -n "$rel" ]; then
+  prune+=(-o -path "./$rel/vendor" -o -path "./$rel/node_modules")
+  bases+=("$rel")
+fi
+{
+  git -c "safe.directory=$ws" rev-parse HEAD
+  LC_ALL=C find . \( "${prune[@]}" \) -prune -o -printf '%P %y %m %l\n' | LC_ALL=C sort
+  LC_ALL=C find . \( "${prune[@]}" \) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum
+  for base in "${bases[@]}"; do
+    for manifest in "$base/vendor/composer/installed.json" "$base/node_modules/.package-lock.json" "$base/node_modules/.modules.yaml"; do
+      if [ -f "$manifest" ]; then sha256sum "$manifest"; fi
+    done
+  done
+} | sha256sum | cut -d' ' -f1"#;
 
 /// `systemctl disable` without `--now`: prevents boot start while keeping FrankenPHP serving until Caddy switches away.
 fn disable_web_argv(web: &str) -> [&str; 4] {
@@ -2906,5 +2929,62 @@ mod tests {
         drop(held);
         lock(&dir.join("lock")).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn digest_script_skips_vendor_and_node_modules_trees_but_tracks_assets_and_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let run = |cmd: &str, args: &[&str]| {
+            let out = std::process::Command::new(cmd)
+                .args(args)
+                .current_dir(ws)
+                .output()
+                .expect("run command");
+            assert!(
+                out.status.success(),
+                "{cmd} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run("git", &["init", "-q"]);
+        run("git", &["config", "user.email", "test@example.com"]);
+        run("git", &["config", "user.name", "Test"]);
+        fs::create_dir_all(ws.join("public/build")).unwrap();
+        fs::create_dir_all(ws.join("vendor/composer")).unwrap();
+        fs::create_dir_all(ws.join("vendor/pkg")).unwrap();
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        fs::write(ws.join("public/build/app.js"), "console.log(1)\n").unwrap();
+        fs::write(ws.join("vendor/composer/installed.json"), r#"{"v":1}"#).unwrap();
+        fs::write(ws.join("vendor/pkg/a.php"), "<?php\n").unwrap();
+        fs::write(ws.join("node_modules/.package-lock.json"), r#"{"v":1}"#).unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "export {}\n").unwrap();
+        run("git", &["add", "public/build/app.js"]);
+        run("git", &["commit", "-q", "-m", "init"]);
+
+        let digest = || {
+            run("bash", &["-euc", DIGEST_SCRIPT, "bash", ws.to_str().unwrap(), ""])
+                .trim()
+                .to_owned()
+        };
+        let d1 = digest();
+        assert_eq!(d1.len(), 64, "{d1}");
+        assert!(d1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Arbitrary files inside vendor/ and node_modules/ are pruned from full hashing.
+        fs::write(ws.join("vendor/pkg/a.php"), "<?php // changed\n").unwrap();
+        fs::write(ws.join("node_modules/pkg/index.js"), "export const x = 1\n").unwrap();
+        assert_eq!(digest(), d1);
+
+        // Installed dependency manifests still change the digest.
+        fs::write(ws.join("vendor/composer/installed.json"), r#"{"v":2}"#).unwrap();
+        let d2 = digest();
+        assert_ne!(d2, d1);
+
+        // Built outputs still change the digest.
+        fs::write(ws.join("public/build/app.js"), "console.log(2)\n").unwrap();
+        let d3 = digest();
+        assert_ne!(d3, d2);
     }
 }
