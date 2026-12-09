@@ -349,6 +349,30 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
             "deployment did not complete {phase}"
         );
     }
+    let release = format!("instance-{id}-{}", &first[..12]);
+    let owners = container(
+        PROD,
+        RELEASES,
+        &release,
+        &[
+            "stat",
+            "-c",
+            "%u",
+            "/srv/workspace",
+            "/srv/workspace/.git",
+            "/srv/workspace/.git/HEAD",
+            "/srv/workspace/public/index.php",
+        ],
+    )
+    .await?;
+    ensure!(
+        owners.lines().eq(["2750"; 4]),
+        "release checkout, Git metadata, and application must belong to UID 2750, got {owners:?}"
+    );
+    pass(
+        "instance:deploy:release-copy-ownership",
+        format_args!("uid=2750 checkout=true git=true app_file=true"),
+    );
     let web = web(&domain, 443).await?;
     let url = format!("https://{domain}/up");
     let body = request(&web, &url).await?;
