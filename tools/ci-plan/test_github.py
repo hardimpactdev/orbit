@@ -47,14 +47,17 @@ class GitHubTests(unittest.TestCase):
                 oldest = pair(frequent, 0, "2026-11-01")
                 # The rare binary can share the same commit with a prunable build.
                 rows = oldest + pair(rare, 0, "2026-11-02")
-                for i in range(1, github.KEEP_BUILDS + 1):
+                for i in range(1, github.KEEP_BUILDS + 2):
                     rows.extend(pair(frequent, i, f"2026-12-{i:02}"))
                 partial = pair(frequent, 100, "2026-12-30")
                 partial[1]["state"] = "starter"
                 rows.extend(partial)
 
-                self.assertEqual(list(github.prunable_builds(rows, f"{i:040x}")), [oldest])
-                self.assertEqual(list(github.prunable_builds(rows, f"{0:040x}")), [])
+                first_single_binary = pair(frequent, 1, "2026-12-01")
+                self.assertEqual(list(github.prunable_builds(rows, f"{i:040x}")),
+                                 [first_single_binary, oldest])
+                self.assertEqual(list(github.prunable_builds(rows, f"{0:040x}")),
+                                 [first_single_binary])
 
     def test_publish_retry_pairs_checksum_with_the_immutable_published_binary(self):
         sha, digest = "a" * 40, "b" * 64
