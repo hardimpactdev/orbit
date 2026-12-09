@@ -163,6 +163,17 @@ pub struct InstanceFacts {
     pub power: String,
 }
 
+/// The Conn conversation and run that accepted an Orbit agent prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedTaskTurn {
+    /// The Conn environment ID used to link to the conversation.
+    pub environment_id: String,
+    /// The Conn conversation ID.
+    pub thread_id: String,
+    /// The accepted run, used to identify its observations.
+    pub run_id: String,
+}
+
 /// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
 #[derive(Debug, Clone)]
 pub struct RestrictedClone {
@@ -421,11 +432,11 @@ pub trait Host: Send + Sync + 'static {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
-    /// Submits a prompt to Conn on a restricted Instance and returns the thread ID after acceptance.
+    /// Submits a prompt to Conn on a restricted Instance and returns its accepted conversation and run.
     fn task_turn(
         &self,
         call: orbit_proto::rpc::TaskTurn,
-    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskTurnReply>>;
+    ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,

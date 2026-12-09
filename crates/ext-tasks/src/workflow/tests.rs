@@ -1,0 +1,395 @@
+use laravel::Application;
+use orbit_extension::AcceptedTaskTurn;
+use orbit_proto::conn::ReceiptFile;
+
+use super::*;
+
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const OTHER: &str = "0123456789abcdef0123456789abcdef01234568";
+
+fn delivery() -> Value {
+    json!({
+        "candidate_commit": HEAD,
+        "check_results": [{"command": "cargo test", "status": "passed"}],
+        "verification_summary": "The targeted tests passed.",
+    })
+}
+
+fn approved(commit: &str) -> Value {
+    json!({
+        "verdict": "approved",
+        "commit": commit,
+        "blocking_findings": [],
+        "title": "Fix checkout",
+        "body": "Describe what changed.",
+    })
+}
+
+fn changes_requested() -> Value {
+    json!({
+        "verdict": "changes_requested",
+        "commit": HEAD,
+        "blocking_findings": [{"category": "regression", "description": "Empty carts crash."}],
+    })
+}
+
+fn finished(run: &str, file: ReceiptFile) -> Event {
+    Event::TurnFinished {
+        run_id: run.into(),
+        receipt: file,
+    }
+}
+
+fn present(value: &Value) -> ReceiptFile {
+    ReceiptFile::Present(value.to_string())
+}
+
+fn active(candidate: Option<Commit>) -> ActiveAgent {
+    ActiveAgent {
+        id: 1,
+        candidate,
+        nudged: false,
+        turn: Turn::Accepted {
+            run_id: "run-1".into(),
+            requests: Vec::new(),
+            terminal: false,
+        },
+    }
+}
+
+#[test]
+fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
+    assert!(matches!(
+        active(None).observe(&finished("run-1", present(&delivery()))),
+        Transition::Deliver(_)
+    ));
+    for field in ["candidate_commit", "check_results", "verification_summary"] {
+        let mut incomplete = delivery();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(
+            receipt::read::<Delivery>(&present(&incomplete)).is_none(),
+            "{field}"
+        );
+    }
+    let mut bad = delivery();
+    bad["candidate_commit"] = json!("01234567");
+    assert!(receipt::read::<Delivery>(&present(&bad)).is_none());
+    bad = delivery();
+    bad["check_results"][0]["status"] = json!(true);
+    assert!(receipt::read::<Delivery>(&present(&bad)).is_none());
+
+    let mut reviewer = active(Commit::parse(HEAD));
+    assert!(matches!(
+        reviewer.observe(&finished("run-1", present(&approved(OTHER)))),
+        Transition::Nudge
+    ));
+    assert!(matches!(
+        reviewer.observe(&finished("run-1", present(&approved(HEAD)))),
+        Transition::Review(_)
+    ));
+    for field in ["title", "body", "blocking_findings"] {
+        let mut incomplete = approved(HEAD);
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(
+            receipt::read::<Review>(&present(&incomplete)).is_none(),
+            "{field}"
+        );
+    }
+    let mut wrong = changes_requested();
+    wrong["blocking_findings"][0]["category"] = json!("cosmetic");
+    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+    wrong["blocking_findings"] = json!([]);
+    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+    wrong = changes_requested();
+    wrong["verdict"] = json!("approved");
+    wrong["title"] = json!("Title");
+    wrong["body"] = json!("Body");
+    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+}
+
+#[test]
+fn task_attention_matches_requests_and_nudges_once_per_receipt() {
+    let mut implementer = active(None);
+    let input = |run: &str| Event::Input {
+        request_id: "question".into(),
+        run_id: Some(run.into()),
+    };
+    let clear = |request: &str| Event::Cleared {
+        request_id: request.into(),
+    };
+    assert!(matches!(
+        implementer.observe(&input("old-run")),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(&input("run-1")),
+        Transition::Attention(AttentionReason::AgentQuestion)
+    ));
+    assert!(matches!(
+        implementer.observe(&input("run-1")),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(&Event::Approval {
+            request_id: "approval".into(),
+            run_id: Some("run-1".into())
+        }),
+        Transition::Attention(AttentionReason::Approval)
+    ));
+    assert!(matches!(
+        implementer.observe(&clear("other")),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(&clear("approval")),
+        Transition::Attention(AttentionReason::AgentQuestion)
+    ));
+    assert!(matches!(
+        implementer.observe(&clear("question")),
+        Transition::Resume
+    ));
+
+    assert!(matches!(
+        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        Transition::Nudge
+    ));
+    implementer.nudge("write the receipt".into());
+    assert!(matches!(
+        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        Transition::Ignore
+    ));
+    implementer.turn = Turn::Accepted {
+        run_id: "run-2".into(),
+        requests: Vec::new(),
+        terminal: false,
+    };
+    assert!(matches!(
+        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(&finished("run-2", ReceiptFile::Present("{broken".into()))),
+        Transition::Attention(AttentionReason::MissingReceipt)
+    ));
+    assert!(matches!(
+        implementer.observe(&finished("run-2", ReceiptFile::Missing)),
+        Transition::Ignore
+    ));
+    assert!(matches!(
+        implementer.observe(&finished("run-2", present(&delivery()))),
+        Transition::Deliver(_)
+    ));
+
+    let mut failed = active(None);
+    let failure = Event::TurnFailed {
+        run_id: "run-1".into(),
+        error_class: Some("provider".into()),
+        error_code: None,
+    };
+    assert!(matches!(
+        failed.observe(&failure),
+        Transition::Attention(AttentionReason::TurnFailed)
+    ));
+    assert!(matches!(failed.observe(&failure), Transition::Ignore));
+}
+
+fn app() -> Application {
+    crate::tests::app()
+}
+
+async fn insert_task(parent: Option<(i64, i64)>) -> Row {
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent,
+            title: "Work",
+            brief: "Fix checkout",
+            status: if parent.is_some() { "todo" } else { "running" },
+            deliverables: None,
+            issue: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64, String) {
+    let mut workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an active agent")
+    };
+    let Turn::Pending { prompt, .. } = &active.turn else {
+        panic!("expected a queued prompt")
+    };
+    assert!(prompt.contains(expected_prompt), "{prompt}");
+    let id = active.id;
+    let agent = store::agent(id).await.unwrap();
+    assert_eq!(agent.role, role);
+    let conversation = format!("agent-{id}");
+    store::accept(
+        id,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: conversation.clone(),
+            run_id: run.into(),
+        },
+    )
+    .await
+    .unwrap();
+    active.turn = Turn::Accepted {
+        run_id: run.into(),
+        requests: Vec::new(),
+        terminal: false,
+    };
+    store::save(task, &workflow).await.unwrap();
+    (id, conversation)
+}
+
+async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &Value) {
+    let observation = Observation {
+        instance_id: 1,
+        event_id: format!("finished-{run}"),
+        thread_id: turn.1.clone(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: finished(run, present(receipt)),
+    };
+    assert!(
+        tasks::transaction(async || advance(task, &observation).await)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tasks::transaction(async || advance(task, &observation).await)
+            .await
+            .unwrap()
+    );
+}
+
+async fn check(task: i64) {
+    let candidate = pending_check(task).await.unwrap().unwrap();
+    let wrong = PendingCheck {
+        handoff_id: candidate.handoff_id,
+        commit: OTHER.into(),
+    };
+    assert_eq!(
+        checked_delivery(task, &wrong).await.unwrap_err().code,
+        "tasks.stale_check"
+    );
+    let wrong = PendingCheck {
+        handoff_id: candidate.handoff_id - 1,
+        commit: HEAD.into(),
+    };
+    assert_eq!(
+        checked_delivery(task, &wrong).await.unwrap_err().code,
+        "tasks.stale_check"
+    );
+    tasks::transaction(async || checked_delivery(task, &candidate).await)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn task_orchestration_reuses_the_configured_agents_across_subtasks(_app: Application) {
+    tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+        .unwrap().statement().await.unwrap();
+
+    for &implementer_agent in AgentScope::ALL {
+        for &reviewer_agent in AgentScope::ALL {
+            let orchestration = TaskOrchestration {
+                implementer_agent,
+                reviewer_agent,
+            };
+            let group = insert_task(None).await;
+            let first = insert_task(Some((group.id, 1))).await;
+            let second = insert_task(Some((group.id, 2))).await;
+            let initial = queue(
+                &group,
+                &first,
+                orchestration,
+                Role::Implementer,
+                None,
+                "Implement first.",
+            )
+            .await
+            .unwrap();
+            store::save(group.id, &initial).await.unwrap();
+
+            let implementer = accept(
+                group.id,
+                "delivery-1",
+                Role::Implementer,
+                "Implement first.",
+            )
+            .await;
+            observe_receipt(group.id, &implementer, "delivery-1", &delivery()).await;
+            assert_eq!(store::agents(group.id, None).await.unwrap().len(), 1);
+            check(group.id).await;
+            let reviewer = accept(group.id, "review-1", Role::Reviewer, HEAD).await;
+            observe_receipt(group.id, &reviewer, "review-1", &changes_requested()).await;
+
+            let retry = accept(
+                group.id,
+                "delivery-2",
+                Role::Implementer,
+                "[regression] Empty carts crash.",
+            )
+            .await;
+            assert_eq!(retry, implementer);
+            observe_receipt(group.id, &retry, "delivery-2", &delivery()).await;
+            check(group.id).await;
+            let rereview = accept(group.id, "review-2", Role::Reviewer, HEAD).await;
+            assert_eq!(rereview, reviewer);
+            observe_receipt(group.id, &rereview, "review-2", &approved(HEAD)).await;
+            assert_eq!(tasks::find(first.id).await.unwrap().status, "completed");
+            assert_eq!(tasks::find(second.id).await.unwrap().status, "running");
+
+            let next = accept(
+                group.id,
+                "delivery-3",
+                Role::Implementer,
+                "Implement the requested work.",
+            )
+            .await;
+            assert_eq!(
+                next == implementer,
+                implementer_agent == AgentScope::PerTaskGroup,
+                "{orchestration:?}"
+            );
+            observe_receipt(group.id, &next, "delivery-3", &delivery()).await;
+            check(group.id).await;
+            let next_review = accept(group.id, "review-3", Role::Reviewer, HEAD).await;
+            assert_eq!(
+                next_review == reviewer,
+                reviewer_agent == AgentScope::PerTaskGroup,
+                "{orchestration:?}"
+            );
+            observe_receipt(group.id, &next_review, "review-3", &approved(HEAD)).await;
+            assert_eq!(tasks::find(second.id).await.unwrap().status, "completed");
+            assert_eq!(
+                tasks::find(group.id).await.unwrap().status,
+                "waiting_for_review"
+            );
+
+            let receipts = tasks_store::sql(
+                "SELECT kind, receipt FROM task_handoffs WHERE task_id = ?1 ORDER BY id",
+            )
+            .unwrap()
+            .bind(group.id)
+            .select()
+            .await
+            .unwrap();
+            assert_eq!(receipts.len(), 6);
+            let final_receipt: Review =
+                serde_json::from_str(&receipts[5].try_get::<String>(1).unwrap()).unwrap();
+            assert!(
+                matches!(final_receipt.verdict, Verdict::Approved { title, .. } if title == "Fix checkout")
+            );
+        }
+    }
+}

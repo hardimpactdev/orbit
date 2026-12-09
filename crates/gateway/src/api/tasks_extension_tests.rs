@@ -650,11 +650,38 @@ async fn task_lifecycle_checks_admission_and_retries_cancellation_without_a_cont
 }
 
 /// Uses the Gateway's real JetStream guard store and a sealed in-process node.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_agent_list_agrees_over_http_and_mcp(app: Application) {
+    let (state, project) = ready(&app).await;
+    let (status, task) = create(
+        &state,
+        json!({
+            "project_id": project, "title": "Fix checkout", "brief": "Draft the fix."
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{task}");
+    let id = &task["data"]["id"];
+    let (status, body) = call(&state, Method::GET, &format!("{T}/{id}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"data": []}));
+    let (result, error) = tool(&state, "task-agent-list", json!({"task": id})).await;
+    assert!(!error, "{result}");
+    assert_eq!(result, body);
+    let (status, _) = call(&state, Method::GET, &format!("{T}/99999/agents"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
+    use futures::StreamExt as _;
     use orbit_extension::OperationStatus;
-    use orbit_proto::action;
-    use std::sync::Arc;
+    use orbit_proto::{
+        action,
+        conn::{self, Event, Observation, ReceiptFile},
+        rpc,
+    };
+    use std::{sync::Arc, time::Duration};
 
     let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
         return;
@@ -667,6 +694,10 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
         let agent = crate::bus::fake::Agent::new(|kind, params| {
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
+                rpc::kind::TASK_TURN => json!({
+                    "thread_id": format!("agent-{id}"),
+                    "run_id": params["request_id"],
+                }),
                 action::INSTANCE_CREATE => json!({
                     "container": format!("instance-{id}"),
                     "address": "10.253.0.21",
@@ -687,6 +718,17 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
     });
     app.scope(async || {
         let (s, project) = ready(&app).await;
+        s.bus.setup().await.unwrap();
+        let observer = {
+            let state = app.resolve::<crate::AppState>().await;
+            laravel::task::spawn(
+                async move { crate::conn_relay::observations(&state).await.unwrap() },
+            )
+        };
+        let publisher = {
+            let state = app.resolve::<crate::AppState>().await;
+            laravel::task::spawn(crate::realtime::run((*state).clone()))
+        };
         let now = chrono::Utc::now();
         db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
             .await
@@ -730,23 +772,19 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 .unwrap()
                 .is_some()
         );
-        // These records will be owned by the receipt state machine. Attach them to the task, as that card will.
-        for sql in [
-            "CREATE TABLE task_handoffs (task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE)",
-            "CREATE TABLE task_agents (task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE)",
-        ] {
-            db::sql(sql).unwrap().statement().await.unwrap();
-        }
-
         for (ending, final_status) in [("cancel", "cancelled"), ("complete", "completed")] {
-            let (status, body) = create(
-                &s,
-                json!({
-                    "project_id": project, "title": "Fix checkout", "status": "todo",
-                    "brief": READY, "deliverables": command(),
-                }),
-            )
-            .await;
+            let mut brief = json!({
+                "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
+            });
+            if ending == "cancel" {
+                brief["subtasks"] = json!([
+                    {"title": "First change", "brief": "**Slice:** the cart", "deliverables": command()},
+                    {"title": "Second change", "brief": "**Slice:** the total", "deliverables": command()},
+                ]);
+            } else {
+                brief["deliverables"] = command();
+            }
+            let (status, body) = create(&s, brief).await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
             let task = &body["data"]["id"];
             let (started, error) = tool(
@@ -763,6 +801,10 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
             let record = show(&s, task).await;
             assert_eq!(record["status"], "running");
             assert!(record["started_at"].is_string());
+            if ending == "cancel" {
+                assert_eq!(record["subtasks"][0]["status"], "running");
+                assert_eq!(record["subtasks"][1]["status"], "todo");
+            }
             let instance = record["instance_id"].as_i64().unwrap();
             let cloned = db::instances::get(instance).await.unwrap().unwrap();
             assert_eq!(cloned.source_instance_id, Some(seed.id));
@@ -805,17 +847,190 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
                 json!({"allowed_models": ["model-1"], "max_requests": 2})
             );
 
-            for sql in [
-                "INSERT INTO task_handoffs VALUES (?1)",
-                "INSERT INTO task_agents VALUES (?1)",
-            ] {
-                db::sql(sql)
-                    .unwrap()
-                    .bind(task.as_i64().unwrap())
-                    .statement()
+            let initial = runs
+                .iter()
+                .find(|r| r.kind == rpc::kind::TASK_TURN && r.params["instance_id"] == instance)
+                .unwrap();
+            assert_eq!(initial.params["target"]["type"], "new");
+            let initial_prompt = initial.params["prompt"].as_str().unwrap();
+            assert!(
+                initial_prompt.contains("Fix checkout")
+                    && initial_prompt.contains("~/.orbit/receipt/SKILL.md")
+            );
+            if ending == "cancel" {
+                assert!(initial_prompt.contains("Subtask: First change"));
+                assert!(!initial_prompt.contains("Second change"));
+            }
+            let run = initial.params["request_id"].as_str().unwrap().to_owned();
+
+            let (status, http) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+            assert_eq!(status, StatusCode::OK, "{http}");
+            let record = &http["data"][0];
+            assert_eq!(record["role"], "implementer");
+            assert_eq!(record["state"], "working");
+            assert_eq!(record["scope"], "per_subtask");
+            assert_eq!(
+                record["conn"]["link"],
+                format!("conn://thread/env-{instance}/agent-{instance}")
+            );
+            let (listed, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+            assert!(!error, "{listed}");
+            assert_eq!(listed, http);
+
+            let observation = |id: &str, event| Observation {
+                instance_id: u64::try_from(instance).unwrap(),
+                event_id: format!("{instance}-{id}"),
+                thread_id: format!("agent-{instance}"),
+                project_id: "project".into(),
+                delegated: false,
+                occurred_at: chrono::Utc::now(),
+                initial: false,
+                event,
+            };
+            let finished = |run_id: String, receipt| Event::TurnFinished { run_id, receipt };
+
+            let mut receipt_run = run.clone();
+            if ending == "cancel" {
+                let subject = format!("{}.events.task.updated", s.subject_prefix);
+                let mut events = s.nats.subscribe(subject).await.unwrap();
+                s.nats.flush().await.unwrap();
+                let input = observation(
+                    "input",
+                    Event::Input {
+                        request_id: "question".into(),
+                        run_id: Some(run.clone()),
+                    },
+                );
+                crate::conn_relay::observed("another-node", &input)
                     .await
                     .unwrap();
+                assert_eq!(show(&s, task).await["needs_attention"], false);
+                async_nats::jetstream::new(s.nats.clone())
+                    .publish(
+                        conn::observation_subject(&s.subject_prefix, NODE),
+                        serde_json::to_vec(&input).unwrap().into(),
+                    )
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(message) = events.next().await {
+                        let event: Value = serde_json::from_slice(&message.payload).unwrap();
+                        if event["id"] == *task
+                            && event["data"]["attention"]["reason"] == "agent_question"
+                        {
+                            return;
+                        }
+                    }
+                    panic!("task event subscription ended");
+                })
+                .await
+                .expect("the committed attention change is published");
+                assert_eq!(
+                    show(&s, task).await["attention"]["reason"],
+                    "agent_question"
+                );
+
+                for (id, event, attention) in [
+                    (
+                        "approval",
+                        Event::Approval {
+                            request_id: "approval".into(),
+                            run_id: Some(run.clone()),
+                        },
+                        Some("approval"),
+                    ),
+                    (
+                        "clear-approval",
+                        Event::Cleared {
+                            request_id: "approval".into(),
+                        },
+                        Some("agent_question"),
+                    ),
+                    (
+                        "clear-question",
+                        Event::Cleared {
+                            request_id: "question".into(),
+                        },
+                        None,
+                    ),
+                ] {
+                    crate::conn_relay::observed(NODE, &observation(id, event))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        show(&s, task).await["attention"]["reason"].as_str(),
+                        attention
+                    );
+                }
+
+                let missing = observation("missing", finished(run.clone(), ReceiptFile::Missing));
+                for _ in 0..2 {
+                    crate::conn_relay::observed(NODE, &missing).await.unwrap();
+                }
+                let prompts: Vec<_> = agent
+                    .runs()
+                    .into_iter()
+                    .filter(|r| {
+                        r.kind == rpc::kind::TASK_TURN && r.params["instance_id"] == instance
+                    })
+                    .collect();
+                assert_eq!(prompts.len(), 2);
+                let nudge = &prompts[1].params;
+                assert_eq!(
+                    nudge["target"],
+                    json!({"type": "existing", "thread_id": format!("agent-{instance}")})
+                );
+                assert!(
+                    nudge["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains("without a valid delivery receipt")
+                );
+                receipt_run = nudge["request_id"].as_str().unwrap().to_owned();
+                let invalid = observation(
+                    "invalid",
+                    finished(receipt_run.clone(), ReceiptFile::Present("{}".into())),
+                );
+                crate::conn_relay::observed(NODE, &invalid).await.unwrap();
+                assert_eq!(
+                    show(&s, task).await["attention"]["reason"],
+                    "missing_receipt"
+                );
+                assert_eq!(
+                    agent
+                        .runs()
+                        .into_iter()
+                        .filter(|r| r.kind == rpc::kind::TASK_TURN)
+                        .count(),
+                    2
+                );
+            } else {
+                let failed = observation("failed", Event::TurnFailed {
+                    run_id: run,
+                    error_class: Some("provider".into()),
+                    error_code: None,
+                });
+                crate::conn_relay::observed(NODE, &failed).await.unwrap();
+                assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
             }
+            let valid = observation(
+                "valid",
+                finished(
+                    receipt_run,
+                    ReceiptFile::Present(
+                        json!({
+                            "candidate_commit": COMMIT,
+                            "check_results": [{"command": "cargo test", "status": "passed"}],
+                            "verification_summary": "Checkout passed.",
+                        })
+                        .to_string(),
+                    ),
+                ),
+            );
+            crate::conn_relay::observed(NODE, &valid).await.unwrap();
+            assert_eq!(show(&s, task).await["needs_attention"], false);
             if ending == "complete" {
                 db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
                     .unwrap()
@@ -879,6 +1094,8 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
             }
         }
         assert!(db::instances::get(seed.id).await.unwrap().is_some());
+        observer.abort();
+        publisher.abort();
     })
     .await;
 }

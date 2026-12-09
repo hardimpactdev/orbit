@@ -196,6 +196,9 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
         .await
         .unwrap()
         .unwrap();
+    db::conn::set_environment_id(instance.id, &format!("env-{}", instance.id), now)
+        .await
+        .unwrap();
     db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1")
         .unwrap()
         .bind(task)
@@ -285,6 +288,7 @@ async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconn
             prompt: "Implement the change".into(),
         }).await.unwrap();
         assert_eq!(sent.thread_id, THREAD);
+        assert_eq!(sent.run_id, RUN);
         assert!(received.recv().await.unwrap().contains("Implement the change"));
         // The prompt has returned. Only now does Conn emit turn progress and completion.
         frame(&first_stream, "input-1", "waiting_for_input", false,

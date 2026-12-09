@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::deliverable::Errors;
@@ -132,7 +132,7 @@ impl SubtaskStatus {
 
 /// Why a task needs attention. The Gateway sets it from the agents' events and receipts and clears it when the event
 /// clears or the next valid receipt arrives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AttentionReason {
@@ -149,7 +149,7 @@ pub enum AttentionReason {
 }
 
 /// Where an agent starts and stops: one per subtask, or one for the whole task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AgentScope {
@@ -161,7 +161,7 @@ pub enum AgentScope {
 
 /// The `task_orchestration` Project setting: where the implementer agent and the reviewer agent start and stop.
 /// Receipts and steps are the same in every combination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct TaskOrchestration {
     /// Where the implementer agent starts and stops.
     pub implementer_agent: AgentScope,

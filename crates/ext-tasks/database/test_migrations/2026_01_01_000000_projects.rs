@@ -10,7 +10,8 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         name          TEXT NOT NULL,
         slug          TEXT NOT NULL UNIQUE,
         code          TEXT NOT NULL UNIQUE,
-        source_access TEXT NOT NULL
+        source_access TEXT NOT NULL,
+        instructions  TEXT
     )",
     )
     .statement()

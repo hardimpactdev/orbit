@@ -1,0 +1,771 @@
+//! Receipt-driven transitions. A task group has one active step and one Wave 2 lock.
+
+mod store;
+
+use std::fmt::Write as _;
+
+use chrono::Utc;
+use orbit_extension::{
+    Host, HostResult, Refusal,
+    live::{self, Audience, LiveEvent, RecordId},
+};
+use orbit_proto::{
+    conn::{Event, Observation},
+    rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use self::store::Receipt;
+use crate::{
+    SLUG,
+    model::{AgentScope, AttentionReason, TaskOrchestration, TaskStatus},
+    receipt::{self, Commit, Delivery, Finding, Review, Verdict},
+    relay,
+    store::{self as tasks_store, Row},
+    tasks,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Implementer,
+    Reviewer,
+}
+
+impl Role {
+    fn parse(value: &str) -> HostResult<Self> {
+        match value {
+            "implementer" => Ok(Self::Implementer),
+            "reviewer" => Ok(Self::Reviewer),
+            _ => Err(store::invalid_record("unknown task agent role")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Implementer => "implementer",
+            Self::Reviewer => "reviewer",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Implementer => "Implementer agent",
+            Self::Reviewer => "Reviewer agent",
+        }
+    }
+
+    fn profile(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Implementer => ("codex", "gpt-6.2-sol", "high"),
+            Self::Reviewer => ("claudeAgent", "claude-opus-5-5", "high"),
+        }
+    }
+
+    fn scope(self, orchestration: TaskOrchestration) -> AgentScope {
+        match self {
+            Self::Implementer => orchestration.implementer_agent,
+            Self::Reviewer => orchestration.reviewer_agent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentState {
+    Working,
+    AskingForInput,
+    AwaitingApproval,
+    Done,
+    Failed,
+}
+
+impl AgentState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::AskingForInput => "asking_for_input",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Agent {
+    id: i64,
+    scope_id: i64,
+    role: Role,
+    scope: AgentScope,
+    provider: String,
+    model: String,
+    effort: String,
+    state: String,
+    environment_id: Option<String>,
+    conversation_id: Option<String>,
+    created_at: String,
+}
+
+impl Agent {
+    fn from_row(row: &laravel::db::Row) -> HostResult<Self> {
+        use crate::database_error as db;
+        Ok(Self {
+            id: row.try_get(0).map_err(db)?,
+            scope_id: row.try_get(1).map_err(db)?,
+            role: Role::parse(&row.try_get::<String>(2).map_err(db)?)?,
+            scope: row
+                .try_get::<String>(3)
+                .map_err(db)?
+                .parse()
+                .map_err(store::invalid_record)?,
+            provider: row.try_get(4).map_err(db)?,
+            model: row.try_get(5).map_err(db)?,
+            effort: row.try_get(6).map_err(db)?,
+            state: row.try_get(7).map_err(db)?,
+            environment_id: row.try_get(8).map_err(db)?,
+            conversation_id: row.try_get(9).map_err(db)?,
+            created_at: row.try_get(10).map_err(db)?,
+        })
+    }
+
+    fn view(&self, task: i64) -> Value {
+        let conn = self
+            .environment_id
+            .as_ref()
+            .zip(self.conversation_id.as_ref())
+            .map(|(environment, conversation)| {
+                json!({
+                    "environment_id": environment,
+                    "thread_id": conversation,
+                    "link": format!("conn://thread/{environment}/{conversation}"),
+                })
+            });
+        json!({
+            "id": self.id,
+            "role": self.role.as_str(),
+            "scope": self.scope,
+            "subtask_id": (self.scope_id != task).then_some(self.scope_id),
+            "provider": self.provider,
+            "model": self.model,
+            "effort": self.effort,
+            "state": self.state,
+            "usage": null,
+            "conn": conn,
+            "created_at": self.created_at,
+        })
+    }
+
+    fn target(&self, title: &str) -> TaskTurnTarget {
+        if let Some(id) = &self.conversation_id {
+            return TaskTurnTarget::Existing {
+                thread_id: id.clone(),
+            };
+        }
+        let option = match self.role {
+            Role::Implementer => "reasoningEffort",
+            Role::Reviewer => "effort",
+        };
+        TaskTurnTarget::New {
+            title: format!("{} · {title}", self.role.label()),
+            model: TaskTurnModel {
+                instance_id: self.provider.clone(),
+                model: self.model.clone(),
+                options: [(option.into(), ModelOption::Text(self.effort.clone()))].into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Workflow {
+    work: i64,
+    orchestration: TaskOrchestration,
+    step: Step,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Step {
+    Agent(ActiveAgent),
+    Checking { handoff: i64, commit: Commit },
+    Approved(Commit),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ActiveAgent {
+    id: i64,
+    candidate: Option<Commit>,
+    nudged: bool,
+    turn: Turn,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Turn {
+    Pending {
+        request_id: Uuid,
+        prompt: String,
+        event_id: Option<String>,
+    },
+    Accepted {
+        run_id: String,
+        requests: Vec<Request>,
+        terminal: bool,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Request {
+    id: String,
+    reason: AttentionReason,
+}
+
+#[derive(Debug)]
+enum Transition {
+    Ignore,
+    Attention(AttentionReason),
+    Resume,
+    Nudge,
+    Deliver(Delivery),
+    Review(Review),
+}
+
+impl ActiveAgent {
+    fn nudge(&mut self, prompt: String) {
+        // Persist this ID with the decision so a retry submits the same Conn request.
+        self.turn = Turn::Pending {
+            request_id: Uuid::new_v4(),
+            prompt,
+            event_id: None,
+        };
+    }
+
+    fn observe(&mut self, event: &Event) -> Transition {
+        let Turn::Accepted {
+            run_id,
+            requests,
+            terminal,
+        } = &mut self.turn
+        else {
+            return Transition::Ignore;
+        };
+        match event {
+            Event::Input {
+                request_id,
+                run_id: observed,
+            }
+            | Event::Approval {
+                request_id,
+                run_id: observed,
+            } if !*terminal && observed.as_ref().is_none_or(|id| id == run_id) => {
+                if requests.iter().any(|request| request.id == *request_id) {
+                    return Transition::Ignore;
+                }
+                let reason = match event {
+                    Event::Input { .. } => AttentionReason::AgentQuestion,
+                    _ => AttentionReason::Approval,
+                };
+                requests.push(Request {
+                    id: request_id.clone(),
+                    reason,
+                });
+                Transition::Attention(reason)
+            }
+            Event::Cleared { request_id } if !*terminal => {
+                let Some(index) = requests
+                    .iter()
+                    .position(|request| request.id == *request_id)
+                else {
+                    return Transition::Ignore;
+                };
+                requests.remove(index);
+                requests.last().map_or(Transition::Resume, |request| {
+                    Transition::Attention(request.reason)
+                })
+            }
+            Event::TurnFailed {
+                run_id: observed, ..
+            } if !*terminal && observed == run_id => {
+                *terminal = true;
+                Transition::Attention(AttentionReason::TurnFailed)
+            }
+            Event::TurnFinished {
+                run_id: observed,
+                receipt: file,
+            } if observed == run_id => {
+                let valid = match &self.candidate {
+                    None => receipt::read(file).map(Transition::Deliver),
+                    Some(expected) => receipt::read::<Review>(file)
+                        .filter(|review| &review.commit == expected)
+                        .map(Transition::Review),
+                };
+                if let Some(valid) = valid {
+                    return valid;
+                }
+                if *terminal {
+                    return Transition::Ignore;
+                }
+                *terminal = true;
+                if self.nudged {
+                    Transition::Attention(AttentionReason::MissingReceipt)
+                } else {
+                    self.nudged = true;
+                    Transition::Nudge
+                }
+            }
+            _ => Transition::Ignore,
+        }
+    }
+}
+
+pub(crate) async fn list(id: i64) -> HostResult<Value> {
+    let task = tasks::find(id).await?;
+    let group = task.parent_id.unwrap_or(task.id);
+    let work = task.parent_id.map(|_| task.id);
+    let records = store::agents(group, work).await?;
+    Ok(json!(
+        records
+            .iter()
+            .map(|record| record.view(group))
+            .collect::<Vec<_>>()
+    ))
+}
+
+pub(crate) async fn changed(task: i64) -> HostResult<()> {
+    live::publish(LiveEvent {
+        kind: "task.updated",
+        id: RecordId::Number(task),
+        audience: Audience::Fleet,
+        data: tasks::show(task).await?,
+    })
+    .await
+}
+
+pub(crate) async fn stop(task: i64) -> HostResult<()> {
+    store::stop(task).await
+}
+
+async fn next_subtask(task: i64) -> HostResult<Option<Row>> {
+    Ok(tasks_store::subtasks(task)
+        .await?
+        .into_iter()
+        .find(|row| row.status == "todo"))
+}
+
+fn prompt(
+    group: &Row,
+    work: &Row,
+    instruction: &str,
+    project_instructions: Option<&str>,
+) -> String {
+    let mut prompt = format!("{instruction}\n\nTask: {}\n{}\n", group.title, group.brief);
+    if work.id != group.id {
+        let _ = write!(prompt, "\nSubtask: {}\n{}\n", work.title, work.brief);
+    }
+    if let Some(items) = work.deliverables.as_ref() {
+        let _ = write!(prompt, "\nDeliverables:\n{}\n", json!(items));
+    }
+    if let Some(instructions) = project_instructions {
+        let _ = write!(prompt, "\nProject instructions:\n{instructions}\n");
+    }
+    prompt.push_str("\nFollow ~/.orbit/receipt/SKILL.md and write your receipt with ~/.orbit/orbit-receipt before finishing.");
+    prompt
+}
+
+async fn queue(
+    group: &Row,
+    work: &Row,
+    orchestration: TaskOrchestration,
+    role: Role,
+    candidate: Option<Commit>,
+    instruction: &str,
+) -> HostResult<Workflow> {
+    let id = store::agent_for(group.id, work.id, role, role.scope(orchestration)).await?;
+    let project = tasks_store::project(group.project_id).await?;
+    let prompt = prompt(
+        group,
+        work,
+        instruction,
+        project.as_ref().and_then(|p| p.instructions.as_deref()),
+    );
+    let step = Step::Agent(ActiveAgent {
+        id,
+        candidate,
+        nudged: false,
+        turn: Turn::Pending {
+            request_id: Uuid::new_v4(),
+            prompt,
+            event_id: None,
+        },
+    });
+    let status = match role {
+        Role::Implementer => TaskStatus::Running,
+        Role::Reviewer => TaskStatus::Reviewing,
+    };
+    store::progress(group.id, work.id, status).await?;
+    Ok(Workflow {
+        work: work.id,
+        orchestration,
+        step,
+    })
+}
+
+pub(crate) async fn start(host: &dyn Host, task: i64) -> HostResult<()> {
+    // The provisioning Operation owns the task lock until this handoff finishes.
+    tasks::transaction(async || {
+        if store::workflow(task).await?.is_none() {
+            let group = tasks::find(task).await?;
+            let subtask = next_subtask(task).await?;
+            let work = subtask.as_ref().unwrap_or(&group);
+            let settings = tasks_store::orchestration(group.project_id).await?;
+            let workflow = queue(
+                &group,
+                work,
+                settings,
+                Role::Implementer,
+                None,
+                "Implement the requested work.",
+            )
+            .await?;
+            store::save(task, &workflow).await?;
+            changed(task).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    dispatch(host, task).await
+}
+
+async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(());
+    };
+    let Step::Agent(active) = &mut workflow.step else {
+        return Ok(());
+    };
+    let Turn::Pending {
+        request_id, prompt, ..
+    } = &active.turn
+    else {
+        return Ok(());
+    };
+    let agent_id = active.id;
+    let agent = store::agent(agent_id).await?;
+    let work = tasks::find(workflow.work).await?;
+    let accepted = relay::turn(
+        host,
+        task,
+        *request_id,
+        agent.target(&work.title),
+        prompt.clone(),
+    )
+    .await;
+    if let Ok(accepted) = &accepted {
+        active.turn = Turn::Accepted {
+            run_id: accepted.run_id.clone(),
+            requests: Vec::new(),
+            terminal: false,
+        };
+    }
+    tasks::transaction(async || {
+        match accepted {
+            Ok(accepted) => {
+                store::accept(agent_id, &accepted).await?;
+                tasks_store::clear(task, Utc::now()).await?;
+                store::save(task, &workflow).await?;
+            }
+            Err(error) => {
+                tracing::warn!(task, code = error.code, "Could not start task agent turn");
+                store::state(agent_id, AgentState::Failed).await?;
+                tasks_store::flag(
+                    task,
+                    AttentionReason::TurnFailed,
+                    Some("Conn did not acknowledge the agent prompt. Use task:start to retry it."),
+                    Utc::now(),
+                )
+                .await?;
+            }
+        }
+        changed(task).await
+    })
+    .await
+}
+
+pub(crate) async fn observe(host: &dyn Host, observation: &Observation) -> HostResult<()> {
+    let Ok(instance) = i64::try_from(observation.instance_id) else {
+        return Ok(());
+    };
+    if observation.delegated {
+        return Ok(());
+    }
+    let Some(task) = store::group_for_instance(instance).await? else {
+        return Ok(());
+    };
+    let _lock = host.lock(SLUG, &task.to_string()).await?;
+    if store::group_for_instance(instance).await? != Some(task)
+        || !host.extension_enabled(SLUG).await?
+    {
+        return Ok(());
+    }
+    let dispatch_pending = tasks::transaction(async || {
+        if advance(task, observation).await? {
+            changed(task).await?;
+        }
+        let Some(workflow) = store::workflow(task).await? else {
+            return Ok(false);
+        };
+        Ok(matches!(workflow.step, Step::Agent(ActiveAgent {
+            turn: Turn::Pending { event_id: Some(id), .. },
+            ..
+        }) if id == observation.event_id))
+    })
+    .await?;
+    if dispatch_pending {
+        dispatch(host, task).await?;
+    }
+    Ok(())
+}
+
+async fn advance(task: i64, observation: &Observation) -> HostResult<bool> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Step::Agent(active) = &mut workflow.step else {
+        return Ok(false);
+    };
+    let agent = store::agent(active.id).await?;
+    if agent.conversation_id.as_deref() != Some(&observation.thread_id) {
+        return Ok(false);
+    }
+    let transition = active.observe(&observation.event);
+    match transition {
+        Transition::Ignore => return Ok(false),
+        Transition::Attention(reason) => attention(task, active.id, reason).await?,
+        Transition::Resume => {
+            tasks_store::clear(task, Utc::now()).await?;
+            store::state(active.id, AgentState::Working).await?;
+        }
+        Transition::Nudge => {
+            let required = match agent.role {
+                Role::Implementer => "delivery",
+                Role::Reviewer => "review",
+            };
+            let commit = active.candidate.as_ref().map_or_else(String::new, |sha| {
+                format!(" The review must name commit {}.", sha.as_str())
+            });
+            active.nudge(format!(
+                "Your turn ended without a valid {required} receipt.{commit} Follow ~/.orbit/receipt/SKILL.md and write the receipt for this turn with ~/.orbit/orbit-receipt."
+            ));
+        }
+        Transition::Deliver(receipt) => {
+            let Event::TurnFinished { run_id, .. } = &observation.event else {
+                return Ok(false);
+            };
+            let handoff = store::handoff(
+                task,
+                workflow.work,
+                active.id,
+                run_id,
+                Receipt::Delivery(&receipt),
+            )
+            .await?;
+            finish_turn(task, active.id).await?;
+            workflow.step = Step::Checking {
+                handoff,
+                commit: receipt.candidate_commit,
+            };
+        }
+        Transition::Review(receipt) => {
+            let Event::TurnFinished { run_id, .. } = &observation.event else {
+                return Ok(false);
+            };
+            store::handoff(
+                task,
+                workflow.work,
+                active.id,
+                run_id,
+                Receipt::Review(&receipt),
+            )
+            .await?;
+            finish_turn(task, active.id).await?;
+            apply_review(task, &mut workflow, receipt).await?;
+        }
+    }
+    if let Step::Agent(ActiveAgent {
+        turn: Turn::Pending { event_id, .. },
+        ..
+    }) = &mut workflow.step
+    {
+        *event_id = Some(observation.event_id.clone());
+    }
+    store::save(task, &workflow).await?;
+    Ok(true)
+}
+
+async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {
+    let (state, message) = match reason {
+        AttentionReason::AgentQuestion => (
+            AgentState::AskingForInput,
+            "An agent has a question in Conn.",
+        ),
+        AttentionReason::Approval => (
+            AgentState::AwaitingApproval,
+            "An agent is waiting for approval in Conn.",
+        ),
+        AttentionReason::MissingReceipt => (
+            AgentState::Failed,
+            "The agent ended its turn without a valid receipt after one nudge.",
+        ),
+        AttentionReason::TurnFailed => (AgentState::Failed, "The agent turn failed in Conn."),
+        AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
+    };
+    store::state(agent, state).await?;
+    tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
+    Ok(())
+}
+
+async fn finish_turn(task: i64, agent: i64) -> HostResult<()> {
+    store::state(agent, AgentState::Done).await?;
+    tasks_store::clear(task, Utc::now()).await?;
+    Ok(())
+}
+
+fn findings_prompt(commit: &Commit, findings: &[Finding]) -> String {
+    let mut prompt = format!(
+        "Address the reviewer agent's blocking findings for {}:\n",
+        commit.as_str()
+    );
+    for finding in findings {
+        let _ = writeln!(
+            prompt,
+            "- [{}] {}",
+            finding.category.as_str(),
+            finding.description
+        );
+    }
+    prompt
+}
+
+async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> HostResult<()> {
+    let group = tasks::find(task).await?;
+    match receipt.verdict {
+        Verdict::ChangesRequested { blocking_findings } => {
+            let work = tasks::find(workflow.work).await?;
+            let prompt = findings_prompt(&receipt.commit, &blocking_findings);
+            *workflow = queue(
+                &group,
+                &work,
+                workflow.orchestration,
+                Role::Implementer,
+                None,
+                &prompt,
+            )
+            .await?;
+        }
+        Verdict::Approved { .. } => {
+            if workflow.work != group.id {
+                store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
+            }
+            if let Some(next) = next_subtask(task).await? {
+                *workflow = queue(
+                    &group,
+                    &next,
+                    workflow.orchestration,
+                    Role::Implementer,
+                    None,
+                    "Implement the requested work.",
+                )
+                .await?;
+            } else {
+                store::progress(task, task, TaskStatus::WaitingForReview).await?;
+                workflow.step = Step::Approved(receipt.commit);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The validated delivery currently waiting for the Project check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCheck {
+    /// The delivery handoff that requested the check.
+    pub handoff_id: i64,
+    /// The exact commit to check.
+    pub commit: String,
+}
+
+/// Reads the Gateway's current check request for a task.
+///
+/// # Errors
+///
+/// Propagates database failures.
+pub async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
+    Ok(
+        match store::workflow(task).await?.map(|workflow| workflow.step) {
+            Some(Step::Checking { handoff, commit }) => Some(PendingCheck {
+                handoff_id: handoff,
+                commit: commit.as_str().to_owned(),
+            }),
+            _ => None,
+        },
+    )
+}
+
+fn stale_check() -> Refusal {
+    Refusal::conflict(
+        "tasks.stale_check",
+        "The checked commit is no longer the active candidate.",
+    )
+}
+
+/// Advances a delivery after the Gateway's Project check has passed on its exact commit.
+///
+/// # Errors
+///
+/// Refuses a stale check result or an unavailable task, and propagates database errors.
+pub async fn check_passed(host: &dyn Host, task: i64, checked: &PendingCheck) -> HostResult<()> {
+    let _lock = host.lock(SLUG, &task.to_string()).await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Err(Refusal::conflict(
+            "extension.disabled",
+            "Tasks is disabled.",
+        ));
+    }
+    tasks::transaction(async || {
+        checked_delivery(task, checked).await?;
+        changed(task).await
+    })
+    .await?;
+    dispatch(host, task).await
+}
+
+async fn checked_delivery(task: i64, checked: &PendingCheck) -> HostResult<()> {
+    let commit = Commit::parse(&checked.commit).ok_or_else(stale_check)?;
+    let workflow = store::workflow(task).await?.ok_or_else(stale_check)?;
+    if !matches!(&workflow.step, Step::Checking { handoff, commit: candidate }
+        if *handoff == checked.handoff_id && *candidate == commit)
+    {
+        return Err(stale_check());
+    }
+    let group = tasks::find(task).await?;
+    if tasks::status_of(&group)? != TaskStatus::Running {
+        return Err(stale_check());
+    }
+    let work = tasks::find(workflow.work).await?;
+    let instruction = format!(
+        "Independently review checked commit {}. Use the review receipt to record your verdict.",
+        commit.as_str()
+    );
+    let next = queue(
+        &group,
+        &work,
+        workflow.orchestration,
+        Role::Reviewer,
+        Some(commit),
+        &instruction,
+    )
+    .await?;
+    store::save(task, &next).await
+}
+
+#[cfg(test)]
+mod tests;

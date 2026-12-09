@@ -199,7 +199,10 @@ async fn prompt(
     if sent.thread_id != thread_id || sent.run_id.is_empty() {
         return Err(MCP_INVALID.into());
     }
-    Ok(TaskTurnReply { thread_id })
+    Ok(TaskTurnReply {
+        thread_id,
+        run_id: sent.run_id,
+    })
 }
 
 async fn workspace_project(mcp: &RequestBuilder, workspace: &str) -> Result<String, String> {

@@ -13,7 +13,7 @@ use crate::{
     SLUG,
     model::TaskStatus,
     store::{self, Row},
-    tasks,
+    tasks, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
@@ -52,7 +52,9 @@ async fn group(id: i64) -> HostResult<Row> {
 
 fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
-    if status == TaskStatus::Todo || (status == TaskStatus::Running && instance.is_some()) {
+    if status == TaskStatus::Todo
+        || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
+    {
         return Ok(());
     }
     Err(Refusal::conflict(
@@ -76,8 +78,8 @@ pub(crate) async fn start(
         "tasks.provision",
         lock,
         Box::pin(async move {
-            // The receipt state machine can start the first implementer after this returns its ready Instance.
-            provision(&*worker, id, policy).await.map(|_| ())
+            provision(&*worker, id, policy).await?;
+            workflow::start(&*worker, id).await
         }),
     )
     .await
@@ -125,7 +127,7 @@ async fn provision(host: &dyn Host, id: i64, policy: TaskPolicy) -> HostResult<i
     policy.apply(host, instance).await?;
     tasks::transaction(async || {
         store::provisioned(id, instance, Utc::now()).await?;
-        Ok(())
+        workflow::changed(id).await
     })
     .await?;
     crate::relay::changed(host).await;
@@ -198,7 +200,8 @@ pub(crate) async fn end(
             }
             tasks::transaction(async || {
                 store::end(id, end.status(), Utc::now()).await?;
-                Ok(())
+                workflow::stop(id).await?;
+                workflow::changed(id).await
             })
             .await?;
             crate::relay::changed(&*worker).await;

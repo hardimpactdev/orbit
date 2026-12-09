@@ -296,7 +296,7 @@ impl Host for GatewayHost {
     fn task_turn(
         &self,
         call: orbit_proto::rpc::TaskTurn,
-    ) -> BoxFuture<'_, HostResult<orbit_proto::rpc::TaskTurnReply>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::AcceptedTaskTurn>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::conn_relay::turn(&self.state, &call).await

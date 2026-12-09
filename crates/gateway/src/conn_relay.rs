@@ -3,12 +3,8 @@
 use std::{collections::HashSet, time::Duration};
 
 use futures::StreamExt as _;
-use orbit_extension::{HostResult, Refusal};
-use orbit_proto::{
-    conn,
-    rpc::{TaskTurn, TaskTurnReply},
-    subject,
-};
+use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
+use orbit_proto::{conn, rpc::TaskTurn, stream, subject};
 
 use crate::{AppState, api, db, extensions};
 
@@ -84,7 +80,7 @@ async fn inventory(node: &str) -> db::Result<conn::Inventory> {
     Ok(conn::Inventory { instances })
 }
 
-pub(crate) async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<TaskTurnReply> {
+pub(crate) async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let id = i64::try_from(call.instance_id).map_err(|_| unavailable())?;
     let instance = db::instances::get(id)
         .await
@@ -101,16 +97,26 @@ pub(crate) async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<TaskTu
     {
         return Err(unavailable());
     }
+    let environment_id = db::conn::get(id)
+        .await
+        .map_err(api::ApiError::from)?
+        .and_then(|environment| environment.environment_id)
+        .ok_or_else(unavailable)?;
     let seal = db::node_seal_key(&instance.node)
         .await
         .map_err(api::ApiError::from)?
         .flatten()
         .ok_or_else(|| Refusal::new(503, "conn.node_unavailable", "The node has no seal key."))?;
-    state
+    let reply = state
         .bus
         .call(&instance.node, &seal, call, PROMPT_TIMEOUT)
         .await
-        .map_err(|message| Refusal::new(502, "conn.prompt_failed", message))
+        .map_err(|message| Refusal::new(502, "conn.prompt_failed", message))?;
+    Ok(AcceptedTaskTurn {
+        environment_id,
+        thread_id: reply.thread_id,
+        run_id: reply.run_id,
+    })
 }
 
 fn unavailable() -> Refusal {
@@ -118,4 +124,71 @@ fn unavailable() -> Refusal {
         "conn.instance_unavailable",
         "Conn needs an active restricted Instance.",
     )
+}
+
+pub(crate) async fn observations(state: &AppState) -> anyhow::Result<()> {
+    use async_nats::jetstream::consumer::{self, AckPolicy};
+
+    let stream = async_nats::jetstream::new(state.nats.clone())
+        .get_stream(stream::conn_observations(&state.subject_prefix))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let consumer = stream
+        .get_or_create_consumer(
+            "gateway-conn",
+            consumer::pull::Config {
+                durable_name: Some("gateway-conn".into()),
+                ack_policy: AckPolicy::Explicit,
+                ack_wait: Duration::from_secs(120),
+                max_ack_pending: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut messages = consumer
+        .messages()
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    while let Some(message) = messages.next().await {
+        let message = message.map_err(|error| anyhow::anyhow!("{error}"))?;
+        if let Some(node) = message.subject.split('.').nth(2) {
+            match serde_json::from_slice::<conn::Observation>(&message.payload) {
+                Ok(observation) => observed(node, &observation).await?,
+                Err(error) => tracing::warn!(%error, "Invalid Conn observation"),
+            }
+        }
+        message
+            .ack()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    anyhow::bail!("Conn observation subscription ended")
+}
+
+pub(crate) async fn observed(node: &str, observation: &conn::Observation) -> anyhow::Result<()> {
+    let Ok(instance) = i64::try_from(observation.instance_id) else {
+        return Ok(());
+    };
+    let Some(instance) = db::instances::get(instance)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+    else {
+        return Ok(());
+    };
+    if instance.node != node {
+        return Ok(());
+    }
+    for slug in db::extensions::enabled()
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+    {
+        if let Some(extension) = extensions::registry().find(&slug) {
+            extension
+                .observe_conn(observation)
+                .await
+                .map_err(|error| anyhow::anyhow!("Conn observation for {slug}: {}", error.code))?;
+        }
+    }
+    Ok(())
 }

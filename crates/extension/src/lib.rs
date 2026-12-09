@@ -29,11 +29,11 @@ pub use api::{Api, Operation, ToolInput};
 use serde_json::{Map, Value, json};
 
 pub use host::{
-    ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart, DockerVolume, Host,
-    HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts,
-    ProjectFacts, RestrictedClone, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
-    StartProcess,
+    AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
+    DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
+    DockerVolume, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
+    OperationStatus, ProcessFacts, ProjectFacts, RestrictedClone, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 
@@ -193,6 +193,14 @@ pub trait Extension: Send + Sync + 'static {
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Receives a Conn observation from a node that serves the Instance.
+    fn observe_conn<'a>(
+        &'a self,
+        _observation: &'a orbit_proto::conn::Observation,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them

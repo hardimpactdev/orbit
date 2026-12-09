@@ -354,6 +354,7 @@ pub enum ModelOption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskTurnReply {
     pub thread_id: String,
+    pub run_id: String,
 }
 
 impl Call for TaskTurn {

@@ -285,6 +285,13 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 .setup()
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
+            let conn = (*state).clone();
+            laravel::task::spawn(async move {
+                if let Err(error) = crate::conn_relay::observations(&conn).await {
+                    tracing::error!(%error, "Conn observation consumer ended");
+                }
+                std::process::exit(1);
+            });
             let router = (*state).clone();
             laravel::task::spawn(async move {
                 // Without receipts no Operation can finish; systemd restarts the Gateway.
@@ -717,6 +724,9 @@ mod tests {
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_workflows".to_owned(),
+            "DROP TABLE task_handoffs".to_owned(),
+            "DROP TABLE task_agents".to_owned(),
             "DROP TABLE task_instances".to_owned(),
             "DROP TABLE instance_restricted_guests".to_owned(),
             "DROP TABLE tasks".to_owned(),

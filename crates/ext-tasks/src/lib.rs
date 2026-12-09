@@ -3,6 +3,7 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel` and `/complete`.
 //! - MCP exposes the same routes and JSON.
 //! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
@@ -13,9 +14,11 @@ mod brief;
 mod deliverable;
 mod lifecycle;
 mod model;
+mod receipt;
 mod relay;
 mod store;
 mod tasks;
+mod workflow;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
@@ -29,7 +32,7 @@ use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskOrchestration};
-pub use relay::turn;
+pub use workflow::{PendingCheck, check_passed, pending_check};
 
 const SLUG: &str = "tasks";
 
@@ -55,6 +58,7 @@ impl Extension for Tasks {
         route.get("task:list", "/tasks", list_route);
         route.post("task:create", "/tasks", create_route);
         route.get("task:show", "/tasks/{task}", show_route);
+        route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
         route.post("task:start", "/tasks/{task}/start", start_route);
@@ -64,6 +68,18 @@ impl Extension for Tasks {
 
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(store::conn_instances().await?) })
+    }
+
+    fn observe_conn<'a>(
+        &'a self,
+        observation: &'a orbit_proto::conn::Observation,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?;
+            workflow::observe(&*host, observation).await
+        })
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
@@ -194,6 +210,10 @@ async fn show_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
     Ok(data(tasks::show(tasks::task_id(&json!(task))?).await?))
 }
 
+async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
+    Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
+}
+
 async fn update_route(
     Path(task): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
@@ -249,7 +269,7 @@ mod tests {
     laravel::db::migrations!(fn test_migrations = "database/test_migrations");
 
     /// An in-memory database with the extension's tables and the Project columns it reads.
-    fn app() -> Application {
+    pub(crate) fn app() -> Application {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()

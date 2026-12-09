@@ -16905,6 +16905,164 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/agents": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The task or subtask ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "task-agent-list",
+        "summary": "List task agents",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Lists the implementer and reviewer agents recorded by the Gateway and links to their conversations in Conn.",
+        "responses": {
+          "200": {
+            "description": "The task’s agents, in creation order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "role",
+                          "scope",
+                          "subtask_id",
+                          "provider",
+                          "model",
+                          "effort",
+                          "state",
+                          "usage",
+                          "conn",
+                          "created_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "implementer",
+                              "reviewer"
+                            ]
+                          },
+                          "scope": {
+                            "type": "string",
+                            "enum": [
+                              "per_subtask",
+                              "per_task_group"
+                            ]
+                          },
+                          "subtask_id": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "provider": {
+                            "type": "string"
+                          },
+                          "model": {
+                            "type": "string"
+                          },
+                          "effort": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "idle",
+                              "working",
+                              "asking_for_input",
+                              "awaiting_approval",
+                              "done",
+                              "failed",
+                              "stopped"
+                            ]
+                          },
+                          "usage": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "description": "Last recorded usage, if available."
+                          },
+                          "conn": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "required": [
+                              "environment_id",
+                              "thread_id",
+                              "link"
+                            ],
+                            "properties": {
+                              "environment_id": {
+                                "type": "string"
+                              },
+                              "thread_id": {
+                                "type": "string",
+                                "description": "The conversation ID in Conn."
+                              },
+                              "link": {
+                                "type": "string",
+                                "format": "uri"
+                              }
+                            }
+                          },
+                          "created_at": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Tasks extension is disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/start": {
       "parameters": [
         {
@@ -16924,7 +17082,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project’s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. Retry a failed provisioning Operation with this endpoint.",
+        "description": "Starts a todo task. The Operation clones the Project’s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"

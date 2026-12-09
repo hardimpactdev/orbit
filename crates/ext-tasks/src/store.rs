@@ -23,9 +23,9 @@ impl From<Error> for Refusal {
     }
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
-fn sql(sql: &'static str) -> Result<Query<'static>> {
+pub(crate) fn sql(sql: &'static str) -> Result<Query<'static>> {
     Ok(laravel::db::default_connection()?.query(sql))
 }
 
@@ -260,10 +260,11 @@ pub(crate) struct Project {
     pub name: String,
     pub code: String,
     pub source_access: String,
+    pub instructions: Option<String>,
 }
 
 pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, slug, name, code, source_access FROM projects WHERE id = ?1")?
+    sql("SELECT id, slug, name, code, source_access, instructions FROM projects WHERE id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -274,6 +275,7 @@ pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
                 name: r.try_get(2)?,
                 code: r.try_get(3)?,
                 source_access: r.try_get(4)?,
+                instructions: r.try_get(5)?,
             })
         })
         .transpose()

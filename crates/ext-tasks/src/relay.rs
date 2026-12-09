@@ -1,22 +1,22 @@
-use orbit_extension::{Host, HostResult, Refusal};
-use orbit_proto::rpc::{TaskTurn, TaskTurnReply, TaskTurnTarget};
+use orbit_extension::{AcceptedTaskTurn, Host, HostResult, Refusal};
+use orbit_proto::rpc::{TaskTurn, TaskTurnTarget};
 use uuid::Uuid;
 
 use crate::{model::TaskStatus, store, tasks};
 
-/// Sends a prompt on the role's existing Conn thread, or starts its first turn.
-/// The caller owns the role-to-thread binding.
+/// Sends a prompt on the role's existing conversation, or starts its first turn.
+/// The caller owns the agent record.
 ///
 /// # Errors
 ///
 /// Refuses when Tasks is disabled, the task lacks an active Instance or Conn cannot accept the prompt.
-pub async fn turn(
+pub(crate) async fn turn(
     host: &dyn Host,
     task: i64,
     request_id: Uuid,
     target: TaskTurnTarget,
     prompt: String,
-) -> HostResult<TaskTurnReply> {
+) -> HostResult<AcceptedTaskTurn> {
     if !host.extension_enabled(crate::SLUG).await? {
         return Err(Refusal::conflict(
             "extension.disabled",
