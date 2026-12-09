@@ -1,0 +1,27 @@
+---
+title: "cluster:router:set"
+sidebarTitle: "cluster:router:set"
+openapi: "/openapi.json PUT /api/v1/clusters/{cluster}/router/{node}"
+description: "Set or cut over the Cluster Router node with ordered zero-downtime convergence."
+---
+
+Assign or move a Cluster's Router node. When cutting over from an existing Router, Orbit converges Caddy over `admin.sock` on the new Router (with Fleet Root CA leaf certificates), updates private DNS on the `vpn` node, and only then withdraws routes from the previous Router.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/router/beast"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Sync or async**: Returns `200 OK` if unchanged or inactive, or `202 Accepted` with an Operation ID when converging the new Router and private DNS.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-router-set`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster or node not found. |
+| `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router node. |
+| `422` | `validation.failed` | Invalid identifier or node eligibility. |

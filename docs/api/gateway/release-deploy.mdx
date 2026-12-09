@@ -1,0 +1,28 @@
+---
+title: "gateway:release:deploy"
+sidebarTitle: "gateway:release:deploy"
+openapi: "/openapi.json POST /api/v1/gateway/releases"
+description: "Deploy a new native Rust Gateway release with SQLite backup, binary swap, and automatic health verification."
+---
+
+Start a native Rust Gateway release deployment. The Gateway backs up its SQLite database, stages and verifies the release binary, swaps atomically, and keeps the previous binary for rollback.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/gateway/releases" \
+  -H "Content-Type: application/json" \
+  -d '{ "version": "0.2.0" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-release-deploy`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `operation.target_busy` or release conflict | Another Gateway release Operation is already running. |
+| `422` | `validation.failed` | Invalid release version or parameters. |

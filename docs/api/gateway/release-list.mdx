@@ -1,0 +1,23 @@
+---
+title: "gateway:release:list"
+sidebarTitle: "gateway:release:list"
+openapi: "/openapi.json GET /api/v1/gateway/releases"
+description: "List recorded Gateway releases newest first."
+---
+
+List recorded native Rust Gateway releases and their deployment status.
+
+```bash
+curl -s "$GATEWAY/api/v1/gateway/releases"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-release-list`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |

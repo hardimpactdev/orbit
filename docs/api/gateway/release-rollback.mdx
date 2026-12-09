@@ -1,0 +1,26 @@
+---
+title: "gateway:release:rollback"
+sidebarTitle: "gateway:release:rollback"
+openapi: "/openapi.json POST /api/v1/gateway/releases/{release}/rollback"
+description: "Roll back the Gateway to a previous recorded release."
+---
+
+Roll back the native Rust Gateway binary to a previous release record.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/gateway/releases/1/rollback"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-release-rollback`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `operation.target_busy` or rollback conflict | Another Gateway release Operation is running, or the target release cannot be rolled back to. |
+| `422` | `validation.failed` | Invalid release identifier. |

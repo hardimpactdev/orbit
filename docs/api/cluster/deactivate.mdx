@@ -1,0 +1,27 @@
+---
+title: "cluster:deactivate"
+sidebarTitle: "cluster:deactivate"
+openapi: "/openapi.json POST /api/v1/clusters/{cluster}/deactivate"
+description: "Deactivate a Cluster and withdraw its Router routes."
+---
+
+Deactivate a Cluster.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/clusters/dev/deactivate"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Sync or async**: Returns `200 OK` if already inactive or no node convergence is required, or `202 Accepted` with an Operation ID when withdrawing Router routes.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-deactivate`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster not found. |
+| `409` | `operation.target_busy` or state conflict | Another Operation holds the Cluster or Router. |
+| `422` | `validation.failed` | Invalid request. |

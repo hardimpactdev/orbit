@@ -87,7 +87,8 @@
               "concepts/ai-router",
               "concepts/vault",
               "concepts/documents",
-              "concepts/conn"
+              "concepts/conn",
+              "concepts/clusters"
             ]
           },
           {
@@ -122,7 +123,32 @@
           {
             "group": "Gateway",
             "pages": [
-              "api/gateway/status"
+              "api/gateway/status",
+              "api/gateway/openapi",
+              "api/gateway/release-list",
+              "api/gateway/release-deploy",
+              "api/gateway/release-show",
+              "api/gateway/release-rollback",
+              "api/gateway/auto-release-status",
+              "api/gateway/auto-release-enable",
+              "api/gateway/auto-release-disable",
+              "api/gateway/auto-release-resume"
+            ]
+          },
+          {
+            "group": "Clusters",
+            "pages": [
+              "api/cluster/list",
+              "api/cluster/create",
+              "api/cluster/show",
+              "api/cluster/update",
+              "api/cluster/destroy",
+              "api/cluster/activate",
+              "api/cluster/deactivate",
+              "api/cluster/node-add",
+              "api/cluster/node-remove",
+              "api/cluster/router-set",
+              "api/cluster/router-unset"
             ]
           },
           {
@@ -330,7 +356,8 @@
             "group": "Operations",
             "pages": [
               "api/operation/list",
-              "api/operation/show"
+              "api/operation/show",
+              "api/operation/cancel"
             ]
           },
           {

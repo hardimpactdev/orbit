@@ -1,0 +1,26 @@
+---
+title: "operation:cancel"
+sidebarTitle: "operation:cancel"
+openapi: "/openapi.json POST /api/v1/operations/{operation}/cancel"
+description: "Request cancellation of a running Operation."
+---
+
+Request cancellation of a running Operation. Returns HTTP `202 Accepted` with `poll_after_seconds` so the caller can follow the Operation to its terminal state via [`operation:show`](/api/operation/show).
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/operations/$OPERATION_ID/cancel"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Asynchronous**: Returns `202 Accepted` with `poll_after_seconds`. Poll [`operation:show`](/api/operation/show) until the Operation reaches a terminal state.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `operation-cancel`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Operation not found. |
+| `409` | `operation.not_cancellable` | Operation is already terminal or does not support cancellation. |

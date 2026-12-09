@@ -1,0 +1,27 @@
+---
+title: "cluster:activate"
+sidebarTitle: "cluster:activate"
+openapi: "/openapi.json POST /api/v1/clusters/{cluster}/activate"
+description: "Activate a Cluster and converge its Router and private DNS."
+---
+
+Activate a Cluster, converging Caddy over `admin.sock` (with Fleet Root CA TLS) and private DNS when a Router is assigned.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/clusters/dev/activate"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Sync or async**: Returns `200 OK` if already active or no node convergence is required, or `202 Accepted` with an Operation ID when converging Router/DNS.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-activate`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster not found. |
+| `409` | `operation.target_busy` or state conflict | Another Operation holds the Cluster or Router. |
+| `422` | `validation.failed` | Invalid request. |

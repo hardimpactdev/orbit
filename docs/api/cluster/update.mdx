@@ -1,0 +1,28 @@
+---
+title: "cluster:update"
+sidebarTitle: "cluster:update"
+openapi: "/openapi.json PATCH /api/v1/clusters/{cluster}"
+description: "Update a Cluster's settings."
+---
+
+Update a Cluster's name or settings.
+
+```bash
+curl -s -X PATCH "$GATEWAY/api/v1/clusters/dev" \
+  -H "Content-Type: application/json" \
+  -d '{ "name": "Development" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-update`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster not found. |
+| `409` | `conflict` | Conflicting Cluster settings. |
+| `422` | `validation.failed` | Invalid fields. |

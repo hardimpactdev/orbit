@@ -1,0 +1,27 @@
+---
+title: "cluster:create"
+sidebarTitle: "cluster:create"
+openapi: "/openapi.json POST /api/v1/clusters"
+description: "Create a Cluster with its private TLD."
+---
+
+Create a new Cluster.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/clusters" \
+  -H "Content-Type: application/json" \
+  -d '{ "slug": "dev", "name": "Dev", "tld": "test" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-create`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `conflict` | Cluster slug or TLD already exists. |
+| `422` | `validation.failed` | Invalid Cluster fields. |

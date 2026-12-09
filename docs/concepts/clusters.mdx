@@ -1,0 +1,35 @@
+---
+title: "Clusters"
+description: "Group fleet nodes under a shared private TLD and Cluster Router with ordered zero-downtime router cutover, Fleet Root CA TLS, and Caddy admin.sock."
+---
+
+A **Cluster** groups fleet nodes under a shared private TLD (such as `.test` or `*.old.<tld>`) and an optional **Cluster Router** node that fronts private HTTPS traffic for the cluster.
+
+## Membership and activation
+
+- **Create and manage:** Create a Cluster with [`cluster:create`](/api/cluster/create), list Clusters with [`cluster:list`](/api/cluster/list), inspect one with [`cluster:show`](/api/cluster/show), update its settings with [`cluster:update`](/api/cluster/update), and remove it with [`cluster:destroy`](/api/cluster/destroy).
+- **Nodes:** Add or remove member nodes with [`cluster:node:add`](/api/cluster/node-add) and [`cluster:node:remove`](/api/cluster/node-remove).
+- **Activation:** Activate or deactivate a Cluster with [`cluster:activate`](/api/cluster/activate) and [`cluster:deactivate`](/api/cluster/deactivate).
+
+## Ordered zero-downtime Cluster Router cutover
+
+Set or change a Cluster's Router with [`cluster:router:set`](/api/cluster/router-set) and clear it with [`cluster:router:unset`](/api/cluster/router-unset):
+
+- **Zero-downtime cutover:** When moving a Cluster Router from one node to another, Orbit converges the new router's Caddy configuration over `admin.sock` (with leaf certificates issued under the Fleet Root CA), updates private DNS on the `vpn` node, and only then withdraws routes from the previous router.
+- **No Caddyfiles or `openssl` CLI:** All TLS certificates are issued in-process under the Fleet Root CA and loaded into Caddy via its JSON `admin.sock` API.
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`cluster:list`](/api/cluster/list) | `cluster-list` | List Clusters. |
+| [`cluster:create`](/api/cluster/create) | `cluster-create` | Create a Cluster. |
+| [`cluster:show`](/api/cluster/show) | `cluster-show` | Show a Cluster and its member nodes. |
+| [`cluster:update`](/api/cluster/update) | `cluster-update` | Update Cluster settings. |
+| [`cluster:destroy`](/api/cluster/destroy) | `cluster-destroy` | Remove a Cluster. |
+| [`cluster:activate`](/api/cluster/activate) | `cluster-activate` | Activate a Cluster. |
+| [`cluster:deactivate`](/api/cluster/deactivate) | `cluster-deactivate` | Deactivate a Cluster. |
+| [`cluster:node:add`](/api/cluster/node-add) | `cluster-node-add` | Add a node to a Cluster. |
+| [`cluster:node:remove`](/api/cluster/node-remove) | `cluster-node-remove` | Remove a node from a Cluster. |
+| [`cluster:router:set`](/api/cluster/router-set) | `cluster-router-set` | Set or cut over the Cluster Router. |
+| [`cluster:router:unset`](/api/cluster/router-unset) | `cluster-router-unset` | Clear the Cluster Router. |

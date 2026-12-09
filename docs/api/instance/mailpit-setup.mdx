@@ -2,13 +2,26 @@
 title: "instance:mailpit:setup"
 sidebarTitle: "instance:mailpit:setup"
 openapi: "/openapi.json POST /api/v1/instances/{instance}/mailpit/setup"
-description: "Set up or repair a development Instance's connection to its node's Mailpit."
+description: "Set up or repair Mailpit mail capture for a development Instance."
 ---
 
-Run this on an active development Instance to start the node's Mailpit if needed and repair the container's SMTP proxies. The node's `app-dev` role publishes the private Mailpit UI Route. Find its domain with [`route:list`](/api/route/list).
+Configure or repair Mailpit SMTP and UI routing for a development Instance.
 
-The Project's `mail` setting defaults to `mailpit`. Orbit changes the stock `MAIL_MAILER=log` line to `smtp` and leaves the other mail settings as written. The proxies listen on `127.0.0.1:1025` and `127.0.0.1:2525` inside the container. Choose `project` to keep the mailer as written while keeping the proxies available.
+```bash
+curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
+```
 
-The request takes the Instance ID and returns an Operation. Use [`operation:show`](/api/operation/show) to read the result. The MCP tool is `instance-mailpit-setup`.
+## Behavior
 
-The result reports the Mailpit service state, proxy changes, the mailer outcome, and any units restarted after an edit. If another program holds a proxy port or owns a proxy unit, the result reports `mail_port_in_use` or `mail_unit_conflict` with `proxy.status` set to `skipped`. Running the operation again on a healthy Instance leaves the proxies unchanged and restarts no units.
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Asynchronous**: Returns HTTP `202 Accepted` with an Operation ID and `poll_after_seconds`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-mailpit-setup`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | Instance not found. |
+| `409` | `operation.target_busy` or Instance state conflict | Another Operation holds the Instance, or the Instance is not a running development Instance. |
+| `422` | `validation.failed` | Invalid request parameters. |

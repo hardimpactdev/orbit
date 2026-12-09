@@ -1,0 +1,24 @@
+---
+title: "cluster:show"
+sidebarTitle: "cluster:show"
+openapi: "/openapi.json GET /api/v1/clusters/{cluster}"
+description: "Show a Cluster, its Router node, and its member nodes."
+---
+
+Inspect a single Cluster.
+
+```bash
+curl -s "$GATEWAY/api/v1/clusters/dev"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-show`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster not found. |

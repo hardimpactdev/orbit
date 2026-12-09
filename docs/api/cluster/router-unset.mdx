@@ -1,0 +1,27 @@
+---
+title: "cluster:router:unset"
+sidebarTitle: "cluster:router:unset"
+openapi: "/openapi.json DELETE /api/v1/clusters/{cluster}/router"
+description: "Clear the Cluster Router and withdraw its routes."
+---
+
+Clear a Cluster's assigned Router node and withdraw its managed Caddy routes.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/router"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Sync or async**: Returns `200 OK` if no Router was assigned or Cluster is inactive, or `202 Accepted` with an Operation ID when withdrawing routes.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-router-unset`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster not found. |
+| `409` | `operation.target_busy` or conflict | Another Operation holds the Cluster or Router. |
+| `422` | `validation.failed` | Invalid identifier. |

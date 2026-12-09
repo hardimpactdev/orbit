@@ -1,0 +1,26 @@
+---
+title: "cluster:node:add"
+sidebarTitle: "cluster:node:add"
+openapi: "/openapi.json PUT /api/v1/clusters/{cluster}/nodes/{node}"
+description: "Add a node to a Cluster."
+---
+
+Add a fleet node to a Cluster.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/nodes/beast"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-node-add`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Cluster or node not found. |
+| `409` | `conflict` | Node membership conflict. |
+| `422` | `validation.failed` | Invalid identifier. |

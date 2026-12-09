@@ -1,0 +1,23 @@
+---
+title: "gateway:auto-release:disable"
+sidebarTitle: "gateway:auto-release:disable"
+openapi: "/openapi.json POST /api/v1/gateway/release-automation/disable"
+description: "Disable automatic Gateway releases."
+---
+
+Disable automatic Gateway releases.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/gateway/release-automation/disable"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-auto-release-disable`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |

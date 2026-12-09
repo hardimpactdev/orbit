@@ -1,0 +1,24 @@
+---
+title: "gateway:auto-release:resume"
+sidebarTitle: "gateway:auto-release:resume"
+openapi: "/openapi.json POST /api/v1/gateway/release-automation/resume"
+description: "Resume automatic Gateway releases after a failure pause."
+---
+
+Clear a failure pause on automatic Gateway releases so subsequent releases can proceed.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/gateway/release-automation/resume"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-auto-release-resume`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `conflict` | Automatic releases are not paused. |

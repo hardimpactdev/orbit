@@ -1,0 +1,25 @@
+---
+title: "gateway:release:show"
+sidebarTitle: "gateway:release:show"
+openapi: "/openapi.json GET /api/v1/gateway/releases/{release}"
+description: "Show one recorded Gateway release."
+---
+
+Inspect a single Gateway release record, including version, status, backup path, and failure code if any.
+
+```bash
+curl -s "$GATEWAY/api/v1/gateway/releases/1"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-release-show`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Release record not found. |
+| `422` | `validation.failed` | Invalid release identifier. |

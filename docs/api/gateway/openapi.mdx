@@ -1,0 +1,23 @@
+---
+title: "gateway:openapi"
+sidebarTitle: "gateway:openapi"
+openapi: "/openapi.json GET /api/v1/openapi.json"
+description: "Download the Gateway's embedded OpenAPI 3.1 document."
+---
+
+Return the Gateway's embedded OpenAPI document matching its registered HTTP routes and MCP tool schemas.
+
+```bash
+curl -s "$GATEWAY/api/v1/openapi.json"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-openapi`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
