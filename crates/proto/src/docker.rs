@@ -2,6 +2,31 @@
 //! admission and `orbit-docker` checks each request with them on the node, so a spec the Gateway takes is one the agent
 //! takes too.
 
+use std::collections::BTreeMap;
+
+/// Startup configuration supplied by an extension for a trusted Docker image.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DockerStartup {
+    /// A command override for the image's entrypoint.
+    pub command: Option<Vec<String>>,
+    /// Non-secret configuration files, copied to absolute container paths before startup.
+    pub files: BTreeMap<String, String>,
+    /// Use the host network, for workloads that listen exclusively on host loopback.
+    pub host_network: bool,
+}
+
+impl DockerStartup {
+    /// Whether the files are safe absolute paths and fit in a small configuration payload.
+    pub fn valid_files(&self) -> bool {
+        self.files.len() <= 32
+            && self.files.values().map(String::len).sum::<usize>() <= 128 * 1024
+            && self
+                .files
+                .keys()
+                .all(|path| path_ok(path) && !path.contains('\0'))
+    }
+}
+
 /// The longest container or volume name.
 const NAME_MAX: usize = 128;
 

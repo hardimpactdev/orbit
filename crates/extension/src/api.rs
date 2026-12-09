@@ -35,6 +35,8 @@ pub struct Operation {
     pub tool: bool,
     /// The extension switch that governs this route, when it belongs to an extension.
     pub extension: Option<&'static str>,
+    /// Whether an extension route admits any authenticated peer to its handler's own access check.
+    pub peer: bool,
     /// Input supplied by the extension until the route is documented in `OpenAPI`.
     pub tool_input: Option<ToolInput>,
 }
@@ -159,6 +161,29 @@ impl<'a> Api<'a> {
         operation.tool = false;
     }
 
+    /// Registers an HTTP-only extension read whose handler checks the authenticated peer's access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside an extension's routes.
+    #[track_caller]
+    pub fn peer_get<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) {
+        assert!(
+            self.extension.is_some(),
+            "peer_get requires an extension switch"
+        );
+        self.record(name, Method::GET, uri);
+        let operation = self.operations.last_mut().expect("just registered");
+        operation.tool = false;
+        operation.peer = true;
+        self.route.get(uri, handler);
+    }
+
     /// Supplies the MCP input for a registered operation ahead of its `OpenAPI` documentation.
     ///
     /// # Panics
@@ -181,6 +206,7 @@ impl<'a> Api<'a> {
             path: format!("{}{uri}", self.prefix),
             tool: true,
             extension: self.extension,
+            peer: false,
             tool_input: None,
         });
     }

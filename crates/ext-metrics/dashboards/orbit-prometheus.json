@@ -1,0 +1,26 @@
+{
+  "uid": "orbit-prometheus",
+  "title": "Orbit Prometheus",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Samples ingested per second",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "orbit-prometheus" },
+      "targets": [{ "refId": "A", "expr": "rate(prometheus_tsdb_head_samples_appended_total[5m])" }]
+    },
+    {
+      "id": 2,
+      "title": "Active time series",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "orbit-prometheus" },
+      "targets": [{ "refId": "A", "expr": "prometheus_tsdb_head_series" }]
+    }
+  ]
+}

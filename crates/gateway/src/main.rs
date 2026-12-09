@@ -40,6 +40,10 @@ mod vpn;
 mod websocket_apps;
 
 #[cfg(test)]
+#[path = "../tests/support/metrics.rs"]
+mod metrics_tests;
+
+#[cfg(test)]
 #[path = "../tests/support/vault.rs"]
 mod vault_tests;
 

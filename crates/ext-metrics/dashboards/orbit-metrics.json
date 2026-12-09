@@ -1,0 +1,27 @@
+{
+  "uid": "orbit-metrics",
+  "title": "Orbit Metrics",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Scrape target availability",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "orbit-prometheus" },
+      "targets": [{ "refId": "A", "expr": "up", "legendFormat": "{{job}} on {{node}}" }]
+    },
+    {
+      "id": 2,
+      "title": "Scrape duration",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "orbit-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "scrape_duration_seconds", "legendFormat": "{{job}} on {{node}}" }]
+    }
+  ]
+}

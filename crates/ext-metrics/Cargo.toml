@@ -1,0 +1,18 @@
+[package]
+name = "orbit-ext-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+laravel-rust.workspace = true
+orbit-extension = { path = "../extension" }
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

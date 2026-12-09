@@ -216,7 +216,10 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
     let scope = request
         .current_route()
         .map_or(access::Scope::Gateway, |route| {
-            if operation(request.method(), route.uri()).is_some_and(|op| op.extension.is_some())
+            let operation = operation(request.method(), route.uri());
+            if operation.is_some_and(|op| op.peer) {
+                access::Scope::Peer
+            } else if operation.is_some_and(|op| op.extension.is_some())
                 && let Some((_, project)) =
                     route.params().iter().find(|(name, _)| name == "project")
             {

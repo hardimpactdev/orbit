@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::db::Connection;
-use orbit_proto::{HealthCheck, instance::AgentHomeFile};
+use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{Refusal, live::PendingEvent};
@@ -45,6 +45,10 @@ pub struct NodeFacts {
     pub online: bool,
     /// Its private IPv4 address, if registered.
     pub private_address: Option<Ipv4Addr>,
+    /// Whether this node has a registered `WireGuard` identity.
+    pub wireguard_peer: bool,
+    /// Whether the node has an active role that can serve a Route.
+    pub serves_routes: bool,
     /// Its active core roles.
     pub roles: Vec<String>,
 }
@@ -209,6 +213,8 @@ pub struct ProcessFacts {
     pub name: String,
     /// Its lifecycle state.
     pub status: String,
+    /// The latest runtime state reported through the Process family.
+    pub runtime_status: Option<String>,
 }
 
 /// A TCP port a Docker Process publishes.
@@ -275,6 +281,8 @@ pub struct DockerProcess {
     pub restart_policy: Option<DockerRestart>,
     /// An optional health check using the shared Process rules.
     pub health_check: Option<HealthCheck>,
+    /// Extension-supplied startup configuration.
+    pub startup: Option<DockerStartup>,
     /// The desired state at creation.
     pub start: StartProcess,
 }
@@ -321,6 +329,8 @@ pub enum RouteTarget {
 pub enum RoutePublication {
     /// A private Route under the fleet domain suffix.
     Private,
+    /// A private Route reserved for the named extension's fleet service.
+    ExtensionPrivate(&'static str),
     /// A Route published on public ingress.
     Public,
 }
@@ -435,10 +445,12 @@ pub trait Host: Send + Sync + 'static {
     ///
     /// Refuses while a Gateway database transaction is open.
     fn nats(&self) -> HostResult<async_nats::Client>;
-    /// The private Gateway HTTP listener that serves extension node routes, when configured.
+    /// The Gateway HTTP address on the private fleet network, when configured.
     fn node_http_address(&self) -> Option<std::net::SocketAddr>;
     /// The prefix of subjects for this fleet.
     fn subject_prefix(&self) -> &str;
+    /// The prefix for fleet-owned files, units and Docker resources.
+    fn name_prefix(&self) -> &str;
     /// The DNS suffix used by private Routes in this fleet.
     fn domain_suffix(&self) -> &str;
     /// A node by name.
@@ -531,8 +543,8 @@ pub trait Host: Send + Sync + 'static {
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// A Route by domain.
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;
-    /// Creates a Route using the core Route family.
-    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Creates a Route using the core Route family and returns its ID and Operation.
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
     /// Destroys a Route using the core Route family.
     fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Looks up an Operation.

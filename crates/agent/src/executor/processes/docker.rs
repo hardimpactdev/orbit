@@ -77,6 +77,8 @@ pub struct DockerInput {
     pub restart_policy: Option<String>,
     #[serde(default)]
     pub health_check: Option<HealthCheck>,
+    #[serde(default)]
+    pub startup: Option<orbit_proto::docker::DockerStartup>,
     /// On `process.update`, the previous spec's health check, used to verify the restored
     /// container when the replacement fails and rolls back.
     #[serde(default)]
@@ -120,6 +122,11 @@ impl DockerInput {
         }
         if let Some(check) = &self.previous_health_check {
             check.validate().map_err(|e| invalid(&e.to_string()))?;
+        }
+        if let Some(startup) = &self.startup
+            && (!startup.valid_files() || (startup.host_network && !self.ports.is_empty()))
+        {
+            return Err(invalid("startup"));
         }
         Ok((repository.to_owned(), digest.to_owned()))
     }
@@ -318,13 +325,16 @@ fn docker_failed(step: &str, code: String) -> ProcessError {
 /// stored in [`SPEC`] so removing or clearing environment variables (or any other spec change)
 /// triggers container recreation even though Docker merges image defaults into `Config.Env`.
 fn spec_hash(input: &DockerInput, restart: &str) -> String {
-    let canonical = json!({
+    let mut canonical = json!({
         "image": input.image,
         "environment": input.environment,
         "mounts": input.mounts,
         "ports": input.ports,
         "restart": restart,
     });
+    if let Some(startup) = &input.startup {
+        canonical["startup"] = json!(startup);
+    }
     format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
 }
 
@@ -372,6 +382,18 @@ fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, Proc
             mounts,
             ports,
             restart,
+            command: input
+                .startup
+                .as_ref()
+                .and_then(|startup| startup.command.clone()),
+            files: input
+                .startup
+                .as_ref()
+                .map_or_else(BTreeMap::new, |startup| startup.files.clone()),
+            host_network: input
+                .startup
+                .as_ref()
+                .is_some_and(|startup| startup.host_network),
             environment: input
                 .environment
                 .iter()

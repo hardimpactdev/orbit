@@ -3,7 +3,8 @@
 //! (`dev/upgrade-contract.md`).
 //!
 //! The image is the version, so it must be pinned (`repository@sha256:<64 hex>`). The image's own command runs: the
-//! agent takes no `command` for a container. A docker Process runs on the node itself, never in an Instance.
+//! public API takes no `command` for a container. Extensions can supply typed startup configuration. A docker
+//! Process runs on the node itself, never in an Instance.
 
 use orbit_proto::docker as docker_rules;
 use serde_json::{Map, Value, json};
@@ -198,6 +199,9 @@ pub fn agent_spec(spec: &Map<String, Value>) -> Map<String, Value> {
     }
     if let Some(h) = spec.get("health_check").filter(|v| !v.is_null()) {
         out.insert("health_check".into(), h.clone());
+    }
+    if let Some(startup) = spec.get("startup") {
+        out.insert("startup".into(), startup.clone());
     }
     out
 }

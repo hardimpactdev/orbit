@@ -10,6 +10,7 @@
 //! the switch, and turning an extension off keeps its data.
 
 mod host;
+pub use orbit_proto::docker::DockerStartup;
 pub use orbit_proto::instance::AgentHomeFile;
 pub mod live;
 mod rotation;
@@ -208,6 +209,11 @@ pub trait Extension: Send + Sync + 'static {
     /// Registers the extension's API routes, relative to `/api/v1`. They always register; the Gateway refuses them
     /// with 409 `extension.disabled` while the switch is off.
     fn routes(&self, _route: &mut Api<'_>) {}
+
+    /// Reserved labels the extension may publish as private Routes under the fleet suffix.
+    fn reserved_route_labels(&self) -> &'static [&'static str] {
+        &[]
+    }
 
     /// Registers private data-plane routes for authenticated app-dev nodes.
     /// These routes are outside the operator API and are responsible for checking their extension switch.

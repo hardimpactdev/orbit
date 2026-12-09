@@ -11,6 +11,7 @@ bytes = "1"
 futures.workspace = true
 orbit-proto = { path = "../proto" }
 serde.workspace = true
+tar = "0.4"
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]

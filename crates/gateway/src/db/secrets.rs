@@ -316,6 +316,51 @@ mod tests {
     }
 
     #[test]
+    fn metrics_credentials_rotate_while_the_extension_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let old = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let new = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let values = ["fixture-admin", "fixture-password"];
+        let first = gateway(&path, &old, None);
+        laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            sql("INSERT INTO metrics_credentials (id, username, password) VALUES (1, ?1, ?2)")
+                .unwrap()
+                .bind(encrypt(values[0].to_owned()).await.unwrap())
+                .bind(encrypt(values[1].to_owned()).await.unwrap())
+                .statement()
+                .await
+                .unwrap();
+        }));
+
+        let rotated = gateway(&path, &new, Some(&old));
+        laravel::testing::__run(rotated.scope(async || {
+            assert!(!db::extensions::is_enabled("metrics").await.unwrap());
+            assert_eq!(reencrypt().await.unwrap(), values.len());
+        }));
+
+        let after = gateway(&path, &new, None);
+        laravel::testing::__run(after.scope(async || {
+            let row = sql("SELECT username, password FROM metrics_credentials")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+            for (index, plaintext) in values.into_iter().enumerate() {
+                assert_ne!(row.try_get::<String>(index).unwrap(), plaintext);
+                assert_eq!(
+                    row.try_get::<Encrypted<String>>(index)
+                        .unwrap()
+                        .into_inner(),
+                    plaintext
+                );
+            }
+        }));
+    }
+
+    #[test]
     fn vault_credentials_rotate_while_the_extension_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gateway.db");

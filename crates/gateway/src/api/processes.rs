@@ -560,6 +560,14 @@ pub(crate) async fn create_docker(
         .into_iter()
         .map(|p| format!("{}:{}:{}", p.host, p.published, p.container))
         .collect();
+    if let Some(startup) = &process.startup
+        && (!startup.valid_files() || (startup.host_network && !ports.is_empty()))
+    {
+        return Err(ApiError::validation(
+            "startup",
+            "Invalid Docker startup configuration.",
+        ));
+    }
     // Use the existing encrypted Docker spec and its validation for both callers.
     let mut spec = Map::from_iter([
         ("image".into(), json!(process.image)),
@@ -572,6 +580,9 @@ pub(crate) async fn create_docker(
     }
     if let Some(check) = process.health_check {
         spec.insert("health_check".into(), json!(check));
+    }
+    if let Some(startup) = process.startup {
+        spec.insert("startup".into(), json!(startup));
     }
     docker::check(&mut errors, &mut spec);
     errors.finish()?;

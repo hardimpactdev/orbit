@@ -3181,6 +3181,7 @@ dependencies = [
  "orbit-proto",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
 ]
@@ -3268,6 +3269,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "orbit-ext-metrics"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "laravel-rust",
+ "orbit-extension",
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -3387,6 +3400,7 @@ dependencies = [
  "orbit-ext-conn",
  "orbit-ext-documents",
  "orbit-ext-factory",
+ "orbit-ext-metrics",
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-ext-tasks",

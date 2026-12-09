@@ -12987,6 +12987,85 @@
         }
       }
     },
+    "/api/v1/metrics": {
+      "post": {
+        "operationId": "metrics-enable",
+        "summary": "Deploy Prometheus and Grafana on a node",
+        "tags": ["Extensions"],
+        "description": "Deploys the Metrics stack, provisions the Orbit dashboards, keeps seven days of Prometheus samples, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["node"],
+                "properties": {
+                  "node": { "type": "string", "minLength": 1, "description": "The registered name of the node that will run Metrics." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The metrics.enable Operation was started.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "The selected node does not exist." },
+          "409": { "description": "The extension is disabled, another Metrics Operation is running, or the stack cannot be placed on the selected node." },
+          "422": { "description": "The node input is invalid." }
+        }
+      },
+      "delete": {
+        "operationId": "metrics-disable",
+        "summary": "Remove the Metrics stack",
+        "tags": ["Extensions"],
+        "description": "Unpublishes the Grafana Route and removes both Docker Processes. The data volumes and Grafana credentials stay available for the next deployment.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "responses": {
+          "202": {
+            "description": "The metrics.disable Operation was started.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled or another Metrics Operation is running." }
+        }
+      }
+    },
+    "/api/v1/metrics/discovery": {
+      "get": {
+        "operationId": "metrics-discovery",
+        "summary": "Discover the current Prometheus scrape targets",
+        "tags": ["Extensions"],
+        "description": "A Prometheus HTTP Service Discovery feed. The WireGuard peer identity must match the node running Metrics.",
+        "responses": {
+          "200": {
+            "description": "The live scrape target groups. The array is empty before the stack is deployed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["targets", "labels"],
+                    "properties": {
+                      "targets": { "type": "array", "items": { "type": "string" } },
+                      "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled." }
+        }
+      }
+    },
     "/api/v1/vault": {
       "get": {
         "operationId": "vault-status",

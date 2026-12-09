@@ -17,7 +17,7 @@ use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
     InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
-    RenameContainerOptionsBuilder, WaitContainerOptionsBuilder,
+    RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
 use bytes::Bytes;
 use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
@@ -138,6 +138,10 @@ pub struct Spec {
     pub image: String,
     /// A command override.
     pub command: Option<Vec<String>>,
+    /// Non-secret files to install in the container before it starts.
+    pub files: BTreeMap<String, String>,
+    /// Use the host's network namespace instead of the Docker bridge.
+    pub host_network: bool,
     /// An entrypoint override.
     pub entrypoint: Option<Vec<String>>,
     /// A working-directory override.
@@ -344,7 +348,18 @@ impl Client {
         self.create_with(name, spec, None).await
     }
 
-    async fn create_with(&self, name: &str, spec: Spec, init_dir: Option<&str>) -> Result<String> {
+    async fn create_with(
+        &self,
+        name: &str,
+        mut spec: Spec,
+        init_dir: Option<&str>,
+    ) -> Result<String> {
+        let files = std::mem::take(&mut spec.files);
+        let archive = if files.is_empty() {
+            None
+        } else {
+            Some(config_archive(&files).map_err(|_| Failure::new("docker.input_invalid"))?)
+        };
         let mut body = create_body(spec)?;
         if let Some(dir) = init_dir {
             let host = body.host_config.get_or_insert_with(HostConfig::default);
@@ -364,14 +379,28 @@ impl Client {
             body.open_stdin = Some(true);
             body.stdin_once = Some(true);
         }
-        Ok(self
+        let id = self
             .0
             .create_container(
                 Some(CreateContainerOptionsBuilder::default().name(name).build()),
                 body,
             )
             .await?
-            .id)
+            .id;
+        if let Some(archive) = archive
+            && let Err(error) = self
+                .0
+                .upload_to_container(
+                    &id,
+                    Some(UploadToContainerOptionsBuilder::default().path("/").build()),
+                    bollard::body_full(Bytes::from(archive)),
+                )
+                .await
+        {
+            self.remove_id(&id).await?;
+            return Err(error.into());
+        }
+        Ok(id)
     }
 
     /// Starts a container by ID or name. Reports whether it was started.
@@ -679,6 +708,21 @@ fn label_filter(labels: &BTreeMap<String, String>) -> HashMap<String, Vec<String
     )])
 }
 
+fn config_archive(files: &BTreeMap<String, String>) -> std::io::Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    for (path, contents) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(u64::try_from(contents.len()).map_err(std::io::Error::other)?);
+        archive.append_data(
+            &mut header,
+            path.trim_start_matches('/'),
+            contents.as_bytes(),
+        )?;
+    }
+    archive.into_inner()
+}
+
 fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
     let mut ports: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
     for port in spec.ports {
@@ -741,6 +785,7 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
         host_config: Some(HostConfig {
             mounts: Some(mounts),
             port_bindings: Some(ports),
+            network_mode: spec.host_network.then(|| "host".into()),
             restart_policy: Some(EngineRestart {
                 name: Some(restart),
                 maximum_retry_count: None,

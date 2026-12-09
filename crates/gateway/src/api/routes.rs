@@ -57,6 +57,12 @@ pub mod kind {
 /// Roles that install Caddy, so a node with one of them can serve Routes.
 pub(super) const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
 
+pub(crate) fn serves_routes(node: &db::Node) -> bool {
+    node.roles
+        .iter()
+        .any(|role| role.status == "active" && CADDY_ROLES.contains(&role.role.as_str()))
+}
+
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("route:list", "/routes", list);
     route.post("route:create", "/routes", create);
@@ -83,7 +89,7 @@ async fn find(id: &str) -> ApiResult<Route> {
 
 /// Platform hostnames reserved under the Gateway's private suffix (and `.orbit`), matching Orbit's
 /// `ReservedPrivateHostname`.
-const RESERVED_PLATFORM_LABELS: [&str; 4] = ["gateway", "metrics", "reverb", "analytics"];
+const RESERVED_PLATFORM_LABELS: [&str; 3] = ["gateway", "reverb", "analytics"];
 
 /// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
 pub(crate) fn valid_dns_label(label: &str) -> bool {
@@ -115,16 +121,21 @@ pub fn normalize_domain(domain: &str) -> Option<String> {
 /// Whether a normalized domain is a reserved platform hostname (`gateway.`, `metrics.`, `reverb.`,
 /// or `analytics.` under `suffix` or `.orbit`), matching Orbit's `ReservedPrivateHostname`.
 pub fn is_reserved_domain(domain: &str, suffix: &str) -> bool {
+    let reserved = |s: &str| {
+        domain
+            .strip_suffix(s)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+    };
     mailpit::reserved_domain(domain, suffix)
-        || RESERVED_PLATFORM_LABELS.iter().any(|label| {
-            let under = |s: &str| {
-                domain.len() == label.len() + 1 + s.len()
-                    && domain.starts_with(label)
-                    && domain.as_bytes()[label.len()] == b'.'
-                    && domain.ends_with(s)
-            };
-            under(suffix) || (suffix != "orbit" && under("orbit"))
-        })
+        || [reserved(suffix), reserved("orbit")]
+            .into_iter()
+            .flatten()
+            .any(|label| {
+                RESERVED_PLATFORM_LABELS.contains(&label)
+                    || crate::extensions::registry()
+                        .iter()
+                        .any(|extension| extension.reserved_route_labels().contains(&label))
+            })
 }
 
 /// Refuses a reserved platform hostname with `409 route.domain_conflict`.
@@ -250,11 +261,7 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     let n = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
-    if !n
-        .roles
-        .iter()
-        .any(|r| r.status == "active" && CADDY_ROLES.contains(&r.role.as_str()))
-    {
+    if !serves_routes(&n) {
         return Err(ApiError::conflict(
             "route.executor_unavailable",
             format!("node {node} has no active Caddy role, so it runs no Caddy"),
@@ -403,7 +410,7 @@ struct CreateBody {
 
 /// Checks the body's shape and returns the Route to record. An app Route's node comes from
 /// its Instance, which the caller resolves.
-fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
+fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
     let domain = normalize_domain(&b.domain).ok_or_else(|| {
         ApiError::validation(
             "domain",
@@ -488,7 +495,6 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
             ));
         }
     };
-    assert_domain_available(&new.domain, suffix)?;
     Ok(new)
 }
 
@@ -497,20 +503,22 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    Ok(accepted(create_operation(&state, body).await?))
+    let (_, operation) = create_operation(&state, body, None).await?;
+    Ok(accepted(operation))
 }
 
 pub(crate) async fn create_for_extension(
     state: &AppState,
     request: RouteCreate,
-) -> ApiResult<db::Operation> {
+) -> ApiResult<(i64, db::Operation)> {
     let (instance_id, node, upstream) = match request.target {
         RouteTarget::Instance(id) => (Some(id), None, None),
         RouteTarget::Proxy { node, upstream } => (None, Some(node), Some(upstream)),
     };
-    let publication = match request.publication {
-        RoutePublication::Private => "private",
-        RoutePublication::Public => "public",
+    let (publication, extension) = match request.publication {
+        RoutePublication::Private => ("private", None),
+        RoutePublication::ExtensionPrivate(slug) => ("private", Some(slug)),
+        RoutePublication::Public => ("public", None),
     };
     create_operation(
         state,
@@ -524,12 +532,35 @@ pub(crate) async fn create_for_extension(
             process_id: None,
             ingress_node_id: None,
         },
+        extension,
     )
     .await
 }
 
-async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::Operation> {
-    let mut new = validate_create(&body, &state.domain_suffix)?;
+async fn create_operation(
+    state: &AppState,
+    body: CreateBody,
+    extension: Option<&str>,
+) -> ApiResult<(i64, db::Operation)> {
+    let mut new = validate_create(&body)?;
+    if let Some(slug) = extension {
+        let label = new
+            .domain
+            .strip_suffix(state.domain_suffix.as_ref())
+            .and_then(|prefix| prefix.strip_suffix('.'));
+        if !label.is_some_and(|label| {
+            crate::extensions::registry()
+                .find(slug)
+                .is_some_and(|extension| extension.reserved_route_labels().contains(&label))
+        }) {
+            return Err(ApiError::conflict(
+                "route.domain_conflict",
+                "The Route domain is outside the extension's reservation.",
+            ));
+        }
+    } else {
+        assert_domain_available(&new.domain, &state.domain_suffix)?;
+    }
     if let Some(id) = new.instance_id {
         let target = rdb::instance_target(id)
             .await?
@@ -592,8 +623,9 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
         Ok((route, routed, op))
     })
     .await?;
+    let id = route.id;
     Change::Create.run(state, op.clone(), route, routed);
-    Ok(op)
+    Ok((id, op))
 }
 
 // ---- list and show ----

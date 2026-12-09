@@ -151,6 +151,10 @@ impl Host for GatewayHost {
         &self.state.subject_prefix
     }
 
+    fn name_prefix(&self) -> &str {
+        &self.state.name_prefix
+    }
+
     fn domain_suffix(&self) -> &str {
         &self.state.domain_suffix
     }
@@ -163,6 +167,8 @@ impl Host for GatewayHost {
                 .map(|node| NodeFacts {
                     online: self.state.presence.is_online(&node.name),
                     private_address: api::private_address(&node).ok(),
+                    wireguard_peer: node.wireguard_ip.is_some(),
+                    serves_routes: api::routes::serves_routes(&node),
                     name: node.name,
                     platform: node.platform,
                     roles: node
@@ -497,6 +503,7 @@ impl Host for GatewayHost {
                     node: p.node,
                     name: p.name,
                     status: p.status,
+                    runtime_status: p.runtime_status,
                 }))
         })
     }
@@ -534,12 +541,11 @@ impl Host for GatewayHost {
         })
     }
 
-    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<OperationFacts>> {
+    fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
         Box::pin(async move {
             outside_transaction()?;
-            Ok(operation_facts(
-                api::routes::create_for_extension(&self.state, route).await?,
-            ))
+            let (id, operation) = api::routes::create_for_extension(&self.state, route).await?;
+            Ok((id, operation_facts(operation)))
         })
     }
 
@@ -720,6 +726,7 @@ mod tests {
                 volumes: Vec::new(),
                 restart_policy: None,
                 health_check: None,
+                startup: None,
                 start: StartProcess::Running,
             })
             .await
