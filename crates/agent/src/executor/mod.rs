@@ -81,6 +81,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
         action::INSTANCE_TASK_EXPORT => instance::publish::export(ctx, &req.params),
         action::INSTANCE_TASK_VERIFY => instance::publish::verify(ctx, &req.params),
+        action::INSTANCE_TASK_MERGE_BASE => instance::publish::fetch_merge_base(ctx, &req.params),
         action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),

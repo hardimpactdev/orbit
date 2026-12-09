@@ -133,6 +133,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_ROLLBACK
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
+        action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),
         action::INSTANCE_TRANSFER_EXPORT | action::INSTANCE_TRANSFER_IMPORT => {
             TRANSFER_ACTION_TIMEOUT
         }

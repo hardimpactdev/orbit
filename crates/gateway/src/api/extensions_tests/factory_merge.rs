@@ -1,17 +1,27 @@
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, State},
     http::{HeaderMap, header::AUTHORIZATION},
     routing::{get, post},
 };
 use chrono::{TimeDelta, Utc};
 use orbit_extension::{Host, task_merge::TaskMergeQueue};
+use orbit_proto::{
+    ActionError, action,
+    conn::{Event, Observation, ReceiptFile},
+    rpc,
+};
 
 use super::*;
 use crate::{
     api::tests::{SERVING_NODE, assert_operations_hold_none_of, record_serving},
+    bus,
     db::{self, instances},
     github::{tests::TEST_KEY, token::cache_tests::store_app},
 };
@@ -22,8 +32,24 @@ const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
 const TOKEN: &str = "ghs_factory_merge";
+const READ_TOKEN: &str = "ghs_factory_read";
+const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const BUILD_NODE: &str = "factory-build";
+
+#[derive(Default)]
+struct GitHub {
+    pulls: HashMap<u64, Value>,
+    queued: Vec<u64>,
+    moved_green: bool,
+}
+
+type MockGitHub = Arc<Mutex<GitHub>>;
 
 fn app() -> Application {
+    factory_app(MockGitHub::default())
+}
+
+fn factory_app(github: MockGitHub) -> Application {
     let routes = Router::new()
         .route(
             "/repos/acme/probe-project/installation",
@@ -43,13 +69,20 @@ fn app() -> Application {
             "/repos/acme/probe-project/commits/{sha}/status",
             get(statuses),
         )
-        .route("/graphql", post(enqueue));
+        .route("/graphql", post(graphql))
+        .with_state(github);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    crate::app::testing_mcp_with(move |state| state.github_api = api.clone().into())
+    crate::app::testing_mcp_with(move |state| {
+        state.github_api = api.clone().into();
+        state.bus = Arc::new(
+            bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(bus::fake::Agent::new(node_order)),
+        );
+    })
 }
 
 fn app_auth(headers: &HeaderMap) {
@@ -67,15 +100,21 @@ fn token_auth(headers: &HeaderMap) {
 
 async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     app_auth(&headers);
-    let permissions = json!({
-        "checks": "read", "contents": "write", "pull_requests": "write", "statuses": "read"
-    });
-    assert_eq!(
-        body,
-        json!({"repositories": ["probe-project"], "permissions": permissions})
-    );
+    assert_eq!(body["repositories"], json!(["probe-project"]));
+    let permissions = &body["permissions"];
+    let token = if permissions["contents"] == "read" {
+        READ_TOKEN
+    } else {
+        assert_eq!(
+            permissions,
+            &json!({
+                "checks": "read", "contents": "write", "pull_requests": "write", "statuses": "read"
+            })
+        );
+        TOKEN
+    };
     Json(json!({
-        "token": TOKEN, "permissions": permissions,
+        "token": token, "permissions": permissions,
         "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
     }))
 }
@@ -90,15 +129,26 @@ async fn bot(Path(login): Path<String>, headers: HeaderMap) -> Json<Value> {
     Json(app_bot())
 }
 
-async fn pull(Path(number): Path<u64>, headers: HeaderMap) -> Json<Value> {
-    token_auth(&headers);
+fn pull_json(number: u64, branch: &str) -> Value {
     let repo = json!({"id": 1, "full_name": "acme/probe-project"});
-    let mut pr = json!({
+    json!({
         "number": number, "node_id": format!("PR_{number}"), "user": app_bot(),
-        "head": {"sha": HEAD, "ref": BRANCH, "repo": repo},
-        "base": {"sha": MOVED, "ref": "main", "repo": repo},
+        "head": {"sha": HEAD, "ref": branch, "repo": repo},
+        "base": {"sha": BASE, "ref": "main", "repo": repo},
         "state": "open", "draft": false, "merged": false, "mergeable": null
-    });
+    })
+}
+
+async fn pull(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    if let Some(pull) = github.lock().unwrap().pulls.get(&number) {
+        return Json(pull.clone());
+    }
+    let mut pr = pull_json(number, BRANCH);
     match number {
         42 | 49 => {}
         43 => pr["head"]["sha"] = json!(MOVED),
@@ -115,47 +165,85 @@ async fn pull(Path(number): Path<u64>, headers: HeaderMap) -> Json<Value> {
 
 async fn checks(Path(sha): Path<String>, headers: HeaderMap) -> Json<Value> {
     token_auth(&headers);
-    assert!(matches!(sha.as_str(), HEAD | PENDING | WRONG_CHECK));
+    assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
     let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
     Json(json!({"total_count": 1, "check_runs": [
         {"name": "build", "head_sha": checked, "status": "completed", "conclusion": "success"}
     ]}))
 }
 
-async fn statuses(Path(sha): Path<String>, headers: HeaderMap) -> Json<Value> {
+async fn statuses(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> Json<Value> {
     token_auth(&headers);
-    assert!(matches!(sha.as_str(), HEAD | PENDING | WRONG_CHECK));
-    let status = if sha == PENDING { "pending" } else { "success" };
+    assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
+    let status = if sha == PENDING || (sha == MOVED && !github.lock().unwrap().moved_green) {
+        "pending"
+    } else {
+        "success"
+    };
     Json(json!({"sha": sha, "total_count": 1, "statuses": [
         {"context": "test", "state": status}
     ]}))
 }
 
-async fn enqueue(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+async fn graphql(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     token_auth(&headers);
-    assert!(
-        body["query"]
-            .as_str()
-            .unwrap()
-            .contains("enqueuePullRequest")
-    );
-    let input = &body["variables"]["input"];
-    assert_eq!(input["expectedHeadOid"], HEAD);
-    match input["pullRequestId"].as_str().unwrap() {
-        "PR_42" => Json(json!({"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id":"MQ_42"}}}})),
-        "PR_49" => Json(json!({"errors":[{"message":"head changed before enqueue"}]})),
-        id => panic!("an ineligible PR reached the queue: {id}"),
+    let query = body["query"].as_str().unwrap();
+    let mut github = github.lock().unwrap();
+    if query.contains("query QueueEntry") {
+        let number = pr_number(&body["variables"]["id"]);
+        let head = github
+            .pulls
+            .get(&number)
+            .map_or(HEAD, |pr| pr["head"]["sha"].as_str().unwrap());
+        let entry = github
+            .queued
+            .contains(&number)
+            .then(|| json!({"id": format!("MQ_{number}")}));
+        return Json(json!({"data":{"node":{"headRefOid": head, "mergeQueueEntry": entry}}}));
     }
+    assert!(query.contains("enqueuePullRequest"));
+    let input = &body["variables"]["input"];
+    let number = pr_number(&input["pullRequestId"]);
+    match number {
+        42 => assert_eq!(input["expectedHeadOid"], HEAD),
+        49 => return Json(json!({"errors":[{"message":"head changed before enqueue"}]})),
+        61..=63 => {
+            let pull = &github.pulls[&number];
+            assert_ne!(pull["mergeable"], false);
+            assert_eq!(input["expectedHeadOid"], pull["head"]["sha"]);
+            assert!(!github.queued.contains(&number));
+            github.queued.push(number);
+        }
+        _ => panic!("an ineligible PR reached the queue: {number}"),
+    }
+    Json(json!({"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id": format!("MQ_{number}")}}}}))
 }
 
-async fn task(project: i64) -> i64 {
+fn pr_number(id: &Value) -> u64 {
+    id.as_str()
+        .unwrap()
+        .strip_prefix("PR_")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
     let now = Utc::now();
     let instance = instances::insert(
         &instances::NewInstance {
             project_id: project,
-            node: SERVING_NODE.into(),
-            name: BRANCH.into(),
-            branch: Some(BRANCH.into()),
+            node: node.into(),
+            name: branch.into(),
+            branch: Some(branch.into()),
             root: None,
             domain: None,
             source_instance_id: None,
@@ -183,14 +271,14 @@ async fn task(project: i64) -> i64 {
     db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
         .unwrap()
         .bind(task)
-        .bind(BRANCH)
+        .bind(branch)
         .bind(instance.id)
         .statement()
         .await
         .unwrap();
     db::sql(
         "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
-         VALUES (1, ?1, ?1, 'reviewer', 'per_task_group', 'codex', 'test', 'high', 'idle', ?2)",
+         VALUES (?1, ?1, ?1, 'reviewer', 'per_task_group', 'codex', 'test', 'high', 'idle', ?2)",
     )
     .unwrap()
     .bind(task)
@@ -201,7 +289,7 @@ async fn task(project: i64) -> i64 {
     for head in [HEAD, PENDING, WRONG_CHECK] {
         db::sql(
             "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-             VALUES (?1, ?1, 1, ?2, 'review', ?2, ?3, ?4)",
+             VALUES (?1, ?1, ?1, ?2, 'review', ?2, ?3, ?4)",
         )
         .unwrap()
         .bind(task)
@@ -215,7 +303,7 @@ async fn task(project: i64) -> i64 {
         .await
         .unwrap();
     }
-    task
+    (task, instance.id)
 }
 
 async fn run(app: &Application, queue: &dyn TaskMergeQueue, task: i64, pr: u64) -> db::Operation {
@@ -235,7 +323,7 @@ async fn factory_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(
     let queue = app.resolve::<dyn TaskMergeQueue>().await;
     let project = create_project(&s).await;
     record_serving().await;
-    let task = task(project).await;
+    let (task, _) = task(project, BRANCH, SERVING_NODE).await;
     store_app(TEST_KEY).await;
     assert_eq!(
         queue.start(task, 42).await.unwrap_err().code,
@@ -280,6 +368,7 @@ async fn factory_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(
 
     for path in [
         "/api/v1/tasks/1/pr-merge",
+        "/api/v1/tasks/1/dependency-merge",
         "/api/v1/projects/probe-project/pr-merge",
     ] {
         assert_eq!(
@@ -288,5 +377,288 @@ async fn factory_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(
         );
     }
     let tools = tool_names(&s).await;
-    assert!(!tools.iter().any(|name| name.contains("pr-merge")));
+    assert!(
+        !tools
+            .iter()
+            .any(|name| name.contains("pr-merge") || name.contains("dependency-merge"))
+    );
+}
+
+fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE => {
+            assert_eq!(params["commit"], HEAD);
+            assert_eq!(params["base"], BASE);
+            assert_eq!(params["base_branch"], "main");
+            assert_eq!(params["source_token"], READ_TOKEN);
+            Ok(Value::Null)
+        }
+        action::INSTANCE_CHECK => {
+            assert_eq!(params["candidate_commit"], MOVED);
+            assert_eq!(params["merge_round"]["head"], HEAD);
+            assert_eq!(params["merge_round"]["base"], BASE);
+            Ok(json!({"exit_code": 0, "output": ""}))
+        }
+        rpc::kind::TASK_TURN => {
+            let prompt = params["prompt"].as_str().unwrap();
+            let role = if prompt.starts_with("Independently review") {
+                assert!(prompt.contains(MOVED));
+                "reviewer"
+            } else {
+                assert!(prompt.contains(BASE));
+                "implementer"
+            };
+            assert!(!prompt.contains(READ_TOKEN));
+            Ok(json!({"thread_id": role, "run_id": params["request_id"]}))
+        }
+        rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        _ => panic!("unexpected order {kind}"),
+    }
+}
+
+async fn group(s: &TestState, github: &MockGitHub) -> [(i64, i64); 3] {
+    let project = create_project(s).await;
+    enable_factory(s).await;
+    assert_eq!(
+        patch_project(s, json!({"auto_merge": "on", "default_branch": "main"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    store_app(TEST_KEY).await;
+    db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let mut group = Vec::new();
+    for number in 61..=63 {
+        let branch = format!("{BRANCH}-{number}");
+        let (task, instance) = task(project, &branch, BUILD_NODE).await;
+        publication(task, number, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(number, pull_json(number, &branch));
+        group.push((task, instance));
+    }
+    group.try_into().unwrap()
+}
+
+async fn publication(task: i64, number: u64, head: &str) {
+    db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)
+             ON CONFLICT (task_id) DO UPDATE SET pull_request = excluded.pull_request")
+        .unwrap()
+        .bind(task)
+        .bind(json!({"number": number, "url": format!("https://github.com/acme/probe-project/pull/{number}"), "commit": head}).to_string())
+        .statement()
+        .await
+        .unwrap();
+}
+
+async fn settled(app: &Application, id: uuid::Uuid, task: i64) -> db::Operation {
+    let host = app.resolve::<dyn Host>().await;
+    host.wait_operation(id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let _lock = host.lock("tasks", &task.to_string()).await.unwrap();
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+async fn advance(app: &Application, tasks: &[i64]) -> db::Operation {
+    let queue = app.resolve::<dyn TaskMergeQueue>().await;
+    let op = queue.start_dependency_merge(tasks.to_vec()).await.unwrap();
+    assert_eq!(op.kind, "tasks.dependency_merge");
+    settled(app, op.id, tasks[0]).await
+}
+
+fn close(github: &MockGitHub, number: u64, merged: bool) {
+    let mut github = github.lock().unwrap();
+    let pull = github.pulls.get_mut(&number).unwrap();
+    pull["state"] = json!("closed");
+    pull["merged"] = json!(merged);
+}
+
+#[tokio::test]
+async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
+    let github = MockGitHub::default();
+    let app = factory_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = group(&s, &github).await.map(|(task, _)| task);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let host = app.resolve::<dyn Host>().await;
+        db::sql("DELETE FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(tasks[2])
+            .statement()
+            .await
+            .unwrap();
+
+        let lock = host.try_lock("tasks", &tasks[1].to_string()).unwrap();
+        assert_eq!(
+            queue
+                .start_dependency_merge(tasks.to_vec())
+                .await
+                .unwrap_err()
+                .code,
+            "extension.busy"
+        );
+        drop(lock);
+
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+
+        let op = settled(&app, queue.start(tasks[1], 62).await.unwrap().id, tasks[1]).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.dependency_group")
+        );
+        let op = advance(&app, &tasks[1..]).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.invalid_group")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+
+        close(&github, 61, true);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61, 62]);
+
+        close(&github, 62, true);
+        let op = advance(&app, &tasks).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.unpublished")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61, 62]);
+
+        publication(tasks[2], 63, HEAD).await;
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        close(&github, 63, true);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61, 62, 63]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn factory_dependency_merge_blocks_after_upstream_closes_unmerged() {
+    let github = MockGitHub::default();
+    let app = factory_app(Arc::clone(&github));
+    app.scope(async || {
+        let tasks = group(&state(&app).await, &github)
+            .await
+            .map(|(task, _)| task);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        close(&github, 61, false);
+
+        let op = advance(&app, &tasks).await;
+        assert_eq!(op.status, db::Status::Failed);
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.closed_unmerged")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+    })
+    .await;
+}
+
+async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
+    let turn = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .rfind(|run| run.kind == rpc::kind::TASK_TURN)
+        .unwrap();
+    let run = turn.params["request_id"].as_str().unwrap();
+    crate::conn_relay::observed(
+        BUILD_NODE,
+        &Observation {
+            instance_id: u64::try_from(instance).unwrap(),
+            thread_id: thread.into(),
+            event_id: format!("finished-{run}"),
+            project_id: "fixture".into(),
+            delegated: false,
+            initial: false,
+            occurred_at: Utc::now(),
+            event: Event::TurnFinished {
+                run_id: run.into(),
+                receipt: ReceiptFile::Present(receipt.to_string()),
+            },
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
+    let github = MockGitHub::default();
+    let app = factory_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let group = group(&s, &github).await;
+        let tasks = group.map(|(task, _)| task);
+        let (task, instance) = group[0];
+        let now = Utc::now();
+        let node = s.bus.agent().unwrap();
+        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE)).await.unwrap();
+        assert!(crate::presence::test_seen(BUILD_NODE, "0.1.0", now).await.unwrap());
+        db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now).await.unwrap();
+        db::conn::set_environment_id(instance, "factory-task", now).await.unwrap();
+        instances::set_container(instance, "instance-fixture", "10.44.0.42", &format!("{BRANCH}-61"), PENDING, now)
+            .await.unwrap();
+        db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+            .unwrap()
+            .bind(task)
+            .bind(json!({
+                "work": task,
+                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+                "checked_mode": "pr_when_done",
+                "step": {"Approved": HEAD}
+            }).to_string())
+            .statement()
+            .await.unwrap();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+
+        let op = advance(&app, &tasks).await;
+        assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error_code);
+        assert_eq!(
+            node.runs().iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
+            [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
+        );
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+
+        // Exercise the new remote head before its review receipt arrives.
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["mergeable"] = json!(true);
+        }
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged the default branch"
+        })).await;
+        let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
+            .unwrap().scalar::<String>().await.unwrap().unwrap();
+        assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        // The GitHub fixture stands in for publication of the updated branch.
+        publication(task, 61, MOVED).await;
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [],
+            "title": "Ready after conflict resolution", "body": "Reviewed"
+        })).await;
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
+        github.lock().unwrap().moved_green = true;
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+        assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
+    }).await;
 }

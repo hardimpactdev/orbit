@@ -12,7 +12,7 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{AGENT_UID, Context, WORKSPACE, container_name, in_workspace, parse, project};
+use super::{AGENT_UID, Context, WORKSPACE, container_name, git_at, in_workspace, parse, project};
 use crate::executor::cancellation;
 
 const OUTPUT_BYTES: usize = 16 * 1024;
@@ -44,6 +44,26 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         ));
     }
     cancellation::checkpoint()?;
+    let project = project(&ctx.roles);
+    let name = container_name(order.instance_id);
+    if let Some(round) = &order.merge_round {
+        use orbit_git::{Answer, HistoryInput, HistoryQuery, NodeSystem, history_read};
+
+        let candidate = order.candidate_commit.as_str();
+        let queries = [&round.head, &round.base].map(|parent| {
+            HistoryQuery::IsAncestor([parent.as_str().to_owned(), candidate.to_owned()])
+        });
+        let at = git_at(&project, &name)?;
+        let merged = HistoryInput::new(WORKSPACE, Vec::from(queries))
+            .and_then(|input| history_read(&NodeSystem::new(), &input.at(Some(at))))
+            .is_ok_and(|history| history.answers == [Answer::Bool(true), Answer::Bool(true)]);
+        if order.candidate_commit == round.head || !merged {
+            return Ok(json!(Checked {
+                exit_code: 1,
+                output: "The merge round must deliver a new commit containing the prior PR head and the pinned default-branch commit.".into(),
+            }));
+        }
+    }
     let argv = [
         "/usr/bin/env",
         "HOME=/home/agent",
@@ -66,8 +86,8 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     };
     let signal = cancellation::signal().unwrap_or_default();
     let result = Local::default().exec_read_stdout_cancellable(
-        &project(&ctx.roles),
-        &container_name(order.instance_id),
+        &project,
+        &name,
         &cmd,
         Instant::now() + TIMEOUT,
         &signal,

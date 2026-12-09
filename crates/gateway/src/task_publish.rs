@@ -3,8 +3,10 @@
 use orbit_extension::{HostResult, Refusal, ReviewedPullRequest, TaskPullRequest};
 use orbit_proto::{
     action,
-    instance_check::Commit,
-    instance_publish::{Export, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT},
+    instance_check::{Commit, MergeRound},
+    instance_publish::{
+        Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
+    },
 };
 use uuid::Uuid;
 
@@ -95,6 +97,58 @@ fn node_failure(error: operations::JobError) -> Refusal {
         _ => "tasks.bundle_failed",
     };
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+}
+
+pub(crate) async fn prepare_merge(state: &AppState, id: i64, round: MergeRound) -> HostResult<()> {
+    let target = target(id, round.head).await?;
+    if target.base_branch != round.base_branch {
+        return Err(Refusal::conflict(
+            "tasks.merge_base_changed",
+            "The pull request no longer targets the Project's default branch.",
+        ));
+    }
+    operations::require_online(state, &target.node)
+        .await
+        .map_err(node_failure)?;
+    let token = crate::github::token::repository_token(
+        &state.github_api,
+        &target.repository,
+        crate::github::Access::Read,
+    )
+    .await
+    .map_err(|_| {
+        Refusal::conflict(
+            "tasks.github_token_unavailable",
+            "Could not read the Project's default branch.",
+        )
+    })?;
+    let order = FetchMergeBase {
+        checkout: target.checkout,
+        base: round.base,
+        base_branch: round.base_branch,
+        starting_commit: target.base_commit,
+        repository_url: format!(
+            "https://github.com/{}/{}.git",
+            target.repository.owner, target.repository.name
+        ),
+        source_token: token.token,
+    };
+    operations::send_action(
+        state,
+        &target.node,
+        action::INSTANCE_TASK_MERGE_BASE,
+        serde_json::json!(order),
+    )
+    .await
+    .map_err(|error| {
+        let code = match error.code() {
+            "tasks.merge_base_changed" => "tasks.merge_base_changed",
+            "tasks.merge_base_unavailable" => "tasks.merge_base_unavailable",
+            _ => return node_failure(error),
+        };
+        Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+    })?;
+    Ok(())
 }
 
 pub(crate) async fn export(state: &AppState, id: i64, commit: Commit) -> HostResult<Vec<u8>> {

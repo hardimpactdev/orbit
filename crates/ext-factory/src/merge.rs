@@ -1,12 +1,15 @@
+use std::{collections::BTreeSet, sync::Arc};
+
 use futures::future::BoxFuture;
 use orbit_extension::{
-    Host, HostResult, OperationFacts, Refusal,
+    GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
     task_merge::{TaskMergeQueue, TaskReviews},
 };
-use orbit_proto::instance_check::Commit;
+use orbit_proto::instance_check::{Commit, MergeRound};
 
 use crate::{
-    github::{CheckRun, CommitStatus, PullRequest, RepositoryClient},
+    dependency,
+    github::{CheckRun, CommitStatus, Error, PullRequest, RepositoryClient},
     settings,
 };
 
@@ -18,74 +21,208 @@ pub(super) struct Queue;
 impl TaskMergeQueue for Queue {
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
-            let host = laravel::resolve::<dyn Host>()
-                .await
-                .map_err(service_error)?;
-            enabled(&*host).await?;
+            let (host, reviews) = services().await?;
             if pull_request == 0 {
                 return Err(outside_task());
             }
-            let reviews = laravel::resolve::<dyn TaskReviews>()
-                .await
-                .map_err(service_error)?;
             // Share the lifecycle lock so the task cannot be cancelled while admission is in flight.
             let lock = host.try_lock(TASKS, &task.to_string())?;
-            let worker = host.clone();
+            let worker = Arc::clone(&host);
             host.start_internal_operation(
                 "tasks.pr_merge",
                 lock,
-                Box::pin(async move { enqueue(&*worker, &*reviews, task, pull_request).await }),
+                Box::pin(async move { single(&*worker, &*reviews, task, pull_request).await }),
+            )
+            .await
+        })
+    }
+
+    fn start_dependency_merge(&self, tasks: Vec<i64>) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        Box::pin(async move {
+            let (host, reviews) = services().await?;
+            if tasks.len() < 2 || tasks.iter().collect::<BTreeSet<_>>().len() != tasks.len() {
+                return Err(dependency::invalid_group());
+            }
+            let locks = tasks
+                .iter()
+                .map(|task| host.try_lock(TASKS, &task.to_string()))
+                .collect::<HostResult<Vec<_>>>()?;
+            let worker = Arc::clone(&host);
+            host.start_internal_operation(
+                "tasks.dependency_merge",
+                HostLock::new(locks),
+                Box::pin(async move { ordered(&*worker, &*reviews, &tasks).await }),
             )
             .await
         })
     }
 }
 
-async fn enqueue(
+async fn services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(service_error)?;
+    enabled(&*host).await?;
+    let reviews = laravel::resolve::<dyn TaskReviews>()
+        .await
+        .map_err(service_error)?;
+    Ok((host.into(), reviews.into()))
+}
+
+async fn single(
     host: &dyn Host,
     reviews: &dyn TaskReviews,
     task: i64,
     number: u64,
 ) -> HostResult<()> {
     let branch = reviews.branch(host, task).await?.ok_or_else(outside_task)?;
-    auto_merge_enabled(host, branch.project).await?;
-    let access = host.github_queue_access(branch.project).await?;
-    let github = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
-        .map_err(github_error)?;
-    let pull = github.pull_request(number).await.map_err(github_error)?;
-    if pull.head.name != branch.name || !same_repository(&pull, &access.repository) {
-        return Err(outside_task());
-    }
-    let bot_login = format!("{}[bot]", access.app_slug);
-    if pull.user.kind != "Bot"
-        || !pull.user.login.eq_ignore_ascii_case(&bot_login)
-        || github
-            .app_bot(&access.app_slug)
-            .await
-            .map_err(github_error)?
-            .id
-            != pull.user.id
-    {
+    if dependency::contains(branch.project, task).await? {
         return Err(Refusal::conflict(
-            "tasks.pr_merge.outside_author",
-            "The Orbit GitHub App did not open this pull request.",
+            "tasks.pr_merge.dependency_group",
+            "This task pull request must merge in its dependency group.",
         ));
     }
+    let repository = repository(host, branch.project).await?;
+    let pull = repository.pull(number).await?;
+    if pull.head.name != branch.name {
+        return Err(outside_task());
+    }
+    admit(host, reviews, task, &repository, &pull).await
+}
+
+async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> HostResult<()> {
+    let mut targets = Vec::with_capacity(tasks.len());
+    for &task in tasks {
+        targets.push(
+            reviews
+                .merge_target(task)
+                .await?
+                .ok_or_else(dependency::invalid_group)?,
+        );
+    }
+    let project = targets
+        .first()
+        .ok_or_else(dependency::invalid_group)?
+        .project;
+    let mut numbers = BTreeSet::new();
+    if targets.iter().any(|target| {
+        target.project != project
+            || target
+                .pull_request
+                .as_ref()
+                .is_some_and(|pr| pr.number == 0 || !numbers.insert(pr.number))
+    }) {
+        return Err(dependency::invalid_group());
+    }
+    dependency::register(project, tasks).await?;
+    let repository = repository(host, project).await?;
+
+    // A queue admission is not a merge. Each invocation reads GitHub's confirmed prefix and
+    // returns after the first unresolved PR. A later GitHub event can advance the group.
+    for (&task, target) in tasks.iter().zip(targets) {
+        let publication = target.pull_request.ok_or_else(|| {
+            Refusal::conflict(
+                "tasks.dependency_merge.unpublished",
+                format!("Task {task} has not published its pull request."),
+            )
+        })?;
+        let pull = repository.pull(publication.number).await?;
+        if pull.merged {
+            continue;
+        }
+        if pull.state != "open" {
+            return Err(Refusal::conflict(
+                "tasks.dependency_merge.closed_unmerged",
+                format!("Pull request #{} closed without merging.", pull.number),
+            ));
+        }
+        let branch = reviews.branch(host, task).await?.ok_or_else(outside_task)?;
+        if pull.head.name != branch.name {
+            return Err(outside_task());
+        }
+        return admit(host, reviews, task, &repository, &pull).await;
+    }
+    Ok(())
+}
+
+struct Repository {
+    github: RepositoryClient,
+    project: i64,
+    name: String,
+    app_slug: String,
+}
+
+async fn repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
+    auto_merge_enabled(host, project).await?;
+    let GitHubQueueAccess {
+        api,
+        repository: name,
+        app_slug,
+        token,
+    } = host.github_queue_access(project).await?;
+    let github = RepositoryClient::new(&api, &name, token.expose()).map_err(github_error)?;
+    Ok(Repository {
+        github,
+        project,
+        name,
+        app_slug,
+    })
+}
+
+impl Repository {
+    async fn pull(&self, number: u64) -> HostResult<PullRequest> {
+        let pull = self
+            .github
+            .pull_request(number)
+            .await
+            .map_err(github_error)?;
+        if !same_repository(&pull, &self.name) {
+            return Err(outside_task());
+        }
+        let bot_login = format!("{}[bot]", self.app_slug);
+        if pull.user.kind != "Bot"
+            || !pull.user.login.eq_ignore_ascii_case(&bot_login)
+            || self
+                .github
+                .app_bot(&self.app_slug)
+                .await
+                .map_err(github_error)?
+                .id
+                != pull.user.id
+        {
+            return Err(Refusal::conflict(
+                "tasks.pr_merge.outside_author",
+                "The Orbit GitHub App did not open this pull request.",
+            ));
+        }
+        Ok(pull)
+    }
+}
+
+async fn admit(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+) -> HostResult<()> {
     if pull.state != "open" || pull.draft || pull.merged {
         return Err(Refusal::conflict(
             "tasks.pr_merge.not_ready",
             "The pull request must be open and ready for review.",
         ));
     }
-
-    let head = Commit::parse(&pull.head.sha)
-        .ok_or_else(|| github_error(crate::github::Error::Response))?;
+    let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
     if !reviews.approved(task, &head).await? {
         return Err(Refusal::conflict(
             "tasks.pr_merge.review_required",
             "The task has no approved review receipt for the pull request head.",
         ));
     }
+    if pull.mergeable == Some(false) {
+        return merge_round(host, reviews, task, repository.project, pull, head).await;
+    }
+    let github = &repository.github;
     let (runs, statuses) = futures::try_join!(
         github.check_runs(head.as_str()),
         github.commit_statuses(head.as_str()),
@@ -97,13 +234,63 @@ async fn enqueue(
             "CI has not passed on the pull request head.",
         ));
     }
-    auto_merge_enabled(host, branch.project).await?;
-    // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
-    github
-        .enqueue(&pull.node_id, head.as_str())
+    if github
+        .queued(&pull.node_id, head.as_str())
         .await
-        .map_err(github_error)?;
-    Ok(())
+        .map_err(github_error)?
+    {
+        return Ok(());
+    }
+    auto_merge_enabled(host, repository.project).await?;
+    // GitHub checks the expected head as part of the mutation, including pushes after the REST reads.
+    match github.enqueue(&pull.node_id, head.as_str()).await {
+        Ok(_) => Ok(()),
+        Err(Error::GraphQl) => {
+            // Mergeability can be unknown on the first read or change as the base advances.
+            let current = repository.pull(pull.number).await?;
+            if current.state == "open"
+                && !current.draft
+                && !current.merged
+                && current.head == pull.head
+                && current.mergeable == Some(false)
+            {
+                return merge_round(host, reviews, task, repository.project, &current, head).await;
+            }
+            Err(github_error(Error::GraphQl))
+        }
+        Err(error) => Err(github_error(error)),
+    }
+}
+
+async fn merge_round(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    task: i64,
+    project: i64,
+    pull: &PullRequest,
+    head: Commit,
+) -> HostResult<()> {
+    if !reviews
+        .merge_target(task)
+        .await?
+        .and_then(|target| target.pull_request)
+        .is_some_and(|pr| pr.number == pull.number && pr.commit == head)
+    {
+        return Err(outside_task());
+    }
+    let base = Commit::parse(&pull.base.sha).ok_or_else(|| github_error(Error::Response))?;
+    auto_merge_enabled(host, project).await?;
+    reviews
+        .start_merge_round(
+            host,
+            task,
+            MergeRound {
+                head,
+                base,
+                base_branch: pull.base.name.clone(),
+            },
+        )
+        .await
 }
 
 fn same_repository(pull: &PullRequest, repository: &str) -> bool {

@@ -365,6 +365,7 @@ impl Host for GatewayHost {
         id: i64,
         candidate_commit: Commit,
         command: Option<String>,
+        merge_round: Option<orbit_proto::instance_check::MergeRound>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
         Box::pin(async move {
             outside_transaction()?;
@@ -392,6 +393,7 @@ impl Host for GatewayHost {
                 candidate_commit,
                 application: crate::operations::instances::application(&instance, &project),
                 command,
+                merge_round,
             };
             let output = crate::operations::send_action(
                 &self.state,
@@ -408,6 +410,17 @@ impl Host for GatewayHost {
                     "The node returned an invalid check result.",
                 )
             })
+        })
+    }
+
+    fn prepare_task_merge(
+        &self,
+        id: i64,
+        round: orbit_proto::instance_check::MergeRound,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::task_publish::prepare_merge(&self.state, id, round).await
         })
     }
 

@@ -1,14 +1,16 @@
 //! The host exports only committed Git objects. The guest sees no credential.
 
-use orbit_git::{At, BundleInput, Failure, NodeSystem, bundle_ensure, verify_checkout};
+use orbit_git::{At, BundleInput, Failure, FetchInput, NodeSystem, bundle_ensure, verify_checkout};
 use orbit_proto::{
     ActionError,
-    instance_publish::{Export, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT},
+    instance_publish::{
+        Export, FetchMergeBase, HEAD_DRIFT, MAX_BUNDLE_BYTES, TaskCheckout, UPLOAD_TIMEOUT,
+    },
     object,
 };
 use serde_json::Value;
 
-use super::{Context, WORKSPACE, container_name, git_at, parse, project};
+use super::{AGENT_UID, Context, WORKSPACE, container_name, git_at, incus, parse, project};
 use crate::executor::cancellation;
 
 fn drift() -> ActionError {
@@ -105,4 +107,68 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
         .map_err(|_| failed())?;
         Ok(Value::Null)
     })
+}
+
+pub(in crate::executor) fn fetch_merge_base(
+    ctx: &Context,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let order: FetchMergeBase = parse(params)?;
+    let failed = || {
+        ActionError::coded(
+            "tasks.merge_base_unavailable",
+            "Could not bring the pinned default-branch commit into the task checkout.",
+        )
+    };
+    if !super::valid_branch(&order.base_branch) || order.base_branch == order.checkout.branch {
+        return Err(failed());
+    }
+    let project = project(&ctx.roles);
+    let name = container_name(order.checkout.instance_id);
+    let at = git_at(&project, &name)?;
+    let system = NodeSystem::new();
+    checked(&system, &at, &order.checkout)?;
+    let mirror = super::mirror(&ctx.roles, order.checkout.instance_id);
+    let head = super::fetch(
+        &mirror,
+        &order.repository_url,
+        &order.base_branch,
+        true,
+        Some(&order.source_token),
+    )
+    .map_err(|_| failed())?;
+    if head.as_deref() != Some(order.base.as_str()) {
+        return Err(ActionError::coded(
+            "tasks.merge_base_changed",
+            "The default branch advanced before the merge round could start.",
+        ));
+    }
+
+    let dir = tempfile::tempdir().map_err(|_| failed())?;
+    let path = dir.path().join("base.bundle");
+    let path = path.to_str().ok_or_else(failed)?;
+    let reference = format!("refs/heads/{}", order.base_branch);
+    let bundle = BundleInput::new(&mirror, &reference, path)
+        .and_then(|input| input.excluding(vec![order.starting_commit.as_str().to_owned()]))
+        .map_err(|_| failed())?;
+    bundle_ensure(&system, &bundle).map_err(|_| failed())?;
+    cancellation::checkpoint()?;
+    let guest = format!("/tmp/orbit-merge-{}.bundle", uuid::Uuid::new_v4());
+    incus::push_node_file(
+        &project,
+        &name,
+        path,
+        &guest,
+        (AGENT_UID, AGENT_UID, "0600"),
+    )
+    .map_err(|_| failed())?;
+    let tracking = format!("refs/remotes/origin/{}", order.base_branch);
+    let fetched = FetchInput::bundle(WORKSPACE, &guest, &reference, &tracking, Some(at.clone()))
+        .and_then(|input| orbit_git::fetch(&system, &input));
+    incus::remove_file(&project, &name, &guest).map_err(|_| failed())?;
+    if fetched.map_err(|_| failed())?.commit.as_deref() != Some(order.base.as_str()) {
+        return Err(failed());
+    }
+    checked(&system, &at, &order.checkout)?;
+    Ok(Value::Null)
 }

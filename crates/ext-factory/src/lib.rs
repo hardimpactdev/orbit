@@ -1,5 +1,6 @@
 //! Factory Project settings and repository-scoped GitHub App API calls.
 
+mod dependency;
 pub mod github;
 mod merge;
 mod settings;

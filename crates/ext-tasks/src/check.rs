@@ -86,7 +86,10 @@ pub(crate) async fn start(
     let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
     let worker = Arc::clone(host);
     let PendingCheck {
-        handoff_id, commit, ..
+        handoff_id,
+        commit,
+        merge_round,
+        ..
     } = pending;
     let op = host
         .start_internal_operation(
@@ -94,7 +97,7 @@ pub(crate) async fn start(
             lock,
             Box::pin(async move {
                 let result = worker
-                    .instance_check(instance, commit.clone(), command)
+                    .instance_check(instance, commit.clone(), command, merge_round)
                     .await;
                 if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                     return result.map(|_| ());

@@ -41,3 +41,16 @@ pub struct Export {
     /// The commit the task Instance was cloned from. The Gateway fetches it from origin.
     pub base: Commit,
 }
+
+/// Updates the task checkout's tracking ref for the default branch. The read grant stays on the node.
+#[derive(Serialize, Deserialize)]
+pub struct FetchMergeBase {
+    #[serde(flatten)]
+    pub checkout: TaskCheckout,
+    pub base: Commit,
+    pub base_branch: String,
+    /// The commit already present in the checkout from its seed.
+    pub starting_commit: Commit,
+    pub repository_url: String,
+    pub source_token: String,
+}

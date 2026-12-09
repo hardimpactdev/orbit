@@ -492,7 +492,14 @@ pub trait Host: Send + Sync + 'static {
         instance: i64,
         candidate: orbit_proto::instance_check::Commit,
         command: Option<String>,
+        merge_round: Option<orbit_proto::instance_check::MergeRound>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
+    /// Fetches the pinned default-branch commit into an active restricted Instance from its node.
+    fn prepare_task_merge(
+        &self,
+        instance: i64,
+        round: orbit_proto::instance_check::MergeRound,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Reads the two Conn sidecar metrics on a restricted Instance in the recorded environment.
     fn task_metrics<'a>(
         &'a self,

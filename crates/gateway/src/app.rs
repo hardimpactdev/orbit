@@ -739,6 +739,7 @@ mod tests {
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_checks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),
+            "DROP TABLE factory_dependency_merges".to_owned(),
             "DROP TABLE factory_project_settings".to_owned(),
             "DROP TABLE vault_items".to_owned(),
             "DROP TABLE vault_setups".to_owned(),

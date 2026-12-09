@@ -390,6 +390,7 @@ pub mod action {
     pub const INSTANCE_CHECK: &str = "instance.check";
     pub const INSTANCE_TASK_EXPORT: &str = "instance.task_export";
     pub const INSTANCE_TASK_VERIFY: &str = "instance.task_verify";
+    pub const INSTANCE_TASK_MERGE_BASE: &str = "instance.task_merge_base";
     /// A production Instance's retained `old` serves again through the same switch, checks and retire as a deploy.
     pub const INSTANCE_ROLLBACK: &str = "instance.rollback";
     /// Params `{"instance_id"}`. What serves a production Instance (`live`, `old`, address, artifact), checked against
@@ -561,6 +562,7 @@ pub mod action {
         INSTANCE_CHECK,
         INSTANCE_TASK_EXPORT,
         INSTANCE_TASK_VERIFY,
+        INSTANCE_TASK_MERGE_BASE,
         INSTANCE_ROLLBACK,
         INSTANCE_RELEASE_READ,
         INSTANCE_RELEASE_ENVIRONMENT,

@@ -1,11 +1,11 @@
 use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult,
-    task_merge::{TaskBranch, TaskReviews},
+    task_merge::{TaskBranch, TaskMergeTarget, TaskReviews},
 };
-use orbit_proto::instance_check::Commit;
+use orbit_proto::instance_check::{Commit, MergeRound};
 
-use crate::{database_error, receipt, store};
+use crate::{database_error, publish, receipt, store, workflow};
 
 pub(super) struct Reviews;
 
@@ -44,6 +44,9 @@ impl TaskReviews for Reviews {
 
     fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
+            if !workflow::merge_round_allows(task, commit).await? {
+                return Ok(false);
+            }
             let json = store::sql(
                 "SELECT h.receipt FROM task_handoffs h
                  JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
@@ -64,5 +67,29 @@ impl TaskReviews for Reviews {
             Ok(review.commit == *commit
                 && matches!(review.verdict, receipt::Verdict::Approved { .. }))
         })
+    }
+
+    fn merge_target(&self, task: i64) -> BoxFuture<'_, HostResult<Option<TaskMergeTarget>>> {
+        Box::pin(async move {
+            let Some(group) = store::get(task)
+                .await?
+                .filter(|task| task.parent_id.is_none())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(TaskMergeTarget {
+                project: group.project_id,
+                pull_request: publish::pull_request(task).await?,
+            }))
+        })
+    }
+
+    fn start_merge_round<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        task: i64,
+        round: MergeRound,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(workflow::start_merge_round(host, task, round))
     }
 }

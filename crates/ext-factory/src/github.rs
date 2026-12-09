@@ -200,7 +200,7 @@ impl RepositoryClient {
             },
         };
         let request = self.request(Method::POST, self.graphql.clone()).json(&body);
-        let (_, reply): (_, EnqueueReply) = read(request).await?;
+        let (_, reply): (_, GraphQlReply<EnqueueData>) = read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
         }
@@ -210,6 +210,28 @@ impl RepositoryClient {
             .and_then(|enqueue| enqueue.merge_queue_entry)
             .filter(|entry| !entry.id.is_empty())
             .ok_or(Error::Response)
+    }
+
+    pub(crate) async fn queued(&self, id: &str, head: &str) -> Result<bool> {
+        let body = QueueRequest {
+            query: "query QueueEntry($id: ID!) {
+                node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id } } }
+            }",
+            variables: QueueVariables { id },
+        };
+        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let (_, reply): (_, GraphQlReply<QueueData>) = read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        let pull = reply
+            .data
+            .and_then(|data| data.node)
+            .ok_or(Error::Response)?;
+        Ok(pull.head_ref_oid == head
+            && pull
+                .merge_queue_entry
+                .is_some_and(|entry| !entry.id.is_empty()))
     }
 
     /// Lists the PR conversation's issue comments. Requires Pull requests read.
@@ -442,8 +464,8 @@ struct EnqueueInput<'a> {
 }
 
 #[derive(Deserialize)]
-struct EnqueueReply {
-    data: Option<EnqueueData>,
+struct GraphQlReply<T> {
+    data: Option<T>,
     #[serde(default)]
     errors: Vec<IgnoredAny>,
 }
@@ -457,6 +479,29 @@ struct EnqueueData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnqueuePayload {
+    merge_queue_entry: Option<MergeQueueEntry>,
+}
+
+#[derive(Serialize)]
+struct QueueRequest<'a> {
+    query: &'static str,
+    variables: QueueVariables<'a>,
+}
+
+#[derive(Serialize)]
+struct QueueVariables<'a> {
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct QueueData {
+    node: Option<QueuePull>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuePull {
+    head_ref_oid: String,
     merge_queue_entry: Option<MergeQueueEntry>,
 }
 

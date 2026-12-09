@@ -30,6 +30,14 @@ impl<'de> Deserialize<'de> for Commit {
     }
 }
 
+/// The two exact commits an implementer must bring together in a merge round.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeRound {
+    pub head: Commit,
+    pub base: Commit,
+    pub base_branch: String,
+}
+
 /// A Gateway-selected command and verified-delivery target.
 #[derive(Serialize, Deserialize)]
 pub struct Check {
@@ -37,6 +45,8 @@ pub struct Check {
     pub candidate_commit: Commit,
     pub application: String,
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_round: Option<MergeRound>,
 }
 
 /// The check's exit status and redacted output tail.

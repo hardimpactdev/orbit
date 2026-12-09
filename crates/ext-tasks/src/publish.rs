@@ -6,6 +6,7 @@ use chrono::Utc;
 use orbit_extension::{
     Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest, TaskPullRequest,
 };
+use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -109,15 +110,18 @@ pub(crate) async fn pull_request(task: i64) -> HostResult<Option<TaskPullRequest
         .transpose()
 }
 
+pub(crate) async fn already_published(task: i64, commit: &Commit) -> HostResult<bool> {
+    Ok(pull_request(task)
+        .await?
+        .is_some_and(|pr| pr.commit == *commit))
+}
+
 // The observation handler releases the task lock before any network work starts.
 pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
     laravel::task::spawn(async move {
         let run = async {
             let _lock = host.lock(SLUG, &task.to_string()).await?;
-            if host.extension_enabled(SLUG).await?
-                && workflow::approved_mode(task).await? == Some(Mode::PrWhenDone)
-                && mode(&tasks::find(task).await?).await? == Mode::PrWhenDone
-            {
+            if host.extension_enabled(SLUG).await? && workflow::should_publish(task).await? {
                 release(&host, task).await?;
             }
             Ok::<(), Refusal>(())
@@ -133,10 +137,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let Some(review) = workflow::approved_review(task).await? else {
         return Ok(());
     };
-    if pull_request(task)
-        .await?
-        .is_some_and(|pr| pr.commit == review.commit)
-    {
+    if already_published(task, &review.commit).await? {
         return Ok(());
     }
     let result = publish(host, task, review).await;
