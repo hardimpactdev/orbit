@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orbit_proto::{action, is_singleton_role, state::NodeState};
+use orbit_proto::{action, firewall::PolicyMode, is_singleton_role, state::NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -521,7 +521,7 @@ async fn node_pki(
 struct Rebind {
     /// Reverb's listener: the node's `websocket` record holds another bridge address.
     websocket: bool,
-    /// Active database servers that record another bridge address.
+    /// Active database servers that record a different bridge or LAN address.
     servers: Vec<db::databases::Server>,
 }
 
@@ -556,9 +556,11 @@ impl Rebind {
         };
         let bridge = observed.bridge_address.as_deref();
         let node = db::get_node(&target.node).await.map_err(db_err)?;
-        let lan = node
+        let lan = observed
+            .firewall
             .as_ref()
-            .and_then(|n| n.lan_ip.as_deref())
+            .filter(|firewall| firewall.mode == PolicyMode::Enforce)
+            .and_then(|_| node.as_ref()?.lan_ip.as_deref())
             .and_then(crate::lan::private_host)
             .map(|ip| ip.to_string());
         Ok(Self {

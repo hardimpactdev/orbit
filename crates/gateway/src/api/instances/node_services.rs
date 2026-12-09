@@ -32,6 +32,7 @@ use crate::{
     },
 };
 
+pub(crate) const ATTACH: &str = "instance.node_service_attach";
 pub(crate) const DETACH: &str = "instance.node_service_detach";
 
 pub(super) fn routes(route: &mut crate::api::Api<'_>) {
@@ -48,6 +49,13 @@ pub(super) fn routes(route: &mut crate::api::Api<'_>) {
 fn view(target: &Target) -> Value {
     let mut value = json!(target);
     value["protocol"] = json!("tcp");
+    value
+}
+
+fn added(target: &Target, changed: bool) -> Value {
+    let mut value = view(target);
+    value["changed"] = json!(changed);
+    value["reason_code"] = json!((!changed).then_some("instance.node_service_target_unchanged"));
     value
 }
 
@@ -206,7 +214,7 @@ async fn add(
             "Enter two different environment keys of at most 255 characters.",
         ));
     }
-    let result = crate::api::transaction(async || {
+    let (selected, changed, pending) = crate::api::transaction(async || {
         let i = mutable(&instance).await?;
         let process = processes::get_process(body.process_id)
             .await?
@@ -245,17 +253,15 @@ async fn add(
             host_env_key: body.host_env_key,
             port_env_key: body.port_env_key,
         };
-        for existing in targets::list(i.id).await? {
-            if existing
+        let mut retained = targets::list(i.id).await?;
+        for existing in &retained {
+            if *existing
                 == (Target {
                     id: existing.id,
                     ..selected.clone()
                 })
             {
-                let mut value = view(&existing);
-                value["changed"] = json!(false);
-                value["reason_code"] = json!("instance.node_service_target_unchanged");
-                return Ok(value);
+                return Ok((existing.clone(), false, None));
             }
             if [&existing.host_env_key, &existing.port_env_key]
                 .iter()
@@ -267,13 +273,62 @@ async fn add(
                 ));
             }
         }
-        let mut value = view(&targets::insert(&selected).await?);
-        value["changed"] = json!(true);
-        value["reason_code"] = Value::Null;
-        Ok(value)
+        retained.push(selected.clone());
+        let Some(change) = access_change(&state, &i, &retained).await? else {
+            return Ok((targets::insert(&selected).await?, true, None));
+        };
+        let operation = operations::record(
+            &i.node,
+            ATTACH,
+            json!({"instance_id": i.id, "process": process.id}),
+        )
+        .await?;
+        Ok((selected, true, Some((operation, change))))
     })
     .await?;
+    let Some((operation, change)) = pending else {
+        return Ok(data(added(&selected, changed)));
+    };
+    let mut selected = selected;
+    let done = operations::run_and_wait(&state, operation, |state| async move {
+        attach::run(state, change, json!({}), || async {
+            selected = targets::insert(&selected).await?;
+            Ok(())
+        })
+        .await?;
+        Ok(added(&selected, true))
+    })
+    .await
+    .map_err(|_| ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let result = done.result.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "instance.node_service_attach_failed",
+            done.error
+                .unwrap_or_else(|| "The Node service attachment did not complete.".into()),
+        )
+    })?;
     Ok(data(result))
+}
+
+async fn access_change(
+    state: &AppState,
+    i: &db::instances::Instance,
+    targets: &[Target],
+) -> ApiResult<Option<Change>> {
+    if i.container.is_none() && i.release_live.is_none() {
+        return Ok(None);
+    }
+    let access = attach::current_access_with_services(i, &state.domain_suffix, targets).await?;
+    Ok(Some(Change {
+        instance_id: i.id,
+        node: i.node.clone(),
+        production: i.is_production(),
+        application: instances::application(i, &super::project_of(i).await?),
+        set: Map::new(),
+        forget: Vec::new(),
+        access,
+    }))
 }
 
 async fn detach(
@@ -290,21 +345,7 @@ async fn detach(
                 ApiError::not_found("The Instance has no matching Node service target.")
             })?;
         let target = retained.remove(index);
-        let change = if i.container.is_some() || i.release_live.is_some() {
-            let access =
-                attach::current_access_with_services(&i, &state.domain_suffix, &retained).await?;
-            Some(Change {
-                instance_id: i.id,
-                node: i.node.clone(),
-                production: i.is_production(),
-                application: instances::application(&i, &super::project_of(&i).await?),
-                set: Map::new(),
-                forget: Vec::new(),
-                access,
-            })
-        } else {
-            None
-        };
+        let change = access_change(&state, &i, &retained).await?;
         let operation = operations::record(
             &i.node,
             DETACH,
@@ -359,19 +400,25 @@ pub(crate) async fn guard_process(
 mod tests {
     use axum::http::Method;
     use laravel::Application;
+    use orbit_proto::action;
 
     use super::*;
     use crate::api::{
         instances::tests::{instance_on, settle},
-        tests::{call, state},
+        tests::{call, finished, state},
     };
 
     fn test_app() -> Application {
         crate::app::testing_with(|state| {
-            let agent = crate::bus::fake::Agent::new(|kind, params| {
-                assert_eq!(kind, orbit_proto::action::INSTANCE_CONNECTION_ENVIRONMENT);
-                assert_eq!(params["access"]["endpoints"], json!([]));
-                Ok(json!({"access": {"changed": true}}))
+            let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+                action::INSTANCE_CONNECTION_ENVIRONMENT => Ok(json!({"access": {"changed": true}})),
+                action::INSTANCE_DEPLOY => Ok(json!({
+                    "deployed": true,
+                    "commit": "89abcdef0123456789abcdef0123456789abcdef",
+                    "seed": {"snapshot": "seed-89abcdef"},
+                    "started": [],
+                })),
+                _ => panic!("unexpected action {kind}"),
             });
             state.bus = std::sync::Arc::new(
                 crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
@@ -438,6 +485,29 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{response}");
         let target = response["data"]["id"].as_i64().unwrap();
         assert_eq!(response["data"]["address"], "10.44.0.71");
+        let expected = json!([{"address": "10.44.0.71", "port": 8080}]);
+        let attached = agent.runs().pop().expect("attach sent an ACL update");
+        assert_eq!(attached.kind, action::INSTANCE_CONNECTION_ENVIRONMENT);
+        assert_eq!(attached.params["access"]["endpoints"], expected);
+
+        let (status, operation) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{operation}");
+        let done = finished(&s, operation["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let deployed = agent.runs().pop().expect("deploy sent an action");
+        assert_eq!(deployed.kind, action::INSTANCE_DEPLOY);
+        assert_eq!(
+            deployed.params["attachments"]["access"]["endpoints"],
+            expected
+        );
+        assert_eq!(deployed.params["attachments"]["environment"], json!([]));
+
         let (status, replay) = call(&s, Method::POST, &path, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{replay}");
         assert_eq!(replay["data"]["id"], target);
@@ -494,6 +564,9 @@ mod tests {
         )
         .await;
         assert_eq!(finished["data"]["status"], "succeeded", "{finished}");
+        let detached = agent.runs().pop().expect("detach sent an ACL update");
+        assert_eq!(detached.kind, action::INSTANCE_CONNECTION_ENVIRONMENT);
+        assert_eq!(detached.params["access"]["endpoints"], json!([]));
         assert!(targets::list(id).await.unwrap().is_empty());
         assert!(
             crate::power_notices::idle_eligibility(&s, &subject, request)

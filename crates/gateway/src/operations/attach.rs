@@ -510,7 +510,7 @@ pub async fn run<R>(
     state: AppState,
     change: Change,
     summary: Value,
-    record: impl FnOnce() -> R + Send + 'static,
+    record: impl FnOnce() -> R + Send,
 ) -> JobResult
 where
     R: Future<Output = crate::db::Result<()>> + Send,

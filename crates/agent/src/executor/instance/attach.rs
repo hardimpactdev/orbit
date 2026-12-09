@@ -208,6 +208,9 @@ fn edit_env(
     set: &[Pair],
     remove: &[Written],
 ) -> Result<(bool, orbit_host::DotenvReport), String> {
+    if set.is_empty() && remove.is_empty() {
+        return Ok((false, orbit_host::DotenvReport::default()));
+    }
     let file = format!("{application}/.env");
     let (bytes, owner) = incus::pull_file(project, name, &file)
         .map_err(|e| format!("env.configuration_invalid: {file}: {e}"))?
@@ -228,8 +231,8 @@ fn edit_env(
     Ok((changed.is_some(), report))
 }
 
-/// The database and WebSocket keys and network access sent on create and deploy. The agent applies them before steps
-/// and keeps them out of the seed.
+/// Attachment keys and network access sent on create and deploy. The agent applies them before steps and keeps them
+/// out of the seed.
 #[derive(Debug, Deserialize)]
 pub(super) struct Attachments {
     /// Keys to write. Their values are secrets.
@@ -453,6 +456,14 @@ pub(super) fn refresh_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_only_attachments_do_not_need_a_dotenv_file() {
+        assert_eq!(
+            edit_env("unused", "unused", "/srv/workspace", &[], &[]).unwrap(),
+            (false, orbit_host::DotenvReport::default())
+        );
+    }
 
     /// The lines a create's attachments wrote are found again by the Gateway's fingerprint of `KEY=value`, so the
     /// seed's withdraw removes exactly them.

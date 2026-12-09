@@ -392,7 +392,7 @@ pub(crate) fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
 
     let mut keys = instances::held_instances(kind, input);
     keys.extend(crate::api::routes::held_route(kind, input));
-    if kind::PROCESS.contains(&kind) {
+    if kind::PROCESS.contains(&kind) || kind == crate::api::instances::node_services::ATTACH {
         keys.extend(input["process"].as_i64().map(processes::key));
     }
     if schedules::ALL.contains(&kind) {
@@ -469,7 +469,19 @@ pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> F
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(state, op, job(state.clone()));
+    drop(spawn(state, op, job(state.clone())));
+}
+
+/// Runs a recorded short Operation for a request that returns its completed result.
+pub(crate) async fn run_and_wait<Fut>(
+    state: &AppState,
+    op: Operation,
+    job: impl FnOnce(AppState) -> Fut,
+) -> Result<Operation, tokio::task::JoinError>
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    spawn(state, op, job(state.clone())).await
 }
 
 /// Runs a local job whose external effects must finish before the lock can be released.
@@ -489,21 +501,22 @@ fn spawn(
     state: &AppState,
     mut op: Operation,
     job: impl Future<Output = JobResult> + Send + 'static,
-) {
+) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
     spawn_job(state, id, async move {
         if op.status == Status::Queued {
             match db::claim_operation(id).await {
                 Ok(true) => op.status = Status::Running,
-                Ok(false) => return,
+                Ok(false) => return op,
                 Err(err) => {
                     finish(&mut op, Err(db_err(err).into())).await;
-                    return;
+                    return op;
                 }
             }
         }
         finish(&mut op, job.await).await;
-    });
+        op
+    })
 }
 
 /// Runs node work first, then commits the candidate records and the Operation's success together.
@@ -518,7 +531,7 @@ pub(crate) fn run_committing<T, Job, Commit>(
     Commit: Future<Output = db::Result<Value>> + Send + 'static,
 {
     let job = job(state.clone());
-    spawn_job(state, op.id, async move {
+    drop(spawn_job(state, op.id, async move {
         let error = match job.await {
             Ok(candidate) => {
                 let result = db::transaction(async |_| {
@@ -540,10 +553,14 @@ pub(crate) fn run_committing<T, Job, Commit>(
             Err(error) => error,
         };
         finish(&mut op, Err(error)).await;
-    });
+    }));
 }
 
-fn spawn_job(state: &AppState, operation: Uuid, job: impl Future<Output = ()> + Send + 'static) {
+fn spawn_job<T: Send + 'static>(
+    state: &AppState,
+    operation: Uuid,
+    job: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
     let guard = state.operation_runs.register(operation);
     let steps = Steps {
         operation,
@@ -553,8 +570,8 @@ fn spawn_job(state: &AppState, operation: Uuid, job: impl Future<Output = ()> + 
     // laravel's task carries the application context, so the job's queries reach the database.
     laravel::task::spawn(STEPS.scope(steps, async move {
         let _guard = guard;
-        job.await;
-    }));
+        job.await
+    }))
 }
 
 async fn finish(op: &mut Operation, outcome: JobResult) {
@@ -754,7 +771,7 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            spawn(state, op, job);
+            drop(spawn(state, op, job));
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;

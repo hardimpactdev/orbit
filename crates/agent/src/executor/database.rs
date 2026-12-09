@@ -14,8 +14,11 @@ mod session;
 mod sql;
 mod valkey;
 
+use std::num::NonZeroU16;
+
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
+use orbit_firewall::policy::LanDatabase;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Connection as _};
@@ -138,8 +141,8 @@ fn salt() -> Result<[u8; 16], String> {
 /// names the server's container and data volume, `address` is the node's private IPv4 address,
 /// `password` is the admin password the Gateway keeps encrypted. Runs the server as Orbit's
 /// `database_server.create` does ([`database::run_server`] / [`valkey::server_create`]): published
-/// on `address` and, when the node has it, the Instance bridge's address. Answers the addresses
-/// and reported server version, never the password.
+/// on `address`, the Instance bridge when present, and the optional LAN address when the firewall
+/// scopes it to its subnet. Answers the addresses and reported server version, never the password.
 ///
 /// A server that runs and answers is recorded active on the node ([`database::update_active`]). A first create that
 /// fails is not, so the database role never starts its container. The Gateway rebinds an active server with this
@@ -186,10 +189,10 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
             driver.pinned_tag()
         ));
     }
-    let port: u16 = params["port"]
+    let port = params["port"]
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
-        .filter(|p| *p > 0)
+        .and_then(NonZeroU16::new)
         .ok_or("params.port must be between 1 and 65535")?;
     let address: std::net::Ipv4Addr = str_param(params, "address")?
         .parse()
@@ -203,15 +206,20 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
     let bridge = access::bridge_gateway(s)?;
     let lan = match params.get("lan_address") {
         None => None,
-        Some(value) => Some(value.as_str()
-            .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
-            .filter(std::net::Ipv4Addr::is_private)
-            .ok_or("database.network_unavailable: params.lan_address must be a private IPv4 address")?),
+        Some(value) => {
+            let address = value
+                .as_str()
+                .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
+                .filter(std::net::Ipv4Addr::is_private)
+                .ok_or("database.network_unavailable: params.lan_address must be a private IPv4 address")?;
+            super::firewall::set_lan_database(s, slug, Some(LanDatabase { address, port }))?
+                .map(|listener| listener.address)
+        }
     };
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
     binds.extend(lan.filter(|ip| *ip != address && Some(*ip) != bridge));
-    let server = database::server(s, driver, slug, port);
+    let server = database::server(s, driver, slug, port.get());
 
     let (changed, version) = match driver {
         Driver::Pgsql => init::postgres(&server, &binds, password)?,
@@ -224,13 +232,10 @@ fn create_server(ctx: &Context, params: &Value) -> Result<Value, String> {
             &valkey::parse_users(params)?,
         )?,
     };
-    let lan_listener = lan.and_then(|address| {
-        Some(orbit_firewall::policy::LanDatabase {
-            address,
-            port: std::num::NonZeroU16::new(port)?,
-        })
-    });
-    super::firewall::set_lan_database(s, slug, lan_listener)?;
+    // Keep the old guard until Docker finishes removing its LAN listener.
+    if lan.is_none() {
+        super::firewall::set_lan_database(s, slug, None)?;
+    }
     Ok(json!({
         "container": server.container, "port": port, "version": version, "changed": changed,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -252,8 +257,8 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("params.slug is not a valid server slug".into());
     }
     let server = database::server(&ctx.roles, driver, slug, driver.container_port());
-    super::firewall::set_lan_database(&ctx.roles, slug, None)?;
     let removed = database::remove(&server)?;
+    super::firewall::set_lan_database(&ctx.roles, slug, None)?;
     database::update_active(&database::active_servers_file(&ctx.roles), |active| {
         active.remove(slug);
     })?;
