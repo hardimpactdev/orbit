@@ -1,3 +1,7 @@
+mod assets;
+
+pub use assets::{Binary, Download};
+
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -60,22 +64,25 @@ struct Source<'a> {
     token: String,
 }
 
+async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
+    let credentials = Credentials::stored().await?;
+    let installation = repository_installation(api, &credentials, &settings.repository).await?;
+    repository_read_token(
+        api,
+        &credentials,
+        installation,
+        &settings.repository,
+        permissions,
+    )
+    .await
+}
+
 impl<'a> Source<'a> {
     async fn open(settings: &'a Settings, api: &'a str) -> Result<Self> {
-        let credentials = Credentials::stored().await?;
-        let installation = repository_installation(api, &credentials, &settings.repository).await?;
-        let token = repository_read_token(
-            api,
-            &credentials,
-            installation,
-            &settings.repository,
-            &["contents", "checks"],
-        )
-        .await?;
         Ok(Self {
             settings,
             api,
-            token,
+            token: token(settings, api, &["contents", "checks"]).await?,
         })
     }
 
@@ -90,10 +97,12 @@ impl<'a> Source<'a> {
         .await?;
         let commits: Vec<Commit> =
             serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+        let builds = &assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
         newest_green(
             &commits,
             deployed,
             failed,
+            |sha| builds.contains(Binary::Gateway, sha),
             |sha| async move { self.passed(&sha).await },
             |sha| async move { self.descends_from(&sha, deployed).await },
         )
@@ -153,6 +162,7 @@ async fn newest_green<P, D>(
     commits: &[Commit],
     deployed: &str,
     failed: &HashSet<String>,
+    has_artifact: impl Fn(&str) -> bool,
     mut passed: impl FnMut(String) -> P,
     descends: impl FnOnce(String) -> D,
 ) -> Result<Inspection>
@@ -172,7 +182,10 @@ where
     let walk = first_parents(commits, deployed).ok_or(GitHubError::Unavailable)?;
     let mut green = None;
     for commit in walk.candidates {
-        if !failed.contains(&commit.sha) && passed(commit.sha.clone()).await? {
+        if !failed.contains(&commit.sha)
+            && has_artifact(&commit.sha)
+            && passed(commit.sha.clone()).await?
+        {
             let sha = commit.sha.clone();
             green = descends(sha.clone()).await?.then_some(sha);
             break;
@@ -217,10 +230,10 @@ mod tests {
                 &commits,
                 DEPLOYED,
                 &HashSet::from([FAILED.into()]),
+                |sha| sha != HEAD,
                 |sha| {
-                    let passed = sha != HEAD;
                     checked.push(sha);
-                    std::future::ready(Ok(passed))
+                    std::future::ready(Ok(true))
                 },
                 |sha| async move {
                     assert_eq!(sha, GREEN);
@@ -231,7 +244,7 @@ mod tests {
             .unwrap();
             assert_eq!(green.head, HEAD);
             assert_eq!(green.green.as_deref(), expected);
-            assert_eq!(checked, [HEAD, GREEN]);
+            assert_eq!(checked, [GREEN]);
         }
     }
 
@@ -251,6 +264,7 @@ mod tests {
             &commits,
             DEPLOYED,
             &HashSet::new(),
+            |_| panic!("no artifact should be checked"),
             |_| async { panic!("no commit should be checked") },
             |_| async { panic!("no commit should be compared") },
         )

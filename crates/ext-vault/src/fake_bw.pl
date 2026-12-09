@@ -63,6 +63,7 @@ my %secrets = (
     sync => { BW_SESSION => $session },
 );
 my %allowed = map { $_ => $appdata } qw(BITWARDENCLI_APPDATA_DIR HOME TMPDIR XDG_RUNTIME_DIR);
+$allowed{NODE_EXTRA_CA_CERTS} = "$fixture/ca.pem" if $mode eq 'extra-ca';
 %allowed = (%allowed, %{$secrets{$command} // {}});
 for my $name (keys %ENV, keys %allowed) {
     exit 94 unless exists $allowed{$name} && ($ENV{$name} // '') eq $allowed{$name};

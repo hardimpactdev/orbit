@@ -279,18 +279,22 @@ mod tests {
         );
     }
 
+    fn converge_for_test(ctx: &Context, params: &Value) -> Result<Value, String> {
+        converge_with(ctx, params, || Ok(()), crate::executor::firewall::reconcile)
+    }
+
     #[test]
     fn an_in_sync_role_is_skipped_unless_full() {
         let ctx = ctx();
         // gateway installs nothing, so converging it touches nothing on the host.
-        let out = converge(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["roles"]["gateway"]["status"], "converged");
         assert!(out["state"]["roles"]["gateway"]["applied"].is_string());
 
-        let out = converge(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["roles"]["gateway"]["status"], "unchanged");
 
-        let out = converge(&ctx, &json!({"roles": ["gateway"], "full": true})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "full": true})).unwrap();
         assert_eq!(out["roles"]["gateway"]["status"], "converged");
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
@@ -302,7 +306,7 @@ mod tests {
             caddy_http_port: Some(8480),
             ..Default::default()
         };
-        let out = converge(
+        let out = converge_for_test(
             &ctx,
             &json!({"roles": ["gateway"], "settings": {"caddy_http_port": 8480}}),
         )
@@ -310,7 +314,7 @@ mod tests {
         assert_eq!(out["state"]["role_settings"], initial.digest());
         assert_eq!(ctx.roles.effective().http_port, 8480);
 
-        let out = converge(&ctx, &json!({"roles": ["gateway"], "settings": {}})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "settings": {}})).unwrap();
         assert_eq!(
             out["state"]["role_settings"],
             orbit_proto::RoleSettings::default().digest()
@@ -324,7 +328,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let ctx = ctx();
         let pki = json!({"root": "ROOT", "intermediate": "INTER", "key": "THE KEY"});
-        let out = converge(&ctx, &json!({"roles": ["gateway"], "pki": pki})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"], "pki": pki})).unwrap();
         let held: orbit_proto::pki::NodePki = serde_json::from_value(pki).unwrap();
         assert_eq!(out["state"]["pki"], held.digest());
         let path = ctx.roles.pki_path();
@@ -335,7 +339,7 @@ mod tests {
         // The answer and the node state never carry the key.
         assert!(!out.to_string().contains("THE KEY"));
         // Without a PKI the node keeps none.
-        let out = converge(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert!(out["state"].get("pki").is_none(), "{out}");
         assert!(!std::path::Path::new(&path).exists());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
@@ -345,10 +349,10 @@ mod tests {
     fn refuses_unknown_roles_and_ignores_unknown_fields() {
         let ctx = ctx();
         assert_eq!(
-            converge(&ctx, &json!({"roles": ["nope"]})).unwrap_err(),
+            converge_for_test(&ctx, &json!({"roles": ["nope"]})).unwrap_err(),
             "unknown role: nope"
         );
-        assert!(converge(&ctx, &json!({"roles": [], "base": true})).is_ok());
-        assert!(converge(&ctx, &json!({})).is_err());
+        assert!(converge_for_test(&ctx, &json!({"roles": [], "base": true})).is_ok());
+        assert!(converge_for_test(&ctx, &json!({})).is_err());
     }
 }

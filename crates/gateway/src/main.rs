@@ -68,6 +68,10 @@ use std::process::ExitCode;
 use anyhow::Context;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("orbit-gateway {}", gateway_release::VERSION);
+        return ExitCode::SUCCESS;
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(gateway_release::SWAP_ARG))
     {
@@ -118,10 +122,14 @@ fn main() -> ExitCode {
             }
         };
     }
-    let (config, release_source) = match Config::from_env().and_then(|c| {
+    let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = gateway_release::source_from_env()?;
+        let asset_origin = std::env::var("ORBIT_GATEWAY_RELEASE_URL")
+            .ok()
+            .map(|origin| orbit_gateway_core::release_assets::AssetOrigin::parse(&origin))
+            .transpose()?;
         c.validate()?;
-        Ok((c, source))
+        Ok((c, source, asset_origin))
     }) {
         Ok(config) => config,
         Err(err) => {
@@ -129,7 +137,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match app::serve(config, release_source) {
+    match app::serve(config, release_source, asset_origin) {
         Ok(app) => app.run(),
         Err(err) => {
             eprintln!("orbit-gateway: {err}");

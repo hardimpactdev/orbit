@@ -114,6 +114,7 @@ fn tool_with_database(
 pub fn serve(
     config: Config,
     release_source: crate::github::release::Settings,
+    asset_origin: Option<orbit_gateway_core::release_assets::AssetOrigin>,
 ) -> Result<Application, StartupError> {
     let env = Env::from_iter(
         PASSED_THROUGH
@@ -128,6 +129,9 @@ pub fn serve(
     let builder = configure(&listen, env, database)
         .with_config(move |config, _| {
             config.set(network);
+            if let Some(origin) = &asset_origin {
+                config.set(origin.clone());
+            }
         })
         .with_services(move |services| {
             let release_config = Arc::clone(&config);

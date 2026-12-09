@@ -258,3 +258,21 @@ fn malformed_item_output_cannot_escape_in_a_parse_error() {
     assert_redacted(&format!("{item:?}"));
     harness.check_cleanup(&["login", "unlock", "list"]);
 }
+
+#[test]
+fn forwards_configured_extra_ca_certs() {
+    let harness = Harness::new("extra-ca");
+    let ca_path = harness.root.path().join("ca.pem");
+    fs::write(&ca_path, "test-ca").expect("write test ca fixture");
+    let runner = BwRunner::new(&harness.binary, harness.runner.expected_sha256, SERVER)
+        .expect("configure fake bw")
+        .with_ram_base(harness.root.path())
+        .with_extra_ca_certs(&ca_path);
+    let outcome = if let Some(base) = std::env::var_os("ORBIT_TEST_BW_RAM_BASE") {
+        runner.with_ram_base(Path::new(&base)).run(login_and_unlock)
+    } else {
+        runner.run_with(ram::private_dir, login_and_unlock)
+    };
+    outcome.expect("login with extra CA bundle succeeds");
+    harness.check_cleanup(&["login", "unlock"]);
+}

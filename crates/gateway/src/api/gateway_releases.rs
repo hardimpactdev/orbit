@@ -23,6 +23,12 @@ use crate::{
 };
 
 pub(super) fn routes(route: &mut super::Api<'_>) {
+    route.get(
+        "gateway:agent-asset:pin",
+        "/gateway/agent-assets/{commit}",
+        release::agent_assets::pin,
+    );
+    route.http_only("gateway:agent-asset:pin");
     route.get("gateway:release:list", "/gateway/releases", list);
     route.get("gateway:release:show", "/gateway/releases/{release}", show);
     route.post("gateway:release:deploy", "/gateway/releases", deploy);

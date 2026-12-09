@@ -24,6 +24,147 @@
         }
       }
     },
+    "/api/v1/gateway/agent-assets/{commit}": {
+      "parameters": [
+        {
+          "name": "commit",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "description": "Full build commit SHA."
+        }
+      ],
+      "get": {
+        "operationId": "gateway-agent-asset-pin",
+        "summary": "Get the agent Tool pin for a main build",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Gateway requires ORBIT_GATEWAY_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order.",
+        "responses": {
+          "200": {
+            "description": "The desired agent version and durable release pin.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "desired_version",
+                        "release"
+                      ],
+                      "properties": {
+                        "desired_version": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{40}$"
+                        },
+                        "release": {
+                          "$ref": "#/components/schemas/ToolRelease"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No agent build exists for the commit."
+          },
+          "502": {
+            "description": "The Gateway could not retrieve the build checksum from GitHub."
+          },
+          "503": {
+            "description": "The HTTPS release origin is unconfigured."
+          }
+        }
+      }
+    },
+    "/api/v1/gateway/agent-assets/{commit}/download": {
+      "parameters": [
+        {
+          "name": "commit",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "description": "Full build commit SHA."
+        }
+      ],
+      "get": {
+        "operationId": "gateway-agent-asset-download",
+        "summary": "Download an agent build",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS.",
+        "parameters": [
+          {
+            "name": "expires",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Grant expiration as a Unix timestamp."
+          },
+          {
+            "name": "sha256",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "SHA-256 of the tarball."
+          },
+          {
+            "name": "signature",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Gateway-issued download signature."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The verified orbit-agent tarball.",
+            "content": {
+              "application/gzip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The peer or download grant could not be verified."
+          },
+          "404": {
+            "description": "No agent build exists for the commit."
+          },
+          "502": {
+            "description": "The Gateway could not retrieve or verify the tarball."
+          }
+        }
+      }
+    },
     "/api/v1/gateway/releases": {
       "get": {
         "operationId": "gateway-release-list",
@@ -78,7 +219,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Gateway reads the binary and expected SHA-256 from the host's staged artifacts, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
+        "description": "Starts a gateway.release Operation for a full commit SHA. The managed Gateway uses a staged binary or fetches the commit's binary and checksum from builds-main with its GitHub App. It verifies SHA-256, takes a SQLite backup, and switches in a transient systemd unit. An unsuccessful boot automatically switches back to the previous binary.",
         "responses": {
           "202": {
             "description": "The queued release record with the gateway.release Operation ID in phases.run. With Idempotency-Key, a retry returns the existing record.",
@@ -352,7 +493,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Shows whether automatic Gateway releases are enabled or paused, the serving release, and the last check. Automation starts disabled. Once enabled and unpaused, the Gateway checks up to 20 first-parent commits on main every five minutes and submits the newest eligible green commit to the native updater. The serving commit must be an ancestor of the candidate. A commit whose latest release failed is skipped. The source defaults to `hardimpactdev/orbit-omega` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. The native updater reads a staged binary and SHA-256 checksum for the selected commit.",
+        "description": "Shows whether automatic Gateway releases are enabled or paused, the serving release, and the last check. Automation starts disabled. Once enabled and unpaused, the Gateway checks up to 20 first-parent commits on main every five minutes and submits the newest eligible green commit with a published Gateway asset to the native updater. The serving commit must be an ancestor of the candidate. A commit whose latest release failed is skipped. The source defaults to `hardimpactdev/orbit-omega` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. The native updater verifies the binary against its SHA-256 checksum.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"

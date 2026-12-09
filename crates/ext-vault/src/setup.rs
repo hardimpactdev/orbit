@@ -43,6 +43,17 @@ impl BwAdapter for SystemBw {
         if let Some(base) = std::env::var_os("ORBIT_BW_RAM_BASE") {
             runner = runner.with_ram_base(Path::new(&base));
         }
+        if let Some(ca_certs) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|v| !v.is_empty()) {
+            runner = runner.with_extra_ca_certs(Path::new(&ca_certs));
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                let system_ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
+                if system_ca.is_file() {
+                    runner = runner.with_extra_ca_certs(system_ca);
+                }
+            }
+        }
         runner.run(work)
     }
 }

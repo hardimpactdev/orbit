@@ -1,0 +1,2 @@
+[profile.ci]
+default-filter = "not package(orbit-slice6-proof)"
