@@ -514,6 +514,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<DatabaseCredential>>>;
     /// A Project by slug.
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
+    /// A Project by its stable ID.
+    fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
     /// Mints access to enqueue on a Project's GitHub App repository.
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
     /// Mints read-only access to a Project's GitHub App repository contents.
@@ -631,6 +633,15 @@ pub trait Host: Send + Sync + 'static {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Commits local Project changes and their completed Operation together. If the callback
+    /// returns `false`, there was no change to record. The callback runs in SQLite and must not
+    /// call external services.
+    fn commit_project_operation<'a>(
+        &'a self,
+        kind: &'static str,
+        project: i64,
+        commit: BoxFuture<'a, HostResult<bool>>,
+    ) -> BoxFuture<'a, HostResult<()>>;
     /// Requests cancellation of a running internal Operation.
     fn cancel_operation(&self, id: Uuid);
     /// Waits on the Gateway's completion notification until the Operation settles or the deadline expires.

@@ -16,9 +16,8 @@ laravel-rust.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

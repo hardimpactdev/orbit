@@ -1,0 +1,156 @@
+//! Collects maintenance findings. Each Project has one current snapshot for downstream work.
+
+use std::collections::BTreeSet;
+
+use laravel::db::default_connection;
+use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
+use orbit_proto::dependencies::{Inventory, Package};
+use serde::Serialize;
+
+use crate::{
+    SLUG,
+    dependencies::{self, ProjectSource},
+    settings,
+    updates::{Catalog, Update},
+};
+
+const KIND: &str = "project.observe";
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Advisory<'a> {
+    #[serde(flatten)]
+    package: &'a Package,
+    id: String,
+}
+
+pub(super) async fn tick() -> HostResult<()> {
+    let projects = settings::maintained_projects().await?;
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let host = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(database_error)?;
+    let mut catalog = Catalog::new()?;
+    for project in projects {
+        if !host.extension_enabled(SLUG).await? {
+            break;
+        }
+        if let Err(error) = observe(&*host, project, &mut catalog).await {
+            tracing::warn!(project, code = error.code, "Project observation failed");
+        }
+    }
+    Ok(())
+}
+
+async fn observe(host: &dyn Host, id: i64, catalog: &mut Catalog) -> HostResult<()> {
+    let _hold = match host.try_lock(SLUG, &format!("observe:{id}")) {
+        Ok(hold) => hold,
+        Err(error) if error.code == "extension.busy" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(project) = host.project_by_id(id).await? else {
+        return Ok(());
+    };
+    let (source, inventory) = match dependencies::project_inventory(host, &project).await {
+        Ok(observation) => observation,
+        Err(error) if error.code == "source.github_app_required" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let (matches, updates) = tokio::try_join!(
+        dependencies::advisory_matches(&inventory),
+        catalog.updates(&inventory.packages),
+    )?;
+    let advisories = inventory
+        .packages
+        .iter()
+        .zip(matches)
+        .flat_map(|(package, ids)| {
+            ids.into_iter()
+                .flatten()
+                .map(move |id| Advisory { package, id })
+        })
+        .collect();
+    let observation = Observation::new(&source, &inventory, &updates, &advisories)?;
+    host.commit_project_operation(KIND, id, Box::pin(observation.save(host, &project)))
+        .await
+}
+
+struct Observation<'a> {
+    source: &'a ProjectSource,
+    inventory: String,
+    updates: String,
+    advisories: String,
+}
+
+impl<'a> Observation<'a> {
+    fn new(
+        source: &'a ProjectSource,
+        inventory: &Inventory,
+        updates: &BTreeSet<Update<'_>>,
+        advisories: &BTreeSet<Advisory<'_>>,
+    ) -> HostResult<Self> {
+        Ok(Self {
+            source,
+            inventory: encode(inventory)?,
+            updates: encode(updates)?,
+            advisories: encode(advisories)?,
+        })
+    }
+
+    async fn save(self, host: &dyn Host, project: &ProjectFacts) -> HostResult<bool> {
+        // The switch or Project source may have changed while the provider calls were in flight.
+        if !host.extension_enabled(SLUG).await?
+            || !host
+                .project_by_id(project.id)
+                .await?
+                .is_some_and(|current| {
+                    current.repository_url == project.repository_url
+                        && current.default_branch == project.default_branch
+                })
+        {
+            return Ok(false);
+        }
+        let changed = default_connection()
+            .map_err(database_error)?
+            .query(
+                "INSERT INTO factory_project_observations
+                    (project_id, repository, branch, commit_sha, inventory, pending_updates, pending_advisories)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM factory_project_settings
+                 WHERE project_id = ?1 AND maintenance = 'on'
+                 ON CONFLICT (project_id) DO UPDATE SET
+                    repository = excluded.repository,
+                    branch = excluded.branch,
+                    commit_sha = excluded.commit_sha,
+                    inventory = excluded.inventory,
+                    pending_updates = excluded.pending_updates,
+                    pending_advisories = excluded.pending_advisories
+                 WHERE (repository, branch, inventory, pending_updates, pending_advisories)
+                    <> (excluded.repository, excluded.branch, excluded.inventory,
+                        excluded.pending_updates, excluded.pending_advisories)",
+            )
+            .bind(project.id)
+            .bind(&self.source.repository)
+            .bind(&self.source.branch)
+            .bind(&self.source.commit)
+            .bind(self.inventory)
+            .bind(self.updates)
+            .bind(self.advisories)
+            .update()
+            .await
+            .map_err(database_error)?;
+        Ok(changed != 0)
+    }
+}
+
+fn encode(value: &impl Serialize) -> HostResult<String> {
+    serde_json::to_string(value).map_err(|_| database_error(()))
+}
+
+fn database_error(_: impl Sized) -> Refusal {
+    Refusal::new(
+        500,
+        "internal",
+        "Could not access Factory Project observations.",
+    )
+}

@@ -6,22 +6,27 @@ mod dependency;
 mod feedback;
 pub mod github;
 mod merge;
+mod observe;
 mod settings;
+mod updates;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
-use orbit_extension::{Api, Extension, HostResult, Registry, task_merge::TaskMergeQueue};
+use orbit_extension::{
+    Api, Extension, HostResult, Registry, ScheduledWork, task_merge::TaskMergeQueue,
+};
 use serde_json::{Map, Value};
 
 laravel::db::migrations!(fn factory_migrations = "database/migrations");
 
 struct Factory;
+const SLUG: &str = "factory";
 
 impl Extension for Factory {
     fn slug(&self) -> &'static str {
-        "factory"
+        SLUG
     }
 
     fn description(&self) -> &'static str {
@@ -52,6 +57,14 @@ impl Extension for Factory {
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(feedback::TrustedReviewers::from_env(env));
         config.set(advisories::AdvisoryUrl::from_env(env));
+        config.set(updates::Registries::from_env(env));
+    }
+
+    fn scheduled_work(&self) -> Option<ScheduledWork> {
+        Some(ScheduledWork {
+            period: Duration::from_hours(1),
+            tick: || Box::pin(observe::tick()),
+        })
     }
 
     fn services(&self, services: &mut Registrar) {

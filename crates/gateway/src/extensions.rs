@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 
 use orbit_extension::{DatabaseCredentialTarget, Registry};
 
+pub(crate) mod schedule;
+
 static REGISTRY: LazyLock<Registry> = LazyLock::new(compose);
 
 /// Every extension the Gateway knows, in registration order.

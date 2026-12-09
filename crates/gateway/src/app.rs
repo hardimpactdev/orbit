@@ -321,6 +321,7 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
             for extension in crate::extensions::registry().iter() {
                 crate::extensions::reconcile_runtime(extension.slug()).await;
             }
+            crate::extensions::schedule::start()?;
             let conn = (*state).clone();
             laravel::task::spawn(async move {
                 if let Err(error) = crate::conn_relay::observations(&conn).await {
@@ -754,6 +755,7 @@ mod tests {
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_checks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),
+            "DROP TABLE factory_project_observations".to_owned(),
             "DROP TABLE factory_dependency_merges".to_owned(),
             "DROP TABLE factory_project_settings".to_owned(),
             "DROP TABLE vault_items".to_owned(),

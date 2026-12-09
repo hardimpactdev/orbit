@@ -73,6 +73,16 @@ fn operation_facts(op: db::Operation) -> OperationFacts {
     }
 }
 
+fn project_facts(project: projects::Project) -> ProjectFacts {
+    ProjectFacts {
+        id: project.id,
+        slug: project.slug,
+        name: project.name,
+        repository_url: project.repository_url,
+        default_branch: project.default_branch,
+    }
+}
+
 fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
     let code = match error.code() {
         orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
@@ -369,13 +379,16 @@ impl Host for GatewayHost {
             Ok(projects::get_project(slug)
                 .await
                 .map_err(db_error)?
-                .map(|p| ProjectFacts {
-                    id: p.id,
-                    slug: p.slug,
-                    name: p.name,
-                    repository_url: p.repository_url,
-                    default_branch: p.default_branch,
-                }))
+                .map(project_facts))
+        })
+    }
+
+    fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
+        Box::pin(async move {
+            Ok(projects::get_project_by_id(id)
+                .await
+                .map_err(db_error)?
+                .map(project_facts))
         })
     }
 
@@ -840,6 +853,47 @@ impl Host for GatewayHost {
 
     fn cancel_operation(&self, id: Uuid) {
         self.state.operation_runs.request(id);
+    }
+
+    fn commit_project_operation<'a>(
+        &'a self,
+        kind: &'static str,
+        project: i64,
+        commit: BoxFuture<'a, HostResult<bool>>,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let started = chrono::Utc::now();
+            api::transaction(async || {
+                if commit.await? {
+                    let node =
+                        crate::access::gateway_node(&self.state)
+                            .await?
+                            .ok_or_else(|| {
+                                Refusal::conflict(
+                                    "gateway.not_adopted",
+                                    "The Gateway has no serving node.",
+                                )
+                            })?;
+                    db::insert_operation(&db::Operation {
+                        id: Uuid::new_v4(),
+                        node,
+                        kind: kind.into(),
+                        input: serde_json::json!({"project_id": project}),
+                        status: db::Status::Succeeded,
+                        result: None,
+                        error: None,
+                        error_code: None,
+                        created_at: started,
+                        finished_at: Some(chrono::Utc::now()),
+                    })
+                    .await?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(Into::into)
+        })
     }
 
     fn wait_operation(

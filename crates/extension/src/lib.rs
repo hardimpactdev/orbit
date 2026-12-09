@@ -19,6 +19,7 @@ mod rotation;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{ffi::OsString, fmt};
 
 use futures::future::BoxFuture;
@@ -143,6 +144,15 @@ pub struct OfflineCommand {
     pub run: fn(Connection, Vec<OsString>) -> BoxFuture<'static, laravel::Result<String>>,
 }
 
+/// A Gateway-local job scheduled by an extension while its switch is on.
+#[derive(Debug)]
+pub struct ScheduledWork {
+    /// Time between ticks. The first run is one period after Gateway startup.
+    pub period: Duration,
+    /// Runs one tick, in the Gateway application context.
+    pub tick: fn() -> BoxFuture<'static, HostResult<()>>,
+}
+
 /// An optional Gateway feature behind one switch.
 ///
 /// The switch rules live in [`Registry`]; an extension only declares itself and its parts.
@@ -186,6 +196,11 @@ pub trait Extension: Send + Sync + 'static {
     /// and after switch changes, outside the switch transaction.
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// The extension's periodic Gateway-local work, if any.
+    fn scheduled_work(&self) -> Option<ScheduledWork> {
+        None
     }
 
     /// Notifies an enabled extension after changes affecting database credentials.

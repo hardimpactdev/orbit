@@ -17,6 +17,18 @@ pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
     Ok(value.as_deref() == Some("on"))
 }
 
+pub(super) async fn maintained_projects() -> HostResult<Vec<i64>> {
+    default_connection()
+        .map_err(database_error)?
+        .query("SELECT project_id FROM factory_project_settings WHERE maintenance = 'on' ORDER BY project_id")
+        .select()
+        .await
+        .map_err(database_error)?
+        .iter()
+        .map(|row| row.try_get(0).map_err(database_error))
+        .collect()
+}
+
 pub(super) async fn show(project: i64) -> HostResult<Map<String, Value>> {
     let row = default_connection()
         .map_err(database_error)?

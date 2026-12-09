@@ -37,6 +37,12 @@ enum Source {
     },
 }
 
+pub(super) struct ProjectSource {
+    pub(super) repository: String,
+    pub(super) branch: String,
+    pub(super) commit: String,
+}
+
 #[derive(Serialize)]
 struct PackageReport {
     #[serde(flatten)]
@@ -53,7 +59,12 @@ pub(super) async fn project(
         .project(&slug)
         .await?
         .ok_or_else(|| Refusal::new(404, "project.not_found", "The Project does not exist."))?;
-    let (source, inventory) = project_inventory(&*host, project).await?;
+    let (source, inventory) = project_inventory(&*host, &project).await?;
+    let source = Source::Project {
+        project_id: project.id,
+        branch: source.branch,
+        commit: source.commit,
+    };
     report(source, inventory).await
 }
 
@@ -74,15 +85,15 @@ pub(super) async fn instance(
     report(source, inventory).await
 }
 
-async fn project_inventory(
+pub(super) async fn project_inventory(
     host: &dyn Host,
-    project: ProjectFacts,
-) -> HostResult<(Source, Inventory)> {
+    project: &ProjectFacts,
+) -> HostResult<(ProjectSource, Inventory)> {
     let access = host.github_contents_access(project.id).await?;
     let client = RepositoryClient::new(&access.api, &access.repository, access.token.expose())
         .map_err(github_error)?;
-    let branch = match project.default_branch {
-        Some(branch) => branch,
+    let branch = match &project.default_branch {
+        Some(branch) => branch.clone(),
         None => client.default_branch().await.map_err(github_error)?,
     };
     let commit = client.branch_head(&branch).await.map_err(github_error)?;
@@ -94,8 +105,8 @@ async fn project_inventory(
     )
     .await?;
     let inventory = Inventory::from_lockfiles(files.into_iter().flatten());
-    let source = Source::Project {
-        project_id: project.id,
+    let source = ProjectSource {
+        repository: access.repository,
         branch,
         commit,
     };
@@ -146,14 +157,7 @@ fn github_error(error: Error) -> Refusal {
 }
 
 async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Response>> {
-    if !inventory.fits_reply() {
-        return Err(Refusal::new(
-            422,
-            "dependencies.inventory_too_large",
-            "The dependency inventory exceeds the reply limit.",
-        ));
-    }
-    let matches = advisories::lookup(&inventory.packages).await?;
+    let matches = advisory_matches(&inventory).await?;
     let packages = inventory
         .packages
         .into_iter()
@@ -170,4 +174,17 @@ async fn report(source: Source, inventory: Inventory) -> HostResult<Json<Respons
             packages,
         },
     }))
+}
+
+pub(super) async fn advisory_matches(
+    inventory: &Inventory,
+) -> HostResult<Vec<Option<std::collections::BTreeSet<String>>>> {
+    if !inventory.fits_reply() {
+        return Err(Refusal::new(
+            422,
+            "dependencies.inventory_too_large",
+            "The dependency inventory exceeds the reply limit.",
+        ));
+    }
+    advisories::lookup(&inventory.packages).await
 }

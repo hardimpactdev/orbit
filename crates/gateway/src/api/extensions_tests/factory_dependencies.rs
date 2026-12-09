@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
     response::IntoResponse,
     routing::{get, post},
@@ -15,8 +18,8 @@ use orbit_proto::{
 use serde::Deserialize;
 
 use super::{
-    Method, StatusCode, TestState, Value, call, code, create_project, enable_factory, json, state,
-    tool, tool_names,
+    Method, StatusCode, TestState, Value, call, code, create_project, enable_factory, json,
+    patch_project, state, switch, tool, tool_names,
 };
 use crate::{
     bus::Bus,
@@ -30,9 +33,13 @@ const PROJECT_TOOL: &str = "project-dependencies-show";
 const INSTANCE_TOOL: &str = "instance-dependencies-show";
 const NODE: &str = "dependencies-dev";
 const COMMIT: &str = "1111111111111111111111111111111111111111";
+const NEXT_COMMIT: &str = "2222222222222222222222222222222222222222";
 const COMPOSER: &[u8] =
     include_bytes!("../../../../proto/tests/fixtures/dependencies/composer.lock");
 const CARGO: &[u8] = include_bytes!("../../../../proto/tests/fixtures/dependencies/Cargo.lock");
+const NPM: &str = r#"{"lockfileVersion":3,"packages":{
+    "":{"version":"1.0.0"},"node_modules/@acme/tool":{"version":"1.3.0"}
+}}"#;
 
 #[derive(Deserialize)]
 struct GitRef {
@@ -56,7 +63,25 @@ fn require_installation(headers: &HeaderMap) {
     );
 }
 
-async fn mock_sources() -> (String, tokio::task::JoinHandle<()>) {
+#[derive(Default)]
+struct Sources {
+    mixed_lockfiles: bool,
+    new_commit: AtomicBool,
+    provider_revision: AtomicUsize,
+    scans: AtomicUsize,
+}
+
+impl Sources {
+    fn commit(&self) -> &'static str {
+        if self.new_commit.load(Ordering::Relaxed) {
+            NEXT_COMMIT
+        } else {
+            COMMIT
+        }
+    }
+}
+
+async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandle<()>) {
     let source = Router::new()
         .route("/repos/acme/probe-project/installation", get(|headers: HeaderMap| async move {
             require_app(&headers);
@@ -75,35 +100,63 @@ async fn mock_sources() -> (String, tokio::task::JoinHandle<()>) {
             require_installation(&headers);
             Json(json!({"default_branch":"main"}))
         }))
-        .route("/repos/acme/probe-project/commits/main", get(|headers: HeaderMap| async move {
+        .route("/repos/acme/probe-project/commits/main", get(|State(fixtures): State<Arc<Sources>>, headers: HeaderMap| async move {
             require_installation(&headers);
-            Json(json!({"sha":COMMIT}))
+            fixtures.scans.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"sha":fixtures.commit()}))
         }))
         .route("/repos/acme/probe-project/contents/{file}", get(
-            |headers: HeaderMap, Path(file): Path<String>, Query(reference): Query<GitRef>| async move {
+            |State(fixtures): State<Arc<Sources>>, headers: HeaderMap, Path(file): Path<String>, Query(reference): Query<GitRef>| async move {
                 require_installation(&headers);
                 assert_eq!(headers[header::ACCEPT], "application/vnd.github.raw+json");
-                assert_eq!(reference.commit, COMMIT);
+                assert_eq!(reference.commit, fixtures.commit());
+                if fixtures.provider_revision.load(Ordering::Relaxed) == 3 {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 match file.as_str() {
                     "composer.lock" => COMPOSER.into_response(),
+                    "Cargo.lock" if fixtures.mixed_lockfiles => CARGO.into_response(),
+                    "package-lock.json" if fixtures.mixed_lockfiles => NPM.into_response(),
                     _ => StatusCode::NOT_FOUND.into_response(),
                 }
             },
         ))
-        .route("/querybatch", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+        .route("/querybatch", post(|State(fixtures): State<Arc<Sources>>, headers: HeaderMap, Json(body): Json<Value>| async move {
             assert!(!headers.contains_key(header::AUTHORIZATION));
+            let revision = fixtures.provider_revision.load(Ordering::Relaxed);
+            if revision == 2 {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             let results = body["queries"].as_array().unwrap().iter().map(|query| {
                 let package = &query["package"];
                 match (package["ecosystem"].as_str(), package["name"].as_str(), query["version"].as_str()) {
-                    (Some("Packagist"), Some("psr/log"), Some("3.0.2")) => json!({"vulns":[{"id":"GHSA-composer-fixture"}]}),
+                    (Some("Packagist"), Some("psr/log"), Some("3.0.2")) => json!({"vulns":[{"id":"GHSA-composer-fixture"}, {"id":"GHSA-composer-fixture"}]}),
+                    (Some("Packagist"), Some("psr/container"), Some("2.0.2")) if revision == 1 => json!({"vulns":[{"id":"GHSA-new-fixture"}]}),
                     (Some("Packagist"), Some("psr/container"), Some("2.0.2")) => json!({}),
                     (Some("crates.io"), Some("itoa"), Some("1.0.15")) => json!({"vulns":[{"id":"RUSTSEC-2000-0001"}]}),
                     (Some("crates.io"), Some("ryu"), Some("1.0.20")) => json!({}),
+                    (Some("npm"), Some("@acme/tool"), Some("1.3.0")) => json!({}),
                     _ => panic!("unexpected advisory query: {query}"),
                 }
             }).collect::<Vec<_>>();
-            Json(json!({"results":results}))
-        }));
+            Json(json!({"results":results})).into_response()
+        }))
+        .route("/p2/psr/log.json", get(|State(fixtures): State<Arc<Sources>>, headers: HeaderMap| async move {
+            assert!(!headers.contains_key(header::AUTHORIZATION));
+            let version = if fixtures.provider_revision.load(Ordering::Relaxed) == 1 { "5.0.0" } else { "4.0.0" };
+            Json(json!({"packages":{"psr/log":[{"version":"6.0.0-beta.1"},{"version":version},{"version":"3.0.2"}]}}))
+        }))
+        .route("/p2/psr/container.json", get(|| async { StatusCode::NOT_FOUND }))
+        .route("/{package}/latest", get(|headers: HeaderMap, Path(package): Path<String>| async move {
+            assert!(!headers.contains_key(header::AUTHORIZATION));
+            assert_eq!(package, "@acme/tool");
+            Json(json!({"version":"1.4.0"}))
+        }))
+        .route("/it/oa/itoa", get(|| async {
+            concat!(r#"{"vers":"1.0.16","yanked":false}"#, "\n", r#"{"vers":"1.0.17","yanked":true}"#)
+        }))
+        .route("/3/r/ryu", get(|| async { r#"{"vers":"1.0.20","yanked":false}"# }))
+        .with_state(fixtures);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, source).await.unwrap() });
@@ -132,7 +185,7 @@ async fn assert_disabled(s: &TestState, path: &str, name: &str, args: Value) {
 
 #[tokio::test]
 async fn factory_project_dependencies_read_github_and_advisories_over_http_and_mcp() {
-    let (api, server) = mock_sources().await;
+    let (api, server) = mock_sources(Arc::default()).await;
     let origin = api.clone();
     let app = crate::app::testing_mcp_from(
         crate::app::testing_builder(move |state| {
@@ -161,6 +214,129 @@ async fn factory_project_dependencies_read_github_and_advisories_over_http_and_m
         assert!(tool_names(&s).await.contains(&PROJECT_TOOL.to_owned()));
         assert_eq!(tool(&s, PROJECT_TOOL, json!({"project":"probe-project"})).await, (http, false));
         assert_eq!(operation_count().await, before);
+    }).await;
+    server.abort();
+}
+
+async fn findings(project: i64) -> (Value, Value) {
+    let row = db::sql(
+        "SELECT pending_updates, pending_advisories FROM factory_project_observations WHERE project_id = ?1",
+    )
+    .unwrap()
+    .bind(project)
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    let read = |column| serde_json::from_str(&row.try_get::<String>(column).unwrap()).unwrap();
+    (read(0), read(1))
+}
+
+#[tokio::test]
+async fn factory_observe_records_changed_findings_only_for_maintenance_projects() {
+    let fixtures = Arc::new(Sources {
+        mixed_lockfiles: true,
+        ..Default::default()
+    });
+    let (api, server) = mock_sources(Arc::clone(&fixtures)).await;
+    let origin = api.clone();
+    let app = crate::app::testing_mcp_from(
+        crate::app::testing_builder(move |state| state.github_api = origin.clone().into())
+            .with_envs([
+                ("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch")),
+                ("ORBIT_FACTORY_COMPOSER_REGISTRY", api.clone()),
+                ("ORBIT_FACTORY_NPM_REGISTRY", api.clone()),
+                ("ORBIT_FACTORY_CARGO_INDEX", api),
+            ]),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let work = crate::extensions::registry().find("factory").unwrap().scheduled_work().unwrap();
+        assert_eq!(work.period, std::time::Duration::from_hours(1));
+        let tick = || async {
+            crate::extensions::schedule::tick("factory", &work).await.unwrap();
+        };
+        let project_id = create_project(&s).await;
+        store_app(TEST_KEY).await;
+        tick().await;
+        enable_factory(&s).await;
+        tick().await;
+        assert_eq!(fixtures.scans.load(Ordering::Relaxed), 0);
+        assert_eq!(operation_count().await, 0);
+
+        let (status, body) = patch_project(&s, json!({"maintenance":"on"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, task) = call(&s, Method::POST, "/api/v1/tasks", Some(json!({
+            "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency."
+        }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{task}");
+
+        tick().await;
+        let (updates, advisories) = findings(project_id).await;
+        assert_eq!(updates, json!([
+            {"ecosystem":"composer","name":"psr/log","version":"3.0.2","latest":"4.0.0"},
+            {"ecosystem":"npm","name":"@acme/tool","version":"1.3.0","latest":"1.4.0"},
+            {"ecosystem":"cargo","name":"itoa","version":"1.0.15","latest":"1.0.16"}
+        ]));
+        assert_eq!(advisories, json!([
+            {"ecosystem":"composer","name":"psr/log","version":"3.0.2","id":"GHSA-composer-fixture"},
+            {"ecosystem":"cargo","name":"itoa","version":"1.0.15","id":"RUSTSEC-2000-0001"}
+        ]));
+        let path = "/api/v1/operations?kind=project.observe";
+        let (status, listing) = call(&s, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(listing["data"].as_array().unwrap().len(), 1);
+        let op = &listing["data"][0];
+        assert_eq!(op["status"], "succeeded");
+        assert_eq!(op["kind"], "project.observe");
+        let detail = format!("/api/v1/operations/{}", op["id"].as_str().unwrap());
+        let (status, detail) = call(&s, Method::GET, &detail, None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["data"]["input"]["project_id"], project_id);
+        assert_eq!(tool(&s, "operation-list", json!({"kind":"project.observe"})).await, (listing, false));
+
+        fixtures.new_commit.store(true, Ordering::Relaxed);
+        tick().await;
+        assert_eq!(findings(project_id).await, (updates, advisories));
+        assert_eq!(operation_count().await, 1);
+
+        fixtures.provider_revision.store(1, Ordering::Relaxed);
+        tick().await;
+        let current = findings(project_id).await;
+        assert_eq!(current.0[0]["latest"], "5.0.0");
+        assert_eq!(current.1[0]["id"], "GHSA-new-fixture");
+        assert_eq!(current.1.as_array().unwrap().len(), 3);
+        tick().await;
+        assert_eq!(operation_count().await, 2);
+        fixtures.provider_revision.store(2, Ordering::Relaxed);
+        tick().await;
+        assert_eq!(findings(project_id).await, current);
+        assert_eq!(operation_count().await, 2);
+
+        let (status, body) = call(&s, Method::GET, "/api/v1/tasks", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["id"], task["data"]["id"]);
+        assert_eq!(body["data"][0]["status"], task["data"]["status"]);
+
+        let scans = fixtures.scans.load(Ordering::Relaxed);
+        assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
+        tick().await;
+        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+        assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+        tick().await;
+        assert_eq!(fixtures.scans.load(Ordering::Relaxed), scans);
+        assert_eq!(findings(project_id).await, current);
+
+        let names = tool_names(&s).await;
+        assert!(!names.iter().any(|name| matches!(name.as_str(), "project-observe" | "project-maintenance-inspect")));
+        assert_eq!(call(&s, Method::POST, "/api/v1/projects/probe-project/maintenance/inspect", None).await.0, StatusCode::NOT_FOUND);
+
+        assert_eq!(switch(&s, "factory", "enable").await.0, StatusCode::OK);
+        fixtures.provider_revision.store(3, Ordering::Relaxed);
+        tick().await;
+        assert_eq!(findings(project_id).await, (json!([]), json!([])));
+        assert_eq!(operation_count().await, 3);
     }).await;
     server.abort();
 }
@@ -202,7 +378,7 @@ async fn factory_instance_dependencies_round_trip_through_the_agent_rpc() {
     let Some(live) = Live::start(&[(NODE, &node_key)]).await else {
         return;
     };
-    let (api, server) = mock_sources().await;
+    let (api, server) = mock_sources(Arc::default()).await;
     let nats = live.gateway.clone();
     let app = crate::app::testing_mcp_from(
         crate::app::testing_builder(move |state| {
