@@ -12,7 +12,8 @@ use sha2::Sha256;
 use crate::api::tests::{TestState, call, state};
 use crate::db::{self, github as gdb};
 use crate::github::checks::{RequiredCheckState, required_check};
-use crate::github::{DEFAULT_API, GitHubError};
+use crate::github::read_cache::Permission;
+use crate::github::{GitHubError, Repository};
 
 const TEST_KEY: &str = include_str!("../github/test_app_key.pem");
 const WEBHOOK_SECRET: &str = "whsec-test-0123456789abcdef";
@@ -370,6 +371,47 @@ async fn destroy_forgets_the_app_and_names_github_s_delete_page(app: Application
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn destroy_with_no_app_answers_404_and_keeps_a_pending_registration(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/install",
+        Some(json!({"name": "Orbit Acme", "owner": "acme", "gateway_url": "https://gw.example"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let given = state_of(body["data"]["url"].as_str().unwrap());
+
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "github.app_missing");
+
+    // The pending registration stays intact so GitHub's callback redirect can still complete.
+    assert!(gdb::registration().await.unwrap().is_some());
+    let (status, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::OK, "{show}");
+    assert_eq!(show["data"]["status"], "pending");
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/app-manifests/code-1/conversions",
+            conversion(),
+        )
+        .prevent_stray_requests();
+    let res = s
+        .app
+        .get(format!(
+            "/api/v1/github/app/callback?state={given}&code=code-1"
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert_eq!(body["data"]["status"], "registered");
+    assert_eq!(body["data"]["app_id"], 77);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn adopt_keeps_an_existing_app_s_key_once_github_accepts_it(app: Application) {
     let s = state(&app).await;
     let body = json!({"app_id": 77, "private_key": TEST_KEY, "webhook_secret": WEBHOOK_SECRET});
@@ -495,13 +537,18 @@ async fn webhooks_are_signature_checked_and_installation_events_sync(app: Applic
     assert_eq!(res["data"]["handled"], "ignored");
     http.assert_nothing_sent();
 
-    for event in ["installation", "installation_repositories"] {
+    let installation_events = [
+        "installation",
+        "installation_repositories",
+        "installation_target",
+    ];
+    for event in installation_events {
         let (status, res) = deliver(&s, event, body, Some(signature(body.as_bytes()))).await;
         assert_eq!(status, StatusCode::OK, "{res}");
         assert_eq!(res["data"]["handled"], "synced");
         assert_eq!(res["data"]["installations"], 2);
     }
-    http.assert_sent_count(2);
+    http.assert_sent_count(installation_events.len());
     let stored = gdb::app().await.unwrap().unwrap();
     assert_eq!(stored.installations.unwrap().len(), 2);
     drop(http);
@@ -516,14 +563,54 @@ fn check_runs(runs: Value) -> Value {
     json!({"total_count": runs.as_array().unwrap().len(), "check_runs": runs})
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn repository_removal_webhook_invalidates_cached_access(app: Application) {
+    let s = state(&app).await;
+    store_app(Some(WEBHOOK_SECRET)).await;
+    let repo = Repository::parse("acme/shop").unwrap();
+    let token = || {
+        s.github_reads
+            .token(&s.github_api, &repo, Permission::Checks)
+    };
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            client::sequence().push(json!({"id": 8})).push(404),
+        )
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            json!({
+                "token": "ghs_checks",
+                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {"checks": "read"}
+            }),
+        )
+        .with("api.github.com/app/installations?*", installations_page())
+        .prevent_stray_requests();
+    assert_eq!(token().await.unwrap(), "ghs_checks");
+    let body = r#"{"action":"removed","installation":{"id":8},"repositories_removed":[{"full_name":"acme/shop"}]}"#;
+    let (status, res) = deliver(
+        &s,
+        "installation_repositories",
+        body,
+        Some(signature(body.as_bytes())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(token().await, Err(GitHubError::NotInstalled));
+    http.assert_sent_count(4);
+}
+
 fn ci_run(app: &str, conclusion: &str) -> Value {
     json!({"name": "CI", "status": "completed", "conclusion": conclusion, "head_sha": SHA,
         "app": {"slug": app}, "html_url": "https://github.com/acme/shop/runs/1"})
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn the_merge_check_reads_the_required_check_through_the_app(_app: Application) {
-    let read = || required_check(DEFAULT_API, "github.com/acme/shop", SHA, "CI");
+async fn the_merge_check_reads_the_required_check_through_the_app(app: Application) {
+    let s = state(&app).await;
+    let repository = Repository::parse("github.com/acme/shop").unwrap();
+    let read = || required_check(&s, &repository, SHA, "CI");
     assert_eq!(read().await, Err(GitHubError::Missing));
     store_app(None).await;
 
@@ -548,6 +635,8 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
     let check = read().await.unwrap();
     assert_eq!(check.state, RequiredCheckState::Passed);
     assert_eq!(check.runs.len(), 1);
+    assert_eq!(read().await.unwrap().state, RequiredCheckState::Passed);
+    http.assert_sent_count(4);
     // The token asks for checks: read on this one repository only, and the check runs are read with it.
     http.assert_sent(|r| {
         r.url().ends_with("/access_tokens")
@@ -563,27 +652,26 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
     });
     drop(http);
 
-    // A run of the name from another App fails the check.
+    // A run of the name from another App fails the check. The cached token is reused.
     let _http = client::fake()
-        .with(
-            "api.github.com/repos/acme/shop/installation",
-            json!({"id": 8}),
-        )
-        .with(
-            "api.github.com/app/installations/8/access_tokens",
-            token(json!({"checks": "read"})),
-        )
         .with(
             "api.github.com/repos/acme/shop/commits/*/check-runs?*",
             check_runs(json!([
                 ci_run("github-actions", "success"),
                 ci_run("impostor", "success")
             ])),
-        );
+        )
+        .prevent_stray_requests();
     assert_eq!(read().await.unwrap().state, RequiredCheckState::Failed);
     drop(_http);
 
-    // A token that grants more than asked is never used.
+    // A rejected check read invalidates the credentials. A replacement with a wider grant is never used.
+    let http = client::fake()
+        .with("api.github.com/repos/acme/shop/commits/*/check-runs?*", 401)
+        .prevent_stray_requests();
+    assert_eq!(read().await, Err(GitHubError::Unavailable));
+    drop(http);
+
     let http = client::fake()
         .with(
             "api.github.com/repos/acme/shop/installation",
@@ -598,12 +686,41 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
     http.assert_not_sent(|r| r.url().contains("check-runs"));
     drop(http);
 
-    let _http = client::fake().with("api.github.com/repos/acme/shop/installation", 404);
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/installation",
+            client::sequence().push(404).push(json!({
+                "id": 8, "suspended_at": "2026-01-01T00:00:00Z"
+            })),
+        )
+        .prevent_stray_requests();
+    assert_eq!(read().await, Err(GitHubError::NotInstalled));
     assert_eq!(read().await, Err(GitHubError::NotInstalled));
     assert_eq!(
-        required_check(DEFAULT_API, "github.com/acme/shop", "abc", "CI").await,
+        required_check(&s, &repository, "abc", "CI").await,
         Err(GitHubError::Invalid("commit"))
     );
+    http.assert_sent_count(2);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn required_check_rejects_an_unreadable_run_on_a_later_page() {
+    let api = crate::github::DEFAULT_API;
+    let repository = Repository::parse("acme/shop").unwrap();
+    let runs = vec![ci_run("github-actions", "success"); 100];
+    let http = client::fake()
+        .with(
+            "api.github.com/repos/acme/shop/commits/*/check-runs?*",
+            client::sequence()
+                .push(json!({"total_count": 101, "check_runs": runs}))
+                .push(json!({"total_count": 101, "check_runs": [null]})),
+        )
+        .prevent_stray_requests();
+    assert_eq!(
+        crate::github::checks::check_runs(api, "ghs_checks", &repository, SHA, "CI").await,
+        Err(GitHubError::Unavailable)
+    );
+    http.assert_sent_count(2);
 }
 
 async fn mcp(s: &TestState, method: &str, params: Value) -> Value {

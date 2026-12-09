@@ -234,13 +234,13 @@ pub async fn memory(i: &Instance) -> Result<History, String> {
 
 /// Reads the source facts: the head, and with a gate the candidates and their checks.
 async fn facts(
-    api: &str,
+    state: &AppState,
     p: &Project,
     branch: &str,
     live: &str,
     gate: Option<&str>,
 ) -> Result<Facts, SourceError> {
-    let head = source::head(api, p, branch).await?;
+    let head = source::head(state, p, branch).await?;
     let Some(gate) = gate else {
         return Ok(Facts {
             head,
@@ -253,11 +253,11 @@ async fn facts(
             candidates: Some(Vec::new()),
         });
     }
-    let walked = source::commits(api, p, branch, live).await?;
+    let walked = source::commits(state, p, branch, live).await?;
     let mut candidates = Vec::with_capacity(walked.commits.len());
     for c in walked.commits {
         let state = if c.descends {
-            Gate::from(source::checks(api, p, &c.sha, gate).await?.state)
+            Gate::from(source::checks(state, p, &c.sha, gate).await?.state)
         } else {
             Gate::Failed
         };
@@ -334,7 +334,7 @@ async fn tick_one(state: &AppState, i: &Instance) -> Result<(), String> {
         .deployment_branch()
         .ok_or("the Instance has no deployment branch")?;
     let facts = match facts(
-        &state.github_api,
+        state,
         &p,
         branch,
         &live,
@@ -475,6 +475,113 @@ mod tests {
 
     fn sha(n: u8) -> String {
         format!("{n:0>40}")
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_deployment_source_walk_reuses_one_installation_and_two_scoped_tokens() {
+        use laravel::http::client;
+
+        use crate::github::{tests::TEST_KEY, token::cache_tests::store_app};
+
+        store_app(TEST_KEY).await;
+        let project = Project {
+            id: 1,
+            name: "shop".into(),
+            slug: "shop".into(),
+            code: "SHO".into(),
+            kind: "laravel-app".into(),
+            repository_url: Some("https://github.com/a/shop".into()),
+            repository_identity: Some("github.com/a/shop".into()),
+            source_access: "github_app".into(),
+            default_branch: Some("main".into()),
+            root: None,
+            node: None,
+            instructions: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let rows: Vec<Value> = (1..=21u8)
+            .rev()
+            .map(|n| {
+                let parents = if n == 1 {
+                    json!([])
+                } else {
+                    json!([{"sha": sha(n - 1)}])
+                };
+                json!({"sha": sha(n), "parents": parents})
+            })
+            .collect();
+        let minted = |tok: &str, perm: &str| {
+            json!({
+                "token": tok,
+                "expires_at": (Utc::now() + chrono::TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {perm: "read", "metadata": "read"},
+            })
+        };
+        let mut state = AppState::offline().await;
+        state.github_api = "https://api.github.test".into();
+        let http = client::fake()
+            .with(
+                "api.github.test/repos/a/shop/installation",
+                client::sequence()
+                    .push(json!({"id": 8}))
+                    .push(client::response().status(500)),
+            )
+            .with(
+                "api.github.test/app/installations/8/access_tokens",
+                client::sequence()
+                    .push(minted("ghs_contents", "contents"))
+                    .push(minted("ghs_checks", "checks"))
+                    .push(client::response().status(500)),
+            )
+            .with(
+                "api.github.test/repos/a/shop/git/ref/heads/main",
+                json!({"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha(21)}}),
+            )
+            .with("api.github.test/repos/a/shop/commits?*", json!(rows))
+            .with(
+                "api.github.test/repos/a/shop/compare/*",
+                json!({"status": "ahead"}),
+            )
+            .with(
+                "api.github.test/repos/a/shop/commits/*/check-runs?*",
+                json!({"total_count": 0, "check_runs": []}),
+            )
+            .prevent_stray_requests();
+
+        let first = facts(&state, &project, "main", &sha(1), Some("CI"))
+            .await
+            .unwrap();
+        assert_eq!(first.head, sha(21));
+        assert_eq!(
+            first.candidates.as_ref().unwrap().len(),
+            crate::github::repository::CANDIDATES
+        );
+        http.assert_sent(|r| {
+            r.url().contains("/compare/")
+                && r.header("authorization") == Some("Bearer ghs_contents")
+        });
+        http.assert_sent(|r| {
+            r.url().contains("/check-runs?")
+                && r.header("authorization") == Some("Bearer ghs_checks")
+        });
+
+        let second = facts(&state, &project, "main", &sha(1), Some("CI"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.candidates.as_ref().unwrap().len(),
+            crate::github::repository::CANDIDATES
+        );
+        let jwt_requests = http
+            .recorded()
+            .iter()
+            .filter(|(request, _)| {
+                request.url().ends_with("/installation")
+                    || request.url().ends_with("/access_tokens")
+            })
+            .count();
+        assert_eq!(jwt_requests, 3);
     }
 
     fn row(id: i64, kind_: &str, origin_: &str, commit: u8, from: u8, status: &str) -> Deployment {

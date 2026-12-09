@@ -8,10 +8,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::repository::{repository_installation, repository_read_token};
-use super::{
-    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send,
-};
+use super::read_cache::Permission;
+use super::{GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send};
+use crate::AppState;
 
 /// The only App whose check runs count. A run of the required name from any other App disqualifies the commit.
 pub const CHECK_APP: &str = "github-actions";
@@ -108,18 +107,16 @@ pub fn valid_check_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 255 && name.trim() == name
 }
 
-/// Reads Required check `check_name` on commit `sha` of `repository` (a Project's repository identity,
-/// `github.com/owner/name`) through the stored App: the App's installation on the repository, a token that holds
-/// only `checks: read` there, then every run of that name on the commit.
+/// Reads Required check `check_name` on commit `sha` using a cached, repository-scoped `checks: read` token.
 ///
 /// # Errors
 ///
 /// [`GitHubError::Missing`] without an App, [`GitHubError::NotInstalled`] when the App is not on the repository,
-/// [`GitHubError::Invalid`] for a malformed SHA, name or repository, [`GitHubError::Key`] for an unusable stored key,
+/// [`GitHubError::Invalid`] for a malformed SHA or name, [`GitHubError::Key`] for an unusable stored key,
 /// and [`GitHubError::Unavailable`] for anything GitHub did not answer as expected.
-pub async fn required_check(
-    api: &str,
-    repository: &str,
+pub(crate) async fn required_check(
+    gateway: &AppState,
+    repository: &Repository,
     sha: &str,
     check_name: &str,
 ) -> Result<RequiredCheck> {
@@ -129,12 +126,18 @@ pub async fn required_check(
     if !valid_check_name(check_name) {
         return Err(GitHubError::Invalid("check name"));
     }
-    let repository = Repository::parse(repository)?;
-    let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, &repository).await?;
-    let token =
-        repository_read_token(api, &credentials, installation, &repository, &["checks"]).await?;
-    let runs = check_runs(api, &token, &repository, sha, check_name).await?;
+    let api = &gateway.github_api;
+    let token = gateway
+        .github_reads
+        .token(api, repository, Permission::Checks)
+        .await?;
+    let runs = match check_runs(api, &token, repository, sha, check_name).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            gateway.github_reads.forget(repository);
+            return Err(error);
+        }
+    };
     Ok(RequiredCheck {
         name: check_name.to_owned(),
         commit: sha.to_owned(),
@@ -167,6 +170,7 @@ pub async fn check_runs(
         let data = ok_json(&response)?;
         let rows = data["check_runs"]
             .as_array()
+            .filter(|rows| rows.len() <= PAGE_SIZE)
             .ok_or(GitHubError::Unavailable)?;
         let count = data["total_count"]
             .as_u64()
@@ -177,11 +181,12 @@ pub async fn check_runs(
         }
         total = Some(count);
         read += rows.len();
-        runs.extend(
-            rows.iter()
-                .filter_map(CheckRun::from_row)
-                .filter(|run| run.name == check_name),
-        );
+        for row in rows {
+            let run = CheckRun::from_row(row).ok_or(GitHubError::Unavailable)?;
+            if run.name == check_name {
+                runs.push(run);
+            }
+        }
         if read > count {
             return Err(GitHubError::Unavailable);
         }
