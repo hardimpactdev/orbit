@@ -280,6 +280,10 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 }
                 std::process::exit(1);
             });
+            let pulls = crate::realtime::replay::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("NATS event replay: {error:#}")))?;
+            laravel::task::spawn(crate::realtime::replay::serve((*state).clone(), pulls));
             let receipts = state
                 .bus
                 .setup()

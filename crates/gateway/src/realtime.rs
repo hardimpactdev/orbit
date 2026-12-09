@@ -10,11 +10,10 @@
 //! `properties`. A `*.deleted` event carries a short identifying snapshot, read before the row goes.
 //!
 //! Queuing registers after-commit work. When a node record goes away, the Gateway runs the access removal hooks
-//! after the commit and before handing the event to the publisher. Events are live notices: clients read the lists
-//! again after reconnecting.
+//! after the commit and before handing the event to the publisher. JetStream retains published events
+//! for scoped replay.
 
-use std::time::Duration;
-
+use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use orbit_extension::{
     HostResult, Refusal,
@@ -30,7 +29,13 @@ use uuid::Uuid;
 
 use crate::{AppState, converge, db};
 
-/// Every event type a client can receive.
+pub(crate) mod replay;
+
+#[cfg(test)]
+#[path = "realtime/replay_tests.rs"]
+mod replay_tests;
+
+/// Every core record event type a client can receive.
 pub const EVENT_TYPES: &[&str] = &[
     "node.created",
     "node.updated",
@@ -80,7 +85,7 @@ impl Pending {
             EventData::Extension {
                 audience: Audience::Profile(id),
                 ..
-            } => profile_subject(prefix, id, self.kind),
+            } => orbit_proto::subject::profile_events(prefix, id, self.kind),
             EventData::Core { .. }
             | EventData::Extension {
                 audience: Audience::Fleet,
@@ -88,10 +93,6 @@ impl Pending {
             } => orbit_proto::subject::events(prefix, self.kind),
         }
     }
-}
-
-pub(crate) fn profile_subject(prefix: &str, profile: i64, kind: &str) -> String {
-    format!("{prefix}.profiles.{profile}.{kind}")
 }
 
 /// Where committed events wait for the publisher: an unbounded channel, so queuing never blocks a commit.
@@ -721,20 +722,21 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
 
 /// One envelope, or None when the event carries no valid snapshot.
 fn envelope(state: &AppState, event: &Pending) -> Option<Value> {
-    let (id, mut data) = match &event.data {
+    let (mut id, data) = match &event.data {
         EventData::Core {
             record_id,
             snapshot,
-        } => (
-            envelope_id(record_id),
-            decode_snapshot(state, event.kind, snapshot)?,
-        ),
+        } => (envelope_id(record_id), {
+            let mut data = decode_snapshot(state, event.kind, snapshot)?;
+            redact_strings(&mut data);
+            data
+        }),
         EventData::Extension { id, data, .. } => (
             serde_json::to_value(id).ok()?,
-            serde_json::from_slice(data).ok()?,
+            crate::redact::sanitize(&serde_json::from_slice(data).ok()?),
         ),
     };
-    redact_strings(&mut data);
+    redact_strings(&mut id);
     Some(json!({
         "type": event.kind,
         "id": id,
@@ -789,6 +791,7 @@ pub async fn run(state: AppState) {
         tracing::error!("record events already have a publisher");
         return;
     };
+    let js = jetstream::new(state.nats.clone());
     while let Some(event) = rx.recv().await {
         let mut batch = vec![event];
         while let Ok(more) = rx.try_recv() {
@@ -812,20 +815,13 @@ pub async fn run(state: AppState) {
                 continue;
             };
             let subject = event.subject(&state.subject_prefix);
-            if let Err(err) = state
-                .nats
-                .publish(subject, envelope.to_string().into())
-                .await
-            {
-                tracing::warn!(%err, kind = event.kind, "publish record event");
+            let published = match js.publish(subject, envelope.to_string().into()).await {
+                Ok(ack) => ack.await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = published {
+                tracing::warn!(%err, kind = event.kind, "store record event");
             }
-        }
-        if let Err(err) = tokio::time::timeout(Duration::from_secs(2), state.nats.flush())
-            .await
-            .map_err(|_| "timed out".to_owned())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-        {
-            tracing::warn!(%err, "flush record events");
         }
     }
 }
@@ -834,6 +830,7 @@ pub async fn run(state: AppState) {
 mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use axum::http::{Method, StatusCode};
     use laravel::Application;
@@ -1546,38 +1543,15 @@ mod tests {
         use futures::StreamExt as _;
         use laravel::testing::MakesHttpRequests;
 
-        let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
-            eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
+        let Some(server) = crate::nats_auth::tests::Live::boot().await else {
             return;
         };
         let s = state(&app).await;
-        let dir = tempfile::tempdir().unwrap();
-        let conf = dir.path().join("nats.conf");
-        let ports = dir.path().join("ports");
-        std::fs::create_dir(&ports).unwrap();
-        std::fs::write(
-            &conf,
-            format!(
-                "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"127.0.0.1:-1\", no_tls: true }}\nports_file_dir: {}\n{}",
-                Value::from(ports.to_string_lossy()),
-                s.nats_keys.server_config()
-            ),
-        )
-        .unwrap();
-        let mut server = tokio::process::Command::new(binary)
-            .arg("-c")
-            .arg(&conf)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let addresses = crate::bus::nats_test_ports(&ports).await;
-        let url = addresses["nats"][0].as_str().unwrap();
-        let ws_url = addresses["websocket"][0].as_str().unwrap();
+        let url = &server.url;
+        let ws_url = &server.websocket_url;
         let mut live = (*s).clone();
-        live.nats = ConnectOptions::with_nkey(s.nats_keys.gateway_seed())
-            .connect(url)
-            .await
-            .expect("the Gateway connects to nats-server");
+        live.nats = server.gateway.clone();
+        let _pulls = replay::start(&live).await.unwrap();
         let requests = crate::nats_auth::subscribe(&live.nats).await.unwrap();
         laravel::task::spawn(crate::nats_auth::serve(live.clone(), requests));
 
@@ -1601,15 +1575,25 @@ mod tests {
         let now = Utc::now().timestamp();
         let (token, _) =
             s.nats_keys
-                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now, None);
+                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now, None, None);
         let token = token.as_str();
-        let (expired, _) =
-            s.nats_keys
-                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now - 900, None);
+        let (expired, _) = s.nats_keys.mint_realtime_grant(
+            client_node,
+            peer,
+            &s.subject_prefix,
+            now - 900,
+            None,
+            None,
+        );
         let other_peer = "127.0.0.2".parse().unwrap();
-        let (bound_elsewhere, _) =
-            s.nats_keys
-                .mint_realtime_grant(client_node, other_peer, &s.subject_prefix, now, None);
+        let (bound_elsewhere, _) = s.nats_keys.mint_realtime_grant(
+            client_node,
+            other_peer,
+            &s.subject_prefix,
+            now,
+            None,
+            None,
+        );
         for options in [
             ConnectOptions::new(),
             ConnectOptions::with_token("api-token".into()),
@@ -1711,6 +1695,7 @@ mod tests {
             &s.subject_prefix,
             Utc::now().timestamp() - 897,
             None,
+            None,
         );
         let (send, mut disconnected) = mpsc::unbounded_channel();
         let _client = ConnectOptions::with_token(short)
@@ -1728,25 +1713,28 @@ mod tests {
             .await
             .expect("NATS disconnects the client at grant expiry")
             .unwrap();
-        server.kill().await.unwrap();
+    }
+
+    pub(super) fn live_builder(
+        websocket_ip: std::net::IpAddr,
+    ) -> laravel::foundation::ApplicationBuilder {
+        use crate::nats_auth::tests::Live;
+
+        crate::app::testing_builder(|_| {}).with_services(move |services| {
+            services.singleton(move |_| async move { Ok(Live::boot_on(websocket_ip).await) });
+            services.singleton(|services| async move {
+                crate::api::tests::seed_serving().await?;
+                let mut state = AppState::offline().await;
+                if let Some(live) = services.resolve::<Option<Live>>().await?.as_ref() {
+                    state.nats = live.gateway.clone();
+                }
+                Ok(crate::app::with_realtime_access_hook(state))
+            });
+        })
     }
 
     fn live_app() -> Application {
-        use crate::nats_auth::tests::Live;
-
-        crate::app::testing_builder(|_| {})
-            .with_services(|services| {
-                services.singleton(|_| async { Ok(Live::boot().await) });
-                services.singleton(|services| async move {
-                    crate::api::tests::seed_serving().await?;
-                    let mut state = AppState::offline().await;
-                    if let Some(live) = services.resolve::<Option<Live>>().await?.as_ref() {
-                        state.nats = live.gateway.clone();
-                    }
-                    Ok(crate::app::with_realtime_access_hook(state))
-                });
-            })
-            .create()
+        live_builder(std::net::Ipv4Addr::LOCALHOST.into()).create()
     }
 
     #[laravel::test(app = live_app)]
@@ -1788,6 +1776,7 @@ mod tests {
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 &s.subject_prefix,
                 Utc::now().timestamp(),
+                None,
                 None,
             );
 

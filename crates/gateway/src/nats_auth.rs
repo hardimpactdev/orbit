@@ -4,7 +4,8 @@
 //! its nkey and receives a user JWT scoped to that node's subjects for an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
-//! subscribe to fleet events and, for a profile grant, their profile's events.
+//! subscribe to fleet events and, for a profile grant, their profile's events. Replay grants also
+//! permit pulls through a Gateway subject and replies in the grant's private inbox.
 //!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
@@ -118,6 +119,8 @@ struct RealtimeGrant {
     expires_at: i64,
     id: uuid::Uuid,
     profile: Option<i64>,
+    #[serde(default)]
+    replay: bool,
 }
 
 impl Keys {
@@ -129,6 +132,7 @@ impl Keys {
         prefix: &str,
         now: i64,
         profile: Option<i64>,
+        replay: Option<uuid::Uuid>,
     ) -> (String, i64) {
         let expires_at = now + REALTIME_GRANT_SECS;
         let grant = RealtimeGrant {
@@ -136,8 +140,9 @@ impl Keys {
             peer: peer.to_canonical(),
             prefix: prefix.to_owned(),
             expires_at,
-            id: uuid::Uuid::new_v4(),
+            id: replay.unwrap_or_else(uuid::Uuid::new_v4),
             profile,
+            replay: replay.is_some(),
         };
         let body = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&grant).expect("realtime grant claims serialize"));
@@ -237,6 +242,7 @@ enum Admitted {
         node: String,
         expires_at: i64,
         profile: Option<i64>,
+        replay: Option<uuid::Uuid>,
     },
 }
 
@@ -337,17 +343,21 @@ impl Keys {
                 node,
                 expires_at,
                 profile,
+                replay,
             } => {
+                use crate::realtime::replay;
+
+                let mut publish = Vec::new();
                 let mut subscribe = vec![subject::events_all(prefix)];
                 if let Some(profile) = profile {
-                    subscribe.push(crate::realtime::profile_subject(prefix, *profile, ">"));
+                    subscribe.push(subject::profile_events(prefix, *profile, ">"));
+                    if let Some(id) = replay {
+                        publish.push(replay::pull_subject(prefix, *id));
+                        subscribe
+                            .push(format!("{}.>", subject::inbox(&replay::consumer_name(*id))));
+                    }
                 }
-                (
-                    realtime_user(node),
-                    (Vec::new(), subscribe),
-                    None,
-                    *expires_at,
-                )
+                (realtime_user(node), (publish, subscribe), None, *expires_at)
             }
         };
         // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
@@ -458,6 +468,7 @@ where
             node: grant.node,
             expires_at: grant.expires_at,
             profile: grant.profile,
+            replay: grant.replay.then_some(grant.id),
         });
     }
     if !req.plain_client || req.token.is_some() {
@@ -553,6 +564,7 @@ pub(crate) async fn test_realtime_grant(
             node: node.into(),
             expires_at,
             profile: None,
+            replay: None,
         })
 }
 
@@ -899,6 +911,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn boot() -> Option<Self> {
+            Self::boot_on(std::net::Ipv4Addr::LOCALHOST.into()).await
+        }
+
+        pub(crate) async fn boot_on(websocket_ip: IpAddr) -> Option<Self> {
             let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
                 eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
                 return None;
@@ -909,10 +925,14 @@ pub(crate) mod tests {
             let log = dir.path().join("nats.log");
             let quoted = |p: &std::path::Path| Value::from(p.to_string_lossy()).to_string();
             let conf = dir.path().join("nats.conf");
+            let ws_addr = match websocket_ip {
+                IpAddr::V4(ip) => format!("{ip}:-1"),
+                IpAddr::V6(ip) => format!("[{ip}]:-1"),
+            };
             std::fs::write(
                 &conf,
                 format!(
-                    "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"127.0.0.1:-1\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
+                    "listen: \"127.0.0.1:-1\"\nwebsocket {{ listen: \"{ws_addr}\", no_tls: true }}\nports_file_dir: {}\nlog_file: {}\njetstream {{ store_dir: {} }}\n{}",
                     quoted(&ports),
                     quoted(&log),
                     quoted(&dir.path().join("js")),
@@ -958,6 +978,7 @@ pub(crate) mod tests {
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 "omega",
                 chrono::Utc::now().timestamp(),
+                None,
                 None,
             );
             async_nats::ConnectOptions::with_token(token)
@@ -1846,6 +1867,7 @@ pub(crate) mod tests {
                 "omega",
                 900,
                 profile,
+                None,
             );
             let request = realtime_request(json!({"auth_token": token}), "::ffff:10.0.0.2");
             let response = answer(&request, &KeyPair::new_user()).await;
@@ -1860,13 +1882,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_replay_grant_can_only_publish_pulls_for_its_consumer() {
+        let keys = keys();
+        let id = uuid::Uuid::new_v4();
+        let (token, _) = keys.mint_realtime_grant(
+            "laptop",
+            "10.0.0.2".parse().unwrap(),
+            "omega",
+            900,
+            Some(7),
+            Some(id),
+        );
+        let request = realtime_request(json!({"auth_token": token}), "10.0.0.2");
+        let response = answer(&request, &KeyPair::new_user()).await;
+        let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
+        assert_eq!(
+            user["nats"]["pub"],
+            json!({"allow": [format!("omega.replay.{id}")]}),
+        );
+        assert_eq!(
+            user["nats"]["sub"]["allow"],
+            json!([
+                "omega.events.>",
+                "omega.profiles.7.>",
+                format!("_INBOX.realtime-{id}.>")
+            ]),
+        );
+        assert!(user["nats"].get("resp").is_none());
+    }
+
+    #[tokio::test]
     async fn a_realtime_connection_requires_a_signed_unexpired_grant_for_its_peer_and_prefix() {
         let keys = keys();
         let node = KeyPair::new_user();
         let peer = "10.0.0.2".parse().unwrap();
-        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900, None);
-        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100, None);
-        let (other_prefix, _) = keys.mint_realtime_grant("laptop", peer, "another", 900, None);
+        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900, None, None);
+        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100, None, None);
+        let (other_prefix, _) =
+            keys.mint_realtime_grant("laptop", peer, "another", 900, None, None);
         let (body, signature) = valid.split_once('.').unwrap();
         let mut forged = URL_SAFE_NO_PAD.decode(signature).unwrap();
         forged[0] ^= 1;

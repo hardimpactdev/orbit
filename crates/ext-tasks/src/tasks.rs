@@ -6,7 +6,11 @@
 //! its title and brief are fixed, and only a subtask that has not started (`todo`) still changes.
 
 use chrono::{DateTime, Utc};
-use orbit_extension::Refusal;
+use orbit_extension::{
+    Refusal,
+    live::{self, Audience, LiveEvent, RecordId},
+};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::brief::{self, SubtaskBrief};
@@ -40,6 +44,26 @@ pub(crate) async fn transaction<T>(
             .cloned()
             .unwrap_or_else(|| crate::database_error(error))
     })
+}
+
+pub(crate) const CREATED: &str = "task.created";
+pub(crate) const UPDATED: &str = "task.updated";
+pub(crate) const DELETED: &str = "task.deleted";
+
+#[derive(Serialize)]
+struct TaskChanged {
+    task_id: i64,
+}
+
+/// A task list/detail invalidation. Subtask mutations invalidate their parent task.
+pub(crate) async fn publish(kind: &'static str, task_id: i64) -> Result<(), Refusal> {
+    live::publish(LiveEvent {
+        kind,
+        id: RecordId::Number(task_id),
+        audience: Audience::Fleet,
+        data: TaskChanged { task_id },
+    })
+    .await
 }
 
 pub(crate) fn status_of(row: &Row) -> Result<TaskStatus, Refusal> {
@@ -499,6 +523,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             )
             .await?;
         }
+        publish(CREATED, id).await?;
         show(id).await
     })
     .await
@@ -640,6 +665,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
             now,
         )
         .await?;
+        publish(UPDATED, parent.id).await?;
         show(id).await
     })
     .await
@@ -746,10 +772,13 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
     transaction(async || {
         let row = find(id).await?;
         let changes = parse_changes(map, row.parent_id)?;
-        match row.parent_id {
-            None => update_task(row, changes).await,
-            Some(parent) => update_subtask(find(parent).await?, row, changes).await,
-        }
+        let task = row.parent_id.unwrap_or(row.id);
+        let updated = match row.parent_id {
+            None => update_task(row, changes).await?,
+            Some(parent) => update_subtask(find(parent).await?, row, changes).await?,
+        };
+        publish(UPDATED, task).await?;
+        Ok(updated)
     })
     .await
 }
@@ -911,6 +940,7 @@ pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
             .map(|s| s.id)
             .collect();
         store::assign_positions(task.id, &ids, Utc::now()).await?;
+        publish(UPDATED, task.id).await?;
         Ok(gone)
     })
     .await

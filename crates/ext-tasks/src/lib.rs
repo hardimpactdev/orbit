@@ -54,6 +54,13 @@ impl Extension for Tasks {
         &["ai-router"]
     }
 
+    fn live_event_types(&self) -> orbit_extension::live::EventTypes {
+        orbit_extension::live::EventTypes {
+            fleet: &[tasks::CREATED, tasks::UPDATED, tasks::DELETED],
+            ..Default::default()
+        }
+    }
+
     fn routes(&self, route: &mut Api<'_>) {
         route.get("task:list", "/tasks", list_route);
         route.post("task:create", "/tasks", create_route);
@@ -132,6 +139,9 @@ impl Extension for Tasks {
                 ));
             }
             // The Project foreign keys cascade the deletion of task history and settings.
+            for task in store::project_task_ids(project).await? {
+                tasks::publish(tasks::DELETED, task).await?;
+            }
             Ok(())
         })
     }
@@ -163,7 +173,14 @@ pub async fn flag_attention(
     reason: AttentionReason,
     message: Option<&str>,
 ) -> HostResult<bool> {
-    Ok(store::flag(task, reason, message, Utc::now()).await?)
+    tasks::transaction(async || {
+        let changed = store::flag(task, reason, message, Utc::now()).await?;
+        if changed {
+            tasks::publish(tasks::UPDATED, task).await?;
+        }
+        Ok(changed)
+    })
+    .await
 }
 
 /// Clears a task's `needs_attention`. Returns whether it needed attention.
@@ -172,7 +189,14 @@ pub async fn flag_attention(
 ///
 /// A database failure.
 pub async fn clear_attention(task: i64) -> HostResult<bool> {
-    Ok(store::clear(task, Utc::now()).await?)
+    tasks::transaction(async || {
+        let changed = store::clear(task, Utc::now()).await?;
+        if changed {
+            tasks::publish(tasks::UPDATED, task).await?;
+        }
+        Ok(changed)
+    })
+    .await
 }
 
 // ---- HTTP ----
@@ -315,9 +339,14 @@ mod tests {
         let subtask = task(Some((id, 1))).await;
 
         assert!(
-            flag_attention(id, AttentionReason::AgentQuestion, Some("Which table?"))
-                .await
-                .unwrap()
+            store::flag(
+                id,
+                AttentionReason::AgentQuestion,
+                Some("Which table?"),
+                Utc::now()
+            )
+            .await
+            .unwrap()
         );
         let first = store::get(id).await.unwrap().unwrap().attention.unwrap();
         assert_eq!(first.reason, AttentionReason::AgentQuestion);
@@ -325,7 +354,7 @@ mod tests {
 
         // A new reason keeps the time the task first needed attention.
         assert!(
-            flag_attention(id, AttentionReason::TurnFailed, None)
+            store::flag(id, AttentionReason::TurnFailed, None, Utc::now())
                 .await
                 .unwrap()
         );
@@ -336,13 +365,13 @@ mod tests {
 
         // Attention is the task's, never a subtask's.
         assert!(
-            !flag_attention(subtask, AttentionReason::Approval, None)
+            !store::flag(subtask, AttentionReason::Approval, None, Utc::now())
                 .await
                 .unwrap()
         );
-        assert!(clear_attention(id).await.unwrap());
+        assert!(store::clear(id, Utc::now()).await.unwrap());
         assert!(store::get(id).await.unwrap().unwrap().attention.is_none());
-        assert!(!clear_attention(id).await.unwrap());
+        assert!(!store::clear(id, Utc::now()).await.unwrap());
     }
 
     #[laravel::test(app = app)]

@@ -15,7 +15,7 @@ use super::{parse_url, render};
 use crate::{
     access::WireGuardNetwork,
     api::tests::{SERVING_NODE, state},
-    db, nats_auth, pki, realtime,
+    db, nats_auth, pki,
 };
 
 #[test]
@@ -232,8 +232,8 @@ async fn realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app: Applicat
         "accepted an untrusted CA"
     );
 
-    let profile = realtime::profile_subject(&s.subject_prefix, first, ">");
-    let other_profile = realtime::profile_subject(&s.subject_prefix, second, ">");
+    let profile = orbit_proto::subject::profile_events(&s.subject_prefix, first, ">");
+    let other_profile = orbit_proto::subject::profile_events(&s.subject_prefix, second, ">");
     let hud_client = scoped_client(ws_url, &ca, &hud, profile.clone()).await;
     let conn_client = scoped_client(ws_url, &ca, &conn, other_profile).await;
     let fleet = orbit_proto::subject::events_all(&s.subject_prefix);
@@ -243,7 +243,8 @@ async fn realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app: Applicat
     hud_client.flush().await.unwrap();
     conn_client.flush().await.unwrap();
     let fleet_event = orbit_proto::subject::events(&s.subject_prefix, "node.updated");
-    let profile_event = realtime::profile_subject(&s.subject_prefix, first, "conn.profile.updated");
+    let profile_event =
+        orbit_proto::subject::profile_events(&s.subject_prefix, first, "conn.profile.updated");
     for subject in [&fleet_event, &profile_event] {
         live.nats
             .publish(subject.clone(), "event".into())
@@ -264,9 +265,14 @@ async fn realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app: Applicat
     }
 
     let now = Utc::now().timestamp();
-    let (expired, _) =
-        s.nats_keys
-            .mint_realtime_grant(node, peer, &s.subject_prefix, now - 900, Some(first));
+    let (expired, _) = s.nats_keys.mint_realtime_grant(
+        node,
+        peer,
+        &s.subject_prefix,
+        now - 900,
+        Some(first),
+        None,
+    );
     let mut tampered = conn.clone();
     let signature = tampered.find('.').unwrap() + 1;
     let replacement = if tampered.as_bytes()[signature] == b'A' {

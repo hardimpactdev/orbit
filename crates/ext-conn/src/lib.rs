@@ -61,6 +61,13 @@ impl Extension for Conn {
         conn_migrations()
     }
 
+    fn live_event_types(&self) -> orbit_extension::live::EventTypes {
+        orbit_extension::live::EventTypes {
+            profile: &[profiles::PROFILE_UPDATED],
+            ..Default::default()
+        }
+    }
+
     fn realtime_profile<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Option<i64>>> {
         Box::pin(store::binding(node))
     }

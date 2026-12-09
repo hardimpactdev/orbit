@@ -17,6 +17,7 @@ use super::{ApiError, ApiResult, data, optional_json};
 use crate::AppState;
 use crate::access::Caller;
 use crate::{extensions, realtime};
+use realtime::replay;
 
 const AUTH_PATH: &str = "/realtime/auth";
 
@@ -32,15 +33,25 @@ async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
         Some(caller) => extensions::realtime_profile(&caller.node).await?,
         None => None,
     };
+    let mut events = realtime::EVENT_TYPES.to_vec();
+    for slug in crate::db::extensions::enabled().await? {
+        if let Some(extension) = extensions::registry().find(&slug) {
+            let types = extension.live_event_types();
+            events.extend_from_slice(types.fleet);
+            if profile.is_some() {
+                events.extend_from_slice(types.profile);
+            }
+        }
+    }
     Ok(data(json!({
         "url": state.realtime_url.as_deref(),
         "subject": subject,
         "subjects": {
             "fleet": subject,
-            "profile": profile.map(|id| realtime::profile_subject(&state.subject_prefix, id, ">")),
+            "profile": profile.map(|id| orbit_proto::subject::profile_events(&state.subject_prefix, id, ">")),
         },
         "auth_endpoint": format!("/api/v1{AUTH_PATH}"),
-        "events": realtime::EVENT_TYPES,
+        "events": events,
     })))
 }
 
@@ -48,6 +59,13 @@ async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
 #[serde(deny_unknown_fields)]
 struct GrantInput {
     profile: Option<i64>,
+    replay: Option<ReplayInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayInput {
+    after: Option<u64>,
 }
 
 async fn authenticate(
@@ -66,7 +84,7 @@ async fn authenticate(
     let input: GrantInput = optional_json(&body).map_err(|_| {
         ApiError::validation(
             "body",
-            "Expected a JSON object with an optional profile ID.",
+            "Expected a JSON object with optional profile and replay fields.",
         )
     })?;
     if let Some(profile) = input.profile {
@@ -84,18 +102,29 @@ async fn authenticate(
             ));
         }
     }
+    let (replay_id, replay) = if let Some(request) = input.replay {
+        let profile = input.profile.ok_or_else(|| {
+            ApiError::validation("profile", "A profile ID is required for replay.")
+        })?;
+        let id = uuid::Uuid::new_v4();
+        let replay = replay::provision(&state, profile, id, request.after).await?;
+        (Some(id), Some(replay))
+    } else {
+        (None, None)
+    };
     let (token, expires_at) = state.nats_keys.mint_realtime_grant(
         &caller.node,
         peer.ip(),
         &state.subject_prefix,
         chrono::Utc::now().timestamp(),
         input.profile,
+        replay_id,
     );
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        data(json!({ "token": token, "expires_at": expires_at })),
-    )
-        .into_response())
+    let mut grant = json!({ "token": token, "expires_at": expires_at });
+    if let Some(replay) = replay {
+        grant["replay"] = json!(replay);
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], data(grant)).into_response())
 }
 
 #[cfg(test)]

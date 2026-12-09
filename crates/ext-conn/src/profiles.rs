@@ -245,6 +245,8 @@ fn changes(body: &Value) -> Result<(Vec<Change>, Vec<Lookup>)> {
     Ok((found, v.take_lookups()))
 }
 
+pub(crate) const PROFILE_UPDATED: &str = "conn.profile.updated";
+
 #[derive(Serialize)]
 struct ProfileUpdated {
     profile_id: i64,
@@ -262,7 +264,7 @@ pub(crate) async fn patch(host: &dyn Host, node: &str, key: &str, body: &Value) 
         apply(host, &mut profile, node, changes, lookups, &now()).await?;
         store::save(&profile).await?;
         live::publish(LiveEvent {
-            kind: "conn.profile.updated",
+            kind: PROFILE_UPDATED,
             id: RecordId::Number(profile.id),
             audience: Audience::Profile(profile.id),
             data: ProfileUpdated {

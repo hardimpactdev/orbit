@@ -4,6 +4,15 @@ use serde::Serialize;
 
 use crate::{Host, HostResult, Refusal};
 
+/// The event types an extension advertises to realtime clients.
+#[derive(Debug, Default)]
+pub struct EventTypes {
+    /// Types published for fleet subscribers.
+    pub fleet: &'static [&'static str],
+    /// Types published only for the affected profile.
+    pub profile: &'static [&'static str],
+}
+
 /// The clients allowed to receive a live event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(

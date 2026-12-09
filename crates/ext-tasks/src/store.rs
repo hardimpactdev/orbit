@@ -281,6 +281,17 @@ pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
         .transpose()
 }
 
+/// The top-level tasks that will disappear with a deleted Project.
+pub(crate) async fn project_task_ids(project: i64) -> Result<Vec<i64>> {
+    sql("SELECT id FROM tasks WHERE project_id = ?1 AND parent_id IS NULL ORDER BY id")?
+        .bind(project)
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get(0).map_err(Error::from))
+        .collect()
+}
+
 /// A Project's tasks that have not ended.
 pub(crate) async fn open_tasks(project: i64) -> Result<i64> {
     Ok(sql(

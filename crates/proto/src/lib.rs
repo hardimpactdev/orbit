@@ -624,6 +624,16 @@ pub mod subject {
         format!("{prefix}.events.>")
     }
 
+    /// One profile's live event, or its wildcard when `event_type` is `>`.
+    pub fn profile_events(prefix: &str, profile: i64, event_type: &str) -> String {
+        format!("{prefix}.profiles.{profile}.{event_type}")
+    }
+
+    /// Wildcard for all profile events, for the Gateway's events stream.
+    pub fn profiles_all(prefix: &str) -> String {
+        format!("{prefix}.profiles.>")
+    }
+
     /// `<prefix>.agent.<node>.orders`: the node's orders, one per whole action, on the orders stream.
     pub fn orders(prefix: &str, node: &str) -> String {
         format!("{prefix}.agent.{node}.orders")
@@ -755,6 +765,11 @@ pub mod stream {
     /// The orders stream: work queue, kept until the node acknowledges each order.
     pub fn orders(prefix: &str) -> String {
         name(prefix, "ORDERS")
+    }
+
+    /// The replay stream for fleet and profile events.
+    pub fn events(prefix: &str) -> String {
+        name(prefix, "EVENTS")
     }
 
     /// The receipts stream: work queue, kept until the Gateway acknowledges each receipt.
