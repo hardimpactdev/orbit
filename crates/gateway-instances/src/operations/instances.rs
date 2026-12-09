@@ -827,6 +827,12 @@ async fn deploy_default(
             let steps = crate::db::steps::dev_deploy_steps(p.id)
                 .await
                 .map_err(db_err)?;
+            let preserve_step_records: Vec<String> = idb::setup_steps(p.id)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
             let source_token =
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
@@ -842,6 +848,7 @@ async fn deploy_default(
                 "application": application(&i, &p),
                 "php_index": php_index_policy(&i, &p),
                 "steps": steps,
+                "preserve_step_records": preserve_step_records,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
                 "attachments": deploy_attachments(state, &i).await?,

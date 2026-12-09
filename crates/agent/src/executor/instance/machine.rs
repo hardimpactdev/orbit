@@ -114,6 +114,9 @@ struct DeployParams {
     php_index: super::phpactor::Policy,
     #[serde(default)]
     steps: Vec<Step>,
+    /// Setup step names whose records are preserved in `.git/orbit-deploy-steps/done` during a deploy.
+    #[serde(default)]
+    preserve_step_records: Vec<String>,
     #[serde(default)]
     web: Option<Web>,
     #[serde(default)]
@@ -131,16 +134,18 @@ fn check_url(url: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
+fn valid_step_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 fn check_steps(steps: &mut [Step]) -> Result<(), ActionError> {
     use orbit_proto::step_limits::{MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
 
     for step in steps.iter_mut() {
-        let name_ok = (1..=63).contains(&step.name.len())
-            && step
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-        if !name_ok {
+        if !valid_step_name(&step.name) {
             return Err(ActionError::coded(
                 "params.steps",
                 "a step name is not a token",
@@ -246,8 +251,10 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
+    let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
+        source_instance_id,
         steps: &p.steps,
         seed: p.seed,
         php_index: p.php_index,
@@ -273,6 +280,15 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     }
     check_url(&p.repository_url)?;
     check_steps(&mut p.steps)?;
+    if p.preserve_step_records
+        .iter()
+        .any(|name| !valid_step_name(name))
+    {
+        return Err(ActionError::coded(
+            "params.preserve_step_records",
+            "a step name is not a token",
+        ));
+    }
     check_web(p.web.as_ref())?;
     if let Some(a) = &p.attachments {
         a.check()?;
@@ -292,6 +308,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         commit: p.commit.as_deref(),
         php_index: p.php_index,
         steps: &p.steps,
+        preserve_step_records: &p.preserve_step_records,
         attachments: p.attachments.is_some(),
     };
     m.attachments = p.attachments;
@@ -386,6 +403,8 @@ struct Container<'a> {
     /// Laravel's cached configuration while [`Machine::detach`] holds it out of the container: it holds the
     /// attachments' values.
     config_cache: Option<(Vec<u8>, incus::Owner)>,
+    /// Whether stale step records in [`STEP_RECORDS`] have already been pruned during this action.
+    step_records_pruned: bool,
 }
 
 impl<'a> Container<'a> {
@@ -413,6 +432,7 @@ impl<'a> Container<'a> {
             conn: None,
             attachments: None,
             config_cache: None,
+            step_records_pruned: false,
         }
     }
 
@@ -1093,29 +1113,32 @@ impl Machine for Container<'_> {
         digest: Option<&str>,
         keep: &[String],
     ) -> Result<(), ActionError> {
-        let listed = exec(
-            &self.project,
-            &self.name,
-            30,
-            &[
-                "find",
-                STEP_RECORDS,
-                "-maxdepth",
-                "1",
-                "-type",
-                "f",
-                "-printf",
-                "%f\\n",
-            ],
-        )
-        .unwrap_or_default();
-        // A record of a step that is gone could match again later by chance.
-        for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
-            incus::remove_file(
+        if !self.step_records_pruned {
+            let listed = exec(
                 &self.project,
                 &self.name,
-                &format!("{STEP_RECORDS}/{stale}"),
-            )?;
+                30,
+                &[
+                    "find",
+                    STEP_RECORDS,
+                    "-maxdepth",
+                    "1",
+                    "-type",
+                    "f",
+                    "-printf",
+                    "%f\\n",
+                ],
+            )
+            .unwrap_or_default();
+            // A record of a step that is gone could match again later by chance.
+            for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
+                incus::remove_file(
+                    &self.project,
+                    &self.name,
+                    &format!("{STEP_RECORDS}/{stale}"),
+                )?;
+            }
+            self.step_records_pruned = true;
         }
         let path = format!("{STEP_RECORDS}/{name}");
         match digest {
@@ -1734,6 +1757,7 @@ mod tests {
             commit: Some(&fx.c2),
             php_index: Default::default(),
             steps: &[],
+            preserve_step_records: &[],
             attachments: false,
         };
         let err = phases::deploy(&mut m, &plan).expect_err("dirty unstaged");
@@ -1831,6 +1855,7 @@ mod tests {
                     commit: Some(&commit),
                     php_index: Default::default(),
                     steps: &[],
+                    preserve_step_records: &[],
                     attachments: false,
                 };
                 let out = phases::deploy(&mut m, &plan).expect("deploy");
@@ -1930,6 +1955,7 @@ mod tests {
                 commit: Some(&fx.side),
                 php_index: Default::default(),
                 steps: &[],
+                preserve_step_records: &[],
                 attachments: false,
             },
         )

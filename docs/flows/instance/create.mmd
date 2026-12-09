@@ -53,7 +53,7 @@ sequenceDiagram
     %%> - `checkout`: fetches the branch into the node's mirror, pushes a bundle to `/srv/workspace` as `agent`, checks out the branch, and writes the checkout mark
     %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
     %%> - `attach` (with `databases`): opens the container's network ACL to the attached servers and writes their `<PREFIX>_*` keys into `.env`, so setup steps (such as `php artisan db:seed`) run against the attached databases
-    %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches
+    %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches (unattached copies inherit matching input-gated step records from an unattached `default` seed)
     %%> - `processes` and `start`: installs systemd Process units, removes other units, starts FrankenPHP on port `8080` (CLI uses static PHP) and desired Processes, and waits until active
     %%> - `seed` (`default` only): stops active units, takes the attachments out (their `.env` lines, Laravel's cached configuration, and the ACL), writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, attaches again, renames to `seed-{commit}`, starts units again, and removes older seeds; the seed holds no live database credential
     %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
