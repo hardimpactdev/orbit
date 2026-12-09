@@ -238,6 +238,12 @@ pub trait Extension: Send + Sync + 'static {
     fn destroying_project(&self, _project_id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Cleans up extension-owned data after an Instance's container is removed and before its record is deleted.
+    /// Runs outside the SQLite transaction, even while disabled. Cleanup must be safe to repeat.
+    fn teardown_instance(&self, _instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Where the switches are stored. The Gateway implements it on its database.

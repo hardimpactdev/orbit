@@ -153,6 +153,8 @@ pub struct InstanceFacts {
     pub branch: Option<String>,
     /// Its published domain, if any.
     pub domain: Option<String>,
+    /// Whether this Instance serves a production deployment.
+    pub production: bool,
     /// Its lifecycle state.
     pub status: String,
     /// Its power state.

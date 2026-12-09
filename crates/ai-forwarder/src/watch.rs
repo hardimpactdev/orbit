@@ -59,7 +59,7 @@ pub async fn follow(
     loop {
         connection.wait_for(|(_, connected)| *connected).await?;
         let sync = async {
-            let mut updates = client.subscribe(guard_subject(prefix, ">")).await?;
+            let mut updates = client.subscribe(own.clone()).await?;
             client.flush().await?;
             let reply = client.request(initial.clone(), Bytes::new()).await?;
             let mut snapshot: Snapshot =
@@ -68,9 +68,6 @@ pub async fn follow(
             let origin = snapshot.origin;
             current.send_replace(Some(snapshot));
             while let Some(message) = updates.next().await {
-                if message.subject.as_str() != own {
-                    continue;
-                }
                 ensure!(
                     message
                         .headers

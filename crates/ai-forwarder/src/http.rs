@@ -16,7 +16,10 @@ use hyper_util::{
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, sync::watch};
 
-use crate::{NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot, authenticate, route};
+use crate::{
+    NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot, TaskGuardClient, TaskGuardDecision,
+    authenticate, route,
+};
 
 const MAX_JSON: usize = 32 * 1024 * 1024;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
@@ -122,6 +125,7 @@ pub struct Forwarder {
     seed: String,
     proof: HeaderValue,
     snapshot: watch::Receiver<Option<Snapshot>>,
+    task_guards: TaskGuardClient,
     relay: Client<HttpConnector, Full<Bytes>>,
 }
 
@@ -141,6 +145,7 @@ impl Forwarder {
         seed: String,
         proof: &str,
         snapshot: watch::Receiver<Option<Snapshot>>,
+        task_guards: TaskGuardClient,
     ) -> Result<Self> {
         let mut proof = HeaderValue::from_str(proof).context("invalid model forwarder proof")?;
         proof.set_sensitive(true);
@@ -151,6 +156,7 @@ impl Forwarder {
             seed,
             proof,
             snapshot,
+            task_guards,
             relay,
         })
     }
@@ -235,6 +241,20 @@ impl Forwarder {
             };
             format!("http://{origin}{RELAY_PATH}{path}")
         };
+        let task_models = match self.task_guards.check(container, model.as_deref()).await {
+            TaskGuardDecision::Allow => None,
+            TaskGuardDecision::Filter { models } if route == Route::Models => Some(models),
+            TaskGuardDecision::ModelDenied => {
+                return refusal(StatusCode::FORBIDDEN, "model_not_allowed");
+            }
+            TaskGuardDecision::QuotaExceeded => {
+                return refusal(StatusCode::TOO_MANY_REQUESTS, "model_quota_exceeded");
+            }
+            TaskGuardDecision::InstanceDenied => {
+                return refusal(StatusCode::FORBIDDEN, "model_instance_refused");
+            }
+            _ => return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable"),
+        };
         let mut upstream = Request::new(Full::new(body));
         let Ok(uri) = target.parse() else {
             return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_relay_unavailable");
@@ -264,8 +284,12 @@ impl Forwarder {
             let Some(snapshot) = current.as_ref() else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
             };
-            list.data
-                .retain(|entry| snapshot.guards.allows(container, &entry.id));
+            list.data.retain(|entry| {
+                snapshot.guards.allows(container, &entry.id)
+                    && task_models
+                        .as_ref()
+                        .is_none_or(|models| models.contains(&entry.id))
+            });
         }
         match serde_json::to_vec(&list) {
             Ok(body) => json(StatusCode::OK, body.into()),

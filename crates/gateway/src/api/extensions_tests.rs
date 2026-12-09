@@ -418,6 +418,12 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
         ),
         (Method::GET, AI_ROUTER_PATH, "ai-router-status", json!({})),
         (
+            Method::POST,
+            "/api/v1/ai-router/task-guard",
+            "ai-router-task-guard",
+            json!({"instance_id": 1, "allowed_models": []}),
+        ),
+        (
             Method::GET,
             "/api/v1/ai-router/providers",
             "ai-router-provider-list",
@@ -478,6 +484,7 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
         ("ai-router-provider-list", json!([])),
         ("ai-router-provider-show", json!(["provider"])),
         ("ai-router-model-list", json!([])),
+        ("ai-router-task-guard", json!(["instance_id"])),
         ("ai-router-account-enable", json!(["account"])),
         ("ai-router-account-disable", json!(["account"])),
     ] {

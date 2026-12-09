@@ -1096,7 +1096,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             }
             json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown})
         };
-        send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await
+        let out = send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await?;
+        for extension in crate::extensions::registry().iter() {
+            extension.teardown_instance(id).await.map_err(|error| {
+                JobError::from_parts(error.message, Some(error.code.to_owned()), None)
+            })?;
+        }
+        Ok(out)
     }
     .await;
     match res {

@@ -1,7 +1,9 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::Context as _;
-use orbit_ai_forwarder::{Forwarder, PORT, connection_options, follow, node_proof};
+use orbit_ai_forwarder::{
+    Forwarder, PORT, TaskGuardClient, connection_options, follow, node_proof,
+};
 use orbit_proto::subject;
 use tokio::{net::TcpListener, sync::watch};
 
@@ -41,7 +43,8 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         .await
         .context("connect the model forwarder to NATS")?;
     let (current, snapshot) = watch::channel(None);
-    let forwarder = Forwarder::new(seed, &proof, snapshot)?;
+    let task_guards = TaskGuardClient::new(client.clone(), &config.subject_prefix, &config.node);
+    let forwarder = Forwarder::new(seed, &proof, snapshot, task_guards)?;
     tokio::select! {
         result = follow(&client, &config.subject_prefix, &config.node, connection, current) => result,
         result = forwarder.serve(listener, |ip| ip != gateway && subnet.contains(ip)) => result.map_err(Into::into),

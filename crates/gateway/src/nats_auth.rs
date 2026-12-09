@@ -200,6 +200,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     ));
     publish.push(subject::object_read(prefix, node));
     publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
+    publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
     publish.push(orbit_ai_forwarder::activation_subject(prefix, node));
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),

@@ -10,6 +10,7 @@ mod lifecycle;
 mod quota;
 mod runtime;
 mod snapshot;
+mod task_guard;
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
@@ -49,6 +50,11 @@ impl Extension for AiRouter {
         );
         route.get("ai-router:model:list", "/ai-router/models", api::models);
         route.post(
+            "ai-router:task-guard",
+            "/ai-router/task-guard",
+            task_guard::route,
+        );
+        route.post(
             "ai-router:account:enable",
             "/ai-router/accounts/{account}/enable",
             api::enable,
@@ -68,6 +74,10 @@ impl Extension for AiRouter {
 
     fn node_routes(&self, router: &mut laravel::routing::Router) {
         forwarding::routes(router);
+    }
+
+    fn teardown_instance(&self, instance_id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(task_guard::teardown(instance_id))
     }
 
     fn services(&self, services: &mut Registrar) {

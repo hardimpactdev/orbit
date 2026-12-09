@@ -698,6 +698,7 @@ mod tests {
             "DROP TABLE gateway_releases".to_owned(),
             "DROP TABLE gateway_release_automation".to_owned(),
             "DELETE FROM migrations".to_owned(),
+            "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),

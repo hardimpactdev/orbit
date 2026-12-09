@@ -4,6 +4,7 @@ mod files;
 mod http;
 #[cfg(feature = "guard-store")]
 mod store;
+mod task_guard;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,9 @@ pub use files::{MODEL_ENV, model_files};
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
+pub use task_guard::{
+    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, task_guard_subject,
+};
 pub use watch::{Connection, connection_options, follow, track_connection};
 
 /// Fixed port on the private Instance bridge gateway.

@@ -12654,6 +12654,48 @@
         }
       }
     },
+    "/api/v1/ai-router/task-guard": {
+      "post": {
+        "operationId": "ai-router-task-guard",
+        "summary": "Write, replace, or remove a development Instance's task model guard",
+        "description": "Starts an ai_router.task_guard Operation. An update replaces the policy and keeps the number of admitted requests. Instance teardown removes the guard and its usage.",
+        "tags": ["Extensions"],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["instance_id"],
+                "properties": {
+                  "instance_id": { "type": "integer", "minimum": 1, "description": "The task's development Instance ID." },
+                  "allowed_models": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "maxItems": 128,
+                    "description": "Required for writes. Exact model IDs without whitespace or control characters. An empty list denies all models. Omit for removal."
+                  },
+                  "max_requests": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                    "description": "Optional lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited. Omit for removal."
+                  },
+                  "remove": { "type": "boolean", "default": false, "description": "Remove the guard and its usage. Repeating removal is safe." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "The ai_router.task_guard Operation was started." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "The extension is disabled, the Gateway has no serving node, or the Instance cannot be guarded." },
+          "422": { "description": "The guard input is invalid." }
+        }
+      }
+    },
     "/api/v1/ai-router/accounts/{account}/enable": {
       "post": {
         "operationId": "ai-router-account-enable",

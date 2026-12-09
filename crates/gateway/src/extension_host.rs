@@ -251,19 +251,20 @@ impl Host for GatewayHost {
 
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
-            Ok(instances::get(id)
-                .await
-                .map_err(db_error)?
-                .map(|i| InstanceFacts {
+            Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
+                let production = i.is_production();
+                InstanceFacts {
                     id: i.id,
                     project_id: i.project_id,
                     node: i.node,
                     name: i.name,
                     branch: i.branch,
                     domain: i.domain,
+                    production,
                     status: i.status,
                     power: i.power,
-                }))
+                }
+            }))
         })
     }
 

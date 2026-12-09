@@ -151,7 +151,7 @@ fn upstream_failed() -> Refusal {
     )
 }
 
-/// The two subscriptions that advertise active forwarding and bootstrap guard watchers.
+/// Subscriptions for forwarding activation, guard snapshots, and task guard admission.
 #[derive(Default)]
 pub(crate) struct GuardResponder {
     worker: tokio::sync::Mutex<Option<Worker>>,
@@ -205,7 +205,9 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
     use futures::StreamExt as _;
     use laravel::context::Context;
     use laravel_core::context::Internals as _;
-    use orbit_ai_forwarder::{GuardStore, activation_subject, snapshot_subject};
+    use orbit_ai_forwarder::{
+        GuardStore, activation_subject, snapshot_subject, task_guard_subject,
+    };
 
     let prefix = host.subject_prefix();
     let store = GuardStore::open(nats.clone(), prefix)
@@ -217,6 +219,10 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
         .map_err(|_| guard_unavailable())?;
     let mut activation = nats
         .subscribe(activation_subject(prefix, "*"))
+        .await
+        .map_err(|_| guard_unavailable())?;
+    let mut tasks = nats
+        .subscribe(task_guard_subject(prefix, "*"))
         .await
         .map_err(|_| guard_unavailable())?;
     nats.flush().await.map_err(|_| guard_unavailable())?;
@@ -237,14 +243,21 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
                 }
             }
         };
+        let task_admissions = (&mut tasks).for_each_concurrent(64, |request| async {
+            if let Err(error) = answer_task(&*host, &nats, &store, request).await {
+                tracing::warn!(code = error.code, "AI Router task guard request failed");
+            }
+        });
         tokio::select! {
             biased;
             _ = &mut cancel => (),
             () = shutting_down => (),
             () = serve => tracing::warn!("AI Router guard subscriptions ended"),
+            () = task_admissions => tracing::warn!("AI Router task guard subscription ended"),
         }
         let _ = guards.unsubscribe().await;
         let _ = activation.unsubscribe().await;
+        let _ = tasks.unsubscribe().await;
         let _ = nats.flush().await;
         let _ = finished.send(());
         Ok(())
@@ -253,19 +266,51 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
     Ok(Worker { stop, done })
 }
 
+async fn answer_task(
+    host: &dyn Host,
+    nats: &async_nats::Client,
+    store: &orbit_ai_forwarder::GuardStore,
+    request: async_nats::Message,
+) -> HostResult<()> {
+    use orbit_ai_forwarder::{TaskGuardDecision, TaskGuardRequest};
+
+    let Some((node, reply)) = node_reply(&request) else {
+        return Ok(());
+    };
+    let decision = match serde_json::from_slice::<TaskGuardRequest>(&request.payload) {
+        Ok(input) if input.instance_id > 0 => {
+            match crate::task_guard::check(host, store, node, &input).await {
+                Ok(decision) => decision,
+                Err(error) => {
+                    tracing::warn!(code = error.code, "AI Router task guard unavailable");
+                    TaskGuardDecision::Unavailable
+                }
+            }
+        }
+        _ => TaskGuardDecision::InstanceDenied,
+    };
+    let payload = serde_json::to_vec(&decision).map_err(|_| guard_unavailable())?;
+    nats.publish(reply, payload.into())
+        .await
+        .map_err(|_| guard_unavailable())
+}
+
+fn node_reply(request: &async_nats::Message) -> Option<(&str, async_nats::Subject)> {
+    let node = request.subject.split('.').nth(2)?;
+    let reply = request
+        .reply
+        .as_ref()
+        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))?;
+    Some((node, reply.clone()))
+}
+
 async fn answer(
     host: &dyn Host,
     nats: &async_nats::Client,
     request: async_nats::Message,
     store: Option<&orbit_ai_forwarder::GuardStore>,
 ) -> HostResult<()> {
-    let Some(node) = request.subject.split('.').nth(2) else {
-        return Ok(());
-    };
-    let Some(reply) = request
-        .reply
-        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))
-    else {
+    let Some((node, reply)) = node_reply(&request) else {
         return Ok(());
     };
     let payload = if let Some(store) = store {
