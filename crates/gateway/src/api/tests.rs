@@ -204,14 +204,17 @@ async fn node_add_fails_when_the_ssh_step_fails(app: Application) {
         Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
     )
     .await;
-    // A heartbeat does not rescue a node whose bootstrap failed.
-    heartbeat("n").await;
-    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    let op_id = body["data"]["id"].as_str().unwrap();
+    let done = finished(&state, op_id).await;
     assert_eq!(done["status"], "failed");
     assert_eq!(
         done["error"],
         "bootstrap over SSH: host key SHA256:x does not match the pinned fingerprint"
     );
+    // A heartbeat does not rescue a node whose bootstrap failed.
+    heartbeat("n").await;
+    let after = finished(&state, op_id).await;
+    assert_eq!(after["status"], "failed");
     // A refused SSH step stores no key: the node keeps the one its agent runs with (here none).
     assert_eq!(db::get_node("n").await.unwrap().unwrap().nats_key, None);
 }
