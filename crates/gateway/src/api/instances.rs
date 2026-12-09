@@ -980,7 +980,7 @@ pub(crate) async fn destroy_instance(
             .iter()
             .any(|route| route.publication == "private" && route.status == "active")
         {
-            crate::api::routes::guard_private_routing(&state, &i.node).await?;
+            crate::api::routes::guard_private_routing(state, &i.node).await?;
         }
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
         let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;

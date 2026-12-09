@@ -403,10 +403,12 @@ mod tests {
     #[test]
     fn the_node_pki_is_caddys_orbit_authority_and_a_new_intermediate_reloads_it() {
         let mut s = settings("orbit");
-        s.pki = Some(pki());
+        let pki = pki();
+        let authority = format!("orbit-{}", pki.root_sha256());
+        s.pki = Some(pki);
         let config: serde_json::Value = serde_json::from_str(&base_config_content(&s)).unwrap();
         assert_eq!(
-            config["apps"]["pki"]["certificate_authorities"]["orbit"],
+            config["apps"]["pki"]["certificate_authorities"][authority.as_str()],
             serde_json::json!({
                 "name": "Orbit",
                 "install_trust": false,
