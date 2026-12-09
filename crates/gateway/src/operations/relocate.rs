@@ -13,10 +13,10 @@ use crate::{
     AppState,
     api::routes as route_api,
     db::{self, Operation, routes, websockets},
-    locks::{Claim, Key, ResourceKind},
+    locks::{Claim, ResourceKind},
 };
 
-pub const KIND: &str = "node.role_relocate";
+pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
 pub const RELOCATABLE: &[&str] = &["gateway", "websocket", "ingress"];
 
 const CUTOVER: &str = "cutover";
@@ -84,17 +84,6 @@ fn ids(input: &Value, field: &str) -> Vec<i64> {
         .flatten()
         .filter_map(Value::as_i64)
         .collect()
-}
-
-pub(super) fn held_keys(input: &Value) -> impl Iterator<Item = Key> {
-    ids(input, "instance_ids")
-        .into_iter()
-        .map(super::instances::instance_key)
-        .chain(
-            ids(input, "route_ids")
-                .into_iter()
-                .map(route_api::route_key),
-        )
 }
 
 struct Movement<'a> {

@@ -42,9 +42,7 @@ const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// The largest HTTP response the MCP adapter buffers for a tool result.
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Marks an internal request from the MCP dispatcher.
-#[derive(Clone, Copy)]
-pub(crate) struct ToolCall;
+pub use orbit_gateway_core::validation::ToolCall;
 
 struct RouteInput {
     key: (&'static str, &'static str),

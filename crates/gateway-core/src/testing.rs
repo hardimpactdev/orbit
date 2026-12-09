@@ -1,0 +1,354 @@
+pub use crate::db::instances::tests::{instance, project};
+use crate::{
+    AppState,
+    db::{self, instances as idb},
+};
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::{
+    Application,
+    config::{Env, database::ConnectionConfig},
+    container::Inject,
+    crypt::{Cipher, Encrypter},
+    foundation::ApplicationBuilder,
+    routing::Router,
+    testing::TestRequest,
+};
+use serde_json::{Value, json};
+use std::ops::Deref;
+/// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
+pub const SERVING_NODE: &str = "gateway-host";
+pub const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);
+
+/// HTTP requests act as the test Gateway's WireGuard peer unless a test sets another address.
+pub trait GatewayRequests {
+    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest;
+
+    fn get(&self, uri: impl AsRef<str>) -> TestRequest {
+        self.request(Method::GET, uri)
+    }
+
+    fn post(&self, uri: impl AsRef<str>) -> TestRequest {
+        self.request(Method::POST, uri)
+    }
+}
+
+impl GatewayRequests for Application {
+    #[track_caller]
+    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest {
+        laravel::testing::MakesHttpRequests::request(self, method, uri).with_ip(SERVING_IP)
+    }
+}
+
+/// OpenAPI and the router can use different names for the same path parameter.
+pub fn path_shape(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                "{}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub async fn seed_serving() -> laravel::Result<()> {
+    // Fixture data has no corresponding live record event.
+    db::sql(
+        "INSERT INTO nodes (name, host, wireguard_ip, agent, created_at)
+             VALUES (?1, ?2, ?2, 0, ?3) ON CONFLICT (name) DO NOTHING",
+    )?
+    .bind(SERVING_NODE)
+    .bind(SERVING_IP.to_string())
+    .bind(db::ts(Utc::now()))
+    .update()
+    .await?;
+    Ok(())
+}
+
+pub async fn record_serving() {
+    seed_serving().await.expect("seed the serving node");
+}
+
+/// A well-formed host key pin.
+pub const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The Gateway's state with the laravel application that serves it.
+#[derive(Clone)]
+pub struct TestState {
+    pub app: Application,
+    state: Inject<AppState>,
+}
+
+impl Deref for TestState {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        &self.state
+    }
+}
+
+/// The test's application and the state it serves with.
+pub async fn state(app: &Application) -> TestState {
+    TestState {
+        app: app.clone(),
+        state: app.resolve::<AppState>().await,
+    }
+}
+
+/// Asserts that no stored Operation (its input, result or error) holds any of `secrets`.
+pub async fn assert_operations_hold_none_of(secrets: &[&str]) {
+    let rows = db::sql("SELECT params, coalesce(result, ''), coalesce(error, '') FROM operations")
+        .expect("prepare the operation records query")
+        .select()
+        .await
+        .expect("read operation records");
+    assert!(!rows.is_empty(), "no Operation was recorded");
+    for row in rows {
+        for column in 0..3 {
+            let text: String = row.try_get(column).expect("read the operation text column");
+            for secret in secrets {
+                assert!(
+                    !text.contains(secret),
+                    "an Operation holds a secret: {text}"
+                );
+            }
+        }
+    }
+}
+
+pub async fn call(
+    state: &TestState,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = state.app.request(method, uri);
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    let res = req.await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// Sends `body` as it is, with `Content-Type: application/json`.
+pub async fn call_raw(
+    state: &TestState,
+    method: Method,
+    uri: &str,
+    body: &'static str,
+) -> (StatusCode, Value) {
+    let res = state
+        .app
+        .request(method, uri)
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// How many Operations the Gateway recorded.
+pub async fn operation_count() -> i64 {
+    db::sql("SELECT COUNT(*) FROM operations")
+        .expect("prepare the operation count query")
+        .scalar()
+        .await
+        .expect("read the operation count")
+        .expect("count returns one row")
+}
+
+/// Polls operation:show until the Operation leaves `running`.
+pub async fn finished(state: &TestState, id: &str) -> Value {
+    for _ in 0..100 {
+        let (_, body) = call(
+            state,
+            Method::GET,
+            &format!("/api/v1/operations/{id}"),
+            None,
+        )
+        .await;
+        if body["data"]["status"] != "running" {
+            return body["data"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("operation {id} still running");
+}
+/// Records Project `slug` of `kind` with an Instance on `node` in `status`, as a finished create leaves it, with the
+/// container address 10.253.0.20. Answers its id.
+pub async fn instance_on(node: &str, slug: &str, kind: &str, status: &str) -> i64 {
+    let f = crate::db::projects::ProjectFields {
+        name: slug.into(),
+        slug: slug.into(),
+        code: slug.to_uppercase()[..3].into(),
+        kind: kind.into(),
+        repository_url: Some(format!("https://github.com/a/{slug}")),
+        repository_identity: Some(format!("github.com/a/{slug}")),
+        source_access: "github_app".into(),
+        default_branch: Some("main".into()),
+        root: Some("public".into()),
+        node: None,
+        instructions: None,
+        mail: orbit_proto::DevelopmentMail::default(),
+    };
+    let p = crate::db::projects::insert_project(&f, Utc::now())
+        .await
+        .expect("insert the fixture project");
+    let i = idb::insert(
+        &idb::NewInstance {
+            project_id: p.id,
+            node: node.into(),
+            name: "default".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::from_iter([("APP_KEY".into(), json!("k"))]),
+        },
+        Utc::now(),
+    )
+    .await
+    .expect("insert the fixture instance");
+    idb::set_container(
+        i.id,
+        "instance-1",
+        "10.253.0.20",
+        "main",
+        "abc1234",
+        Utc::now(),
+    )
+    .await
+    .expect("set the fixture container");
+    idb::set_status(i.id, status, Utc::now())
+        .await
+        .expect("set the fixture instance status");
+    i.id
+}
+
+/// Waits for the Operation's job to end (it fails: no node answers).
+pub async fn settle(s: &TestState, op: &Value) {
+    let id = op["id"].as_str().expect("the operation carries its ID");
+    for _ in 0..100 {
+        let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
+        if body["data"]["poll_after_seconds"].is_null() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("operation {id} did not end");
+}
+/// Each secret shape a failed step's output can carry, with the secret it holds.
+pub const SECRET_SHAPES: [(&str, &str); 6] = [
+    ("+ TOKEN=s3cr3t-step-value", "s3cr3t-step-value"),
+    (
+        "> Authorization: token s3cr3t-header-value",
+        "s3cr3t-header-value",
+    ),
+    ("curl: Bearer s3cr3tbearervalue01", "s3cr3tbearervalue01"),
+    (
+        "remote: ghp_0123456789abcdefghijABCDEFGHIJ",
+        "ghp_0123456789abcdefghijABCDEFGHIJ",
+    ),
+    (
+        "remote: ghs_0123456789abcdefghijABCDEFGHIJ",
+        "ghs_0123456789abcdefghijABCDEFGHIJ",
+    ),
+    (
+        "fatal: unable to access 'https://x-access-token:s3cr3t-url-value@github.com/o/r.git/'",
+        "s3cr3t-url-value",
+    ),
+];
+
+pub fn testing() -> Application {
+    with_routes(builder(|_| {}), |_| {}).create()
+}
+
+pub fn testing_with(change: fn(&mut AppState)) -> Application {
+    with_routes(builder(change), |_| {}).create()
+}
+
+pub fn builder(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> ApplicationBuilder {
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+    ]);
+    crate::app::configure(
+        "127.0.0.1:8080",
+        env,
+        ConnectionConfig::new("sqlite::memory:"),
+    )
+    .refresh_database()
+    .with_services(move |services| {
+        let change = change.clone();
+        services.singleton(move |_| {
+            let change = change.clone();
+            async move {
+                seed_serving().await?;
+                let mut state = AppState::offline().await;
+                change(&mut state);
+                Ok(state)
+            }
+        });
+    })
+}
+
+pub fn with_routes(
+    builder: ApplicationBuilder,
+    register: fn(&mut crate::api::Api<'_>),
+) -> ApplicationBuilder {
+    builder.with_routing(move |routing, _| {
+        routing.routes(move |route: &mut Router| {
+            let mut operations = Vec::new();
+            route
+                .prefix("/api/v1")
+                .middleware(crate::api::identify_caller)
+                .group(|route| {
+                    let mut api = crate::api::Api::new(route, &mut operations, "/api/v1");
+                    register(&mut api);
+                    crate::api::operations::routes(&mut api);
+                });
+        });
+    })
+}
+
+/// Runs an agent-backed Gateway against a persistent SQLite database for restart tests.
+pub fn file_builder(
+    path: &std::path::Path,
+    key: &str,
+    agent: std::sync::Arc<crate::bus::fake::Agent>,
+) -> ApplicationBuilder {
+    use std::sync::Arc;
+    let env = Env::from_iter([("APP_ENV", "testing"), ("APP_KEY", key)]);
+    let path = path.to_path_buf();
+    crate::app::configure(
+        "127.0.0.1:8080",
+        env,
+        crate::app::sqlite(path.to_str().expect("a UTF-8 test database path")),
+    )
+    .with_services(move |services| {
+        services.singleton(move |_| {
+            let agent = Arc::clone(&agent);
+            let path = path.clone();
+            async move {
+                seed_serving().await?;
+                let mut state = AppState::offline().await;
+                state.bus = Arc::new(
+                    crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                        .with_agent(agent),
+                );
+                state.presence = crate::presence::Presence::bucket_for(&path);
+                Ok(state)
+            }
+        });
+    })
+}

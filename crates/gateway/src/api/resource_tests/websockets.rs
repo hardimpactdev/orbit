@@ -1,0 +1,220 @@
+use crate::api::tests::{TestState, call, finished, state};
+use crate::db::{self, websockets as wdb};
+use axum::http::Method;
+use axum::http::StatusCode;
+use chrono::Utc;
+use laravel::Application;
+use orbit_proto::action;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+
+fn serving() -> Application {
+    with_reverb::<true, false>()
+}
+
+fn serving_with_asleep_dev() -> Application {
+    with_reverb::<true, true>()
+}
+
+fn with_reverb<const HEALTHY: bool, const ASLEEP: bool>() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| {
+            Ok(match kind {
+                orbit_proto::rpc::kind::WEBSOCKET_HEALTH => json!(HEALTHY),
+                _ => {
+                    json!({"environment":{"status": if ASLEEP { "asleep" } else { "changed" }}})
+                }
+            })
+        });
+        s.bus = Arc::new(crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+async fn runtime(seal_key: Option<&str>) {
+    db::insert_node("ws", "10.0.0.7", &["websocket".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("ws", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    if let Some(key) = seal_key {
+        db::record_seal_key("ws", key).await.unwrap();
+    }
+    crate::presence::test_heartbeat("ws", Utc::now())
+        .await
+        .unwrap();
+}
+
+async fn run(s: &TestState, method: Method, uri: &str, body: Option<Value>) -> Value {
+    let (status, res) = call(s, method, uri, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(s, res["data"]["id"].as_str().unwrap()).await
+}
+
+#[laravel::test(app = serving)]
+async fn in_flight_attachment_serializes_destroy_and_rotate(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    runtime(Some(&agent.seal_key("ws"))).await;
+    let v = wdb::version().await.unwrap();
+    wdb::record_node(&wdb::NodeRecord {
+        node: "ws".into(),
+        epoch: v.epoch,
+        revision: v.revision,
+        address: "10.0.0.7".into(),
+        bridge_address: Some("10.253.0.1".into()),
+        applied_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    run(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        Some(json!({"name":"chat"})),
+    )
+    .await;
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    agent.hold_kind(action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let (status, attached) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/instances/{id}/websocket-apps/chat"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{attached}");
+    assert_eq!(attached["data"]["kind"], "instance.websocket_add");
+    agent.wait_for_held_receipt().await;
+    assert!(wdb::target(id).await.unwrap().is_none());
+    let key = crate::locks::Key::new(crate::locks::ResourceKind::WebsocketApp, "chat");
+    assert!(
+        s.locks.held(&key),
+        "attachment must hold the app until the node answers"
+    );
+
+    let destroy = call(&s, Method::DELETE, "/api/v1/websocket-apps/chat", None);
+    let rotate = call(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None);
+    tokio::pin!(destroy, rotate);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut destroy)
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut rotate)
+            .await
+            .is_err()
+    );
+    s.bus.release_held();
+
+    let ((status, refused), (accepted, rotation)) = tokio::join!(destroy, rotate);
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "websocket.app_in_use");
+    assert_eq!(accepted, StatusCode::ACCEPTED, "{rotation}");
+    let done = finished(&s, rotation["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let app = wdb::target(id).await.unwrap().unwrap();
+    assert_eq!(app.credential_generation, 2);
+    let instance = db::instances::get(id).await.unwrap().unwrap();
+    assert_eq!(instance.environment["REVERB_APP_KEY"], app.key);
+    assert_eq!(
+        done["result"]["instance_rollout"],
+        json!([{"instance_id": id, "changed": true}])
+    );
+    let runs = agent.runs();
+    let rollout = runs
+        .iter()
+        .find(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+        .unwrap();
+    assert_eq!(rollout.params["instance_id"], id);
+    let set = rollout.params["set"].as_array().unwrap();
+    assert_eq!(set.len(), crate::operations::attach::REVERB_KEYS.len());
+    assert!(
+        set.iter()
+            .any(|pair| pair["key"] == "REVERB_APP_SECRET" && pair["value"] == app.secret.as_str())
+    );
+}
+
+#[laravel::test(app = serving_with_asleep_dev)]
+async fn rotation_updates_stored_keys_and_skips_an_asleep_development_instance(app: Application) {
+    let s = state(&app).await;
+    runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
+    let done = run(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        Some(json!({"name":"chat"})),
+    )
+    .await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let chat = wdb::get("chat").await.unwrap().unwrap();
+    let asleep =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    db::instances::set_power(asleep, db::instances::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    wdb::set_target(asleep, chat.id, Utc::now()).await.unwrap();
+
+    let done = run(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        done["result"]["instance_rollout"],
+        json!([
+            {"instance_id": asleep, "status": "skipped", "changed": false, "reason": "asleep"},
+        ])
+    );
+    let rotated = wdb::get("chat").await.unwrap().unwrap();
+    assert_ne!(rotated.key, chat.key);
+    assert!(rotated.secret.as_str() != chat.secret.as_str());
+    assert_eq!(rotated.credential_generation, 2);
+    let stored = db::instances::get(asleep).await.unwrap().unwrap();
+    assert_eq!(stored.environment["REVERB_APP_KEY"], rotated.key);
+    assert!(stored.environment["REVERB_APP_SECRET"] == rotated.secret.as_str());
+    let agent = s.bus.agent().unwrap();
+    let runs = agent.runs();
+    let staged = runs
+        .iter()
+        .find(|r| r.kind == action::INSTANCE_SYNC_ENVIRONMENT)
+        .unwrap();
+    assert_eq!(staged.params["instance_id"], asleep);
+    assert_eq!(staged.params["websocket_generation"], 2);
+    let new_secret = staged.params["set"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pair| pair["key"] == "REVERB_APP_SECRET")
+        .unwrap();
+    assert!(new_secret["value"] == rotated.secret.as_str());
+    let wake = run(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{asleep}/wake"),
+        None,
+    )
+    .await;
+    assert_eq!(wake["status"], "succeeded", "{wake}");
+    assert_eq!(wake["result"]["power"], db::instances::power::AWAKE);
+    let runs = agent.runs();
+    let wake = runs
+        .iter()
+        .find(|r| r.kind == action::INSTANCE_WAKE)
+        .unwrap();
+    assert_eq!(wake.params["websocket_env"]["generation"], 2);
+    assert!(wake.params["websocket_env"]["values"]["REVERB_APP_SECRET"] == rotated.secret.as_str());
+    crate::api::tests::assert_operations_hold_none_of(&[
+        rotated.secret.as_str(),
+        chat.secret.as_str(),
+    ])
+    .await;
+
+    let (status, _) = call(&s, Method::DELETE, "/api/v1/websocket-apps/chat", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    wdb::delete_target(asleep, chat.id).await.unwrap();
+    let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/chat", None).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(wdb::get("chat").await.unwrap().is_none());
+}

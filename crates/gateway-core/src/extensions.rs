@@ -1,0 +1,57 @@
+//! Typed calls to extensions registered by the Gateway binary.
+
+use orbit_extension::{DatabaseCredentialTarget, Registry};
+use std::sync::{LazyLock, OnceLock};
+
+static REGISTRY: OnceLock<Registry> = OnceLock::new();
+static EMPTY: LazyLock<Registry> = LazyLock::new(Registry::new);
+
+pub fn register(compose: impl FnOnce() -> Registry) -> &'static Registry {
+    REGISTRY.get_or_init(compose)
+}
+
+pub fn registry() -> &'static Registry {
+    REGISTRY.get().unwrap_or(&EMPTY)
+}
+
+/// Resolves a node's realtime profile through the enabled extensions that own profile data.
+pub async fn realtime_profile(node: &str) -> crate::api::ApiResult<Option<i64>> {
+    let enabled = crate::db::extensions::enabled().await?;
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Some(profile) = extension.realtime_profile(node).await? {
+            return Ok(Some(profile));
+        }
+    }
+    Ok(None)
+}
+
+/// Dispatches database credential invalidations after the SQLite write has committed.
+pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
+    if targets.is_empty() {
+        return;
+    }
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!("could not read enabled extensions for a database credential change");
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.database_credentials_changed(targets).await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = error.code,
+                "database credential hook failed"
+            );
+        }
+    }
+}
+
+/// The refusal of a disabled extension's route or MCP tool.
+pub fn disabled(slug: &str) -> crate::api::ApiError {
+    crate::api::ApiError::conflict(
+        "extension.disabled",
+        format!("The {slug} extension is disabled."),
+    )
+}

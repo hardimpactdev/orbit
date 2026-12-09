@@ -107,7 +107,7 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         db::set_nats_key(NODE, &key.public_key()).await.unwrap();
         crate::presence::test_seen(NODE, "0.1.0", now).await.unwrap();
         db::record_seal_key(NODE, &state.bus.agent().unwrap().seal_key(NODE)).await.unwrap();
-        let instance_id = crate::api::instances::tests::instance_on(NODE, "task-guard", "laravel-app", "active").await;
+        let instance_id = orbit_gateway_test_support::instance_on(NODE, "task-guard", "laravel-app", "active").await;
         let container = format!("instance-{instance_id}");
 
         let upstream = bind().await;

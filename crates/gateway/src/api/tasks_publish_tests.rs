@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use super::{
     READY, T, call, command, create, last_check, lifecycle_done, ready, settle_check, show,
 };
-use crate::{AppState, api::tests::TestState, bus, db, github};
+use crate::{AppState, api::tests::TestState, bus, db};
 
 const NODE: &str = "tasks-publish";
 const TOKEN: &str = "ghs_publication_fixture";
@@ -524,7 +524,8 @@ async fn tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode(
         db::record_seal_key(NODE, &s.bus.agent().unwrap().seal_key(NODE))
             .await
             .unwrap();
-        github::token::cache_tests::store_app(github::tests::TEST_KEY).await;
+        orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
+            .await;
         let seed = db::instances::insert(
             &db::instances::NewInstance {
                 project_id: project,

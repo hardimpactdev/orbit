@@ -274,7 +274,7 @@ async fn fleet(agent: &Agent) -> i64 {
     })
     .await
     .unwrap();
-    crate::api::instances::tests::instance_on("n", "shop", "laravel-app", idb::status::ACTIVE).await
+    orbit_gateway_test_support::instance_on("n", "shop", "laravel-app", idb::status::ACTIVE).await
 }
 
 /// The orders of `kind` the agent carried out.
@@ -582,7 +582,7 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
         crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
-        crate::api::routes::mailpit::seed_ready_route(&state, "n").await;
+        crate::api::resource_tests::mailpit::seed_ready_route(&state, "n").await;
         // A Gateway that stopped right after it recorded the Operation.
         let op = crate::operations::record(
             "n",
@@ -1348,7 +1348,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .await
                 .unwrap();
         }
-        let inst_id = crate::api::instances::tests::instance_on(
+        let inst_id = orbit_gateway_test_support::instance_on(
             "src",
             "shop",
             "laravel-app",
@@ -2364,7 +2364,7 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
         crate::presence::test_seen("prod", "0.1.0", now)
             .await
             .unwrap();
-        let id = crate::api::instances::tests::instance_on(
+        let id = orbit_gateway_test_support::instance_on(
             "prod",
             "shop",
             "laravel-app",

@@ -49,13 +49,7 @@ impl Middleware for RequireEnabledExtension {
     }
 }
 
-/// The refusal of a disabled extension's route or MCP tool.
-pub fn disabled(slug: &str) -> ApiError {
-    ApiError::conflict(
-        "extension.disabled",
-        format!("The {slug} extension is disabled."),
-    )
-}
+pub use orbit_gateway_core::extensions::disabled;
 
 fn view(extension: &dyn Extension, enabled: bool) -> Value {
     json!({

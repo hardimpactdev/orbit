@@ -20,7 +20,7 @@ use crate::{API, Fleet, guest, pass};
 
 const FIXTURE: &str = "10.232.2.1:18081";
 const APP: &str = "github/app";
-const KEY: &str = include_str!("../../../../crates/gateway/src/github/test_app_key.pem");
+const KEY: &str = include_str!("../../../../crates/gateway-test-support/fixtures/test_app_key.pem");
 const WEBHOOK_SECRET: &str = "slice6-synthetic-webhook-secret";
 
 fn identity() -> Value {

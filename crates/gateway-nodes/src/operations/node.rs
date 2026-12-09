@@ -1,0 +1,605 @@
+//! Enrollment and role jobs.
+use super::{
+    JobError, JobResult, cancel, current_operation, db_err, load_node, online, require_online,
+    send_action, send_step,
+};
+use crate::{AppState, bootstrap::Target, db};
+use chrono::{DateTime, Utc};
+use orbit_proto::{ROLES, action};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// node.add: bootstraps the node over SSH (NATS key, login user, agent unit), waits for the agent's first heartbeat
+/// with its seal key, sends `node.setup`, then `role.add` for each role not yet active. It is one whole action in
+/// steps, as Orbit's enrollment: the bootstrap and `node.setup` are recorded when they finish, and a node.add that
+/// runs again after a Gateway restart skips them. So it never logs in over SSH again once the bootstrap finished (after
+/// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
+/// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
+/// marked `failed`. A failure before check-in also revokes the node's NATS key. The recorded seal key or a finished
+/// setup proves check-in across restarts, so the first heartbeat deadline does not apply after either is recorded.
+pub async fn node_add(
+    state: AppState,
+    target: Target,
+    started: DateTime<Utc>,
+    check_in_deadline: DateTime<Utc>,
+) -> JobResult {
+    let name = target.name.clone();
+    let roles = target.roles.clone();
+    let mut joined = false;
+    let res = add_node(&state, target, started, check_in_deadline, &mut joined).await;
+    if res.is_err() {
+        let revoked = crate::db::transaction(async |_| {
+            db::fail_pending_roles(&name, &roles).await?;
+            // Presence intake can commit a check-in as the wait expires. Check under the same transaction as
+            // revocation so only one of the two writes can win.
+            if joined || db::node_seal_key(&name).await?.flatten().is_some() {
+                return Ok(false);
+            }
+            db::revoke_unjoined_node(&name).await
+        })
+        .await
+        .map_err(db_err)?;
+        if revoked {
+            state.presence.forget(&name);
+            state.node_states.forget(&name);
+        }
+    }
+    res
+}
+
+/// The node.add steps a resumed node.add skips.
+const BOOTSTRAP_STEP: &str = "bootstrap";
+const SETUP_STEP: &str = "setup";
+
+async fn add_node(
+    state: &AppState,
+    target: Target,
+    started: DateTime<Utc>,
+    check_in_deadline: DateTime<Utc>,
+    joined: &mut bool,
+) -> JobResult {
+    let name = target.name.clone();
+    let operation = current_operation().ok_or("node.add runs inside an Operation")?;
+    let saved_setup = db::operation_step(operation, SETUP_STEP)
+        .await
+        .map_err(db_err)?;
+    *joined = saved_setup.is_some();
+    let mut node = load_node(&name)
+        .await?
+        .ok_or_else(|| format!("node {name} was removed"))?;
+    *joined |= node.seal_key.is_some();
+    let dispatch = if *joined {
+        RoleDispatch::Resume
+    } else {
+        RoleDispatch::RequireOnline
+    };
+    let bootstrap = match db::operation_step(operation, BOOTSTRAP_STEP)
+        .await
+        .map_err(db_err)?
+    {
+        Some(done) => done,
+        None if *joined => {
+            return Err(JobError::coded(
+                "node.add",
+                "check-in recorded without SSH bootstrap",
+            ));
+        }
+        None => bootstrap_node(state, &target, operation).await?,
+    };
+    if !*joined {
+        let keyed_at = bootstrap.result["keyed_at"]
+            .as_str()
+            .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+            .ok_or_else(|| JobError::coded("node.add", "the recorded bootstrap has no key time"))?;
+        node = cancel::wait(async {
+            Ok(wait_for_first_heartbeat(state, &name, keyed_at, check_in_deadline).await?)
+        })
+        .await?;
+        *joined = true;
+    }
+    let heartbeat = Utc::now();
+    let setup = match saved_setup {
+        Some(done) => done.result,
+        None => {
+            let params = node_setup_params(
+                &target.login_user,
+                state.bootstrap.login_key(),
+                target.harden_ssh,
+            );
+            let out = send_action(state, &name, action::NODE_SETUP, params)
+                .await
+                .map_err(|e| e.map_message(|text| format!("node.setup: {text}")))?;
+            db::put_operation_step(operation, SETUP_STEP, &out, Utc::now())
+                .await
+                .map_err(db_err)?;
+            out
+        }
+    };
+    // An active role finished before a restart; each other requested role is sent under its own step, so a role
+    // install still in flight is waited for and never answered with another role's result. Only this node.add's
+    // own target roles are touched.
+    for role in target.roles.iter().filter(|role| {
+        !node
+            .roles
+            .iter()
+            .any(|r| r.role == **role && r.status == "active")
+    }) {
+        apply_role(state, &name, role, dispatch).await?;
+    }
+    db::transaction(async |_| crate::vpn::adopt_peer(&name).await)
+        .await
+        .map_err(db_err)?;
+    let vpn = crate::vpn::converge_node(state, &name, crate::vpn::PeerConverge::Full).await?;
+    let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
+    Ok(json!({
+        "version": node.version,
+        "bootstrap": bootstrap.result["output"],
+        "setup": setup,
+        "roles_added": target.roles,
+        "vpn": vpn,
+        "timings_ms": {"bootstrap": ms(bootstrap.done_at), "first_heartbeat": ms(heartbeat)},
+    }))
+}
+
+/// Waits for the presence put that admits the node under the key this bootstrap issued.
+async fn wait_for_first_heartbeat(
+    state: &AppState,
+    node: &str,
+    keyed_at: DateTime<Utc>,
+    deadline: DateTime<Utc>,
+) -> Result<db::Node, String> {
+    let mut changes = state.presence.changes();
+    let until = tokio::time::Instant::now() + (deadline - Utc::now()).to_std().unwrap_or_default();
+    loop {
+        changes.mark_unchanged();
+        let record = load_node(node)
+            .await?
+            .ok_or_else(|| format!("node {node} was removed"))?;
+        if record.seal_key.is_some()
+            && state.presence.is_online(node)
+            && state
+                .presence
+                .last_seen(node)
+                .is_some_and(|at| at >= keyed_at)
+        {
+            return Ok(record);
+        }
+        if tokio::time::timeout_at(until, changes.changed())
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "no heartbeat from node {node} within {}s",
+                state.node_add_timeout.num_seconds()
+            ));
+        }
+    }
+}
+
+/// The SSH step: issues the node's NATS key (the seed lives only in this call and the node's file) and runs the
+/// bootstrap. Only a bootstrap that finished stores the key, in one transaction with the step's record: a refused
+/// bootstrap leaves the key the node's agent runs with, and a recorded bootstrap is never run again, so the key never
+/// changes after it. Until the key is stored, NATS refuses the new agent, which systemd starts again every 2 s.
+async fn bootstrap_node(
+    state: &AppState,
+    target: &Target,
+    operation: Uuid,
+) -> Result<db::OperationStep, crate::operations::JobError> {
+    let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
+    let output = state
+        .bootstrap
+        .run(target, &nats_seed)
+        .await
+        .map_err(|error| {
+            JobError::from(format!("bootstrap over SSH: {error}"))
+                .with_code("node.bootstrap_failed")
+        })?;
+    let keyed_at = Utc::now();
+    let done = db::OperationStep {
+        result: json!({"output": output, "keyed_at": keyed_at.to_rfc3339()}),
+        done_at: keyed_at,
+    };
+    crate::db::transaction(async |_| {
+        db::set_nats_key(&target.name, &nats_key).await?;
+        db::put_operation_step(operation, BOOTSTRAP_STEP, &done.result, done.done_at).await
+    })
+    .await
+    .map_err(db_err)?;
+    // The node's seal key is gone; its next presence put records the one its agent holds now.
+    state.presence.forget(&target.name);
+    Ok(done)
+}
+
+/// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.
+pub fn node_setup_params(login_user: &str, login_key: &str, harden_ssh: bool) -> Value {
+    json!({"login_user": login_user, "public_key": login_key, "harden_ssh": harden_ssh})
+}
+
+/// node.role_add: the agent acknowledges `role.add`; the role becomes active, or failed.
+pub async fn role_add(state: AppState, node: String, role: String) -> JobResult {
+    apply_role(&state, &node, &role, RoleDispatch::RequireOnline).await
+}
+
+#[derive(Clone, Copy)]
+enum RoleDispatch {
+    RequireOnline,
+    /// JetStream can deliver a resumed enrollment order even if the live presence view is empty.
+    Resume,
+}
+
+/// Sends `role.add` (always with the node's full [`orbit_proto::RoleSettings`], `{}` when empty, and the node's PKI
+/// when it serves sites, [`crate::pki::for_roles`];
+/// for `websocket`, also configures the Instance listener;
+/// for a role that makes the Instance bridge, also binds the node's services to it ([`rebind_bridge`])),
+/// then records the role `active` on success or `failed` if any step fails.
+async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDispatch) -> JobResult {
+    let outcome: JobResult = async {
+        if matches!(dispatch, RoleDispatch::RequireOnline) {
+            require_online(state, node)
+                .await
+                .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))?;
+        }
+        let mut out = install_role(state, node, role).await?;
+        if role == "websocket"
+            && let Some(apply_websocket) = state.hooks.apply_websocket
+        {
+            let registry = apply_websocket(state.clone(), node.to_owned())
+                .await
+                .map_err(|e| {
+                    e.map_message(|text| format!("websocket listener on {node}: {text}"))
+                })?;
+            match out.as_object_mut() {
+                Some(map) => {
+                    map.insert("registry".into(), registry);
+                }
+                None => out = json!({"role": out, "registry": registry}),
+            }
+        }
+        if BRIDGE_ROLES.contains(&role)
+            && let Some(rebind_bridge) = state.hooks.rebind_bridge
+        {
+            let rebound = rebind_bridge(state, node).await?;
+            match out.as_object_mut() {
+                Some(map) => {
+                    map.insert("bridge".into(), rebound);
+                }
+                None => out = json!({"role": out, "bridge": rebound}),
+            }
+        }
+        if role == "app-dev"
+            && let Some(publish_mailpit) = state.hooks.publish_mailpit
+        {
+            let record = load_node(node).await?.ok_or("node was removed")?;
+            publish_mailpit(state, &record).await?;
+        }
+        Ok(out)
+    }
+    .await;
+    let status = if outcome.is_ok() { "active" } else { "failed" };
+    db::set_role(node, role, status, Utc::now())
+        .await
+        .map_err(db_err)?;
+    outcome
+}
+
+/// Installs the role with the destination node's settings and PKI.
+pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult {
+    let Some(record) = load_node(node).await? else {
+        return Err(format!("role {role}: node was removed").into());
+    };
+    let mut params = json!({"role": role, "settings": record.settings});
+    // The role being added counts: its Caddy needs the PKI from its first install.
+    let roles = record
+        .roles
+        .iter()
+        .filter(|r| r.status != "removing")
+        .map(|r| r.role.as_str())
+        .chain([role]);
+    if let Some(pki) = crate::pki::for_roles(node, roles, &state.domain_suffix)
+        .await
+        .map_err(|e| format!("role {role}: {e}"))?
+    {
+        params["pki"] = json!(pki);
+    }
+    send_step(state, node, action::ROLE_ADD, role, params)
+        .await
+        .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))
+}
+
+/// The roles whose install makes the node's Instance bridge.
+const BRIDGE_ROLES: [&str; 2] = ["app-dev", "app-prod"];
+
+/// The `role.remove` params: with `purge`, the agent also deletes the data the role keeps.
+pub fn role_remove_params(role: &str, purge: bool) -> Value {
+    json!({"role": role, "purge": purge})
+}
+
+/// Whether an error from `send_action(ROLE_REMOVE)` is a refusal before the agent changed anything
+/// on the host, so restoring the role's previous status is safe. Any other failure (a mid-removal
+/// step failure such as `caddy-reload`, or a send timeout / bus error where the agent may have
+/// stopped services or deleted files) leaves the host partially removed and must mark the role
+/// `failed` and drop its routing record.
+pub fn role_remove_unchanged_refusal(error: &str) -> bool {
+    const CODES: &[&str] = &[
+        "instance.host_busy",
+        "host.lock_busy",
+        "websocket.removal_refused",
+    ];
+    const PHRASES: &[&str] = &[
+        "seal the order for node ",
+        "order expired before the node ran it",
+        "the order's params do not open with this node's seal key",
+        "unknown action kind:",
+        "params.role is required",
+        "unknown role:",
+        "params.purge must be a boolean",
+    ];
+    CODES.iter().any(|code| {
+        error.starts_with(code)
+            || error.contains(&format!(": {code}:"))
+            || error.contains(&format!(" {code}:"))
+            || error.contains(&format!("\n{code}:"))
+    }) || PHRASES.iter().any(|phrase| error.contains(phrase))
+}
+
+/// node.role_remove: the agent acknowledges `role.remove`; then the role is deleted. Refusals
+/// before contact (`role_refusal`, `require_online`, missing seal key) and agent refusals before
+/// any host change (`instance.host_busy`, `host.lock_busy`, expired/unopened orders, invalid
+/// params) restore the role's `previous` status. Any other failure marks the role `failed` and
+/// deletes its routing record (`websocket_nodes` for `websocket`), matching Orbit's
+/// `NodeRoleRemovalProjection`. Removing a role that makes the Instance bridge then binds the node's services to the
+/// bridge as it is now ([`rebind_bridge`]).
+pub async fn role_remove(
+    state: AppState,
+    node: String,
+    role: String,
+    purge: bool,
+    previous: String,
+) -> JobResult {
+    let refused = db::node_removal::role_refusal(&node, &role)
+        .await
+        .map_err(db_err)?
+        .map(|r| JobError::coded(r.code, r.message));
+    let ready = match refused {
+        Some(refused) => Err(refused),
+        None => match require_online(&state, &node).await {
+            Ok(()) => match db::node_seal_key(&node).await.map_err(db_err)? {
+                None => Err(format!("node {node} not found").into()),
+                Some(None) => Err(format!(
+                    "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+                )
+                .into()),
+                Some(Some(_)) => Ok(()),
+            },
+            Err(e) => Err(e),
+        },
+    };
+    let (res, unchanged) = match ready {
+        Ok(()) => {
+            let params = role_remove_params(&role, purge);
+            let res = send_action(&state, &node, action::ROLE_REMOVE, params).await;
+            let unchanged =
+                matches!(&res, Err(err) if role_remove_unchanged_refusal(err.message()));
+            (res, unchanged)
+        }
+        Err(e) => (Err(e), true),
+    };
+    let res = match res {
+        Ok(out) if role == "app-dev" => {
+            if let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit {
+                withdraw_mailpit(&state, &node, &out).await.map(|()| out)
+            } else {
+                Ok(out)
+            }
+        }
+        res => res,
+    };
+    match &res {
+        Ok(_) => db::delete_role(&node, &role).await.map_err(db_err)?,
+        Err(_) if unchanged => db::set_role(&node, &role, &previous, Utc::now())
+            .await
+            .map_err(db_err)?,
+        Err(_) => db::fail_role_removal(&node, &role, Utc::now())
+            .await
+            .map_err(db_err)?,
+    }
+    let mut out = res?;
+    // The bridge may be gone: the node's services stop binding an address that no longer exists.
+    if BRIDGE_ROLES.contains(&role.as_str())
+        && let Some(rebind_bridge) = state.hooks.rebind_bridge
+    {
+        let rebound = rebind_bridge(&state, &node).await?;
+        match out.as_object_mut() {
+            Some(map) => {
+                map.insert("bridge".into(), rebound);
+            }
+            None => out = json!({"role": out, "bridge": rebound}),
+        }
+    }
+    Ok(out)
+}
+
+/// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
+const NODE_REMOVE_STEP: &str = "node.remove";
+
+/// Roles protected from node removal on checked-in nodes (`gateway`, `vpn`).
+const PROTECTED_NODE_ROLES: &[&str] = &["gateway", "vpn"];
+
+fn role_remove_step(role: &str) -> String {
+    format!("role.remove.{role}")
+}
+
+/// Every non-protected role assigned to a node (in any status, including `failed`, matching
+/// Orbit's `NodeRemovalPlan::build`) to remove on the host before `node.remove`, in Orbit's
+/// canonical role order (matching [`crate::converge::plan`]).
+fn removal_roles(roles: &[db::Role]) -> Vec<String> {
+    ROLES
+        .iter()
+        .filter(|role| {
+            !PROTECTED_NODE_ROLES.contains(*role)
+                && roles.iter().any(|assigned| assigned.role == **role)
+        })
+        .map(|role| (*role).to_owned())
+        .collect()
+}
+
+/// node.remove: checks Orbit's removal guards again and claims the node in one transaction, so no record can be placed
+/// on it from then on. Without `offline`, it claims every non-protected assigned role (`removing`), removes each on
+/// the online agent in Orbit's role order (each under its own resumable step and stable order id
+/// `<op>.role.remove.<role>`, deleting the role and its `websocket_nodes` row in one transaction with its step
+/// record once `role.remove` succeeds), and then sends `node.remove` (which stops the agent itself). An offline node
+/// refuses with `node.unreachable`; a failure after claiming leaves already-removed roles deleted, marks every
+/// remaining claimed role `failed` (matching Orbit's `NodeRemovalRecords::fail`), frees the claim, and keeps the node.
+/// On success, the node is deleted with its own configuration.
+pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
+    let Some(record) = load_node(&node).await? else {
+        return Err(format!("node {node} not found").into());
+    };
+    if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now())
+        .await
+        .map_err(db_err)?
+    {
+        return Err(JobError::coded(refused.code, refused.message));
+    }
+    let (agent, roles_removed) = if offline {
+        (None, Vec::new())
+    } else {
+        let roles_to_remove = removal_roles(&record.roles);
+        match remove_online_node(&state, &node, &roles_to_remove).await {
+            Ok((agent, roles_removed)) => (Some(agent), roles_removed),
+            Err(e) => {
+                crate::db::transaction(async |_| {
+                    db::fail_removing_roles(&node, &roles_to_remove).await?;
+                    db::node_removal::release(&node).await
+                })
+                .await
+                .map_err(db_err)?;
+                return Err(e);
+            }
+        }
+    };
+    db::node_removal::delete(&node, offline)
+        .await
+        .map_err(db_err)?;
+    state.presence.forget(&node);
+    state.node_states.forget(&node);
+    crate::vpn::refresh(&state).await;
+    Ok(json!({
+        "contacted": agent.is_some(),
+        "agent": agent,
+        "roles_removed": roles_removed,
+    }))
+}
+
+async fn remove_online_node(
+    state: &AppState,
+    node: &str,
+    roles_to_remove: &[String],
+) -> Result<(Value, Vec<String>), JobError> {
+    let operation = current_operation();
+    let mut pending_roles = Vec::with_capacity(roles_to_remove.len());
+    for role in roles_to_remove {
+        let step = role_remove_step(role);
+        let already_done = match operation {
+            Some(op) => db::operation_step(op, &step)
+                .await
+                .map_err(db_err)?
+                .is_some(),
+            None => false,
+        };
+        if !already_done {
+            pending_roles.push(role.clone());
+        }
+    }
+    if !pending_roles.is_empty() {
+        require_node_remove_online(state, node).await?;
+        let now = Utc::now();
+        crate::db::transaction(async |_| {
+            for role in &pending_roles {
+                db::set_role(node, role, "removing", now).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    for role in &pending_roles {
+        let step = role_remove_step(role);
+        require_node_remove_online(state, node).await?;
+        let out = send_step(
+            state,
+            node,
+            action::ROLE_REMOVE,
+            role,
+            role_remove_params(role, false),
+        )
+        .await?;
+        if role == "app-dev"
+            && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
+        {
+            withdraw_mailpit(state, node, &out).await?;
+        }
+        crate::db::transaction(async |_| {
+            db::delete_role(node, role).await?;
+            if let Some(op) = operation {
+                db::put_operation_step(op, &step, &out, Utc::now()).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    let done_agent = match operation {
+        Some(op) => db::operation_step(op, NODE_REMOVE_STEP)
+            .await
+            .map_err(db_err)?
+            .map(|done| done.result),
+        None => None,
+    };
+    let agent = match done_agent {
+        Some(done) => done,
+        None => {
+            require_node_remove_online(state, node).await?;
+            let out = send_action(state, node, action::NODE_REMOVE, json!({})).await?;
+            if let Some(op) = operation {
+                db::put_operation_step(op, NODE_REMOVE_STEP, &out, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
+            out
+        }
+    };
+    // Roles deleted before a Gateway restart are no longer in `node_roles`, so include any role
+    // whose `role.remove.<role>` step is recorded on this Operation.
+    let roles_removed = match operation {
+        Some(op) => {
+            let mut removed = Vec::new();
+            for role in ROLES {
+                if PROTECTED_NODE_ROLES.contains(role) {
+                    continue;
+                }
+                if roles_to_remove.iter().any(|r| r == role)
+                    || db::operation_step(op, &role_remove_step(role))
+                        .await
+                        .map_err(db_err)?
+                        .is_some()
+                {
+                    removed.push((*role).to_owned());
+                }
+            }
+            removed
+        }
+        None => roles_to_remove.to_vec(),
+    };
+    Ok((agent, roles_removed))
+}
+
+async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), JobError> {
+    match online(state, node).await? {
+        Some(true) => Ok(()),
+        _ => Err(JobError::coded(
+            "node.unreachable",
+            "The Node does not answer. Remove it with offline and force.",
+        )),
+    }
+}

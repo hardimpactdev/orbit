@@ -1,0 +1,785 @@
+//! The Gateway's firewall rules: what it checks before it sends a rule to a node, and how it reads the node's answer.
+//!
+//! - Input in canonical form: [`normalize_port`] (`80:80` is `80`, no leading zeros), [`normalize_source`] (host bits
+//!   masked, no `/32` or `/128` on a host), an omitted protocol is `any`. The agent refuses any other form.
+//! - [`protected`]: the ports Orbit reserves on a node. A deny never covers one ([`guard`]).
+//! - [`drift`] and [`unmatched`]: a rule compared with the table the agent read back (`firewall.list`).
+//! - [`error`]: the agent's `firewall.*` codes as the API's `firewall_rule.*` codes.
+//!
+//! Ported from the old Rust Gateway (`firewall.rs`: `validated`, `normalize_port`, `normalize_source`, `within`;
+//! `firewall_deny.rs`: `guard`, `overlaps`; `firewall_policy.rs`: `order`, `overlap`, `contains`) and Orbit's
+//! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on branch
+//! `feat/gateway-rust-migration` (`e3644ad`) of hardimpactdev/orbit.
+
+use std::net::IpAddr;
+use std::num::NonZeroU16;
+
+use orbit_proto::firewall::{Report, TransportPorts};
+
+use orbit_proto::role_settings::{
+    DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
+    DEFAULT_MAILPIT_UI_PORT,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::db::firewall::{Rule, drift};
+
+/// The longest label, as Orbit.
+pub const LABEL_MAX: usize = 255;
+
+/// `FirewallPort::normalize`, then one port for a range of one: `08000:08100` is `8000:8100`, `80:80` is `80`. `None`
+/// for a port outside 1 to 65535 or a range that is not ordered.
+pub fn normalize_port(port: &str) -> Option<String> {
+    let number = |d: &str| {
+        (!d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| d.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| (1..=65_535).contains(n))
+    };
+    let (start, end) = match port.split_once(':') {
+        None => (number(port)?, None),
+        Some((a, b)) => (number(a)?, Some(number(b)?)),
+    };
+    match end {
+        None => Some(start.to_string()),
+        Some(end) if end == start => Some(start.to_string()),
+        Some(end) if end > start => Some(format!("{start}:{end}")),
+        Some(_) => None,
+    }
+}
+
+/// `FirewallSource::normalize`: `any`, a canonical address, or a network with its host bits masked. `None` otherwise.
+pub fn normalize_source(source: &str) -> Option<String> {
+    if source == "any" {
+        return Some(source.to_owned());
+    }
+    let (address, prefix) = source
+        .split_once('/')
+        .map_or((source, None), |(a, p)| (a, Some(p)));
+    let address: IpAddr = address.parse().ok()?;
+    let width: u32 = if address.is_ipv4() { 32 } else { 128 };
+    let Some(prefix) = prefix else {
+        return Some(address.to_string());
+    };
+    if prefix.is_empty()
+        || prefix.len() > 3
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let bits: u32 = prefix.parse().ok()?;
+    if bits > width {
+        return None;
+    }
+    let network = masked(address, bits);
+    Some(if bits == width {
+        network.to_string()
+    } else {
+        format!("{network}/{bits}")
+    })
+}
+
+fn masked(address: IpAddr, bits: u32) -> IpAddr {
+    match address {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            IpAddr::V4((u32::from(a) & mask).into())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            IpAddr::V6((u128::from(a) & mask).into())
+        }
+    }
+}
+
+/// `tcp`, `udp` or `any`; an omitted protocol is `any`.
+pub fn normalize_protocol(protocol: Option<&str>) -> Option<&'static str> {
+    match protocol {
+        None | Some("any") => Some("any"),
+        Some("tcp") => Some("tcp"),
+        Some("udp") => Some("udp"),
+        Some(_) => None,
+    }
+}
+
+/// One port Orbit keeps open on a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Protected {
+    /// What keeps it open, such as `ssh` or `nats`.
+    pub name: &'static str,
+    /// The role that needs it, or none for every node.
+    pub role: Option<String>,
+    pub port: String,
+    pub protocol: &'static str,
+    /// Always `any`.
+    pub source: &'static str,
+}
+
+fn entry(name: &'static str, role: Option<&str>, port: u16, protocol: &'static str) -> Protected {
+    Protected {
+        name,
+        role: role.map(str::to_owned),
+        port: port.to_string(),
+        protocol,
+        source: "any",
+    }
+}
+
+/// The default UDP listen port of the WireGuard tunnel and hub.
+pub const DEFAULT_WIREGUARD_PORT: u16 = 51820;
+
+/// The listen ports of the configured Gateway and its transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayPorts {
+    api: u16,
+    nats: NonZeroU16,
+    agent_nats: NonZeroU16,
+    realtime: Option<NonZeroU16>,
+    wireguard: NonZeroU16,
+}
+
+impl GatewayPorts {
+    /// The transport floor sent with node configuration.
+    pub fn transport(self) -> TransportPorts {
+        TransportPorts {
+            nats: self.nats,
+            agent_nats: self.agent_nats,
+            realtime: self.realtime,
+            wireguard: Some(self.wireguard),
+        }
+    }
+
+    /// Attaches transport configuration to orders that configure the node.
+    pub fn configure_order(
+        self,
+        kind: &str,
+        params: &mut Value,
+    ) -> Result<(), orbit_proto::ActionError> {
+        use orbit_proto::action;
+
+        match kind {
+            action::NODE_CONVERGE
+            | action::ROLE_ADD
+            | action::ROLE_REMOVE
+            | action::VPN_CONVERGE => {}
+            _ => return Ok(()),
+        }
+        let params = params
+            .as_object_mut()
+            .ok_or("node configuration params must be an object")?;
+        params.insert(
+            "transport_ports".into(),
+            serde_json::json!(self.transport()),
+        );
+        Ok(())
+    }
+
+    /// Reads the API and transport ports using the same address parsers as their clients.
+    ///
+    /// # Errors
+    /// Returns an error naming the configuration key when a listen or server address is invalid.
+    pub fn from_config(
+        listen: &str,
+        nats: &str,
+        agent_nats: &str,
+        realtime: Option<&str>,
+        wireguard: u16,
+    ) -> anyhow::Result<Self> {
+        let (_, api) = crate::app::listen_address(listen)?;
+        let nats_port = |url: &str, name: &str| {
+            url.parse::<async_nats::ServerAddr>()
+                .ok()
+                .filter(|addr| !addr.host().is_empty())
+                .and_then(|addr| NonZeroU16::new(addr.port()))
+                .ok_or_else(|| anyhow::anyhow!("{name} must name a valid NATS server address"))
+        };
+        let wireguard = NonZeroU16::new(wireguard).ok_or_else(|| {
+            anyhow::anyhow!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535")
+        })?;
+        Ok(Self {
+            api,
+            nats: nats_port(nats, "ORBIT_NATS_URL")?,
+            agent_nats: nats_port(agent_nats, "ORBIT_AGENT_NATS_URL")?,
+            realtime: realtime
+                .map(|url| nats_port(url, "ORBIT_REALTIME_URL"))
+                .transpose()?,
+            wireguard,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl Default for GatewayPorts {
+    fn default() -> Self {
+        Self::from_config(
+            "127.0.0.1:8080",
+            "nats://127.0.0.1:4222",
+            "nats://127.0.0.1:4222",
+            None,
+            DEFAULT_WIREGUARD_PORT,
+        )
+        .expect("default Gateway firewall ports")
+    }
+}
+
+/// The effective SSH, Caddy and Mailpit ports of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodePorts {
+    pub ssh: u16,
+    pub http: u16,
+    pub https: u16,
+    pub mailpit_smtp: u16,
+    pub mailpit_ui: u16,
+}
+
+impl Default for NodePorts {
+    fn default() -> Self {
+        Self {
+            ssh: 22,
+            http: DEFAULT_CADDY_HTTP_PORT,
+            https: DEFAULT_CADDY_HTTPS_PORT,
+            mailpit_smtp: DEFAULT_MAILPIT_SMTP_PORT,
+            mailpit_ui: DEFAULT_MAILPIT_UI_PORT,
+        }
+    }
+}
+
+impl NodePorts {
+    /// Reads SSH from `node.add` and role ports from current `RoleSettings`, including their defaults.
+    pub fn for_node(node_add_input: &Value, settings: &orbit_proto::RoleSettings) -> Self {
+        let d = Self::default();
+        let ssh = node_add_input["ssh_port"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(d.ssh);
+        Self {
+            ssh,
+            http: settings.caddy_http_port.unwrap_or(d.http),
+            https: settings.caddy_https_port.unwrap_or(d.https),
+            mailpit_smtp: settings.mailpit_smtp_port.unwrap_or(d.mailpit_smtp),
+            mailpit_ui: settings.mailpit_ui_port.unwrap_or(d.mailpit_ui),
+        }
+    }
+}
+
+/// The protected-port catalog used by deny admission and the `managed` list.
+pub fn protected(
+    roles: &[String],
+    gateway: GatewayPorts,
+    ports: NodePorts,
+    database_ports: &[u16],
+) -> Vec<Protected> {
+    let mut out = vec![entry("ssh", None, 22, "tcp")];
+    if ports.ssh != 22 {
+        out.push(entry("ssh", None, ports.ssh, "tcp"));
+    }
+    out.push(entry("wireguard", None, gateway.wireguard.get(), "udp"));
+    for role in roles {
+        let role = role.as_str();
+        let tcp = |name, port| entry(name, Some(role), port, "tcp");
+        if matches!(role, "ingress" | "app-dev" | "app-prod" | "websocket") {
+            out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
+        }
+        match role {
+            "gateway" => {
+                let mut seen = std::collections::BTreeSet::new();
+                for (name, port) in [
+                    ("nats", Some(gateway.nats)),
+                    ("gateway-api", NonZeroU16::new(gateway.api)),
+                    ("nats-agent", Some(gateway.agent_nats)),
+                    ("nats-ws", gateway.realtime),
+                ] {
+                    if let Some(port) = port.filter(|&p| seen.insert(p)) {
+                        out.push(tcp(name, port.get()));
+                    }
+                }
+            }
+            "vpn" => out.extend([
+                entry("wireguard-hub", Some(role), gateway.wireguard.get(), "udp"),
+                entry("private-dns", Some(role), 53, "any"),
+            ]),
+            "ingress" => {
+                for (name, port) in [
+                    ("http", DEFAULT_CADDY_HTTP_PORT),
+                    ("https", DEFAULT_CADDY_HTTPS_PORT),
+                ] {
+                    if port != ports.http && port != ports.https {
+                        out.push(tcp(name, port));
+                    }
+                }
+            }
+            "app-dev" => out.extend([
+                tcp("mailpit-smtp", ports.mailpit_smtp),
+                tcp("mailpit-ui", ports.mailpit_ui),
+            ]),
+            "websocket" => {
+                let port = crate::operations::attach::REVERB_PORT;
+                if port != ports.http && port != ports.https {
+                    out.push(tcp("reverb", port));
+                }
+            }
+            "database" => out.extend(
+                database_ports
+                    .iter()
+                    .map(|&port| tcp("database-server", port)),
+            ),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn bounds(port: &str) -> Option<(u32, u32)> {
+    let (start, end) = port.split_once(':').unwrap_or((port, port));
+    Some((start.parse().ok()?, end.parse().ok()?))
+}
+
+/// `FirewallProtectedPorts::overlaps`: two ports or ranges share a port. A side that does not parse counts as
+/// overlapping, so a malformed entry refuses the deny instead of turning the guard off.
+fn overlaps(left: &str, right: &str) -> bool {
+    match (bounds(left), bounds(right)) {
+        (Some(a), Some(b)) => a.0 <= b.1 && b.0 <= a.1,
+        _ => true,
+    }
+}
+
+/// `FirewallProtectedPorts::guard`: the first protected entry a deny on `port` would cover, whatever its source and
+/// protocol.
+pub fn guard<'a>(protected: &'a [Protected], port: &str) -> Option<&'a Protected> {
+    protected.iter().find(|p| overlaps(&p.port, port))
+}
+
+/// Whether two rules can match the same packet by protocol and port.
+fn overlap(a_protocol: &str, a_port: &str, b_protocol: &str, b_port: &str) -> bool {
+    if a_protocol != "any" && b_protocol != "any" && a_protocol != b_protocol {
+        return false;
+    }
+    if a_port == "any" || b_port == "any" {
+        return true;
+    }
+    match (bounds(a_port), bounds(b_port)) {
+        (Some(a), Some(b)) => a.0 <= b.1 && b.0 <= a.1,
+        _ => false,
+    }
+}
+
+fn network(source: &str) -> Option<(Vec<u8>, u32)> {
+    let (address, bits) = source
+        .split_once('/')
+        .map_or((source, None), |(a, b)| (a, Some(b)));
+    let ip: IpAddr = address.parse().ok()?;
+    let bytes = match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    let max = u32::try_from(bytes.len() * 8).ok()?;
+    let bits = bits.map_or(Some(max), |b| b.parse().ok())?;
+    Some((bytes, bits))
+}
+
+/// `FirewallRuleOrder::contains`: whether `wide` strictly contains `narrow`.
+pub fn contains(wide: &str, narrow: &str) -> bool {
+    if wide == narrow {
+        return false;
+    }
+    if wide == "any" {
+        return true;
+    }
+    if narrow == "any" {
+        return false;
+    }
+    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (network(wide), network(narrow))
+    else {
+        return false;
+    };
+    if wide.len() != narrow.len() || narrow_bits < wide_bits {
+        return false;
+    }
+    let whole = usize::try_from(wide_bits / 8).unwrap_or(usize::MAX);
+    let rest = wide_bits % 8;
+    if wide.get(..whole) != narrow.get(..whole) {
+        return false;
+    }
+    if rest == 0 {
+        return true;
+    }
+    let mask = 0xFFu8 << (8 - rest);
+    wide.get(whole)
+        .zip(narrow.get(whole))
+        .is_some_and(|(w, n)| w & mask == n & mask)
+}
+
+/// `FirewallRuleOrder::sort`: the node's rules in the order its table checks them. By id, each placed above the first
+/// earlier rule that overlaps it with a broader source, so one address sits above a CIDR above `any`, allow or deny
+/// alike. The agent renders the table in the same order.
+pub fn ordered(rules: Vec<Rule>) -> Vec<Rule> {
+    let mut created = rules;
+    created.sort_by_key(|r| r.id);
+    let mut placed: Vec<Rule> = Vec::with_capacity(created.len());
+    for rule in created {
+        let at = placed
+            .iter()
+            .position(|other| {
+                overlap(&rule.protocol, &rule.port, &other.protocol, &other.port)
+                    && contains(&other.source, &rule.source)
+            })
+            .unwrap_or(placed.len());
+        placed.insert(at, rule);
+    }
+    placed
+}
+
+/// The table's name for a rule (the agent's `FirewallRule::comment`).
+fn comment(id: i64) -> String {
+    format!("orbit:rule-{id}")
+}
+
+/// How the table compares with a rule: `in_sync` when its lines are exactly the rule's (one per protocol),
+/// `missing_on_node` when it has none, `changed_on_node` when they differ.
+pub fn drift(rule: &Rule, listed: &Report) -> &'static str {
+    let name = comment(rule.id);
+    let mut live: Vec<(&str, &str, &str, &str)> = listed
+        .live
+        .iter()
+        .filter(|line| line.direction == "in")
+        .filter(|l| l.comment == name)
+        .map(|l| {
+            (
+                l.action.as_str(),
+                l.protocol.as_str(),
+                l.port.as_str(),
+                l.source.as_str(),
+            )
+        })
+        .collect();
+    if live.is_empty() {
+        return drift::MISSING_ON_NODE;
+    }
+    let protocols: &[&str] = match rule.protocol.as_str() {
+        "any" => &["tcp", "udp"],
+        "tcp" => &["tcp"],
+        _ => &["udp"],
+    };
+    let mut want: Vec<(&str, &str, &str, &str)> = protocols
+        .iter()
+        .map(|p| {
+            (
+                rule.action.as_str(),
+                *p,
+                rule.port.as_str(),
+                rule.source.as_str(),
+            )
+        })
+        .collect();
+    live.sort_unstable();
+    want.sort_unstable();
+    if live == want {
+        drift::IN_SYNC
+    } else {
+        drift::CHANGED_ON_NODE
+    }
+}
+
+/// The table's input rules no Gateway rule explains, each `unmanaged_on_node`.
+pub fn unmatched(rules: &[Rule], listed: &Report) -> Vec<Value> {
+    listed
+        .live
+        .iter()
+        .filter(|line| line.direction == "in")
+        .filter(|l| !rules.iter().any(|r| comment(r.id) == l.comment))
+        .map(|l| {
+            json!({"comment": l.comment, "action": l.action, "protocol": l.protocol, "port": l.port,
+                   "source": l.source, "drift": drift::UNMANAGED_ON_NODE})
+        })
+        .collect()
+}
+
+/// Translates the agent's firewall code to the public rule code.
+pub fn rule_failure(error: orbit_proto::ActionError) -> orbit_proto::ActionError {
+    let code = error.code();
+    if let Some(rest) = code.strip_prefix("firewall.") {
+        let public_code = format!(
+            "firewall_rule.{}",
+            rest.strip_prefix("rule_").unwrap_or(rest)
+        );
+        let agent_code = code.to_owned();
+        return error
+            .map_message(|text| text.replacen(&agent_code, &public_code, 1))
+            .with_code(public_code);
+    }
+    if code == orbit_proto::ACTION_FAILED {
+        return orbit_proto::ActionError::coded("firewall_rule.agent_failed", error);
+    }
+    error
+}
+
+/// The agent's error (`<code>: <detail>` or `<code>`) as the Operation's: a `firewall.*` code becomes
+/// `firewall_rule.*` (`firewall.rule_conflict` is `firewall_rule.conflict`); an error without a code is
+/// `firewall_rule.agent_failed`. Answers the code and the whole error text.
+pub fn error(agent: &str) -> (String, String) {
+    let (code, detail) = agent.split_once(": ").unwrap_or((agent, ""));
+    let is_code = !code.is_empty()
+        && code.contains('.')
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_');
+    let code = match code.strip_prefix("firewall.") {
+        Some(rest) if is_code => {
+            format!(
+                "firewall_rule.{}",
+                rest.strip_prefix("rule_").unwrap_or(rest)
+            )
+        }
+        _ if is_code => code.to_owned(),
+        _ => {
+            return (
+                "firewall_rule.agent_failed".into(),
+                format!("firewall_rule.agent_failed: {agent}"),
+            );
+        }
+    };
+    let text = if detail.is_empty() {
+        code.clone()
+    } else {
+        format!("{code}: {detail}")
+    };
+    (code, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[test]
+    fn node_and_hub_orders_carry_the_same_fleet_transport_ports() {
+        use orbit_proto::action;
+
+        let gateway = GatewayPorts::from_config(
+            "127.0.0.1:8080",
+            "nats://127.0.0.1:4252",
+            "nats://127.0.0.1:4253",
+            Some("wss://127.0.0.1:4254"),
+            51821,
+        )
+        .unwrap();
+
+        for kind in [
+            action::NODE_CONVERGE,
+            action::ROLE_ADD,
+            action::ROLE_REMOVE,
+            action::VPN_CONVERGE,
+        ] {
+            let mut params = json!({"listen_port": 51822});
+            gateway.configure_order(kind, &mut params).unwrap();
+            let ports: TransportPorts =
+                TransportPorts::deserialize(&params["transport_ports"]).unwrap();
+            assert_eq!(ports.nats.get(), 4252);
+            assert_eq!(ports.agent_nats.get(), 4253);
+            assert_eq!(ports.realtime.unwrap().get(), 4254);
+            assert_eq!(ports.wireguard.unwrap().get(), 51821);
+        }
+
+        let mut params = json!({"rule": {}});
+        gateway
+            .configure_order(action::FIREWALL_DENY, &mut params)
+            .unwrap();
+        assert_eq!(params, json!({"rule": {}}));
+    }
+
+    #[test]
+    fn ports_normalize_to_the_agents_form() {
+        assert_eq!(normalize_port("443").as_deref(), Some("443"));
+        assert_eq!(normalize_port("08000:08100").as_deref(), Some("8000:8100"));
+        assert_eq!(normalize_port("80:80").as_deref(), Some("80"));
+        for bad in ["0", "65536", "10:9", "1:", ":2", "a", "", "1:2:3", "123456"] {
+            assert_eq!(normalize_port(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn sources_normalize_as_orbit() {
+        for (source, expected) in [
+            ("10.0.0.1/", None),
+            ("10.0.0.1/+8", None),
+            ("10.0.0.1/08", None),
+            ("10.0.0.1/33", None),
+            ("::1/129", None),
+            (" any", None),
+            ("10.0.0.300", None),
+            ("any", Some("any")),
+            ("10.0.0.1", Some("10.0.0.1")),
+            ("10.0.0.1/0", Some("0.0.0.0/0")),
+            ("10.0.0.1/32", Some("10.0.0.1")),
+            ("192.0.2.99/24", Some("192.0.2.0/24")),
+            ("2001:0db8::1/64", Some("2001:db8::/64")),
+            ("2001:0db8::1/128", Some("2001:db8::1")),
+        ] {
+            assert_eq!(normalize_source(source).as_deref(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn an_omitted_protocol_is_any() {
+        assert_eq!(normalize_protocol(None), Some("any"));
+        assert_eq!(normalize_protocol(Some("any")), Some("any"));
+        assert_eq!(normalize_protocol(Some("tcp")), Some("tcp"));
+        assert_eq!(normalize_protocol(Some("icmp")), None);
+    }
+
+    #[test]
+    fn a_deny_never_covers_ssh_wireguard_nats_or_a_role_port() {
+        let p = protected(
+            &["gateway".into(), "app-dev".into(), "database".into()],
+            GatewayPorts::default(),
+            NodePorts::default(),
+            &[15432],
+        );
+        let hit = |port: &str| guard(&p, port).map(|e| e.name);
+        assert_eq!(hit("22"), Some("ssh"));
+        assert_eq!(hit("20:30"), Some("ssh"));
+        assert_eq!(hit("51820"), Some("wireguard"));
+        assert_eq!(hit("4222"), Some("nats"));
+        assert_eq!(hit("443"), Some("https"));
+        assert_eq!(hit("15000:16000"), Some("database-server"));
+        assert_eq!(hit("1:65535"), Some("ssh"));
+        assert_eq!(hit("8443"), None);
+        // NATS is protected only where the gateway role is.
+        assert_eq!(
+            guard(
+                &protected(&[], GatewayPorts::default(), NodePorts::default(), &[]),
+                "4222"
+            ),
+            None
+        );
+        // The node's SSH port from node:add and live Caddy ports from nodes.settings.
+        let settings = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        };
+        let ports = NodePorts::for_node(
+            &json!({"ssh_port": 2222, "http_port": 9080, "https_port": 9443}),
+            &settings,
+        );
+        let p = protected(&["app-dev".into()], GatewayPorts::default(), ports, &[]);
+        assert_eq!(guard(&p, "2222").map(|e| e.name), Some("ssh"));
+        assert_eq!(guard(&p, "8443").map(|e| e.name), Some("https"));
+        assert_eq!(guard(&p, "8480").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&p, "9080"), None);
+        assert_eq!(guard(&p, "443"), None);
+        // Clearing RoleSettings reverts Caddy ports to 80/443 without falling back to node.add.
+        let cleared = NodePorts::for_node(
+            &json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
+            &orbit_proto::RoleSettings::default(),
+        );
+        assert_eq!(
+            cleared,
+            NodePorts {
+                ssh: 2222,
+                http: 80,
+                https: 443,
+                ..NodePorts::default()
+            }
+        );
+        assert_eq!(
+            NodePorts::for_node(&json!({}), &orbit_proto::RoleSettings::default()),
+            NodePorts::default()
+        );
+        assert!(overlaps("ssh", "8443"));
+    }
+
+    fn rule(id: i64, action: &str, protocol: &str, port: &str, source: &str) -> Rule {
+        Rule {
+            id,
+            node: "n".into(),
+            label: None,
+            action: action.into(),
+            source: source.into(),
+            protocol: protocol.into(),
+            port: port.into(),
+            status: "active".into(),
+            error_code: None,
+            drift: drift::UNVERIFIABLE.into(),
+            drift_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn line(id: i64, action: &str, protocol: &str, port: &str, source: &str) -> Value {
+        json!({"action": action, "protocol": protocol, "port": port, "destination": "any", "source_port": "any",
+               "source": source, "direction": "in", "in_interface": null, "out_interface": null, "family": null,
+               "comment": format!("orbit:rule-{id}")})
+    }
+
+    #[test]
+    fn drift_compares_each_rule_with_its_lines() {
+        let out = json!({"table": "orbit_firewall", "present": true, "in_sync": true, "rules": [], "live": [
+            line(1, "allow", "tcp", "443", "10.0.0.0/8"),
+            line(2, "deny", "tcp", "5432", "any"),
+            line(2, "deny", "udp", "5432", "any"),
+            line(3, "allow", "tcp", "8080", "any"),
+            // The forward twin is not an input rule.
+            {"action": "allow", "protocol": "tcp", "port": "9000", "source": "any", "direction": "fwd", "comment": "orbit:rule-9", "destination": "any", "source_port": "any"},
+            line(7, "allow", "tcp", "9000", "any"),
+        ]});
+        let listed = serde_json::from_value(out).unwrap();
+        let rules = [
+            rule(1, "allow", "tcp", "443", "10.0.0.0/8"),
+            rule(2, "deny", "any", "5432", "any"),
+            rule(3, "allow", "tcp", "8081", "any"),
+            rule(4, "allow", "udp", "53", "any"),
+        ];
+        let drifts: Vec<_> = rules.iter().map(|r| drift(r, &listed)).collect();
+        assert_eq!(
+            drifts,
+            [
+                drift::IN_SYNC,
+                drift::IN_SYNC,
+                drift::CHANGED_ON_NODE,
+                drift::MISSING_ON_NODE
+            ]
+        );
+        let extra = unmatched(&rules, &listed);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0]["comment"], "orbit:rule-7");
+        assert_eq!(extra[0]["drift"], drift::UNMANAGED_ON_NODE);
+    }
+
+    #[test]
+    fn the_rule_order_is_the_agents() {
+        let rules = vec![
+            rule(1, "deny", "tcp", "5432", "any"),
+            rule(2, "allow", "tcp", "5432", "10.0.0.0/8"),
+            rule(3, "allow", "tcp", "5432", "10.1.2.3"),
+        ];
+        let ids: Vec<i64> = ordered(rules).iter().map(|r| r.id).collect();
+        assert_eq!(ids, [3, 2, 1]);
+        // Rules that cannot meet keep creation order: other protocol, other port.
+        let rules = vec![
+            rule(1, "deny", "udp", "53", "any"),
+            rule(2, "allow", "tcp", "53", "10.0.0.1"),
+            rule(3, "allow", "udp", "54", "10.0.0.1"),
+        ];
+        let ids: Vec<i64> = ordered(rules).iter().map(|r| r.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(contains("10.0.0.0/8", "10.1.2.3") && !contains("10.0.0.0/8", "any"));
+        assert!(contains("any", "::1") && !contains("10.0.0.0/8", "11.0.0.1"));
+    }
+
+    #[test]
+    fn firewall_rule_failures_have_public_codes() {
+        let failure = orbit_proto::ActionError::coded("firewall.apply_failed", "EPERM");
+        let mapped = rule_failure(failure);
+        assert_eq!(mapped.code(), "firewall_rule.apply_failed");
+        assert!(mapped.message().contains("EPERM"));
+        let offline = orbit_proto::ActionError::coded("node.offline", "node a is offline");
+        assert_eq!(rule_failure(offline).code(), "node.offline");
+    }
+}

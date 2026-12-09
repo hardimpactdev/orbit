@@ -1,0 +1,15 @@
+[package]
+name = "orbit-gateway-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-gateway-core = { path = "../gateway-core", features = ["test-fixtures"] }
+orbit-proto = { path = "../proto" }
+axum.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+time = "0.3"
+
+[lints]

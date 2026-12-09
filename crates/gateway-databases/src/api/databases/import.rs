@@ -1,0 +1,532 @@
+//! `database:import`: the caller uploads a PostgreSQL or MySQL dump (`.sql` or gzipped) as the request body; the
+//! Gateway streams it into the server node's in-bucket `<prefix>-in-<node>` ([`crate::objects`]), which only that node
+//! reads (through the Gateway's object relay), computing its SHA-256 and size as it goes, then sends one long
+//! `database.import` order. The agent loads the dump on its own order task, keeps the order alive with progress
+//! acknowledgements, and answers the load's result as the receipt. The job holds the server fence, the database and the
+//! object until the receipt arrives or the import's budget is spent; the object is deleted at the end, whatever the
+//! outcome.
+//!
+//! The Operation's result and error codes follow Orbit's `DatabaseImport::outcome`: success answers
+//! `{"exit_code": 0, "bytes_read", "tables"}`; a refusal or failure is `database.not_empty`,
+//! `database.import_login_failed`, `database.import_file_refused` or `database.import_failed`, its message ending in
+//! the `database_state`. The dump is never held whole in memory or written to the Gateway's disk.
+
+use crate::operations::JobError;
+
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::Path,
+    http::StatusCode,
+    response::Response,
+};
+use futures::{Stream, StreamExt as _};
+use laravel::container::Inject;
+pub(super) use laravel::http::middleware::LimitBody;
+use laravel::http::middleware::Timeout;
+use orbit_proto::action;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, ReadBuf};
+
+use super::{claim_server, ensure_no_running_server_op, find, kind, settled};
+use crate::locks::{Claim, Key, ResourceKind};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, accepted},
+    db::databases::Database,
+    operations::{self, JobResult},
+};
+
+/// The largest dump one import takes, compressed or not: the agent's `DUMP_MAX`.
+pub const DUMP_MAX: u64 = 4 * 1024 * 1024 * 1024;
+/// How long the upload may take. The route reads its body as a stream, so it lifts the framework's 2 MB body limit
+/// ([`LimitBody::none`]) and its 30-second timeout; [`DUMP_MAX`] bounds the body instead.
+pub(super) fn upload_timeout() -> Timeout {
+    Timeout::after(Duration::from_secs(3600))
+}
+
+/// The lock of one database record: its id and when it was made, so a record made again under the same id is another
+/// one. An import holds it; another import, a destroy, an update or a user change is refused while it does.
+fn key(d: &Database) -> Key {
+    Key::new(
+        ResourceKind::DatabaseImport,
+        format!("{}@{}", d.id, d.created_at.to_rfc3339()),
+    )
+}
+
+/// Whether an import holds the database.
+pub(super) fn busy(state: &AppState, d: &Database) -> bool {
+    state.locks.held(&key(d))
+}
+
+/// The request body as a reader that counts and hashes every byte it hands out and stops past [`DUMP_MAX`].
+struct Upload<S> {
+    stream: S,
+    pending: Bytes,
+    size: u64,
+    sha256: Sha256,
+    too_large: bool,
+    failed: bool,
+}
+
+impl<S> Upload<S>
+where
+    S: Stream<Item = Result<Bytes, axum::Error>> + Unpin,
+{
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            pending: Bytes::new(),
+            size: 0,
+            sha256: Sha256::new(),
+            too_large: false,
+            failed: false,
+        }
+    }
+
+    /// Reads ahead until the first two bytes are known: a gzip file starts with `1f 8b`. Answers whether the dump
+    /// is gzipped, or None for an empty body.
+    async fn sniff(&mut self) -> Result<Option<bool>, ()> {
+        let mut head = Vec::new();
+        while head.len() < 2 {
+            match self.stream.next().await {
+                Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+                Some(Err(_)) => {
+                    self.failed = true;
+                    return Err(());
+                }
+                None => break,
+            }
+        }
+        if head.is_empty() {
+            return Ok(None);
+        }
+        let gzip = head.starts_with(&[0x1f, 0x8b]);
+        self.pending = Bytes::from(head);
+        Ok(Some(gzip))
+    }
+
+    fn sha256_hex(&self) -> String {
+        self.sha256
+            .clone()
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+impl<S> AsyncRead for Upload<S>
+where
+    S: Stream<Item = Result<Bytes, axum::Error>> + Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while this.pending.is_empty() {
+            match Pin::new(&mut this.stream).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => this.pending = chunk,
+                Poll::Ready(Some(Err(err))) => {
+                    this.failed = true;
+                    return Poll::Ready(Err(io::Error::other(err)));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = this.pending.len().min(buf.remaining());
+        let chunk = this.pending.split_to(n);
+        this.size += n as u64;
+        if this.size > DUMP_MAX {
+            this.too_large = true;
+            return Poll::Ready(Err(io::Error::other("the dump is too large")));
+        }
+        this.sha256.update(&chunk);
+        buf.put_slice(&chunk);
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "database.import_too_large",
+        format!("a dump holds 1 to {DUMP_MAX} bytes"),
+    )
+}
+
+/// `POST /database-connections/{database}/import` with the dump as the body.
+pub(super) async fn import(
+    state: Inject<AppState>,
+    Path(slug): Path<String>,
+    body: Body,
+) -> ApiResult<Response> {
+    let d = find(&slug).await?;
+    let server = settled(&state, &d).await?;
+    if !matches!(d.driver.as_str(), "pgsql" | "mysql")
+        || d.status != "active"
+        || server.status != "active"
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.import_unsupported",
+            "The connection is not a PostgreSQL or MySQL database on an active Database server.",
+        ));
+    }
+    let mut params = serde_json::to_value(super::sql::login(&d, &server)?)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+    ensure_no_running_server_op(server.id).await?;
+    let hold = state.locks.try_claim([key(&d)]).map_err(|_| {
+        ApiError::conflict(
+            "operation.target_busy",
+            format!("database {slug} is importing"),
+        )
+    })?;
+    let mut upload = Upload::new(body.into_data_stream());
+    let gzip = match upload.sniff().await {
+        Ok(Some(gzip)) => gzip,
+        Ok(None) => return Err(too_large()),
+        Err(()) => return Err(upload_failed()),
+    };
+    let import = uuid::Uuid::new_v4().simple().to_string();
+    let object = format!("{import}{}", if gzip { ".sql.gz" } else { ".sql" });
+    let bucket = orbit_proto::object::in_bucket(&state.subject_prefix, &server.node);
+    if let Err(err) = crate::objects::put_for_node(&state, &server.node, &object, &mut upload).await
+    {
+        // A partial object went with the failed put, or leaves with the bucket's age limit.
+        return Err(if upload.too_large {
+            too_large()
+        } else if upload.failed {
+            upload_failed()
+        } else {
+            store_unavailable(err)
+        });
+    }
+    let (size, sha256) = (upload.size, upload.sha256_hex());
+    let dump = json!({"bucket": bucket, "name": object, "size": size, "sha256": sha256});
+    params["import"] = json!(import);
+    params["dump"] = dump.clone();
+    let input = json!({
+        "server_id": server.id,
+        "slug": d.slug, "server": server.slug, "database": d.database, "import": import, "dump": dump,
+    });
+    let node = server.node.clone();
+    let (op, claim) = match crate::api::transaction(async || {
+        let claim = claim_server(&state, server.id)?;
+        ensure_no_running_server_op(server.id).await?;
+        let op = operations::record(&server.node, kind::IMPORT, input).await?;
+        Ok((op, claim))
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            crate::objects::delete(&state, crate::objects::Place::In(&server.node), &object).await;
+            return Err(err);
+        }
+    };
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = job(s, node, hold, object, params).await;
+        drop(claim);
+        res
+    });
+    Ok(accepted(op))
+}
+
+fn upload_failed() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "database.import_upload_failed",
+        "the dump upload ended before the body was complete",
+    )
+}
+
+fn store_unavailable(err: String) -> ApiError {
+    tracing::error!(%err, "store database dump");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "database.import_store_unavailable",
+        "the Gateway could not store the dump",
+    )
+}
+
+async fn job(
+    state: AppState,
+    node: String,
+    hold: Claim,
+    object: String,
+    params: Value,
+) -> JobResult {
+    let res = load(&state, &node, params).await;
+    crate::objects::delete(&state, crate::objects::Place::In(&node), &object).await;
+    drop(hold);
+    res
+}
+
+/// Sends the one `database.import` order and waits for its receipt, the load's result, within the import's budget
+/// ([`operations::DATABASE_IMPORT_ACTION_TIMEOUT`]).
+async fn load(state: &AppState, node: &str, params: Value) -> JobResult {
+    let result = operations::send_action(state, node, action::DATABASE_IMPORT, params)
+        .await
+        .map_err(|err| {
+            JobError::coded(
+                "database.import_failed",
+                format_args!("{err} (database_state unknown)"),
+            )
+        })?;
+    outcome(&result)
+}
+
+/// Orbit's `DatabaseImport::outcome` for the agent's result.
+fn outcome(result: &Value) -> JobResult {
+    let state = result["database_state"].as_str().unwrap_or("unknown");
+    let number = |key: &str| {
+        result[key]
+            .as_i64()
+            .map_or("unknown".into(), |n| n.to_string())
+    };
+    match result["outcome"].as_str() {
+        Some("ok") => Ok(json!({
+            "exit_code": 0, "bytes_read": result["bytes_read"], "tables": result["tables"],
+        })),
+        Some("not_empty") => Err(JobError::coded(
+            "database.not_empty",
+            format_args!(
+                "the database already holds {} tables (database_state {state})",
+                number("tables")
+            ),
+        )),
+        Some("login_failed") => Err(JobError::coded(
+            "database.import_login_failed",
+            format_args!("the owner could not log in (database_state {state})"),
+        )),
+        Some("file_refused") => Err(JobError::coded(
+            "database.import_file_refused",
+            format_args!("the dump object is missing or its size differs (database_state {state})"),
+        )),
+        _ => Err(JobError::coded(
+            "database.import_failed",
+            format_args!(
+                "{} (database_state {state}, exit_code {}, bytes_read {}, tables {})",
+                result["error"].as_str().unwrap_or("the load failed"),
+                number("exit_code"),
+                number("bytes_read"),
+                number("tables"),
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::api::tests::GatewayRequests as _;
+    use axum::{body::BodyDataStream, http::Method};
+    use laravel::Application;
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+    use crate::{api::tests::state, db::databases as ddb};
+    use chrono::Utc;
+
+    fn hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn chunks(parts: &[&[u8]]) -> BodyDataStream {
+        let parts: Vec<Result<Bytes, axum::Error>> = parts
+            .iter()
+            .map(|p| Ok(Bytes::copy_from_slice(p)))
+            .collect();
+        Body::from_stream(futures::stream::iter(parts)).into_data_stream()
+    }
+
+    #[tokio::test]
+    async fn the_upload_counts_hashes_and_sniffs_gzip_while_it_streams() {
+        let mut upload = Upload::new(chunks(&[b"\x1f", b"\x8bgz-body", b"rest"]));
+        assert_eq!(upload.sniff().await, Ok(Some(true)));
+        let mut out = Vec::new();
+        upload.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"\x1f\x8bgz-bodyrest");
+        assert_eq!(upload.size, out.len() as u64);
+        assert_eq!(upload.sha256_hex(), hex(&out));
+
+        let mut plain = Upload::new(chunks(&[b"SET x = 1;\n"]));
+        assert_eq!(plain.sniff().await, Ok(Some(false)));
+        let mut empty = Upload::new(chunks(&[]));
+        assert_eq!(empty.sniff().await, Ok(None));
+    }
+
+    fn loading_agent_answer(
+        kind: &str,
+        _params: &Value,
+    ) -> Result<Value, orbit_proto::ActionError> {
+        match kind {
+            action::DATABASE_IMPORT => Ok(json!({
+                "outcome": "ok", "database_state": "done", "exit_code": 0, "bytes_read": 9, "tables": 2,
+            })),
+            _ => Ok(json!({})),
+        }
+    }
+
+    fn loading_agent() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(loading_agent_answer);
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// The import is one order; its receipt is the load's result.
+    #[laravel::test(app = loading_agent)]
+    async fn an_import_is_one_order_answered_by_its_receipt(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        super::super::tests::active_agent_pg_server(&agent).await;
+        let out = load(&s, "db", json!({})).await.unwrap();
+        assert_eq!(out, json!({"exit_code": 0, "bytes_read": 9, "tables": 2}));
+        let kinds: Vec<_> = agent.runs().into_iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [action::DATABASE_IMPORT]);
+        let order = &agent.wire_orders()[0].order;
+        let budget = order.expires_at - chrono::Utc::now();
+        assert!(
+            budget.to_std().unwrap() > orbit_proto::database_limits::IMPORT_LOAD,
+            "the order outlives the load: {budget}"
+        );
+    }
+
+    #[test]
+    fn outcomes_follow_orbits_codes() {
+        assert_eq!(
+            outcome(
+                &json!({"outcome": "ok", "database_state": "done", "exit_code": 0, "bytes_read": 9, "tables": 2})
+            ),
+            Ok(json!({"exit_code": 0, "bytes_read": 9, "tables": 2}))
+        );
+        for (result, code, state) in [
+            (
+                json!({"outcome": "not_empty", "database_state": "unchanged", "tables": 3}),
+                "database.not_empty",
+                "unchanged",
+            ),
+            (
+                json!({"outcome": "login_failed", "database_state": "unchanged"}),
+                "database.import_login_failed",
+                "unchanged",
+            ),
+            (
+                json!({"outcome": "file_refused", "database_state": "unchanged"}),
+                "database.import_file_refused",
+                "unchanged",
+            ),
+            (
+                json!({"outcome": "failed", "database_state": "partial", "exit_code": 1, "error": "ERROR 42P01 at line 7"}),
+                "database.import_failed",
+                "partial",
+            ),
+        ] {
+            let err = outcome(&result).unwrap_err();
+            assert!(err.message().starts_with(&format!("{code}: ")), "{err}");
+            assert!(
+                err.message().contains(&format!("database_state {state}")),
+                "{err}"
+            );
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_import_needs_an_active_database_and_a_dump(app: Application) {
+        let s = state(&app).await;
+        let send = |body: &'static [u8]| {
+            s.app
+                .request(Method::POST, "/api/v1/database-connections/shop/import")
+                .token("t")
+                .body(body)
+        };
+        assert_eq!(send(b"SELECT 1;").await.status(), StatusCode::NOT_FOUND);
+        let id = orbit_gateway_test_support::databases::active_database().await;
+        let d = || async { ddb::get_database("shop").await.unwrap().unwrap() };
+        // An empty body is no dump; the refusal comes before anything is stored.
+        let res = send(b"").await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(res.text().contains("database.import_too_large"));
+        assert!(!busy(&s, &d().await));
+        // A second import waits for the first.
+        let first = s.locks.try_claim([key(&d().await)]).unwrap();
+        let res = send(b"SELECT 1;").await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert!(res.text().contains("operation.target_busy"));
+        drop(first);
+        ddb::set_database_status(id, "failed", Utc::now())
+            .await
+            .unwrap();
+        let res = send(b"SELECT 1;").await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(res.text().contains("database.import_unsupported"));
+        // A dump past the framework's 2 MB body limit reaches the handler.
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/shop/import")
+            .token("t")
+            .body(vec![b';'; 3 * 1024 * 1024])
+            .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            res.text()
+        );
+        assert!(res.text().contains("database.import_unsupported"));
+
+        // A Valkey connection refuses SQL imports with database.import_unsupported.
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let vk_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "cache",
+                driver: "redis",
+                server_id: vk_server,
+                database: "0",
+                locale: None,
+                username: "cache",
+                password: "vk-secret",
+                acl_rules: Some(
+                    "on ~app:* resetchannels -@all +@read -@admin -@dangerous -function -script",
+                ),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(vk_id, "active", Utc::now())
+            .await
+            .unwrap();
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/cache/import")
+            .token("t")
+            .body(b"SELECT 1;".as_slice())
+            .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(res.text().contains("database.import_unsupported"));
+    }
+}

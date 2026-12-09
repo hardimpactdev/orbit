@@ -1,0 +1,834 @@
+//! Node convergence: the node states agents report, the node locks converges and role changes
+//! hold, and the rule that compares a node's reported state with its desired state.
+//!
+//! The Gateway sends a node work only for items whose reported state does not match: a role the
+//! node does not report in sync, a Tool not installed at its desired version. A node whose items
+//! all match gets no request. The Operation job that sends the work is in
+//! [`crate::operations::converge`].
+//!
+//! The same comparison is the node's drift record: [`items`] compares the newest report with
+//! what the node should have now, item by item, and [`health`] sums it up in one word. Node reads
+//! show both, so drift is visible whenever a report arrives, not only during a converge. See
+//! `dev/converge-contract.md`.
+
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use orbit_proto::firewall::{FirewallState, TransportPorts};
+use orbit_proto::{
+    Heartbeat, InstallOutcome, ROLES,
+    state::{DesiredTool, NodeState, STATE_FRESH_SECS},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{db, presence::Liveness};
+
+/// A node's state and when the bucket stored it.
+type Received = (Arc<NodeState>, DateTime<Utc>);
+
+/// A node report with the Gateway transport configuration used when comparing it for drift.
+#[derive(Debug)]
+pub struct Observation {
+    state: Arc<NodeState>,
+    transport_ports: Option<TransportPorts>,
+}
+
+impl Deref for Observation {
+    type Target = NodeState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+/// The newest state each node put into the node state bucket, fed by [`crate::presence`].
+#[derive(Clone, Default)]
+pub struct NodeStates {
+    reports: Arc<RwLock<HashMap<String, Received>>>,
+    transport_ports: Option<TransportPorts>,
+}
+
+impl NodeStates {
+    /// Creates a report store that compares nodes with the Gateway's configured transport ports.
+    pub fn with_transport_ports(transport_ports: TransportPorts) -> Self {
+        Self {
+            transport_ports: Some(transport_ports),
+            ..Self::default()
+        }
+    }
+
+    pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) {
+        self.reports
+            .write()
+            .expect("node state write lock is not poisoned")
+            .insert(state.node.clone(), (Arc::new(state), received_at));
+    }
+
+    /// Projects a converge receipt without making a journal replay look like a new observation.
+    pub fn record_receipt(&self, state: NodeState, now: DateTime<Utc>) {
+        let seen_at = state.observed_at.min(now);
+        if !is_fresh(seen_at, now) {
+            return;
+        }
+        let mut reports = self
+            .reports
+            .write()
+            .expect("node state write lock is not poisoned");
+        if reports
+            .get(&state.node)
+            .is_none_or(|(current, _)| state.observed_at > current.observed_at)
+        {
+            reports.insert(state.node.clone(), (Arc::new(state), seen_at));
+        }
+    }
+
+    pub fn forget(&self, node: &str) {
+        self.reports
+            .write()
+            .expect("node state write lock is not poisoned")
+            .remove(node);
+    }
+
+    /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
+    pub fn fresh(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
+        self.reports
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .filter(|(_, at)| is_fresh(*at, now))
+            .map(|(state, _)| state.as_ref().clone())
+    }
+
+    /// The node's newest state and when it arrived, however old.
+    pub fn newest(&self, node: &str) -> Option<(Observation, DateTime<Utc>)> {
+        let (state, at) = self
+            .reports
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .cloned()?;
+        Some((
+            Observation {
+                state,
+                transport_ports: self.transport_ports,
+            },
+            at,
+        ))
+    }
+}
+
+/// Whether a state that arrived at `at` still counts at `now`.
+pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - at < TimeDelta::seconds(STATE_FRESH_SECS)
+}
+
+/// A recorded Tool and whether Orbit can use observed state to settle it.
+#[derive(Debug, Clone)]
+pub struct WantedTool {
+    id: i64,
+    spec: DesiredTool,
+    owned: bool,
+    binary_sha256: Option<String>,
+}
+
+impl WantedTool {
+    fn is_agent(&self) -> bool {
+        self.spec.manager == db::tools::AGENT_MANAGER
+    }
+
+    fn observe<'a>(
+        &self,
+        state: Option<&'a NodeState>,
+        heartbeat: Option<&'a Heartbeat>,
+    ) -> ToolObservation<'a> {
+        let version = if self.is_agent() {
+            let Some(hb) = heartbeat.filter(|hb| {
+                hb.install
+                    .as_ref()
+                    .is_none_or(|install| install.outcome != InstallOutcome::Swapping)
+                    && (hb.runtime_version.is_some() || hb.sha256.is_some())
+            }) else {
+                return ToolObservation::default();
+            };
+            if let Some(version) = hb.runtime_version.as_deref()
+                && self.spec.accepts_version(version)
+            {
+                return match (self.binary_sha256.as_deref(), hb.sha256.as_deref()) {
+                    (Some(expected), Some(actual)) => ToolObservation {
+                        version: Some(version),
+                        matches: self.owned && expected == actual,
+                        verified: true,
+                        binary_drift: expected != actual,
+                    },
+                    _ => ToolObservation {
+                        version: Some(version),
+                        ..ToolObservation::default()
+                    },
+                };
+            }
+            hb.runtime_version.as_deref()
+        } else {
+            let Some(packages) = state.and_then(|s| s.tools.get(&self.spec.manager)) else {
+                return ToolObservation::default();
+            };
+            packages.get(&self.spec.package).map(String::as_str)
+        };
+        ToolObservation {
+            version: version.or(Some("absent")),
+            matches: self.owned && version.is_some_and(|v| self.spec.accepts_version(v)),
+            verified: true,
+            binary_drift: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolObservation<'a> {
+    version: Option<&'a str>,
+    matches: bool,
+    verified: bool,
+    binary_drift: bool,
+}
+
+/// What a node should have.
+#[derive(Debug, Clone)]
+pub struct Desired {
+    /// Roles to converge, in any order.
+    pub roles: Vec<String>,
+    /// Tools to check or converge.
+    pub tools: Vec<WantedTool>,
+    /// Canonical SHA-256 digest of the node's [`orbit_proto::RoleSettings`] (including the empty
+    /// default set). A node whose reported `role_settings` digest differs needs its roles
+    /// converged.
+    pub role_settings: String,
+    /// The [`orbit_proto::pki::NodePki::digest`] the node should report, for a node that serves sites. A node whose
+    /// reported `pki` differs needs its roles converged. `None` compares nothing.
+    pub pki: Option<String>,
+    /// Gateway transport configuration, when planning a converge.
+    pub transport_ports: Option<TransportPorts>,
+}
+
+impl Default for Desired {
+    fn default() -> Self {
+        Self {
+            roles: Vec::new(),
+            tools: Vec::new(),
+            role_settings: orbit_proto::RoleSettings::default().digest(),
+            pki: None,
+            transport_ports: None,
+        }
+    }
+}
+
+impl Desired {
+    /// Whether the node's reported role settings and PKI are the desired ones.
+    fn settings_match(&self, s: &NodeState) -> bool {
+        s.role_settings.as_deref() == Some(self.role_settings.as_str())
+            && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
+    }
+}
+
+/// What a node should have now: every assigned role that is not being removed, and every Tool
+/// it records. The PKI is compared only by a converge, which can issue it.
+pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
+    Desired {
+        roles: node
+            .roles
+            .iter()
+            .filter(|r| r.status != "removing")
+            .map(|r| r.role.clone())
+            .collect(),
+        tools: desired_tools(tools),
+        role_settings: node.settings.digest(),
+        pki: None,
+        transport_ports: None,
+    }
+}
+
+/// Builds the Tools to compare from the node's Tool records.
+pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            desired_tool(tool).map(|spec| WantedTool {
+                id: tool.id,
+                spec,
+                owned: tool.owned,
+                binary_sha256: tool.confirmed_agent_binary().map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
+/// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
+/// before its version is pinned (there is nothing to send it).
+pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
+    if tool.is_removing() || (tool.is_core() && tool.release.is_none()) {
+        return None;
+    }
+    Some(DesiredTool {
+        manager: tool.manager.clone(),
+        package: tool.package.clone(),
+        desired_version: tool.desired_version.clone(),
+        version_constraint: tool.version_constraint.clone(),
+    })
+}
+
+/// One item of a node in its drift record.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Item {
+    /// `role` or `tool`.
+    pub family: &'static str,
+    /// The role name, or `<manager>/<package>`.
+    pub resource: String,
+    /// `in_sync` or `absent` for a role; the desired version or `any` for a Tool.
+    pub expected: String,
+    /// `in_sync`, `drifted`, `changed` (its steps changed since the last apply), `not_applied` or
+    /// `absent` for a role; the installed version or `absent` for a Tool; `null` when unknown.
+    pub observed: Option<String>,
+    pub matches: bool,
+    /// The newest report cannot show this item: there is no fresh report, or it does not cover
+    /// the item's Tool Manager.
+    pub unverifiable: bool,
+    /// The steps that drifted, for a role.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<String>,
+}
+
+/// Compares `desired` with `observed` (a fresh report, or `None`) item by item. A role the node
+/// reports but should not have is an item that expects it `absent`.
+pub fn items(
+    desired: &Desired,
+    observed: Option<&Observation>,
+    heartbeat: Option<&Heartbeat>,
+) -> Vec<Item> {
+    let ports = desired
+        .transport_ports
+        .or_else(|| observed.and_then(|report| report.transport_ports));
+    compare_items(desired, observed.map(Observation::deref), heartbeat, ports)
+}
+
+fn compare_items(
+    desired: &Desired,
+    observed: Option<&NodeState>,
+    heartbeat: Option<&Heartbeat>,
+    ports: Option<TransportPorts>,
+) -> Vec<Item> {
+    let mut out = Vec::new();
+    let settings_match = |s: &NodeState| desired.settings_match(s);
+    for role in ROLES {
+        let wanted = desired.roles.iter().any(|d| d == role);
+        let reported = observed.and_then(|s| s.roles.get(*role));
+        if !wanted && reported.is_none() {
+            continue;
+        }
+        let seen = match (observed, reported) {
+            (None, _) => None,
+            (Some(_), None) => Some("absent"),
+            (Some(s), Some(r)) if r.in_sync() && (!wanted || settings_match(s)) => Some("in_sync"),
+            (Some(_), Some(r)) if r.applied.is_none() => Some("not_applied"),
+            (Some(s), Some(r))
+                if r.applied.as_deref() != Some(r.planned.as_str())
+                    || (wanted && !settings_match(s)) =>
+            {
+                Some("changed")
+            }
+            (Some(_), Some(_)) => Some("drifted"),
+        };
+        let expected = if wanted { "in_sync" } else { "absent" };
+        out.push(Item {
+            family: "role",
+            resource: role.to_string(),
+            expected: expected.into(),
+            observed: seen.map(Into::into),
+            matches: seen == Some(expected),
+            unverifiable: observed.is_none(),
+            drift: reported.map(|r| r.drift.clone()).unwrap_or_default(),
+        });
+    }
+    if let Some(firewall) = observed.and_then(|state| state.firewall) {
+        out.push(firewall_item(firewall, ports));
+    }
+    for wanted in &desired.tools {
+        let tool = &wanted.spec;
+        let actual = wanted.observe(observed, heartbeat);
+        out.push(Item {
+            family: "tool",
+            resource: format!("{}/{}", tool.manager, tool.package),
+            expected: tool
+                .desired_version
+                .as_ref()
+                .or(tool.version_constraint.as_ref())
+                .cloned()
+                .unwrap_or_else(|| "any".into()),
+            observed: actual.version.map(str::to_owned),
+            matches: actual.matches,
+            unverifiable: !actual.verified,
+            drift: if actual.binary_drift {
+                vec!["tool.agent_binary_mismatch".into()]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    out
+}
+
+fn transport_ports_mismatch(firewall: FirewallState, ports: TransportPorts) -> bool {
+    firewall.transport_ports != Some(ports)
+}
+
+fn firewall_item(firewall: FirewallState, ports: Option<TransportPorts>) -> Item {
+    let mut drift = Vec::new();
+    if firewall
+        .detected_mode
+        .is_some_and(|mode| mode != firewall.mode)
+    {
+        drift.push("firewall.mode_mismatch".into());
+    }
+    if firewall.in_sync == Some(false) {
+        drift.push("firewall.table_drifted".into());
+    }
+    if ports.is_some_and(|ports| transport_ports_mismatch(firewall, ports)) {
+        drift.push("firewall.transport_ports_mismatch".into());
+    }
+    let unverifiable =
+        drift.is_empty() && (firewall.detected_mode.is_none() || firewall.in_sync.is_none());
+    if firewall.detected_mode.is_none() {
+        drift.push("firewall.mode_unknown".into());
+    }
+    Item {
+        family: "firewall",
+        resource: "host".to_owned(),
+        expected: firewall
+            .detected_mode
+            .unwrap_or(firewall.mode)
+            .as_str()
+            .into(),
+        observed: Some(firewall.mode.as_str().into()),
+        matches: drift.is_empty() && !unverifiable,
+        unverifiable,
+        drift,
+    }
+}
+
+/// Summarizes node liveness and drift.
+pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
+    match liveness {
+        Liveness::Agentless => "agentless",
+        Liveness::Offline { .. } | Liveness::NotSeen => "offline",
+        Liveness::Online => {
+            if items.iter().any(|i| !i.matches && !i.unverifiable) {
+                "drifted"
+            } else if items.iter().any(|i| i.unverifiable) {
+                "unverified"
+            } else {
+                "healthy"
+            }
+        }
+    }
+}
+
+/// The work a node still needs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    /// Roles to send, in [`ROLES`] order.
+    pub roles: Vec<String>,
+    /// `tool.converge` inputs of the Tools to send.
+    pub tools: Vec<PlannedTool>,
+    /// Whether host firewall configuration or the live table needs converge.
+    #[serde(default)]
+    pub firewall: bool,
+    /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
+    pub unchanged: Vec<String>,
+    /// Owned Tools already at an accepted version, to settle from the observation.
+    #[serde(default)]
+    pub met_tools: Vec<MetTool>,
+}
+
+/// A Tool to load and send in the node's converge order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedTool {
+    pub id: i64,
+    pub manager: String,
+}
+
+/// A matching Tool and the version that the agent observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetTool {
+    pub id: i64,
+    pub version: String,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty() && self.tools.is_empty() && !self.firewall
+    }
+}
+
+/// Compares `desired` with the node's fresh `observed` state. Without a state (none reported,
+/// or too old) every item needs work; with `full` too.
+pub fn plan(
+    desired: &Desired,
+    observed: Option<&NodeState>,
+    heartbeat: Option<&Heartbeat>,
+    full: bool,
+) -> Plan {
+    let observed = observed.filter(|_| !full);
+    let heartbeat = heartbeat.filter(|_| !full);
+    let firewall = desired.transport_ports.is_some_and(|ports| {
+        observed
+            .and_then(|state| state.firewall)
+            .is_none_or(|firewall| {
+                transport_ports_mismatch(firewall, ports)
+                    || firewall.detected_mode.is_none()
+                    || firewall.needs_reconcile()
+            })
+    });
+    let mut out = Plan {
+        firewall,
+        ..Plan::default()
+    };
+    let settings_match = |s: &NodeState| desired.settings_match(s);
+    for role in ROLES
+        .iter()
+        .filter(|r| desired.roles.iter().any(|d| d == *r))
+    {
+        let in_sync = observed
+            .filter(|s| settings_match(s))
+            .and_then(|s| s.roles.get(*role))
+            .is_some_and(|r| r.in_sync());
+        if in_sync {
+            out.unchanged.push(format!("role:{role}"));
+        } else {
+            out.roles.push((*role).to_string());
+        }
+    }
+    for wanted in &desired.tools {
+        let tool = &wanted.spec;
+        let actual = wanted.observe(observed, heartbeat);
+        if let Some(version) = actual.version.filter(|_| actual.matches) {
+            out.unchanged
+                .push(format!("tool:{}/{}", tool.manager, tool.package));
+            if !wanted.is_agent() {
+                out.met_tools.push(MetTool {
+                    id: wanted.id,
+                    version: version.to_owned(),
+                });
+            }
+        } else {
+            out.tools.push(PlannedTool {
+                id: wanted.id,
+                manager: tool.manager.clone(),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbit_proto::state::RoleState;
+    use std::collections::BTreeMap;
+
+    fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
+        compare_items(desired, observed, None, desired.transport_ports)
+    }
+
+    fn role(in_sync: bool) -> RoleState {
+        RoleState {
+            planned: "p".into(),
+            applied: Some(if in_sync { "p" } else { "q" }.into()),
+            drift: vec![],
+        }
+    }
+
+    fn observed() -> NodeState {
+        NodeState {
+            wireguard_peer: None,
+            instance_power: Default::default(),
+            metrics: None,
+            node: "n1".into(),
+            observed_at: Utc::now(),
+            roles: BTreeMap::from([
+                ("websocket".into(), role(true)),
+                ("database".into(), role(false)),
+            ]),
+            tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
+            settings: "s".into(),
+            role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+            pki: None,
+            bridge_address: None,
+            apt_repositories: Default::default(),
+            firewall: None,
+            reserved: BTreeMap::new(),
+        }
+    }
+
+    fn tool(package: &str, version: Option<&str>) -> WantedTool {
+        WantedTool {
+            id: if package == "jq" { 1 } else { 2 },
+            spec: DesiredTool {
+                manager: "apt".into(),
+                package: package.into(),
+                desired_version: version.map(Into::into),
+                version_constraint: None,
+            },
+            owned: true,
+            binary_sha256: None,
+        }
+    }
+
+    fn desired() -> Desired {
+        Desired {
+            roles: vec!["websocket".into(), "database".into(), "app-dev".into()],
+            tools: vec![tool("jq", Some("1.7")), tool("ripgrep", None)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn firewall_mode_drift_or_changed_ports_schedule_converge_without_roles() {
+        use std::num::NonZeroU16;
+
+        use orbit_proto::firewall::PolicyMode;
+
+        let ports = TransportPorts::bootstrap(NonZeroU16::new(4253).unwrap());
+        let desired = Desired {
+            transport_ports: Some(ports),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+        let healthy = FirewallState {
+            mode: PolicyMode::Enforce,
+            detected_mode: Some(PolicyMode::Enforce),
+            transport_ports: Some(ports),
+            in_sync: Some(true),
+        };
+        state.firewall = Some(healthy);
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+
+        state.firewall = Some(FirewallState {
+            detected_mode: Some(PolicyMode::Coexist),
+            ..healthy
+        });
+        let drift = items(&desired, Some(&state));
+        assert_eq!(drift[0].family, "firewall");
+        assert_eq!(drift[0].expected, "coexist");
+        assert_eq!(drift[0].observed.as_deref(), Some("enforce"));
+        assert_eq!(drift[0].drift, ["firewall.mode_mismatch"]);
+        assert!(plan(&desired, Some(&state), None, false).firewall);
+
+        state.firewall = Some(FirewallState {
+            transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
+            ..healthy
+        });
+        let work = plan(&desired, Some(&state), None, false);
+        assert!(work.firewall);
+        assert!(work.roles.is_empty());
+    }
+
+    #[test]
+    fn only_items_that_differ_get_work() {
+        let p = plan(&desired(), Some(&observed()), None, false);
+        // database drifted, app-dev is not installed; both in ROLES order.
+        assert_eq!(p.roles, ["app-dev", "database"]);
+        assert_eq!(
+            p.tools,
+            [PlannedTool {
+                id: 2,
+                manager: "apt".into()
+            }]
+        );
+        assert_eq!(
+            p.met_tools,
+            [MetTool {
+                id: 1,
+                version: "1.7".into()
+            }]
+        );
+        assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
+    }
+
+    #[test]
+    fn a_node_without_the_desired_pki_converges_its_roles() {
+        let mut desired = Desired {
+            roles: vec!["websocket".into()],
+            pki: Some("new".into()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.pki = Some("old".into());
+        assert_eq!(
+            plan(&desired, Some(&state), None, false).roles,
+            ["websocket"]
+        );
+        assert!(!items(&desired, Some(&state))[0].matches);
+        state.pki = Some("new".into());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        // A node that serves no sites is not compared.
+        desired.pki = None;
+        state.pki = None;
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+    }
+
+    #[test]
+    fn a_node_that_matches_needs_no_work() {
+        let desired = Desired {
+            roles: vec!["websocket".into()],
+            tools: vec![tool("jq", None)],
+            ..Default::default()
+        };
+        let p = plan(&desired, Some(&observed()), None, false);
+        assert!(p.is_empty());
+        assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
+    }
+
+    #[test]
+    fn without_a_state_or_with_full_everything_runs() {
+        for p in [
+            plan(&desired(), None, None, false),
+            plan(&desired(), Some(&observed()), None, true),
+        ] {
+            assert_eq!(p.roles, ["app-dev", "database", "websocket"]);
+            assert_eq!(p.tools.len(), 2);
+            assert!(p.unchanged.is_empty());
+        }
+    }
+
+    #[test]
+    fn items_record_each_role_and_tool_with_what_was_seen() {
+        let mut state = observed();
+        state.roles.insert(
+            "app-prod".into(),
+            RoleState {
+                planned: "p".into(),
+                applied: None,
+                drift: vec![],
+            },
+        );
+        state.roles.get_mut("database").unwrap().applied = Some("p".into());
+        state
+            .roles
+            .get_mut("database")
+            .unwrap()
+            .drift
+            .push("service docker.service".into());
+        let desired = Desired {
+            roles: vec!["websocket".into(), "database".into(), "app-dev".into()],
+            tools: vec![tool("jq", Some("1.8")), tool("ripgrep", None)],
+            ..Default::default()
+        };
+        let items = items(&desired, Some(&state));
+        let view: Vec<(&str, &str, &str, Option<&str>, bool)> = items
+            .iter()
+            .map(|i| {
+                let seen = i.observed.as_deref();
+                (
+                    i.family,
+                    i.resource.as_str(),
+                    i.expected.as_str(),
+                    seen,
+                    i.matches,
+                )
+            })
+            .collect();
+        assert_eq!(
+            view,
+            [
+                ("role", "app-dev", "in_sync", Some("absent"), false),
+                ("role", "app-prod", "absent", Some("not_applied"), false),
+                ("role", "database", "in_sync", Some("drifted"), false),
+                ("role", "websocket", "in_sync", Some("in_sync"), true),
+                ("tool", "apt/jq", "1.8", Some("1.7"), false),
+                ("tool", "apt/ripgrep", "any", Some("absent"), false),
+            ]
+        );
+        assert_eq!(items[2].drift, ["service docker.service"]);
+        assert_eq!(health(Liveness::Online, &items), "drifted");
+        assert_eq!(health(Liveness::NotSeen, &items), "offline");
+    }
+
+    #[test]
+    fn without_a_fresh_report_items_are_unverifiable() {
+        let desired = Desired {
+            roles: vec!["websocket".into()],
+            tools: vec![tool("jq", None)],
+            ..Default::default()
+        };
+        let none = items(&desired, None);
+        assert!(
+            none.iter()
+                .all(|i| i.unverifiable && !i.matches && i.observed.is_none())
+        );
+        assert_eq!(health(Liveness::Online, &none), "unverified");
+
+        // A report without the Tool's manager cannot show that Tool.
+        let mut state = observed();
+        state.tools.clear();
+        state.roles.remove("database");
+        let desired = Desired {
+            roles: vec!["websocket".into()],
+            tools: vec![tool("jq", None)],
+            ..Default::default()
+        };
+        let partial = items(&desired, Some(&state));
+        assert!(partial[0].matches, "{partial:?}");
+        assert!(partial[1].unverifiable);
+        assert_eq!(health(Liveness::Online, &partial), "unverified");
+
+        let healthy = items(
+            &Desired {
+                roles: vec!["websocket".into()],
+                tools: vec![],
+                ..Default::default()
+            },
+            Some(&observed()),
+        );
+        // database is reported but no longer wanted.
+        assert_eq!(health(Liveness::Online, &healthy), "drifted");
+        let mut only_ws = observed();
+        only_ws.roles.remove("database");
+        let healthy = items(
+            &Desired {
+                roles: vec!["websocket".into()],
+                tools: vec![],
+                ..Default::default()
+            },
+            Some(&only_ws),
+        );
+        assert_eq!(health(Liveness::Online, &healthy), "healthy");
+    }
+
+    #[test]
+    fn states_go_stale() {
+        let states = NodeStates::default();
+        let now = Utc::now();
+        states.record(observed(), now - TimeDelta::seconds(STATE_FRESH_SECS + 1));
+        assert!(states.fresh("n1", now).is_none());
+        states.record(observed(), now - TimeDelta::seconds(5));
+        assert!(states.fresh("n1", now).is_some());
+        assert!(states.fresh("n2", now).is_none());
+    }
+
+    #[test]
+    fn a_replayed_receipt_cannot_replace_a_new_report_or_make_old_state_fresh() {
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let mut receipt = observed();
+        receipt.observed_at = now - TimeDelta::seconds(STATE_FRESH_SECS);
+        states.record_receipt(receipt.clone(), now);
+        assert!(states.newest("n1").is_none());
+
+        receipt.observed_at = now - TimeDelta::seconds(2);
+        let mut newest = observed();
+        newest.observed_at = now - TimeDelta::seconds(1);
+        states.record(newest.clone(), now);
+        states.record_receipt(receipt, now);
+        assert_eq!(states.fresh("n1", now), Some(newest));
+    }
+}

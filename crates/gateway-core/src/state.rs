@@ -1,0 +1,420 @@
+use crate::{
+    access, api, app, bootstrap, bus, converge, firewall, locks, logs, nats_auth, nats_config,
+    operations, presence, realtime, release_alerts,
+};
+use anyhow::Context;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Config {
+    pub nats_url: String,
+    pub subject_prefix: String,
+    pub db_path: String,
+    pub listen: String,
+    pub wireguard_network: access::WireGuardNetwork,
+    /// Gateway and transport ports parsed from the configured addresses.
+    pub firewall_ports: firewall::GatewayPorts,
+    pub serving: Option<Serving>,
+    pub node_add_timeout_secs: i64,
+    pub domain_suffix: String,
+    /// `ORBIT_CONN_PORTS`, `first-last`: the node ports the Instances' Conn Servers are published on.
+    pub conn_ports: (u16, u16),
+    pub bootstrap: bootstrap::Settings,
+    /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
+    pub nats_seed: String,
+    /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
+    /// `wss://gateway.omega:4223`. None when unset.
+    pub realtime_url: Option<String>,
+    /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
+    /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
+    pub github_api: String,
+    pub release_keep: usize,
+    pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
+}
+
+/// The name and WireGuard address configured for the host that serves the Gateway.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serving {
+    pub node: String,
+    pub address: std::net::IpAddr,
+}
+
+impl Serving {
+    fn from_vars(
+        node: Option<String>,
+        address: Option<String>,
+        network: access::WireGuardNetwork,
+    ) -> anyhow::Result<Option<Self>> {
+        match (node, address) {
+            (None, None) => Ok(None),
+            (Some(node), Some(address)) => {
+                anyhow::ensure!(
+                    api::valid_node_name(&node),
+                    "ORBIT_SERVING_NODE must be 1 to 63 letters, digits, - or _"
+                );
+                let address = network.address(&address).context(
+                    "ORBIT_SERVING_ADDRESS must be a host address inside ORBIT_WIREGUARD_CIDR",
+                )?;
+                Ok(Some(Self { node, address }))
+            }
+            _ => anyhow::bail!("set both ORBIT_SERVING_NODE and ORBIT_SERVING_ADDRESS, or neither"),
+        }
+    }
+}
+
+/// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
+pub(crate) fn nats_seed() -> anyhow::Result<String> {
+    let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
+    nats_auth::Keys::from_seed(&seed)?;
+    Ok(seed)
+}
+
+/// `first-last`, two ports from 1024 up with `first <= last` (Orbit's T3 ports are 3800-3999).
+fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
+    let parsed = value
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?)));
+    match parsed {
+        Some((first, last)) if 1024 <= first && first <= last => Ok((first, last)),
+        _ => anyhow::bail!(
+            "ORBIT_CONN_PORTS must be first-last, ports from 1024 up, such as 3800-3999"
+        ),
+    }
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let var =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        let wireguard_network = access::WireGuardNetwork::from_env()?;
+        let serving = Serving::from_vars(
+            std::env::var("ORBIT_SERVING_NODE").ok(),
+            std::env::var("ORBIT_SERVING_ADDRESS").ok(),
+            wireguard_network,
+        )?;
+        let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
+        let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
+        let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
+        let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
+        let agent_nats_url = var("ORBIT_AGENT_NATS_URL", &nats_url);
+        let realtime_url = nats_config::realtime_url()?.map(String::from);
+        let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
+            Ok(port) => port
+                .parse()
+                .context("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535")?,
+            Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
+            Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
+        };
+        let firewall_ports = firewall::GatewayPorts::from_config(
+            &listen,
+            &nats_url,
+            &agent_nats_url,
+            realtime_url.as_deref(),
+            wireguard_port,
+        )?;
+        let release_keep = var("ORBIT_GATEWAY_RELEASE_KEEP", "3")
+            .parse::<usize>()
+            .ok()
+            .filter(|&keep| keep >= 2)
+            .context("ORBIT_GATEWAY_RELEASE_KEEP must be an integer of at least 2")?;
+        Ok(Self {
+            bootstrap: bootstrap::Settings {
+                agent_nats_url,
+                firewall_ports: firewall_ports.transport(),
+                subject_prefix: subject_prefix.clone(),
+                key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
+                prefix,
+            },
+            nats_url,
+            subject_prefix,
+            db_path: var("ORBIT_DB", "orbit.db"),
+            listen,
+            wireguard_network,
+            firewall_ports,
+            serving,
+            node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
+                .parse()
+                .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
+            domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
+            conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
+            nats_seed: nats_seed()?,
+            realtime_url,
+            github_api: var("ORBIT_GITHUB_API_URL", DEFAULT_GITHUB_API),
+            release_keep,
+            release_alert_webhook: release_alerts::WebhookConfig::from_env()?,
+        })
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            orbit_proto::is_subject_token(&self.subject_prefix),
+            "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+        );
+        anyhow::ensure!(
+            api::valid_domain_suffix(&self.domain_suffix),
+            "ORBIT_DOMAIN_SUFFIX must be a domain such as orbit or omega"
+        );
+        anyhow::ensure!(
+            orbit_proto::is_name_prefix(&self.bootstrap.prefix),
+            "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
+        );
+        let url = &self.bootstrap.agent_nats_url;
+        anyhow::ensure!(
+            ["nats://", "tls://", "ws://", "wss://"]
+                .iter()
+                .any(|scheme| url.starts_with(scheme))
+                && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\''),
+            "ORBIT_AGENT_NATS_URL must be a nats, tls, ws or wss URL"
+        );
+        anyhow::ensure!(
+            ["https://", "http://"]
+                .iter()
+                .any(|scheme| self.github_api.starts_with(scheme))
+                && !self
+                    .github_api
+                    .contains(|c: char| c.is_whitespace() || c.is_control()),
+            "ORBIT_GITHUB_API_URL must be an http or https URL"
+        );
+        anyhow::ensure!(
+            self.bootstrap.key_dir.is_absolute(),
+            "ORBIT_SSH_KEY_DIR must be an absolute path"
+        );
+        Ok(())
+    }
+}
+
+pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
+
+/// Orbit's wait for the other change of an Instance's Processes.
+const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Shared state for HTTP handlers and background loops.
+#[derive(Clone)]
+pub struct AppState {
+    pub nats: async_nats::Client,
+    pub hooks: Hooks,
+    /// The orders and receipts streams.
+    pub bus: Arc<bus::Bus>,
+    /// The NATS subject prefix shared with every agent.
+    pub subject_prefix: Arc<str>,
+    /// The agent file and unit name prefix.
+    pub name_prefix: Arc<str>,
+    /// The serving host acts with control-plane authority.
+    pub serving_node: Option<Arc<str>>,
+    /// The private Gateway HTTP listener for authenticated node routes.
+    pub node_http_address: Option<std::net::SocketAddr>,
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub test_private_route_destination: std::sync::OnceLock<std::net::SocketAddr>,
+
+    /// Services that stop when a node access grant ends.
+    pub access_hooks: access::AccessRemovalHooks,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// How long node.add waits for the node's first presence put.
+    pub node_add_timeout: chrono::TimeDelta,
+    /// How long a change of an Instance's Processes, or of the Instance while its Processes change, waits for the
+    /// other change to end before it answers `process.operation_busy` (Orbit's Process admission lock: 30 s). A visit to a
+    /// sleeping Instance waits as long for other lifecycle work before its wake is admitted.
+    pub process_admission_wait: std::time::Duration,
+    /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
+    pub domain_suffix: Arc<str>,
+    /// The node ports the Instances' Conn Servers are published on (`ORBIT_CONN_PORTS`).
+    pub conn_ports: (u16, u16),
+    /// The newest state each node reported.
+    pub node_states: converge::NodeStates,
+    /// Every lock an admission or a running job holds: nodes, Route publication, database servers, imports, Instances
+    /// running Operations hold, the capacity check and idempotency keys.
+    pub locks: locks::Locks,
+    pub operation_runs: Arc<operations::cancel::Runs>,
+    /// node:add's SSH step.
+    pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
+    /// The Gateway's NATS user and the auth callout's issuer.
+    pub nats_keys: Arc<nats_auth::Keys>,
+    /// Each node's presence, from the presence KV bucket.
+    pub presence: presence::Presence,
+    /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
+    pub realtime_url: Option<Arc<str>>,
+    /// The idle sleep of development containers.
+    /// Every node's open live log streams.
+    pub log_streams: logs::Streams,
+    /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
+    pub github_api: Arc<str>,
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub task_git_remote: Option<std::path::PathBuf>,
+    pub release_alert_webhook: Option<release_alerts::WebhookConfig>,
+    /// Committed record events on their way to clients.
+    pub events: realtime::Outbox,
+    /// Configured ports used by the deny guard and managed list.
+    pub firewall_ports: firewall::GatewayPorts,
+}
+
+impl AppState {
+    /// Connects to NATS as the Gateway's own nkey user.
+    pub async fn connect(config: &Config) -> anyhow::Result<Self> {
+        let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
+        let nats = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
+            .name("orbit-gateway")
+            .connect(&config.nats_url)
+            .await
+            .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+        let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("load the Gateway's SSH key (<ORBIT_SSH_KEY_DIR>/gateway)")?;
+        Ok(Self {
+            hooks: Hooks::default(),
+            nats_keys: Arc::new(nats_keys),
+            bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
+            nats,
+            subject_prefix: config.subject_prefix.as_str().into(),
+            name_prefix: config.bootstrap.prefix.as_str().into(),
+            serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
+            node_http_address: config.serving.as_ref().map(|serving| {
+                let (_, port) = app::listen_address(&config.listen).expect("validated listener");
+                std::net::SocketAddr::new(serving.address, port)
+            }),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            test_private_route_destination: Default::default(),
+            access_hooks: Arc::default(),
+            started_at: chrono::Utc::now(),
+            node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
+            process_admission_wait: PROCESS_ADMISSION_WAIT,
+            domain_suffix: config.domain_suffix.as_str().into(),
+            conn_ports: config.conn_ports,
+            node_states: converge::NodeStates::with_transport_ports(
+                config.firewall_ports.transport(),
+            ),
+            locks: locks::Locks::default(),
+            operation_runs: Arc::default(),
+            bootstrap: Arc::new(ssh),
+            presence: presence::Presence::default(),
+            realtime_url: config.realtime_url.as_deref().map(Into::into),
+            log_streams: logs::Streams::default(),
+            github_api: config.github_api.as_str().into(),
+            #[cfg(any(test, feature = "test-fixtures"))]
+            task_git_remote: None,
+            release_alert_webhook: config.release_alert_webhook.clone(),
+            events: realtime::Outbox::default(),
+            firewall_ports: config.firewall_ports,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl AppState {
+    /// Test settings and a NATS client that never reaches a server; it keeps retrying in the
+    /// background, so node contact fails as it does for an offline node.
+    pub async fn offline() -> Self {
+        let nats = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .expect("a retrying client connects lazily");
+        Self {
+            hooks: Hooks::default(),
+            bus: Arc::new(bus::Bus::new(
+                nats.clone(),
+                orbit_proto::DEFAULT_SUBJECT_PREFIX,
+            )),
+            nats,
+            subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
+            name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
+            serving_node: Some(crate::testing::SERVING_NODE.into()),
+            node_http_address: None,
+            test_private_route_destination: Default::default(),
+            access_hooks: Arc::default(),
+            started_at: chrono::Utc::now(),
+            node_add_timeout: chrono::TimeDelta::seconds(600),
+            process_admission_wait: PROCESS_ADMISSION_WAIT,
+            domain_suffix: "orbit".into(),
+            conn_ports: (3800, 3999),
+            node_states: converge::NodeStates::with_transport_ports(
+                firewall::GatewayPorts::default().transport(),
+            ),
+            locks: locks::Locks::default(),
+            operation_runs: Arc::default(),
+            bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
+            nats_keys: Arc::new(
+                nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+                    .expect("a valid test seed"),
+            ),
+            presence: presence::Presence::default(),
+            realtime_url: None,
+            log_streams: logs::Streams::default(),
+            github_api: DEFAULT_GITHUB_API.into(),
+            task_git_remote: None,
+            release_alert_webhook: None,
+            events: realtime::Outbox::default(),
+            firewall_ports: firewall::GatewayPorts::default(),
+        }
+    }
+}
+
+/// Services wired by the binary that combine resource crates.
+#[derive(Clone, Copy, Default)]
+pub struct Hooks {
+    pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
+    pub refresh_vpn: Option<RefreshVpn>,
+    pub settle_release: Option<SettleRelease>,
+    pub apply_websocket: Option<fn(AppState, String) -> operations::Job>,
+    pub rebind_bridge: Option<RebindBridge>,
+    pub publish_mailpit: Option<PublishMailpit>,
+    pub withdraw_mailpit: Option<WithdrawMailpit>,
+}
+
+use crate::db;
+use futures::future::BoxFuture;
+use operations::{JobError, JobResult};
+
+pub type RefreshClusterRoutes = for<'a> fn(
+    &'a AppState,
+    &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
+) -> BoxFuture<'a, Result<(), JobError>>;
+pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
+pub type SettleRelease =
+    for<'a> fn(&'a mut db::Operation, JobResult) -> BoxFuture<'a, db::Result<()>>;
+pub type RebindBridge = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, JobResult>;
+pub type PublishMailpit =
+    for<'a> fn(&'a AppState, &'a db::Node) -> BoxFuture<'a, Result<(), JobError>>;
+pub type WithdrawMailpit =
+    for<'a> fn(&'a AppState, &'a str, &'a serde_json::Value) -> BoxFuture<'a, Result<(), JobError>>;
+
+pub async fn refresh_vpn_after_commit() -> db::Result<()> {
+    laravel::db::after_commit(|| async {
+        if let Ok(state) = laravel::container::resolve::<AppState>().await
+            && let Some(refresh) = state.hooks.refresh_vpn
+        {
+            refresh(&state).await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod serving_tests {
+    #[test]
+    fn the_serving_settings_come_in_pairs_and_use_the_configured_subnet() {
+        let network = crate::access::WireGuardNetwork::testing();
+        let serving = |node: Option<&str>, address: Option<&str>| {
+            crate::Serving::from_vars(node.map(str::to_owned), address.map(str::to_owned), network)
+        };
+        assert_eq!(serving(None, None).unwrap(), None);
+        let s = serving(Some("beast"), Some("::ffff:10.44.0.7"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.address,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 44, 0, 7))
+        );
+        assert!(serving(Some("beast"), None).is_err());
+        assert!(serving(None, Some("10.44.0.7")).is_err());
+        assert!(serving(Some("bad name"), Some("10.44.0.7")).is_err());
+        for address in ["0.0.0.0", "127.0.0.1", "10.44.0.255", "192.168.6.40"] {
+            let err = serving(Some("beast"), Some(address)).unwrap_err();
+            assert!(
+                err.to_string().contains("ORBIT_WIREGUARD_CIDR"),
+                "{address}: {err}"
+            );
+        }
+    }
+}

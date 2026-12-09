@@ -31,8 +31,12 @@ impl State {
         self.enabled && self.pause.is_none()
     }
 
-    pub fn status(self, gateway: &AppState) -> Status {
-        let current_sha = gateway.release.current().ok().map(|version| version.commit);
+    pub fn status(self, release: &super::Service) -> Status {
+        let current_sha = release
+            .settings
+            .current()
+            .ok()
+            .map(|version| version.commit);
         Status {
             enabled: self.enabled,
             paused: self.pause.is_some(),
@@ -42,7 +46,7 @@ impl State {
             last_tick: self.last_tick,
             branch_head: self.branch_head,
             branch: BRANCH,
-            check: gateway.release_source.check.clone(),
+            check: release.source.check.clone(),
         }
     }
 }
@@ -263,19 +267,25 @@ async fn audit(
     Ok(())
 }
 
-pub(crate) async fn run(gateway: AppState) {
+pub(crate) async fn run(gateway: AppState, release: super::Service) {
     let mut timer = time::interval_at(Instant::now() + PERIOD, PERIOD);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
         let result = tick(
             &gateway,
-            || gateway.release.current().ok().map(|version| version.commit),
+            || {
+                release
+                    .settings
+                    .current()
+                    .ok()
+                    .map(|version| version.commit)
+            },
             async |commit, failed| {
                 time::timeout(
                     CHECK_TIMEOUT,
-                    gateway
-                        .release_source
+                    release
+                        .source
                         .inspect(&gateway.github_api, &commit, &failed),
                 )
                 .await

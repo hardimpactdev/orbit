@@ -484,7 +484,7 @@ async fn a_tool_response_over_the_buffer_limit_is_an_error_result() {
 
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn teardown_tools_edit_steps_without_returning_commands(app: Application) {
-    crate::db::instances::tests::project("shop").await;
+    orbit_gateway_test_support::project("shop").await;
     let secret = "teardown-command-secret";
     let (_, reply) = rpc(&app, "tools/list", json!({})).await;
     let tools = reply["result"]["tools"].as_array().unwrap();
@@ -564,7 +564,7 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn project_schedule_and_dev_deploy_step_tools_omit_commands(app: Application) {
     record_serving().await;
-    crate::api::instances::tests::instance_on(
+    orbit_gateway_test_support::instance_on(
         SERVING_NODE,
         "shop",
         "laravel-app",

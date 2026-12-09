@@ -28,7 +28,7 @@ use data_encoding::HEXLOWER;
 use futures::StreamExt as _;
 use laravel::http::{IntoResponse as _, Next, Request, middleware};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -518,37 +518,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Decodes JSON while rejecting duplicate top-level keys (ported from Orbit's `decode_unique_json`).
-pub(super) fn decode_unique_json(content: &[u8]) -> Option<Value> {
-    use serde::de::{Deserializer, MapAccess, Visitor};
-
-    struct Fields;
-
-    impl<'de> Visitor<'de> for Fields {
-        type Value = Map<String, Value>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a JSON object with unique top-level fields")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut source: A) -> Result<Self::Value, A::Error> {
-            let mut fields = Map::new();
-            while let Some((key, value)) = source.next_entry()? {
-                if fields.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("duplicate top-level key"));
-                }
-            }
-            Ok(fields)
-        }
-    }
-
-    let value: Value = serde_json::from_slice(content).ok()?;
-    if value.is_object() {
-        let mut decoder = serde_json::Deserializer::from_slice(content);
-        decoder.deserialize_map(Fields).map(Value::Object).ok()
-    } else {
-        Some(value)
-    }
-}
+pub use orbit_gateway_core::api::decode_unique_json;
 
 /// Recursively sorts JSON object keys for canonical serialization.
 fn canonical(value: &Value) -> Value {

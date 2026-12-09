@@ -1,0 +1,87 @@
+use crate::api::{ApiError, ApiResult};
+
+const RESERVED_PLATFORM_LABELS: [&str; 2] = ["gateway", "reverb"];
+
+/// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
+pub fn valid_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// Normalizes a Route domain: trimmed, ASCII-lowercased, at most 253 bytes, at least two valid DNS
+/// labels, and no wildcards (matching Orbit's `RouteDomain`).
+pub fn normalize_domain(domain: &str) -> Option<String> {
+    let d = domain.trim().to_ascii_lowercase();
+    if d.is_empty() || d.len() > 253 {
+        return None;
+    }
+    let mut labels = 0usize;
+    for label in d.split('.') {
+        if !valid_dns_label(label) {
+            return None;
+        }
+        labels += 1;
+    }
+    (labels >= 2).then_some(d)
+}
+
+/// Whether a normalized domain is a reserved platform hostname (`gateway.`, `metrics.`, `reverb.`,
+/// or `analytics.` under `suffix` or `.orbit`), matching Orbit's `ReservedPrivateHostname`.
+pub fn is_reserved_domain(domain: &str, suffix: &str) -> bool {
+    let reserved = |s: &str| {
+        domain
+            .strip_suffix(s)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+    };
+    reserved_domain(domain, suffix)
+        || [reserved(suffix), reserved("orbit")]
+            .into_iter()
+            .flatten()
+            .any(|label| {
+                RESERVED_PLATFORM_LABELS.contains(&label)
+                    || crate::extensions::registry()
+                        .iter()
+                        .any(|extension| extension.reserved_route_labels().contains(&label))
+            })
+}
+
+/// Refuses a reserved platform hostname with `409 route.domain_conflict`.
+pub fn assert_domain_available(domain: &str, suffix: &str) -> ApiResult<()> {
+    if is_reserved_domain(domain, suffix) {
+        return Err(ApiError::conflict(
+            "route.domain_conflict",
+            format!("Route domain {domain} is reserved"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn domain_conflict(domain: &str) -> ApiError {
+    ApiError::conflict(
+        "route.domain_conflict",
+        format!("another Route already serves {domain}"),
+    )
+}
+
+/// Another Route holds the domain with conflicting create intent (Orbit's `route.retry_conflict`).
+/// Reserves the node-specific Mailpit hostname under the private suffix.
+pub(super) fn reserved_domain(domain: &str, suffix: &str) -> bool {
+    let Some(rest) = domain.strip_prefix("mailpit.") else {
+        return false;
+    };
+    rest.split_once('.')
+        .is_some_and(|(node, tail)| valid_dns_label(node) && (tail == suffix || tail == "orbit"))
+}
+
+/// Roles that install Caddy, so a node with one of them can serve Routes.
+pub const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
+
+pub fn serves_routes(node: &crate::db::Node) -> bool {
+    node.roles
+        .iter()
+        .any(|role| role.status == "active" && CADDY_ROLES.contains(&role.role.as_str()))
+}

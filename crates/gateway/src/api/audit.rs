@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use laravel::http::{Next, Request, middleware};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::db::{self, activities::NewActivity};
 
@@ -54,156 +54,11 @@ pub(crate) fn request_id(sent: Option<&str>) -> String {
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |u| u.to_string())
 }
 
+#[cfg(test)]
+use orbit_gateway_core::api::audit::{INPUT_FIELDS, QUERY_FIELDS};
 /// Approved scalar request fields, shared by capture and scrubbing.
-const INPUT_FIELDS: &[(&str, &[&str])] = &[
-    ("cluster:create", &["name", "tld"]),
-    ("cluster:update", &["name", "tld"]),
-    ("cluster:node:remove", &["force"]),
-    ("cluster:router:unset", &["force"]),
-    ("node:add", &["name", "platform"]),
-    ("node:update", &["name", "platform"]),
-    ("node:action", &["kind"]),
-    ("node:role:add", &["role"]),
-    ("node:role:remove", &["purge_data"]),
-    (
-        "firewall-rule:create",
-        &["port", "protocol", "source", "action"],
-    ),
-    (
-        "process:create",
-        &["target_type", "target_id", "name", "runtime", "start"],
-    ),
-    ("process:update", &["runtime"]),
-    (
-        "schedule:create",
-        &[
-            "target_type",
-            "target_id",
-            "name",
-            "calendar",
-            "start",
-            "timeout_seconds",
-        ],
-    ),
-    ("project:schedule:create", &["name"]),
-    ("project:schedule:update", &["name"]),
-    ("instance:setup-step:create", &["name", "timeout_seconds"]),
-    ("instance:setup-step:update", &["timeout_seconds"]),
-    (
-        "instance:teardown-step:create",
-        &["name", "timeout_seconds"],
-    ),
-    ("instance:teardown-step:update", &["timeout_seconds"]),
-    (
-        "project:dev-deploy-step:create",
-        &["name", "required", "timeout_seconds"],
-    ),
-    (
-        "project:dev-deploy-step:update",
-        &["required", "timeout_seconds"],
-    ),
-    (
-        "instance:deploy-step:create",
-        &["name", "phase", "required", "timeout_seconds"],
-    ),
-    (
-        "instance:deploy-step:update",
-        &["phase", "required", "timeout_seconds"],
-    ),
-    ("database:create", &["slug", "server", "instance_id"]),
-    ("database:user:create", &["username", "read_only"]),
-    ("github:app:install", &["name", "owner"]),
-];
-
-const QUERY_FIELDS: &[(&str, &[&str])] = &[
-    (
-        "activity:list",
-        &[
-            "limit",
-            "cursor",
-            "since",
-            "target_type",
-            "target_id",
-            "caller_node",
-            "command",
-            "status",
-            "request_id",
-            "include_reads",
-        ],
-    ),
-    (
-        "operation:list",
-        &["limit", "cursor", "node", "kind", "status"],
-    ),
-    ("schedule:list", &["target_type", "target_id", "limit"]),
-    ("schedule:logs", &["lines"]),
-];
-
-fn input_fields(command: &str) -> &'static [&'static str] {
-    // SQL, environment updates, and Conn settings patches keep no input. New commands default to the same rule.
-    approved_fields(INPUT_FIELDS, command)
-}
-
-fn query_fields(command: &str) -> &'static [&'static str] {
-    approved_fields(QUERY_FIELDS, command)
-}
-
-fn approved_fields(fields: &'static [(&str, &[&str])], command: &str) -> &'static [&'static str] {
-    fields
-        .iter()
-        .find(|(name, _)| *name == command)
-        .map_or(&[], |(_, fields)| fields)
-}
-
-fn selected_fields(value: &Value, fields: &[&str]) -> Map<String, Value> {
-    fields
-        .iter()
-        .filter_map(|field| {
-            let value = match value.get(field)? {
-                Value::String(s) => json!(orbit_redact::redact_text(s)),
-                v @ (Value::Bool(_) | Value::Number(_)) => v.clone(),
-                _ => return None,
-            };
-            Some(((*field).to_owned(), value))
-        })
-        .collect()
-}
-
-/// Apply the same rules at capture and when scrubbing stored rows.
-pub(crate) fn properties(
-    command: &str,
-    method: &str,
-    path: &str,
-    query: &Value,
-    input: &Value,
-) -> Value {
-    let query: Map<String, Value> = selected_fields(query, query_fields(command))
-        .into_iter()
-        .map(|(key, value)| {
-            let text = match value {
-                Value::String(text) => text,
-                scalar => scalar.to_string(),
-            };
-            (key, Value::String(text))
-        })
-        .collect();
-    let input = selected_fields(input, input_fields(command));
-    let input = (!input.is_empty()).then_some(input);
-    json!({"method": method, "path": path, "query": query, "input": input})
-}
-
-/// Write handlers and extension tools may include raw payloads in errors. Keep their stable error codes.
-pub(crate) fn error_message(command: &str, method: &str, message: Option<&str>) -> Option<String> {
-    if matches!(method, "GET" | "HEAD")
-        && super::catalogue()
-            .iter()
-            .any(|op| op.method == Method::GET && op.name == command)
-    {
-        message.map(orbit_redact::redact_text)
-    } else {
-        None
-    }
-}
+pub use orbit_gateway_core::api::audit::{error_message, properties};
+use orbit_gateway_core::api::audit::{input_fields, query_fields};
 
 fn target(uri: &str, params: &[(String, String)]) -> Option<(&'static str, String)> {
     // Project definitions are scoped to a Project, and a membership change is scoped to a Cluster.

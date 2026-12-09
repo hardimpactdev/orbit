@@ -1,3 +1,4 @@
+use orbit_gateway_test_support::github::{TEST_KEY, store_app};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -19,7 +20,6 @@ use super::*;
 use crate::{
     api::tests::{assert_operations_hold_none_of, record_serving},
     bus, db,
-    github::{tests::TEST_KEY, token::cache_tests::store_app},
 };
 
 const PATH: &str = "/api/v1/ci/runners";

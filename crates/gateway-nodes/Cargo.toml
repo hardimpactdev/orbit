@@ -1,0 +1,30 @@
+[package]
+name = "orbit-gateway-nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+orbit-gateway-core = { path = "../gateway-core" }
+orbit-proto = { path = "../proto" }
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures.workspace = true
+ipnet = "2"
+laravel-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time = "0.3"
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[features]
+test-fixtures = ["orbit-gateway-core/test-fixtures"]
+
+[dev-dependencies]
+orbit-gateway-test-support = { path = "../gateway-test-support" }
+
+[lints]

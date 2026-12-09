@@ -1,3 +1,4 @@
+use orbit_gateway_test_support::github::{TEST_KEY, store_app};
 use std::{
     sync::{
         Arc,
@@ -28,7 +29,6 @@ use super::{
 use crate::{
     bus::Bus,
     db::{self, instances},
-    github::{tests::TEST_KEY, token::cache_tests::store_app},
     nats_auth::tests::Live,
 };
 

@@ -413,7 +413,7 @@ async fn mock_plausible(app: &Application, router: axum::Router) -> tokio::task:
 }
 
 async fn seed_production_instance(domain: &str) -> (i64, i64) {
-    use crate::api::instances::tests::instance_on;
+    use orbit_gateway_test_support::instance_on;
 
     let dev = instance_on(NODE, "development", "laravel-app", "active").await;
     let production = instance_on(NODE, "shop", "laravel-app", "active").await;

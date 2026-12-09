@@ -1,163 +1,20 @@
 //! Handler tests against an in-memory database. NATS is not running, so node contact
 //! is only tested through the offline paths; the local run covers the agent paths.
 
-use std::ops::Deref;
+pub use orbit_gateway_test_support::*;
 
 use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
 use laravel::Application;
-use laravel::container::Inject;
-use laravel::testing::TestRequest;
 use serde_json::{Value, json};
 
-use crate::{AppState, bootstrap::testing::FakeBootstrap, db};
-
-/// The fixture's serving node. Laravel test requests use a loopback socket peer by default.
-pub(crate) const SERVING_NODE: &str = "gateway-host";
-pub(crate) const SERVING_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 44, 0, 7);
-
-/// HTTP requests act as the test Gateway's WireGuard peer unless a test sets another address.
-pub(crate) trait GatewayRequests {
-    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest;
-
-    fn get(&self, uri: impl AsRef<str>) -> TestRequest {
-        self.request(Method::GET, uri)
-    }
-
-    fn post(&self, uri: impl AsRef<str>) -> TestRequest {
-        self.request(Method::POST, uri)
-    }
-}
-
-impl GatewayRequests for Application {
-    #[track_caller]
-    fn request(&self, method: Method, uri: impl AsRef<str>) -> TestRequest {
-        laravel::testing::MakesHttpRequests::request(self, method, uri).with_ip(SERVING_IP)
-    }
-}
-
-/// OpenAPI and the router can use different names for the same path parameter.
-pub(crate) fn path_shape(path: &str) -> String {
-    path.split('/')
-        .map(|segment| {
-            if segment.starts_with('{') && segment.ends_with('}') {
-                "{}"
-            } else {
-                segment
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-pub(crate) async fn seed_serving() -> laravel::Result<()> {
-    // Fixture data has no corresponding live record event.
-    db::sql(
-        "INSERT INTO nodes (name, host, wireguard_ip, agent, created_at)
-             VALUES (?1, ?2, ?2, 0, ?3) ON CONFLICT (name) DO NOTHING",
-    )?
-    .bind(SERVING_NODE)
-    .bind(SERVING_IP.to_string())
-    .bind(db::ts(Utc::now()))
-    .update()
-    .await?;
-    Ok(())
-}
-
-pub(crate) async fn record_serving() {
-    seed_serving().await.unwrap();
-}
-
-/// A well-formed host key pin.
-pub(crate) const FP: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-/// The Gateway's state with the laravel application that serves it.
-#[derive(Clone)]
-pub(crate) struct TestState {
-    pub app: Application,
-    state: Inject<AppState>,
-}
-
-impl Deref for TestState {
-    type Target = AppState;
-
-    fn deref(&self) -> &AppState {
-        &self.state
-    }
-}
-
-/// The test's application and the state it serves with.
-pub(crate) async fn state(app: &Application) -> TestState {
-    TestState {
-        app: app.clone(),
-        state: app.resolve::<AppState>().await,
-    }
-}
-
-/// Asserts that no stored Operation (its input, result or error) holds any of `secrets`.
-pub(crate) async fn assert_operations_hold_none_of(secrets: &[&str]) {
-    let rows = db::sql("SELECT params, coalesce(result, ''), coalesce(error, '') FROM operations")
-        .unwrap()
-        .select()
-        .await
-        .unwrap();
-    assert!(!rows.is_empty(), "no Operation was recorded");
-    for row in rows {
-        for column in 0..3 {
-            let text: String = row.try_get(column).unwrap();
-            for secret in secrets {
-                assert!(
-                    !text.contains(secret),
-                    "an Operation holds a secret: {text}"
-                );
-            }
-        }
-    }
-}
+use crate::{bootstrap::testing::FakeBootstrap, db};
 
 /// A test application whose node.add gives up at once.
 fn zero_timeout() -> Application {
     crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())
 }
 
-pub(crate) async fn call(
-    state: &TestState,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut req = state.app.request(method, uri);
-    if let Some(body) = body {
-        req = req.json(body);
-    }
-    let res = req.await;
-    (
-        res.status(),
-        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
-    )
-}
-
-/// Sends `body` as it is, with `Content-Type: application/json`.
-pub(crate) async fn call_raw(
-    state: &TestState,
-    method: Method,
-    uri: &str,
-    body: &'static str,
-) -> (StatusCode, Value) {
-    let res = state
-        .app
-        .request(method, uri)
-        .header("content-type", "application/json")
-        .body(body)
-        .await;
-    (
-        res.status(),
-        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
-    )
-}
-
-/// Every handler with an optional JSON body reads an empty one as the defaults and refuses a bad one with the API's
-/// `422 validation.failed`, never with a plain-text `400`.
 #[laravel::test(app = crate::app::testing)]
 async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
     let state = state(&app).await;
@@ -214,34 +71,6 @@ async fn heartbeat(node: &str) {
     crate::presence::test_heartbeat(node, Utc::now())
         .await
         .unwrap();
-}
-
-/// Polls operation:show until the Operation leaves `running`.
-/// How many Operations the Gateway recorded.
-pub(crate) async fn operation_count() -> i64 {
-    db::sql("SELECT COUNT(*) FROM operations")
-        .unwrap()
-        .scalar()
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-pub(crate) async fn finished(state: &TestState, id: &str) -> Value {
-    for _ in 0..100 {
-        let (_, body) = call(
-            state,
-            Method::GET,
-            &format!("/api/v1/operations/{id}"),
-            None,
-        )
-        .await;
-        if body["data"]["status"] != "running" {
-            return body["data"].clone();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("operation {id} still running");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1165,82 +994,6 @@ async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
         body["data"]["input"],
         json!({"role": "database", "purge_data": false, "previous": "active"})
     );
-}
-
-#[laravel::test(app = crate::app::testing)]
-async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Application) {
-    let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "n", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
-    )
-    .await;
-    let secret = "debug-secret-value-0123456789";
-    for kind in [
-        "node.remove",
-        "role.add",
-        "node.converge",
-        "instance.create",
-        "instance.connection_environment",
-        "database.create",
-        "process.create",
-        "process.logs",
-        "websocket.listener",
-        "no.such_action",
-    ] {
-        let (status, _) = call(
-            &state,
-            Method::POST,
-            "/api/v1/nodes/n/actions",
-            Some(json!({"kind": kind, "params": {"environment": {"set": [{"key": "APP_KEY", "value": secret}]}}})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
-    }
-    for params in [
-        json!({"password": secret}),
-        json!({"auth": format!("Bearer {secret}")}),
-        json!({"url": format!("https://user:{secret}@example.test")}),
-    ] {
-        let (status, _) = call(
-            &state,
-            Method::POST,
-            "/api/v1/nodes/n/actions",
-            Some(json!({"kind": "ping", "params": params})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{params}");
-    }
-    // Every accepted kind refuses params with a secret and stores the params of its documented shape.
-    for kind in super::nodes::DEBUG_ACTIONS {
-        let params = json!({"instance_id": 1, "instance_ids": [1], "schedule_id": 1, "import": "i",
-            "domains": ["a.test"], "probes": [], "id": "r", "port": 22, "protocol": "tcp", "source": "any"});
-        let mut leaking = params.clone();
-        leaking["secret"] = json!(secret);
-        let (status, _) = call(
-            &state,
-            Method::POST,
-            "/api/v1/nodes/n/actions",
-            Some(json!({"kind": kind, "params": leaking})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
-        let (status, body) = call(
-            &state,
-            Method::POST,
-            "/api/v1/nodes/n/actions",
-            Some(json!({"kind": kind, "params": params})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{kind}");
-        assert_eq!(
-            body["data"]["input"],
-            json!({"kind": kind, "params": params})
-        );
-    }
-    assert_operations_hold_none_of(&[secret]).await;
 }
 
 #[laravel::test(app = crate::app::testing)]
