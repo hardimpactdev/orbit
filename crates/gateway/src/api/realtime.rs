@@ -157,8 +157,23 @@ mod tests {
                 }
                 ["properties", "headers"].into_iter().any(|key| {
                     response[key].as_object().is_some_and(|fields| {
-                        fields.keys().any(|name| {
+                        fields.iter().any(|(name, schema)| {
                             let name = name.to_ascii_lowercase();
+                            // Task usage reports token counts as integers.
+                            if schema["type"] == "integer"
+                                && matches!(
+                                    name.as_str(),
+                                    "inputtokens"
+                                        | "cachedinputtokens"
+                                        | "cachecreationtokens"
+                                        | "outputtokens"
+                                        | "reasoningtokens"
+                                        | "otherinputtokens"
+                                        | "otheroutputtokens"
+                                )
+                            {
+                                return false;
+                            }
                             // These fields describe credentials without carrying their values.
                             !matches!(
                                 name.as_str(),
@@ -196,6 +211,22 @@ mod tests {
                 "{response}"
             );
         }
+    }
+
+    #[test]
+    fn secret_responses_are_http_only_ignores_integer_task_token_counts() {
+        let openapi = Value::Null;
+        let response = |schema| json!({"properties": {"inputTokens": {"type": schema}}});
+        assert!(!exposes_secret(
+            &openapi,
+            &response("integer"),
+            &mut HashSet::new()
+        ));
+        assert!(exposes_secret(
+            &openapi,
+            &response("string"),
+            &mut HashSet::new()
+        ));
     }
 
     #[laravel::test(app = crate::app::testing_mcp)]

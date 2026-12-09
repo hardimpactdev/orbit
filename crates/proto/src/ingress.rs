@@ -16,3 +16,12 @@ pub struct Switch {
     pub id: i64,
     pub upstream: String,
 }
+
+/// A private Route's Gateway authorization endpoint, called with the original client address.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Authorization {
+    pub gateway: std::net::SocketAddr,
+    pub path: String,
+}
+
+pub const FORWARDED_PEER_HEADER: &str = "X-Orbit-Forwarded-Peer";

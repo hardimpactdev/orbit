@@ -1460,7 +1460,26 @@ async fn converge_locked(
                 Some(id) => rdb::instance_target(id).await.map_err(db_err)?,
                 None => None,
             };
-            sites.extend(site(r, target.as_ref())?);
+            if let Some(mut site) = site(r, target.as_ref())? {
+                if r.publication == "private"
+                    && let Some(label) = r
+                        .domain
+                        .strip_suffix(state.domain_suffix.as_ref())
+                        .and_then(|prefix| prefix.strip_suffix('.'))
+                    && let Some(path) = crate::extensions::registry()
+                        .iter()
+                        .find_map(|extension| extension.private_route_authorization(label))
+                {
+                    let gateway = state.node_http_address.ok_or(
+                        "private Route authorization needs the Gateway's WireGuard listener",
+                    )?;
+                    site["authorization"] = json!(orbit_proto::ingress::Authorization {
+                        gateway,
+                        path: format!("{}{path}", super::PREFIX)
+                    });
+                }
+                sites.push(site);
+            }
         }
         (sites, keep)
     };

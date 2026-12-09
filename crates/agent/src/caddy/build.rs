@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::config::{
     Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, FileCaPool, Handler,
     HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics, NetworkProxy, Pki,
-    Policy, ProxyHeaders, Regexp, RemoteIp, ReverseProxy, Route, Server, SniMatcher, Storage, Tls,
-    TlsConnectionPolicy, Transport, TransportTls, TrustedProxies, Upstream,
+    Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, Regexp, RemoteIp, ResponseMatcher,
+    ReverseProxy, Route, Server, SniMatcher, Storage, Tls, TlsConnectionPolicy, Transport,
+    TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
 use super::state::{Authority, Listener, State};
@@ -194,15 +195,26 @@ pub fn config(base: &Base, state: &State) -> Config {
             tls_names(private.iter().chain(&public).cloned().collect()),
         );
     }
-    let trusted = base.behind_front().then(|| TrustedProxies {
+    let checks_peer = sites.iter().any(|site| site.authorization.is_some());
+    let mut trusted_sources: BTreeSet<String> = state
+        .clusters
+        .values()
+        .filter(|_| checks_peer)
+        .flat_map(|cluster| cluster.member_sources.iter().cloned())
+        .collect();
+    if base.behind_front() {
+        trusted_sources.extend(["127.0.0.1/32".into(), "::1/128".into()]);
+    }
+    let trusted = (!trusted_sources.is_empty()).then(|| TrustedProxies {
         source: "static",
-        ranges: vec!["127.0.0.1/32".into(), "::1/128".into()],
+        ranges: trusted_sources.into_iter().collect(),
     });
     servers.insert(
         SITES.to_owned(),
         Server {
             listen: vec![format!(":{}", base.https_port)],
             routes: https,
+            trusted_proxies_strict: checks_peer && trusted.is_some(),
             trusted_proxies: trusted.clone(),
             tls_connection_policies: legacy_tls,
         },
@@ -213,6 +225,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             Server {
                 listen: vec![format!(":{}", base.http_port)],
                 routes: loopback,
+                trusted_proxies_strict: checks_peer && trusted.is_some(),
                 trusted_proxies: trusted,
                 tls_connection_policies: Vec::new(),
             },
@@ -342,6 +355,7 @@ fn cluster_route(
         headers: Some(ProxyHeaders {
             request: HeaderOperations {
                 set: BTreeMap::from([("Host".into(), vec![name.clone()])]),
+                delete: Vec::new(),
             },
         }),
         transport: Some(Transport {
@@ -362,6 +376,7 @@ fn cluster_route(
             }),
         }),
         flush_interval: Some(-1),
+        ..ReverseProxy::default()
     }));
     Route {
         id: Some(format!("cluster-{id}-{index}")),
@@ -503,11 +518,54 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
             ..Route::default()
         });
     }
+    if let Some(auth) = &site.authorization {
+        routes.push(Route {
+            handle: vec![authorize(auth)],
+            ..Route::default()
+        });
+    }
     routes.push(Route {
         handle: vec![application],
         ..Route::default()
     });
     routes
+}
+
+/// Caddy's forward_auth expansion. Only a successful check continues to the application proxy.
+fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
+    let dial = Dial::http(auth.gateway.to_string());
+    let mut transport = transport(&dial, false);
+    transport.response_header_timeout = Some(3_000_000_000);
+    Handler::ReverseProxy(Box::new(ReverseProxy {
+        upstreams: vec![Upstream { dial: dial.address }],
+        transport: Some(transport),
+        headers: Some(ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([(
+                    orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
+                    vec!["{http.request.client_ip}".into()],
+                )]),
+                delete: ["Authorization", "Cookie", "Origin", "Sec-Fetch-Site"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        }),
+        rewrite: Some(ProxyRewrite {
+            method: "GET".into(),
+            uri: auth.path.clone(),
+        }),
+        handle_response: vec![ProxyResponse {
+            matches: ResponseMatcher {
+                status_code: vec![2],
+            },
+            routes: vec![Route {
+                handle: vec![Handler::Vars {}],
+                ..Route::default()
+            }],
+        }],
+        ..ReverseProxy::default()
+    }))
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
@@ -524,6 +582,7 @@ fn proxy(dial: &Dial, authority: Option<&Authority>) -> Handler {
         ProxyHeaders {
             request: HeaderOperations {
                 set: BTreeMap::from([("Host".into(), vec![name.into()])]),
+                delete: Vec::new(),
             },
         }
     });
@@ -534,6 +593,7 @@ fn proxy(dial: &Dial, authority: Option<&Authority>) -> Handler {
         transport: Some(transport),
         flush_interval: Some(-1),
         headers,
+        ..ReverseProxy::default()
     }))
 }
 
@@ -594,6 +654,7 @@ fn listener_server(listener: &Listener) -> Server {
             ..Route::default()
         }],
         trusted_proxies: None,
+        trusted_proxies_strict: false,
         tls_connection_policies: Vec::new(),
     }
 }

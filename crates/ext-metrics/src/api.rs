@@ -1,10 +1,23 @@
-use axum::{Extension, Json, extract::rejection::JsonRejection, http::header, response::Response};
+use std::net::IpAddr;
+
+use axum::{
+    Extension, Json,
+    body::Bytes,
+    extract::rejection::JsonRejection,
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
+};
 use laravel::container::Inject;
-use orbit_extension::{Caller, Host, HostResult, Refusal};
+use orbit_extension::{Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{SLUG, stack, store, workload::Workload};
+use crate::{
+    SLUG,
+    grafana::{self, Grafana},
+    stack, store,
+    workload::Workload,
+};
 
 const LOCK: &str = "stack";
 
@@ -37,6 +50,7 @@ pub(super) async fn enable(
             domain: format!("metrics.{}", host.domain_suffix()),
             deployment: Uuid::new_v4().simple().to_string(),
             route_id: None,
+            readiness: store::Readiness::Initializing,
         },
     };
     let node = host.node(&placement.node).await?.ok_or_else(|| {
@@ -79,6 +93,120 @@ pub(super) async fn disable(host: Inject<dyn Host>) -> HostResult<Response> {
         Box::pin(async move { stack::disable(&*job_host, &db).await }),
     )
     .await
+}
+
+#[derive(Serialize)]
+pub(super) struct CredentialsResponse {
+    data: Login,
+}
+
+#[derive(Serialize)]
+struct Login {
+    url: String,
+    username: String,
+    password: String,
+}
+
+pub(super) async fn credentials(
+    host: Inject<dyn Host>,
+) -> HostResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<CredentialsResponse>,
+)> {
+    let _lock = host.try_lock(SLUG, LOCK)?;
+    let db = host.database()?;
+    let placement = stack::active(&*host, &db).await?;
+    if placement.readiness != store::Readiness::Ready {
+        return Err(grafana::missing());
+    }
+    let login = grafana::verified(&db, &Grafana::connect(&*host, &placement).await?).await?;
+    let data = Login {
+        url: format!("https://{}", placement.domain),
+        username: login.username.expose().to_owned(),
+        password: login.password.expose().to_owned(),
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CredentialsResponse { data }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reset {}
+
+pub(super) async fn reset(host: Inject<dyn Host>, body: Bytes) -> HostResult<Response> {
+    if !body.iter().all(u8::is_ascii_whitespace) && serde_json::from_slice::<Reset>(&body).is_err()
+    {
+        return Err(Refusal::new(
+            422,
+            "validation.failed",
+            "Provide an empty request body.",
+        ));
+    }
+    let lock = host.try_lock(SLUG, LOCK)?;
+    let db = host.database()?;
+    let placement = stack::active(&*host, &db).await?;
+    if placement.readiness != store::Readiness::Ready {
+        return Err(grafana::missing());
+    }
+    let current = store::credentials(&db)
+        .await?
+        .ok_or_else(grafana::missing)?;
+    let client = Grafana::connect(&*host, &placement).await?;
+    host.start_operation(
+        "metrics.credentials_reset",
+        lock,
+        Box::pin(async move { grafana::rotate(&db, &client, &current).await }),
+    )
+    .await
+}
+
+pub(super) async fn authorize(
+    host: Inject<dyn Host>,
+    caller: Option<Extension<Caller>>,
+    headers: HeaderMap,
+) -> HostResult<StatusCode> {
+    let denied = || {
+        Refusal::new(
+            403,
+            "node_access.required",
+            "Gateway access is required for Grafana.",
+        )
+    };
+    let Extension(caller) = caller.ok_or_else(denied)?;
+    let forwarded = headers.get_all(FORWARDED_PEER_HEADER);
+    let mut peers = forwarded.iter();
+    let peer = if let Some(peer) = peers.next() {
+        let db = host.database()?;
+        let placement = store::stack(&db).await?.ok_or_else(denied)?;
+        // Caddy overwrites this header. Only the authenticated node hosting Grafana can attest to it.
+        if caller.node() != Some(placement.node.as_str()) || peers.next().is_some() {
+            return Err(denied());
+        }
+        let address: IpAddr = peer
+            .to_str()
+            .ok()
+            .and_then(|peer| peer.parse().ok())
+            .ok_or_else(denied)?;
+        let peer = host.wireguard_caller(address).await?.ok_or_else(denied)?;
+        // Until initialization verifies and commits the password, only the Gateway itself can reach Grafana.
+        if host
+            .node_http_address()
+            .is_none_or(|gateway| gateway.ip() != address.to_canonical())
+            && placement.readiness != store::Readiness::Ready
+        {
+            return Err(denied());
+        }
+        peer
+    } else {
+        caller
+    };
+    if host.gateway_access(&peer).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(denied())
+    }
 }
 
 #[derive(Serialize)]

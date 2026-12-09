@@ -10,8 +10,8 @@ use laravel::{
 use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerProcess, GitHubQueueAccess, Host, HostLock, HostResult,
-    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, live::PendingEvent,
+    InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts,
+    ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -145,6 +145,93 @@ impl Host for GatewayHost {
 
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
         self.state.node_http_address
+    }
+
+    fn wireguard_caller(
+        &self,
+        address: std::net::IpAddr,
+    ) -> BoxFuture<'_, HostResult<Option<orbit_extension::Caller>>> {
+        Box::pin(async move {
+            Ok(crate::access::wireguard_caller(address)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .map(orbit_extension::Caller::from))
+        })
+    }
+
+    fn gateway_access<'a>(
+        &'a self,
+        caller: &'a orbit_extension::Caller,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            match caller.node() {
+                Some(node) => crate::access::has_gateway_authority(&self.state, node)
+                    .await
+                    .map_err(db_error),
+                None => Ok(false),
+            }
+        })
+    }
+
+    fn private_route_tls<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<PrivateRouteTls>> {
+        Box::pin(async move {
+            let unavailable = || {
+                Refusal::conflict(
+                    "route.private_tls_unavailable",
+                    "The private Route has no trusted HTTPS listener.",
+                )
+            };
+            let cluster = db::clusters::for_member(node).await.map_err(db_error)?;
+            let target = cluster
+                .as_ref()
+                .and_then(db::clusters::Cluster::active_router)
+                .unwrap_or(node);
+            let target = db::get_node(target)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(unavailable)?;
+            let address = target
+                .wireguard_ip
+                .as_deref()
+                .and_then(|ip| crate::access::WireGuardNetwork::configured().address(ip))
+                .ok_or_else(unavailable)?;
+            let destination = (address, target.settings.caddy_https_port.unwrap_or(443)).into();
+            let source = self.state.node_http_address.ok_or_else(unavailable)?.ip();
+            #[cfg(test)]
+            let (destination, source) = self
+                .state
+                .test_private_route_destination
+                .get()
+                .map_or((destination, source), |address| (*address, address.ip()));
+            let certificate = db::pki::root_certificate()
+                .await
+                .map_err(db_error)?
+                .ok_or_else(unavailable)?;
+            Ok(PrivateRouteTls {
+                destination,
+                source,
+                certificate,
+            })
+        })
+    }
+
+    fn refresh_routes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            api::routes::converge(&self.state, node, &[], None)
+                .await
+                .map(|_| ())
+                .map_err(|_| {
+                    Refusal::conflict(
+                        "route.converge_failed",
+                        "The node could not refresh its Routes.",
+                    )
+                })
+        })
     }
 
     fn subject_prefix(&self) -> &str {

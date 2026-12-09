@@ -13046,6 +13046,76 @@
         }
       }
     },
+    "/api/v1/metrics/credentials": {
+      "get": {
+        "operationId": "metrics-credentials",
+        "summary": "Read the Grafana administrator login",
+        "tags": ["Extensions"],
+        "description": "Returns the Grafana URL and verified administrator login to a WireGuard caller with Gateway access. Available over HTTP only.",
+        "responses": {
+          "200": {
+            "description": "The Grafana administrator login.",
+            "headers": {
+              "Cache-Control": { "schema": { "type": "string", "const": "no-store" } }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": ["url", "username", "password"],
+                      "properties": {
+                        "url": { "type": "string", "format": "uri" },
+                        "username": { "type": "string" },
+                        "password": { "type": "string", "format": "password" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension or Grafana is unavailable, or a Metrics Operation is in progress." },
+          "502": { "description": "The Gateway could not verify the login with Grafana." }
+        }
+      }
+    },
+    "/api/v1/metrics/credentials/reset": {
+      "post": {
+        "operationId": "metrics-credentials-reset",
+        "summary": "Rotate the Grafana administrator password",
+        "tags": ["Extensions"],
+        "description": "Starts a password rotation for a WireGuard caller with Gateway access. Send an empty body. Once the Operation succeeds, retrieve the verified login over HTTP with metrics:credentials.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "responses": {
+          "202": {
+            "description": "The metrics.credentials_reset Operation was started or replayed.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "Metrics is unavailable, a Metrics Operation is in progress, or the idempotency key conflicts with an earlier request." },
+          "422": { "description": "The body or Idempotency-Key is invalid." },
+          "502": { "description": "The Gateway could not configure a trusted connection to Grafana." }
+        }
+      }
+    },
+    "/api/v1/metrics/grafana/authorize": {
+      "get": {
+        "operationId": "metrics-grafana-authorize",
+        "summary": "Check a WireGuard peer's Grafana access",
+        "tags": ["Extensions"],
+        "description": "Checks the calling WireGuard peer for Gateway access. The managed Grafana Route uses this check before proxying requests.",
+        "responses": {
+          "204": { "description": "The peer has access." },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled." }
+        }
+      }
+    },
     "/api/v1/metrics/discovery": {
       "get": {
         "operationId": "metrics-discovery",

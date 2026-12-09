@@ -238,6 +238,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("DELETE", "/api/v1/metrics", "metrics.disable"),
     endpoint(
         "POST",
+        "/api/v1/metrics/credentials/reset",
+        "metrics.credentials_reset",
+    ),
+    endpoint(
+        "POST",
         "/api/v1/gateway/releases",
         crate::gateway_release::KIND,
     ),

@@ -6,7 +6,11 @@ use orbit_extension::{
     RoutePublication, RouteTarget,
 };
 
-use crate::{SLUG, store, store::Stack, workload::Workload};
+use crate::{
+    SLUG, grafana, store,
+    store::{Readiness, Stack},
+    workload::Workload,
+};
 
 // The core Docker create action can spend up to 25 minutes pulling an image and starting it.
 const CHILD_TIMEOUT: Duration = Duration::from_mins(26);
@@ -26,6 +30,23 @@ pub(super) async fn route(host: &dyn Host, placement: &Stack) -> HostResult<Opti
     Ok(route)
 }
 
+pub(super) async fn active(host: &dyn Host, db: &Connection) -> HostResult<Stack> {
+    let missing = || {
+        Refusal::conflict(
+            "metrics.assignment_missing",
+            "Deploy Metrics to publish Grafana.",
+        )
+    };
+    let placement = store::stack(db).await?.ok_or_else(missing)?;
+    if route(host, &placement)
+        .await?
+        .is_none_or(|route| route.status != "active")
+    {
+        return Err(missing());
+    }
+    Ok(placement)
+}
+
 pub(super) async fn enable(
     host: &dyn Host,
     db: &Connection,
@@ -34,39 +55,49 @@ pub(super) async fn enable(
 ) -> HostResult<()> {
     if store::stack(db).await?.is_none() {
         store::place(db, &placement).await?;
+    } else if placement.readiness == Readiness::Ready {
+        store::set_readiness(db, Readiness::Initializing).await?;
     }
-    let credentials = store::credentials(db).await?;
+    let published = route(host, &placement)
+        .await?
+        .is_some_and(|route| route.status == "active");
+    if published {
+        host.refresh_routes(&placement.node).await?;
+    }
     for workload in Workload::ALL {
         if let Some(process) = host
             .process(&placement.node, &workload.name(&placement))
             .await?
         {
-            if Workload::running(&process) {
+            let replace = matches!(workload, Workload::Grafana)
+                && placement.readiness == Readiness::ReplaceGrafana;
+            if Workload::running(&process) && !replace {
                 continue;
             }
             settled(host, host.process_destroy(process.id).await?).await?;
         }
-        let process = workload.spec(&placement, gateway, host.name_prefix(), &credentials);
+        let process = workload.spec(&placement, gateway, host.name_prefix());
         settled(host, host.process_create(process).await?).await?;
+        if matches!(workload, Workload::Grafana) && placement.readiness == Readiness::ReplaceGrafana
+        {
+            store::set_readiness(db, Readiness::Initializing).await?;
+        }
     }
-    if route(host, &placement)
-        .await?
-        .is_some_and(|route| route.status == "active")
-    {
-        return Ok(());
+    if !published {
+        let (id, operation) = host
+            .route_create(RouteCreate {
+                domain: placement.domain.clone(),
+                publication: RoutePublication::ExtensionPrivate(SLUG),
+                target: RouteTarget::Proxy {
+                    node: placement.node.clone(),
+                    upstream: Workload::Grafana.url(),
+                },
+            })
+            .await?;
+        store::record_route(db, id).await?;
+        settled(host, operation).await?;
     }
-    let (id, operation) = host
-        .route_create(RouteCreate {
-            domain: placement.domain,
-            publication: RoutePublication::ExtensionPrivate(SLUG),
-            target: RouteTarget::Proxy {
-                node: placement.node,
-                upstream: Workload::Grafana.url(),
-            },
-        })
-        .await?;
-    store::record_route(db, id).await?;
-    settled(host, operation).await
+    grafana::initialize(host, db, &placement).await
 }
 
 pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> {

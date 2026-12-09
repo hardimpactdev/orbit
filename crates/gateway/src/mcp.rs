@@ -413,6 +413,9 @@ impl ToolAudit<'_> {
         arguments: &Value,
         error: &ApiError,
     ) {
+        if !operation.audit {
+            return;
+        }
         let operation_param = match operation.name {
             "operation:show" => Some("id"),
             "operation:cancel" => Some("operation"),

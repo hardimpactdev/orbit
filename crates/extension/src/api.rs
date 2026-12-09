@@ -37,6 +37,8 @@ pub struct Operation {
     pub extension: Option<&'static str>,
     /// Whether an extension route admits any authenticated peer to its handler's own access check.
     pub peer: bool,
+    /// Whether this route records API Activity.
+    pub audit: bool,
     /// Input supplied by the extension until the route is documented in `OpenAPI`.
     pub tool_input: Option<ToolInput>,
 }
@@ -184,6 +186,30 @@ impl<'a> Api<'a> {
         self.route.get(uri, handler);
     }
 
+    /// Registers an authorization check for an inbound private Route and exposes it as an MCP read.
+    /// The handler applies its own peer access check. Per-request proxy checks do not record Activity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside an extension's routes.
+    #[track_caller]
+    pub fn private_route_authorization<H: Handler<T>, T: 'static>(
+        &mut self,
+        name: &'static str,
+        uri: &str,
+        handler: H,
+    ) {
+        assert!(
+            self.extension.is_some(),
+            "private Route authorization requires an extension switch"
+        );
+        self.record(name, Method::GET, uri);
+        let operation = self.operations.last_mut().expect("just registered");
+        operation.peer = true;
+        operation.audit = false;
+        self.route.get(uri, handler);
+    }
+
     /// Supplies the MCP input for a registered operation ahead of its `OpenAPI` documentation.
     ///
     /// # Panics
@@ -207,6 +233,7 @@ impl<'a> Api<'a> {
             tool: true,
             extension: self.extension,
             peer: false,
+            audit: true,
             tool_input: None,
         });
     }

@@ -495,6 +495,28 @@ pub fn create(
             return Err(docker_failed("create", c));
         }
     };
+    if input.start
+        && input.startup.is_some()
+        && let Some(health_check) = &input.health_check
+    {
+        let mut container = Container {
+            engine,
+            name: name.clone(),
+            health_check: Some(health_check.clone()),
+            previous_health_check: None,
+            docker_health: None,
+        };
+        let timing = Timing {
+            settle: Duration::ZERO,
+            ..Timing::DEFAULT
+        };
+        if let Err(error) = check::check(&mut container, &check::Clock::new(), timing) {
+            if let Some(parked) = parked {
+                parked.restore().map_err(|c| docker_failed("restore", c))?;
+            }
+            return Err(docker_failed("readiness", error));
+        }
+    }
     if let Some(parked) = parked {
         parked.commit().map_err(|c| docker_failed("commit", c))?;
     }

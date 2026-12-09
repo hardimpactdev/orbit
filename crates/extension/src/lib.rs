@@ -11,6 +11,8 @@
 
 mod host;
 pub use orbit_proto::docker::DockerStartup;
+pub use orbit_proto::health_check::HealthCheck;
+pub use orbit_proto::ingress::FORWARDED_PEER_HEADER;
 pub use orbit_proto::instance::AgentHomeFile;
 pub mod live;
 mod rotation;
@@ -34,7 +36,7 @@ pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
     DockerVolume, GitHubQueueAccess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
-    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, RestrictedClone,
+    OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
     ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
     StartProcess, TaskPullRequest,
 };
@@ -213,6 +215,11 @@ pub trait Extension: Send + Sync + 'static {
     /// Reserved labels the extension may publish as private Routes under the fleet suffix.
     fn reserved_route_labels(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// The path under the API prefix that authorizes traffic to the given reserved private Route label.
+    fn private_route_authorization(&self, _label: &str) -> Option<&'static str> {
+        None
     }
 
     /// Registers private data-plane routes for authenticated app-dev nodes.

@@ -1,6 +1,7 @@
 //! Orbit's Prometheus and Grafana stack.
 
 mod api;
+mod grafana;
 mod stack;
 mod store;
 mod workload;
@@ -10,6 +11,7 @@ use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry}
 
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
+const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
 
@@ -28,10 +30,30 @@ impl Extension for Metrics {
         route.post("metrics:enable", "/metrics", api::enable);
         route.delete("metrics:disable", "/metrics", api::disable);
         route.peer_get("metrics:discovery", DISCOVERY_PATH, api::discovery);
+        route.get(
+            "metrics:credentials",
+            "/metrics/credentials",
+            api::credentials,
+        );
+        route.http_only("metrics:credentials");
+        route.post(
+            "metrics:credentials:reset",
+            "/metrics/credentials/reset",
+            api::reset,
+        );
+        route.private_route_authorization(
+            "metrics:grafana:authorize",
+            AUTHORIZE_PATH,
+            api::authorize,
+        );
     }
 
     fn reserved_route_labels(&self) -> &'static [&'static str] {
         &[SLUG]
+    }
+
+    fn private_route_authorization(&self, label: &str) -> Option<&'static str> {
+        (label == SLUG).then_some(AUTHORIZE_PATH)
     }
 
     fn migrations(&self) -> Migrations {
@@ -40,13 +62,19 @@ impl Extension for Metrics {
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {
         const {
-            &[EncryptedTable::new(
-                "metrics_credentials",
-                &[
-                    EncryptedColumn::Text("username"),
-                    EncryptedColumn::Text("password"),
-                ],
-            )]
+            &[
+                EncryptedTable::new(
+                    "metrics_credentials",
+                    &[
+                        EncryptedColumn::Text("username"),
+                        EncryptedColumn::Text("password"),
+                    ],
+                ),
+                EncryptedTable::new(
+                    "metrics_pending_password",
+                    &[EncryptedColumn::Text("password")],
+                ),
+            ]
         }
     }
 }

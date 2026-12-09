@@ -76,6 +76,8 @@ pub struct Server {
     pub routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trusted_proxies_strict: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<TlsConnectionPolicy>,
 }
@@ -145,6 +147,8 @@ pub struct RemoteIp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "handler", rename_all = "snake_case")]
 pub enum Handler {
+    /// An empty vars handler continues to the original request's next handler.
+    Vars {},
     Subroute {
         routes: Vec<Route>,
     },
@@ -171,6 +175,29 @@ pub struct ReverseProxy {
     pub flush_interval: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<ProxyHeaders>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<ProxyRewrite>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub handle_response: Vec<ProxyResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxyRewrite {
+    pub method: String,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxyResponse {
+    #[serde(rename = "match")]
+    pub matches: ResponseMatcher,
+    pub routes: Vec<Route>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseMatcher {
+    /// A single-digit number matches an entire HTTP status class.
+    pub status_code: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +208,8 @@ pub struct ProxyHeaders {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeaderOperations {
     pub set: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub delete: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

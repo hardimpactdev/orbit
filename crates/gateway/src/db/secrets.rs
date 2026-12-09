@@ -321,7 +321,7 @@ mod tests {
         let path = dir.path().join("gateway.db");
         let old = Encrypter::generate_key(Cipher::Aes256Cbc);
         let new = Encrypter::generate_key(Cipher::Aes256Cbc);
-        let values = ["fixture-admin", "fixture-password"];
+        let values = ["fixture-admin", "fixture-password", "fixture-pending"];
         let first = gateway(&path, &old, None);
         laravel::testing::__run(first.scope(async || {
             crate::app::migrate().await.unwrap();
@@ -329,6 +329,12 @@ mod tests {
                 .unwrap()
                 .bind(encrypt(values[0].to_owned()).await.unwrap())
                 .bind(encrypt(values[1].to_owned()).await.unwrap())
+                .statement()
+                .await
+                .unwrap();
+            sql("INSERT INTO metrics_pending_password (id, password) VALUES (1, ?1)")
+                .unwrap()
+                .bind(encrypt(values[2].to_owned()).await.unwrap())
                 .statement()
                 .await
                 .unwrap();
@@ -342,12 +348,13 @@ mod tests {
 
         let after = gateway(&path, &new, None);
         laravel::testing::__run(after.scope(async || {
-            let row = sql("SELECT username, password FROM metrics_credentials")
-                .unwrap()
-                .select_one()
-                .await
-                .unwrap()
-                .unwrap();
+            let row = sql("SELECT c.username, c.password, p.password
+                 FROM metrics_credentials c JOIN metrics_pending_password p USING (id)")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
             for (index, plaintext) in values.into_iter().enumerate() {
                 assert_ne!(row.try_get::<String>(index).unwrap(), plaintext);
                 assert_eq!(

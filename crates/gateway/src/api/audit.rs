@@ -362,6 +362,7 @@ pub async fn record_activity(request: Request, next: Next) -> laravel::http::Res
     let command = route
         .as_ref()
         .and_then(|(uri, _)| super::operation(&method, uri))
+        .filter(|op| op.audit)
         .map(|op| op.name);
     let mut input = Value::Null;
     let mut query = Value::Null;

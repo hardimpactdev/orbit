@@ -259,6 +259,9 @@ pub struct AppState {
     pub serving_node: Option<Arc<str>>,
     /// The private Gateway HTTP listener for authenticated node routes.
     pub node_http_address: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    pub test_private_route_destination: std::sync::OnceLock<std::net::SocketAddr>,
+
     /// Services that stop when a node access grant ends.
     pub(crate) access_hooks: access::AccessRemovalHooks,
     pub started_at: chrono::DateTime<chrono::Utc>,
@@ -327,6 +330,8 @@ impl AppState {
                 let (_, port) = app::listen_address(&config.listen).expect("validated listener");
                 std::net::SocketAddr::new(serving.address, port)
             }),
+            #[cfg(test)]
+            test_private_route_destination: Default::default(),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
@@ -379,6 +384,7 @@ impl AppState {
             name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(api::tests::SERVING_NODE.into()),
             node_http_address: None,
+            test_private_route_destination: Default::default(),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),

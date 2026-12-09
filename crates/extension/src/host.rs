@@ -302,6 +302,17 @@ pub struct RouteFacts {
     pub status: String,
 }
 
+/// The trusted HTTPS listener and Fleet Root CA for a private Route.
+#[derive(Debug, Clone)]
+pub struct PrivateRouteTls {
+    /// The address to dial while using the Route domain for TLS verification.
+    pub destination: std::net::SocketAddr,
+    /// The Gateway `WireGuard` address to dial from.
+    pub source: std::net::IpAddr,
+    /// The public Fleet Root CA certificate in PEM format.
+    pub certificate: String,
+}
+
 /// Where a Route sends requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -447,6 +458,18 @@ pub trait Host: Send + Sync + 'static {
     fn nats(&self) -> HostResult<async_nats::Client>;
     /// The Gateway HTTP address on the private fleet network, when configured.
     fn node_http_address(&self) -> Option<std::net::SocketAddr>;
+    /// Resolves an original `WireGuard` peer address attested by a private Route's serving node.
+    fn wireguard_caller(
+        &self,
+        address: std::net::IpAddr,
+    ) -> BoxFuture<'_, HostResult<Option<crate::Caller>>>;
+    /// Checks the same Gateway authority used to admit operator API calls.
+    fn gateway_access<'a>(&'a self, caller: &'a crate::Caller) -> BoxFuture<'a, HostResult<bool>>;
+    /// Finds the private Route's HTTPS listener, selecting its Cluster Router when applicable.
+    fn private_route_tls<'a>(&'a self, node: &'a str)
+    -> BoxFuture<'a, HostResult<PrivateRouteTls>>;
+    /// Runs Route convergence on an online node and reports when the projection is installed.
+    fn refresh_routes<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
     /// The prefix of subjects for this fleet.
     fn subject_prefix(&self) -> &str;
     /// The prefix for fleet-owned files, units and Docker resources.

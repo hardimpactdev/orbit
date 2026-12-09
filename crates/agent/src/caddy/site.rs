@@ -18,6 +18,9 @@ pub struct Site {
     /// The development Instance an app Route serves. Its upstream is set to the agent's `wake.sock` during sleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<u64>,
+    /// A Gateway check that must admit each request before it reaches a private proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<orbit_proto::ingress::Authorization>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,21 @@ impl Site {
                     "site {domain} needs either upstream or release, a positive Instance id"
                 ));
             }
+        }
+        if let Some(auth) = &self.authorization
+            && (self.publication != Publication::Private
+                || self.instance().is_some()
+                || auth.gateway.ip().is_unspecified()
+                || auth.gateway.port() == 0
+                || !auth.path.starts_with("/api/v1/")
+                || !auth
+                    .path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b)))
+        {
+            return Err(format!(
+                "site {domain}: invalid private Route authorization"
+            ));
         }
         if let Some(id) = self.instance_id {
             if id == 0 || self.release.is_some() {

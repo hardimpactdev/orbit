@@ -7,6 +7,7 @@ pub(super) struct Stack {
     pub domain: String,
     pub deployment: String,
     pub route_id: Option<i64>,
+    pub readiness: Readiness,
 }
 
 pub(super) struct Credentials {
@@ -15,29 +16,39 @@ pub(super) struct Credentials {
 }
 
 pub(super) async fn stack(db: &Connection) -> HostResult<Option<Stack>> {
-    db.query("SELECT node, domain, deployment, route_id FROM metrics_stack")
+    db.query("SELECT node, domain, deployment, route_id, readiness FROM metrics_stack")
         .select_one()
         .await
-        .map_err(storage_error)?
+        .map_err(|_| storage_error())?
         .map(|row| {
             Ok(Stack {
-                node: row.try_get(0).map_err(storage_error)?,
-                domain: row.try_get(1).map_err(storage_error)?,
-                deployment: row.try_get(2).map_err(storage_error)?,
-                route_id: row.try_get(3).map_err(storage_error)?,
+                node: row.try_get(0).map_err(|_| storage_error())?,
+                domain: row.try_get(1).map_err(|_| storage_error())?,
+                deployment: row.try_get(2).map_err(|_| storage_error())?,
+                route_id: row.try_get(3).map_err(|_| storage_error())?,
+                readiness: match row
+                    .try_get::<String>(4)
+                    .map_err(|_| storage_error())?
+                    .as_str()
+                {
+                    "replace_grafana" => Readiness::ReplaceGrafana,
+                    "initializing" => Readiness::Initializing,
+                    "ready" => Readiness::Ready,
+                    _ => return Err(storage_error()),
+                },
             })
         })
         .transpose()
 }
 
 pub(super) async fn place(db: &Connection, stack: &Stack) -> HostResult<()> {
-    db.query("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, ?1, ?2, ?3)")
+    db.query("INSERT INTO metrics_stack (id, node, domain, deployment, readiness) VALUES (1, ?1, ?2, ?3, 'initializing')")
         .bind(&stack.node)
         .bind(&stack.domain)
         .bind(&stack.deployment)
         .statement()
         .await
-        .map_err(storage_error)?;
+        .map_err(|_| storage_error())?;
     Ok(())
 }
 
@@ -46,7 +57,7 @@ pub(super) async fn record_route(db: &Connection, id: i64) -> HostResult<()> {
         .bind(id)
         .statement()
         .await
-        .map_err(storage_error)?;
+        .map_err(|_| storage_error())?;
     Ok(())
 }
 
@@ -54,49 +65,95 @@ pub(super) async fn remove_stack(db: &Connection) -> HostResult<()> {
     db.query("DELETE FROM metrics_stack WHERE id = 1")
         .statement()
         .await
-        .map_err(storage_error)?;
+        .map_err(|_| storage_error())?;
     Ok(())
 }
 
-pub(super) async fn credentials(db: &Connection) -> HostResult<Credentials> {
-    if let Some(row) = db
-        .query("SELECT username, password FROM metrics_credentials")
+pub(super) async fn credentials(db: &Connection) -> HostResult<Option<Credentials>> {
+    db.query("SELECT username, password FROM metrics_credentials WHERE id = 1")
         .select_one()
         .await
-        .map_err(storage_error)?
-    {
-        let secret = |index| {
-            row.try_get::<Encrypted<String>>(index)
-                .map(|value| Secret::new(value.into_inner()))
-                .map_err(storage_error)
-        };
-        return Ok(Credentials {
-            username: secret(0)?,
-            password: secret(1)?,
-        });
-    }
-
-    let username = "admin".to_owned();
-    let password = Uuid::new_v4().simple().to_string();
-    let encrypted_username = FillValue::<Encrypted<String>>::fill(username.clone())
-        .await
-        .map_err(storage_error)?;
-    let encrypted_password = FillValue::<Encrypted<String>>::fill(password.clone())
-        .await
-        .map_err(storage_error)?;
-    db.query("INSERT INTO metrics_credentials (id, username, password) VALUES (1, ?1, ?2)")
-        .bind(encrypted_username)
-        .bind(encrypted_password)
-        .statement()
-        .await
-        .map_err(storage_error)?;
-    Ok(Credentials {
-        username: Secret::new(username),
-        password: Secret::new(password),
-    })
+        .map_err(|_| storage_error())?
+        .map(|row| {
+            Ok(Credentials {
+                username: secret(&row, 0)?,
+                password: secret(&row, 1)?,
+            })
+        })
+        .transpose()
 }
 
-fn storage_error(_: laravel::Error) -> Refusal {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Readiness {
+    ReplaceGrafana,
+    Initializing,
+    Ready,
+}
+
+pub(super) async fn set_readiness(db: &Connection, readiness: Readiness) -> HostResult<()> {
+    db.query("UPDATE metrics_stack SET readiness = ?1 WHERE id = 1")
+        .bind(match readiness {
+            Readiness::ReplaceGrafana => "replace_grafana",
+            Readiness::Initializing => "initializing",
+            Readiness::Ready => "ready",
+        })
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+pub(super) async fn pending_password(db: &Connection) -> HostResult<Option<Secret>> {
+    db.query("SELECT password FROM metrics_pending_password WHERE id = 1")
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?
+        .map(|row| secret(&row, 0))
+        .transpose()
+}
+
+pub(super) async fn stage_password(db: &Connection) -> HostResult<Secret> {
+    let password = Uuid::new_v4().simple().to_string();
+    let encrypted = FillValue::<Encrypted<String>>::fill(password.clone())
+        .await
+        .map_err(|_| storage_error())?;
+    db.query("INSERT INTO metrics_pending_password (id, password) VALUES (1, ?1)")
+        .bind(encrypted)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(Secret::new(password))
+}
+
+pub(super) async fn promote_password(db: &Connection, username: &Secret) -> HostResult<()> {
+    let username = FillValue::<Encrypted<String>>::fill(username.expose().to_owned())
+        .await
+        .map_err(|_| storage_error())?;
+    db.transaction(async |tx| {
+        tx.query(
+            "INSERT INTO metrics_credentials (id, username, password)
+             SELECT id, ?1, password FROM metrics_pending_password WHERE id = 1
+             ON CONFLICT (id) DO UPDATE SET password = excluded.password",
+        )
+        .bind(username)
+        .statement()
+        .await?;
+        tx.query("DELETE FROM metrics_pending_password WHERE id = 1")
+            .statement()
+            .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| storage_error())
+}
+
+fn secret(row: &laravel::db::Row, index: usize) -> HostResult<Secret> {
+    row.try_get::<Encrypted<String>>(index)
+        .map(|value| Secret::new(value.into_inner()))
+        .map_err(|_| storage_error())
+}
+
+fn storage_error() -> Refusal {
     Refusal::new(
         500,
         "metrics.storage_failed",

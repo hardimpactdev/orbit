@@ -348,3 +348,36 @@ fn only_handler_changes_are_patchable() {
         without_handlers(&config(&b, &st), &[1])
     );
 }
+
+#[test]
+fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
+    let sites = state(&[json!({
+        "id": 8, "domain": "protected.orbit", "publication": "private",
+        "upstream": "http://127.0.0.1:13000",
+        "authorization": {"gateway": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
+    })]);
+    let config = json_of(&config(&base(80, 443), &sites));
+    let routes = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"];
+    let check = &routes[0]["handle"][0];
+    assert_eq!(
+        check["rewrite"],
+        json!({"method": "GET", "uri": "/api/v1/example/authorize"})
+    );
+    assert_eq!(
+        check["headers"]["request"]["set"]["X-Orbit-Forwarded-Peer"],
+        json!(["{http.request.client_ip}"])
+    );
+    assert_eq!(
+        check["headers"]["request"]["delete"],
+        json!(["Authorization", "Cookie", "Origin", "Sec-Fetch-Site"])
+    );
+    assert_eq!(
+        check["handle_response"][0]["match"]["status_code"],
+        json!([2])
+    );
+    assert_eq!(check["upstreams"][0]["dial"], "10.44.0.7:8080");
+    assert_eq!(
+        routes[1]["handle"][0]["upstreams"][0]["dial"],
+        "127.0.0.1:13000"
+    );
+}

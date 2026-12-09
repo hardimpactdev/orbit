@@ -1,14 +1,35 @@
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use axum::http::Method;
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, header},
+    routing::{get, put},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted};
 use orbit_extension::{Host, OperationStatus};
 use orbit_proto::action;
 use serde_json::{Value, json};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    server::TlsStream,
+};
 
 use crate::{
-    api::tests::{GatewayRequests, SERVING_IP, assert_operations_hold_none_of, state},
+    api::tests::{
+        GatewayRequests, SERVING_IP, SERVING_NODE, assert_operations_hold_none_of, state,
+    },
     bus::{Bus, fake::Agent},
     db,
 };
@@ -17,6 +38,115 @@ const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
 const DISCOVERY: &str = "/api/v1/metrics/discovery";
+const CREDENTIALS: &str = "/api/v1/metrics/credentials";
+const RESET: &str = "/api/v1/metrics/credentials/reset";
+const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
+const PEER_HEADER: &str = orbit_extension::FORWARDED_PEER_HEADER;
+
+struct TlsListener(TcpListener, TlsAcceptor);
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, address) = self.0.accept().await.unwrap();
+            if let Ok(stream) = self.1.accept(stream).await {
+                return (stream, address);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+struct Grafana {
+    login: Arc<Mutex<String>>,
+    server: JoinHandle<()>,
+}
+
+impl Grafana {
+    async fn start(app: &Application) -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["metrics.orbit".to_owned()]).unwrap();
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        db::pki::put_root(
+            &cert.cert.pem(),
+            db::encrypt(cert.signing_key.serialize_pem()).await.unwrap(),
+            "generated",
+            false,
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state(app)
+            .await
+            .test_private_route_destination
+            .set(listener.local_addr().unwrap())
+            .unwrap();
+        let login = Arc::new(Mutex::new("admin".to_owned()));
+        let router = Router::new()
+            .route("/api/user", get(Self::verify))
+            .route("/api/user/password", put(Self::change))
+            .with_state(Arc::clone(&login));
+        let listener = TlsListener(listener, TlsAcceptor::from(Arc::new(config)));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { login, server }
+    }
+
+    fn authenticated(headers: &HeaderMap, password: &str) -> bool {
+        let basic = STANDARD.encode(format!("admin:{password}"));
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            == Some(&format!("Basic {basic}"))
+    }
+
+    async fn verify(State(login): State<Arc<Mutex<String>>>, headers: HeaderMap) -> StatusCode {
+        if Self::authenticated(&headers, &login.lock().unwrap()) {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    }
+
+    async fn change(
+        State(login): State<Arc<Mutex<String>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        let mut login = login.lock().unwrap();
+        if !Self::authenticated(&headers, &login) {
+            return StatusCode::UNAUTHORIZED;
+        }
+        let Some(next) = body["newPassword"].as_str() else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if body["oldPassword"] != *login || body["confirmNew"] != next || next == *login {
+            return StatusCode::BAD_REQUEST;
+        }
+        *login = next.to_owned();
+        StatusCode::OK
+    }
+
+    fn password(&self) -> String {
+        self.login.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Grafana {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
 
 fn testing() -> Application {
     crate::app::testing_mcp_with(|state| {
@@ -43,7 +173,7 @@ async fn tool(app: &Application, name: &str, arguments: Value) -> Value {
     serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
-async fn settled(app: &Application, body: &Value, kind: &str) {
+async fn outcome(app: &Application, body: &Value, kind: &str) -> OperationStatus {
     let host = app.resolve::<dyn Host>().await;
     let id = body["id"]
         .as_str()
@@ -55,20 +185,47 @@ async fn settled(app: &Application, body: &Value, kind: &str) {
         .await
         .unwrap();
     assert_eq!(operation.kind, kind);
+    operation.status
+}
+
+async fn settled(app: &Application, body: &Value, kind: &str) {
     assert_eq!(
-        operation.status,
+        outcome(app, body, kind).await,
         OperationStatus::Succeeded,
-        "{operation:?}"
+        "{body}"
     );
+}
+
+async fn seed_metrics_node(app: &Application) {
+    let now = Utc::now();
+    db::insert_node(NODE, "10.1.2.3", &["app-prod".into()], now)
+        .await
+        .unwrap();
+    db::set_role(NODE, "app-prod", "active", now).await.unwrap();
+    db::access::set_address(NODE, Some(&NODE_IP.to_string()))
+        .await
+        .unwrap();
+    let state = state(app).await;
+    let agent = state.bus.agent().unwrap();
+    let seal_key = agent.seal_key(NODE);
+    db::record_seal_key(NODE, &seal_key).await.unwrap();
+    crate::presence::test_heartbeat(NODE, now).await.unwrap();
+
+    app.post("/api/v1/extensions/metrics/enable")
+        .await
+        .assert_ok();
 }
 
 #[laravel::test(app = testing)]
 async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: Application) {
-    let state = state(&app).await;
+    let grafana = Grafana::start(&app).await;
     for (method, path) in [
         (Method::POST, METRICS),
         (Method::DELETE, METRICS),
         (Method::GET, DISCOVERY),
+        (Method::GET, CREDENTIALS),
+        (Method::POST, RESET),
+        (Method::GET, AUTHORIZE),
     ] {
         app.request(method, path)
             .await
@@ -79,22 +236,9 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
     let disabled = tool(&app, "metrics-enable", input.clone()).await;
     assert_eq!(disabled["error"]["code"], "extension.disabled");
 
-    let now = Utc::now();
-    db::insert_node(NODE, "10.1.2.3", &["app-prod".into()], now)
-        .await
-        .unwrap();
-    db::set_role(NODE, "app-prod", "active", now).await.unwrap();
-    db::access::set_address(NODE, Some(&NODE_IP.to_string()))
-        .await
-        .unwrap();
+    seed_metrics_node(&app).await;
+    let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
-    let seal_key = agent.seal_key(NODE);
-    db::record_seal_key(NODE, &seal_key).await.unwrap();
-    crate::presence::test_heartbeat(NODE, now).await.unwrap();
-
-    app.post("/api/v1/extensions/metrics/enable")
-        .await
-        .assert_ok();
     app.post("/api/v1/routes")
         .json(
             json!({"domain": "metrics.orbit", "node": NODE, "upstream": "http://127.0.0.1:13000"}),
@@ -160,9 +304,15 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .unwrap()
         .unwrap();
     let password = row.try_get::<Encrypted<String>>(0).unwrap().into_inner();
+    assert!(
+        runs[1].params["environment"]
+            .get("GF_SECURITY_ADMIN_PASSWORD")
+            .is_none()
+    );
+    assert_eq!(grafana.password(), password);
     assert_eq!(
-        runs[1].params["environment"]["GF_SECURITY_ADMIN_PASSWORD"],
-        password
+        runs[2].params["sites"][0]["authorization"],
+        json!({"gateway": "10.44.0.7:8080", "path": AUTHORIZE})
     );
     assert_operations_hold_none_of(&[&password]).await;
 
@@ -213,12 +363,35 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
     );
     assert!(db::processes::get_process(id).await.unwrap().is_none());
 
+    // A new Grafana volume takes the retained password before the Route admits operators.
+    *grafana.login.lock().unwrap() = "admin".to_owned();
     let redeploy = tool(&app, "metrics-enable", input).await;
     settled(&app, &redeploy["operation"], "metrics.enable").await;
+    assert_eq!(grafana.password(), password);
+    let before = agent.runs().len();
+    db::sql("UPDATE metrics_stack SET readiness = 'replace_grafana'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let upgraded = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &upgraded["operation"], "metrics.enable").await;
+    let runs = agent.runs();
+    let upgrade_kinds: Vec<_> = runs[before..].iter().map(|run| run.kind.as_str()).collect();
     assert_eq!(
-        agent.runs()[7].params["environment"]["GF_SECURITY_ADMIN_PASSWORD"],
-        password
+        upgrade_kinds,
+        [
+            action::ROUTE_CADDY_CONVERGE,
+            action::PROCESS_DESTROY,
+            action::PROCESS_CREATE
+        ]
     );
+    assert!(
+        runs[before + 2].params["environment"]
+            .get("GF_SECURITY_ADMIN_PASSWORD")
+            .is_none()
+    );
+    assert_eq!(grafana.password(), password);
     let response = app
         .request(Method::DELETE, METRICS)
         .header("Idempotency-Key", "teardown")
@@ -230,4 +403,221 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .header("Idempotency-Key", "teardown")
         .await;
     assert_eq!(replay.json()["data"]["id"], response.json()["data"]["id"]);
+}
+
+#[laravel::test(app = testing)]
+async fn metrics_credentials_reset_recovers_a_grafana_change_after_failed_promotion(
+    app: Application,
+) {
+    let grafana = Grafana::start(&app).await;
+    seed_metrics_node(&app).await;
+    app.get(CREDENTIALS).await.assert_status(409);
+    app.post(RESET).await.assert_status(409);
+    let deployed = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &deployed["operation"], "metrics.enable").await;
+
+    let old = grafana.password();
+    assert_ne!(old, "admin");
+    app.get(CREDENTIALS)
+        .await
+        .assert_ok()
+        .assert_header("cache-control", "no-store")
+        .assert_exact_json(json!({"data": {
+            "url": "https://metrics.orbit", "username": "admin", "password": old
+        }}));
+    app.post(RESET)
+        .json(json!({"password": "unaccepted-input"}))
+        .await
+        .assert_status(422);
+
+    let started = tool(&app, "metrics-credentials-reset", json!({})).await;
+    settled(&app, &started["operation"], "metrics.credentials_reset").await;
+    let active = grafana.password();
+    assert_ne!(active, old);
+    assert_eq!(stored_password().await, active);
+
+    // Reproduce losing the SQLite write after Grafana has changed its password.
+    db::sql(
+        "CREATE TRIGGER refuse_promotion BEFORE UPDATE ON metrics_credentials
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let reset = |key| app.post(RESET).header("Idempotency-Key", key);
+    let failed = reset("interrupted").await;
+    failed.assert_status(202);
+    let original = failed.json();
+    assert_eq!(
+        outcome(&app, &original["data"], "metrics.credentials_reset").await,
+        OperationStatus::Failed
+    );
+    let pending = grafana.password();
+    assert_ne!(pending, active);
+    assert_eq!(stored_password().await, active);
+    let staged = db::sql("SELECT password FROM metrics_pending_password")
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(staged.try_get::<String>(0).unwrap(), pending);
+    assert_eq!(
+        staged.try_get::<Encrypted<String>>(0).unwrap().as_str(),
+        pending
+    );
+    app.get(CREDENTIALS)
+        .await
+        .assert_json_path("data.password", &pending);
+
+    db::sql("DROP TRIGGER refuse_promotion")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let retry = reset("recover").await;
+    retry.assert_status(202);
+    let recovered = retry.json();
+    settled(&app, &recovered["data"], "metrics.credentials_reset").await;
+    assert_eq!(grafana.password(), pending);
+    assert_eq!(stored_password().await, pending);
+    assert!(
+        db::sql("SELECT 1 FROM metrics_pending_password")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let replay = reset("recover").await;
+    replay.assert_status(202);
+    assert_eq!(replay.json()["data"]["id"], recovered["data"]["id"]);
+    let replay = reset("interrupted").await;
+    replay.assert_status(202);
+    assert_eq!(replay.json()["data"]["id"], original["data"]["id"]);
+    assert_operations_hold_none_of(&[&old, &active, &pending]).await;
+    let activity =
+        db::sql("SELECT properties FROM activities WHERE command LIKE 'metrics:credentials%'")
+            .unwrap()
+            .select()
+            .await
+            .unwrap();
+    assert!(!activity.is_empty());
+    for row in activity {
+        let properties: String = row.try_get(0).unwrap();
+        assert!(
+            [&old, &active, &pending, &"unaccepted-input".to_owned()]
+                .iter()
+                .all(|secret| !properties.contains(secret.as_str()))
+        );
+    }
+}
+
+async fn stored_password() -> String {
+    let row = db::sql("SELECT password FROM metrics_credentials")
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .unwrap();
+    let password = row.try_get::<Encrypted<String>>(0).unwrap().into_inner();
+    assert_ne!(row.try_get::<String>(0).unwrap(), password);
+    password
+}
+
+#[laravel::test(app = testing)]
+async fn metrics_grafana_authorization_requires_a_registered_peer_with_gateway_access(
+    app: Application,
+) {
+    let now = Utc::now();
+    seed_metrics_node(&app).await;
+    let operator = Ipv4Addr::new(10, 44, 0, 10);
+    db::access::insert_operator_node("operator", &operator.to_string(), "macos", now)
+        .await
+        .unwrap();
+    db::access::add_grant("operator", NODE, now).await.unwrap();
+    db::sql("INSERT INTO metrics_stack (id, node, domain, deployment) VALUES (1, ?1, 'metrics.orbit', 'fixture')")
+        .unwrap().bind(NODE).statement().await.unwrap();
+
+    let forward = |peer: Ipv4Addr| {
+        app.get(AUTHORIZE)
+            .with_ip(NODE_IP)
+            .header(PEER_HEADER, peer.to_string())
+    };
+    app.get(AUTHORIZE).await.assert_status(204);
+    app.get(AUTHORIZE).with_ip(NODE_IP).await.assert_forbidden();
+    app.get(AUTHORIZE)
+        .with_ip(operator)
+        .await
+        .assert_forbidden();
+    app.get(CREDENTIALS)
+        .with_ip(operator)
+        .await
+        .assert_forbidden();
+    app.post(RESET).with_ip(operator).await.assert_forbidden();
+    for unknown in [
+        Ipv4Addr::new(10, 44, 0, 32),
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(192, 0, 2, 1),
+    ] {
+        app.get(AUTHORIZE)
+            .with_ip(unknown)
+            .header("X-Forwarded-For", SERVING_IP.to_string())
+            .await
+            .assert_forbidden();
+        forward(unknown).await.assert_forbidden();
+    }
+    app.get(AUTHORIZE)
+        .with_ip(operator)
+        .header(PEER_HEADER, SERVING_IP.to_string())
+        .await
+        .assert_forbidden();
+    db::access::add_grant("operator", SERVING_NODE, now)
+        .await
+        .unwrap();
+    app.get(AUTHORIZE)
+        .with_ip(operator)
+        .await
+        .assert_status(204);
+    forward(operator).await.assert_forbidden();
+    forward(SERVING_IP).await.assert_status(204);
+
+    db::sql("UPDATE metrics_stack SET readiness = 'ready' WHERE id = 1")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    forward(operator).await.assert_status(204);
+
+    let reply = app
+        .post("/mcp")
+        .with_ip(operator)
+        .json(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "metrics-grafana-authorize", "arguments": {}}
+        }))
+        .await;
+    reply
+        .assert_ok()
+        .assert_json_path("result.isError", false)
+        .assert_json_path("result.content.0.text", "Done (HTTP 204).");
+
+    db::access::remove_grant("operator", SERVING_NODE)
+        .await
+        .unwrap();
+    app.get(AUTHORIZE)
+        .with_ip(operator)
+        .await
+        .assert_forbidden();
+    forward(operator).await.assert_forbidden();
+    assert!(
+        db::sql("SELECT 1 FROM activities WHERE command = 'metrics:grafana:authorize'")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

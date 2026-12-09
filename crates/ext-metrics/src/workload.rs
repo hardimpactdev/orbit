@@ -1,13 +1,11 @@
 use std::{collections::BTreeMap, net::SocketAddr};
 
 use orbit_extension::{
-    DockerProcess, DockerRestart, DockerStartup, DockerVolume, ProcessFacts, Secret, StartProcess,
+    DockerProcess, DockerRestart, DockerStartup, DockerVolume, HealthCheck, ProcessFacts, Secret,
+    StartProcess,
 };
 
-use crate::{
-    DISCOVERY_PATH,
-    store::{Credentials, Stack},
-};
+use crate::{DISCOVERY_PATH, store::Stack};
 
 // Docker Hub manifest digests for Prometheus v3.8.1 and Grafana 12.3.1.
 const PROMETHEUS_IMAGE: &str =
@@ -61,7 +59,6 @@ impl Workload {
         placement: &Stack,
         gateway: SocketAddr,
         prefix: &str,
-        credentials: &Credentials,
     ) -> DockerProcess {
         let (image, data, command, files, environment) = match self {
             Self::Prometheus => (
@@ -87,14 +84,6 @@ impl Workload {
                 None,
                 grafana_files(),
                 BTreeMap::from([
-                    (
-                        "GF_SECURITY_ADMIN_USER".into(),
-                        credentials.username.clone(),
-                    ),
-                    (
-                        "GF_SECURITY_ADMIN_PASSWORD".into(),
-                        credentials.password.clone(),
-                    ),
                     ("GF_SERVER_HTTP_ADDR".into(), Secret::new("127.0.0.1")),
                     (
                         "GF_SERVER_HTTP_PORT".into(),
@@ -120,7 +109,16 @@ impl Workload {
             }],
             start: StartProcess::Running,
             restart_policy: Some(DockerRestart::UnlessStopped),
-            health_check: None,
+            health_check: matches!(self, Self::Grafana).then(|| HealthCheck {
+                command: vec![
+                    "wget".into(),
+                    "-q".into(),
+                    "-O".into(),
+                    "/dev/null".into(),
+                    format!("{}/api/health", self.url()),
+                ],
+                timeout_seconds: Some(60),
+            }),
             startup: Some(DockerStartup {
                 command,
                 files,
@@ -167,14 +165,11 @@ mod tests {
             domain: "metrics.orbit".into(),
             deployment: "fixture".into(),
             route_id: None,
-        };
-        let credentials = Credentials {
-            username: Secret::new("admin"),
-            password: Secret::new("fixture-password"),
+            readiness: crate::store::Readiness::Initializing,
         };
         let gateway = "10.44.0.7:8080".parse().expect("fixture address");
-        let prometheus = Workload::Prometheus.spec(&stack, gateway, "orbit", &credentials);
-        let grafana = Workload::Grafana.spec(&stack, gateway, "orbit", &credentials);
+        let prometheus = Workload::Prometheus.spec(&stack, gateway, "orbit");
+        let grafana = Workload::Grafana.spec(&stack, gateway, "orbit");
         for spec in [&prometheus, &grafana] {
             assert!(spec.image.contains("@sha256:"));
             assert_eq!(spec.node, "services");
@@ -200,20 +195,16 @@ mod tests {
         );
         assert_eq!(prometheus.volumes[0].target, "/prometheus");
         assert_eq!(grafana.volumes[0].target, "/var/lib/grafana");
-        assert_eq!(
-            grafana.environment["GF_SECURITY_ADMIN_PASSWORD"].expose(),
-            "fixture-password"
+        assert!(
+            !grafana
+                .environment
+                .contains_key("GF_SECURITY_ADMIN_PASSWORD")
         );
         assert_eq!(
             grafana.environment["GF_SERVER_ROOT_URL"].expose(),
             "https://metrics.orbit"
         );
         let files = grafana.startup.expect("Grafana files").files;
-        assert!(
-            files
-                .values()
-                .all(|contents| !contents.contains("fixture-password"))
-        );
         for name in ["orbit-metrics.json", "orbit-prometheus.json"] {
             let dashboard: serde_json::Value =
                 serde_json::from_str(&files[&format!("{DASHBOARDS}/{name}")])
