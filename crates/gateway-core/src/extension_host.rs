@@ -1,6 +1,6 @@
 //! Adapts the Gateway's typed services for extensions.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::{
@@ -11,8 +11,8 @@ use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
-    RouteCreate, RouteFacts, Secret, StartProcess, WebMetrics, live::PendingEvent,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
+    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, WebMetrics, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -83,12 +83,12 @@ fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
     Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
 }
 
-async fn extension_job(job: BoxFuture<'static, HostResult<()>>) -> crate::operations::JobResult {
-    job.await
-        .map(|()| serde_json::Value::Null)
-        .map_err(|error| {
-            crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None)
-        })
+async fn extension_job(
+    job: impl Future<Output = HostResult<OperationOutput>>,
+) -> crate::operations::JobResult {
+    job.await.map(OperationOutput::into_json).map_err(|error| {
+        crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None)
+    })
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -813,11 +813,11 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn start_operation(
+    fn start_operation_with_output(
         &self,
         kind: &'static str,
         lock: HostLock,
-        job: BoxFuture<'static, HostResult<()>>,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
         Box::pin(async move {
             outside_transaction()?;
@@ -852,7 +852,8 @@ impl<S: Resources> Host for GatewayHost<S> {
             let op = crate::operations::record(&node, kind, serde_json::json!({}))
                 .await
                 .map_err(db_error)?;
-            crate::operations::run_internal(&self.state, op.clone(), extension_job(job), lock);
+            let job = extension_job(async move { job.await.map(|()| OperationOutput::default()) });
+            crate::operations::run_internal(&self.state, op.clone(), job, lock);
             Ok(operation_facts(op))
         })
     }

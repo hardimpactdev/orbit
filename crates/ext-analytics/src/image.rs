@@ -11,8 +11,8 @@ const TOKEN_URL: &str =
 const MANIFESTS: &str = "https://ghcr.io/v2/plausible/community-edition/manifests";
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
-pub(super) const INITIAL_VERSION: Version = Version([3, 2, 1]);
-pub(super) const INITIAL_IMAGE: &str = "ghcr.io/plausible/community-edition@sha256:33e60bfb40f2df5da00f8753b76fad04f67dba3abe6d73eb516e440e3fb62985";
+pub(super) const INITIAL_VERSION: Version = Version([3, 2, 2]);
+pub(super) const INITIAL_IMAGE: &str = "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Version([u64; 3]);
@@ -94,10 +94,11 @@ pub(super) async fn resolve(version: Version) -> HostResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Version;
+    use super::{INITIAL_VERSION, Version};
 
     #[test]
     fn versions_are_three_numbers_and_compare_numerically() {
+        assert_eq!(INITIAL_VERSION.to_string(), "3.2.2");
         assert!("3.2.10".parse::<Version>().ok() > "3.2.9".parse::<Version>().ok());
         for invalid in ["3.2", "3..1", "3.2.1.0", "v3.2.1", "3.2.+1", "3.2.1-beta"] {
             assert!(invalid.parse::<Version>().is_err(), "{invalid}");

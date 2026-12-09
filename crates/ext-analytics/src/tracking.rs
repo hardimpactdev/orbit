@@ -1,16 +1,14 @@
 use axum::{Json, extract::Path, response::Response};
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
-    Host, HostResult, InstanceFacts, Refusal, RestrictedProxy, RouteCreate, RoutePublication,
-    RouteTarget,
+    Host, HostResult, InstanceFacts, OperationOutput, Refusal, RestrictedProxy, RouteCreate,
+    RouteFacts, RoutePublication, RouteTarget,
 };
 use serde::Serialize;
 
 use crate::{
-    SLUG, STACK_LOCK,
-    plausible::Plausible,
-    stack,
-    store::{self, Stack, Tracking},
+    SLUG, STACK_LOCK, stack,
+    store::{self, Tracking},
 };
 
 const EVENT_PATH: &str = "/api/event";
@@ -40,6 +38,36 @@ struct TrackingHost {
     status: String,
     script_url: String,
     event_url: String,
+    dns: Cname,
+}
+
+#[derive(Serialize)]
+struct Cname {
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    name: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct Installation {
+    dns: Cname,
+    snippet: String,
+}
+
+impl Installation {
+    fn new(domain: &str, host: &str) -> Self {
+        Self {
+            dns: Cname {
+                record_type: "CNAME",
+                name: host.into(),
+                value: domain.into(),
+            },
+            snippet: format!(
+                "<script defer data-domain=\"{domain}\" data-api=\"https://{host}{EVENT_PATH}\" src=\"https://{host}{SCRIPT_PATH}\"></script>"
+            ),
+        }
+    }
 }
 
 pub(super) async fn show(
@@ -67,12 +95,10 @@ pub(super) async fn show(
         {
             let script_url = format!("https://{}{SCRIPT_PATH}", route.domain);
             let event_url = format!("https://{}{EVENT_PATH}", route.domain);
-            status.enabled = enabled(&tracking, &route);
+            let installation = Installation::new(&tracking.domain, &route.domain);
+            status.enabled = enabled(&route);
             if status.enabled {
-                status.snippet = Some(format!(
-                    "<script defer data-domain=\"{}\" data-api=\"{event_url}\" src=\"{script_url}\"></script>",
-                    tracking.domain
-                ));
+                status.snippet = Some(installation.snippet);
             }
             status.hosts.push(TrackingHost {
                 domain: route.domain,
@@ -82,6 +108,7 @@ pub(super) async fn show(
                 status: route.status,
                 script_url,
                 event_url,
+                dns: installation.dns,
             });
         }
     }
@@ -141,11 +168,31 @@ pub(super) async fn enable(host: Inject<dyn Host>, Path(id): Path<i64>) -> HostR
             "The tracking hostname already has a Route.",
         ));
     }
-    let (placement, plausible) = connect(&*host, &db).await?;
+    let placement = store::stack(&db).await?.ok_or_else(|| {
+        Refusal::conflict(
+            "analytics.assignment_missing",
+            "Deploy Analytics before managing Instance tracking.",
+        )
+    })?;
+    if stack::route(&*host, &placement)
+        .await?
+        .is_none_or(|route| route.status != "active")
+    {
+        return Err(Refusal::conflict(
+            "analytics.runtime_unavailable",
+            "Publish the Plausible service Route before managing Instance tracking.",
+        ));
+    }
+    let destination = host.private_route_tls(&placement.node).await?.destination;
     let publication = if source.publication == "public" {
         RoutePublication::Public
     } else {
         RoutePublication::Private
+    };
+    let output = OperationOutput::new(Installation::new(&domain, &tracking_host))?;
+    let tracking = Tracking {
+        domain,
+        host: tracking_host.clone(),
     };
     let policy = RestrictedProxy::new(vec!["/js/*".into(), EVENT_PATH.into()], placement.domain);
     let request = RouteCreate {
@@ -153,60 +200,27 @@ pub(super) async fn enable(host: Inject<dyn Host>, Path(id): Path<i64>) -> HostR
         publication,
         target: RouteTarget::RestrictedProxy {
             node: source.node,
-            upstream: format!("https://{}", plausible.destination),
+            upstream: format!("https://{destination}"),
             policy,
         },
     };
     let job_host = host.clone();
-    host.start_operation(
+    host.start_operation_with_output(
         "instance_analytics.enable",
         lock,
         Box::pin(async move {
             let _instance_lock = instance_lock;
-            provision(&db, id, domain, &request.domain, binding, &plausible).await?;
-            if current.is_some_and(|route| route.status == "active") {
-                return Ok(());
+            if binding.is_none() {
+                store::record_tracking(&db, id, &tracking).await?;
             }
-            let (_, operation) = job_host.route_create(request).await?;
-            stack::settled(&*job_host, operation).await
+            if current.is_none_or(|route| route.status != "active") {
+                let (_, operation) = job_host.route_create(request).await?;
+                stack::settled(&*job_host, operation).await?;
+            }
+            Ok(output)
         }),
     )
     .await
-}
-
-async fn provision(
-    db: &Connection,
-    id: i64,
-    domain: String,
-    tracking_host: &str,
-    binding: Option<Tracking>,
-    plausible: &Plausible,
-) -> HostResult<()> {
-    if binding.as_ref().is_some_and(|binding| binding.provisioned) {
-        return Ok(());
-    }
-    let exists = plausible.exists(&domain).await?;
-    if binding.is_none() {
-        let binding = Tracking {
-            domain: domain.clone(),
-            host: tracking_host.into(),
-            provisioned: false,
-        };
-        store::begin_tracking(db, id, &binding).await?;
-    }
-    // Reuse a site kept by disable or created by an earlier attempt.
-    if exists {
-        return store::mark_provisioned(db, id).await;
-    }
-    let status = plausible.create(&domain).await?;
-    if status.is_success() {
-        return store::mark_provisioned(db, id).await;
-    }
-    // A definite refusal did not create a site. A transport or server failure may have done so.
-    if status.is_client_error() {
-        store::remove_tracking(db, id).await?;
-    }
-    Err(crate::plausible::rejected(status))
 }
 
 pub(super) async fn disable(host: Inject<dyn Host>, Path(id): Path<i64>) -> HostResult<Response> {
@@ -256,32 +270,6 @@ pub(super) async fn instance(host: &dyn Host, id: i64) -> HostResult<InstanceFac
         .ok_or_else(|| Refusal::new(404, "not_found", format!("Instance {id} not found.")))
 }
 
-pub(super) fn enabled(tracking: &Tracking, route: &orbit_extension::RouteFacts) -> bool {
-    tracking.provisioned && route.status == "active" && route.restricted_proxy.is_some()
-}
-
-async fn connect(host: &dyn Host, db: &Connection) -> HostResult<(Stack, Plausible)> {
-    let placement = store::stack(db).await?.ok_or_else(|| {
-        Refusal::conflict(
-            "analytics.assignment_missing",
-            "Deploy Analytics before managing Instance tracking.",
-        )
-    })?;
-    if stack::route(host, &placement)
-        .await?
-        .is_none_or(|route| route.status != "active")
-    {
-        return Err(Refusal::conflict(
-            "analytics.runtime_unavailable",
-            "Publish the Plausible service Route before managing Instance tracking.",
-        ));
-    }
-    let key = store::api_key(db).await?.ok_or_else(|| {
-        Refusal::conflict(
-            "analytics.credentials_missing",
-            "Configure a Plausible API key with access to manage sites.",
-        )
-    })?;
-    let plausible = Plausible::connect(host, &placement, key).await?;
-    Ok((placement, plausible))
+pub(super) fn enabled(route: &RouteFacts) -> bool {
+    route.status == "active" && route.restricted_proxy.is_some()
 }

@@ -19,9 +19,8 @@ use tokio::sync::oneshot;
 use crate::api::tests::GatewayRequests;
 
 use super::{
-    API_KEY, CREDENTIALS, NODE, PlausibleSites, STACK, authorized, db, mock_plausible,
-    plausible_sites, record_serving, seed_production_instance, seed_stack_node, testing, tool,
-    wait_for,
+    API_KEY, CREDENTIALS, NODE, STACK, authorized, db, mock_plausible, record_serving,
+    seed_production_instance, seed_stack_node, testing, tool, wait_for,
 };
 
 const DOMAIN: &str = "shop.orbit";
@@ -111,16 +110,13 @@ async fn configure_tracking(
     app: &Application,
     instance: i64,
 ) -> (Mock, tokio::task::JoinHandle<()>) {
-    set_key(app).await;
     let started = app.post(STACK).json(json!({"node": NODE})).await;
     started.assert_status(202);
     wait_for(app, &started.json()["data"], "analytics.enable").await;
     let mock = Mock::default();
-    let router = plausible_sites(Arc::new(Mutex::new(PlausibleSites::default()))).merge(
-        Router::new()
-            .route("/api/v1/stats/{*endpoint}", get(stats_api))
-            .with_state(Arc::clone(&mock)),
-    );
+    let router = Router::new()
+        .route("/api/v1/stats/{*endpoint}", get(stats_api))
+        .with_state(Arc::clone(&mock));
     let server = mock_plausible(app, router).await;
     let started = app
         .post(format!("/api/v1/instances/{instance}/analytics"))
@@ -167,7 +163,6 @@ async fn instance_analytics_stats_share_live_reports_and_safe_errors_over_http_a
         .await
         .assert_status(404);
     let (api, server) = configure_tracking(&app, instance).await;
-    app.request(Method::DELETE, CREDENTIALS).await.assert_ok();
     let missing_key = app.get(&url).await;
     missing_key.assert_ok();
     assert_unreadable(&missing_key.json(), "analytics.stats_key_missing");
@@ -256,6 +251,7 @@ async fn instance_analytics_stats_timeout_includes_reading_the_plausible_body(ap
         .await
         .assert_ok();
     let (api, server) = configure_tracking(&app, instance).await;
+    set_key(&app).await;
     let (started, reading) = oneshot::channel();
     api.lock().unwrap().breakdown = Reply::Stalled(started);
     let response = async {

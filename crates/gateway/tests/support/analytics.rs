@@ -226,6 +226,10 @@ async fn analytics_operations_publish_update_and_remove_the_docker_stack(app: Ap
     assert_eq!(runs[0].params["ports"][0]["host_ip"], "127.0.0.1");
     assert_eq!(runs[1].params["ports"][0]["host_ip"], "127.0.0.1");
     let app_params = &runs[2].params;
+    assert_eq!(
+        app_params["image"],
+        "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"
+    );
     let environment = &app_params["environment"];
     assert_eq!(app_params["startup"]["host_network"], true);
     assert_eq!(environment["BASE_URL"], "https://analytics.orbit");
@@ -248,10 +252,10 @@ async fn analytics_operations_publish_update_and_remove_the_docker_stack(app: Ap
             client::response().json(json!({"token": "public-registry-pull-token"})),
         )
         .with(
-            "https://ghcr.io/v2/plausible/community-edition/manifests/v3.2.2",
+            "https://ghcr.io/v2/plausible/community-edition/manifests/v3.2.3",
             client::response().header("Docker-Content-Digest", NEW_DIGEST),
         );
-    let started = tool(&app, "analytics-update", json!({"version": "3.2.2"})).await;
+    let started = tool(&app, "analytics-update", json!({"version": "3.2.3"})).await;
     assert!(started.get("operation").is_some(), "{started}");
     wait_for(&app, &started["operation"], "analytics.update").await;
     let updated = &agent.runs()[4];
@@ -308,68 +312,6 @@ async fn analytics_operations_publish_update_and_remove_the_docker_stack(app: Ap
     .await;
 }
 
-#[derive(Default)]
-struct PlausibleSites {
-    domains: std::collections::BTreeSet<String>,
-    writes: Vec<(Method, String)>,
-    reject_create: bool,
-}
-
-fn plausible_sites(sites: Arc<std::sync::Mutex<PlausibleSites>>) -> axum::Router {
-    use axum::{
-        Json, Router,
-        extract::{Path, State},
-        http::{HeaderMap, StatusCode},
-        response::IntoResponse,
-        routing::{get, post},
-    };
-
-    type Sites = State<Arc<std::sync::Mutex<PlausibleSites>>>;
-    Router::new()
-        .route(
-            "/api/v1/sites",
-            post(
-                async |State(sites): Sites, headers: HeaderMap, Json(body): Json<Value>| {
-                    assert!(authorized(&headers));
-                    let domain = body["domain"].as_str().unwrap().to_owned();
-                    let mut sites = sites.lock().unwrap();
-                    sites.writes.push((Method::POST, domain.clone()));
-                    if sites.reject_create {
-                        return (StatusCode::BAD_GATEWAY, API_KEY).into_response();
-                    }
-                    assert!(sites.domains.insert(domain));
-                    (StatusCode::CREATED, Json(body)).into_response()
-                },
-            ),
-        )
-        .route(
-            "/api/v1/sites/{site}",
-            get(
-                async |State(sites): Sites, headers: HeaderMap, Path(domain): Path<String>| {
-                    assert!(authorized(&headers));
-                    if sites.lock().unwrap().domains.contains(&domain) {
-                        StatusCode::OK
-                    } else {
-                        StatusCode::NOT_FOUND
-                    }
-                },
-            )
-            .delete(
-                async |State(sites): Sites, headers: HeaderMap, Path(domain): Path<String>| {
-                    assert!(authorized(&headers));
-                    let mut sites = sites.lock().unwrap();
-                    sites.writes.push((Method::DELETE, domain.clone()));
-                    if sites.domains.remove(&domain) {
-                        StatusCode::NO_CONTENT
-                    } else {
-                        StatusCode::NOT_FOUND
-                    }
-                },
-            ),
-        )
-        .with_state(sites)
-}
-
 fn authorized(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(axum::http::header::AUTHORIZATION)
@@ -378,17 +320,8 @@ fn authorized(headers: &axum::http::HeaderMap) -> bool {
         == Some(API_KEY)
 }
 
-async fn mock_plausible(app: &Application, router: axum::Router) -> tokio::task::JoinHandle<()> {
-    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
-
+async fn seed_plausible_tls() -> rcgen::CertifiedKey<rcgen::KeyPair> {
     let certificate = rcgen::generate_simple_self_signed(vec!["analytics.orbit".into()]).unwrap();
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
     db::pki::put_root(
         &certificate.cert.pem(),
         db::encrypt(certificate.signing_key.serialize_pem())
@@ -399,6 +332,20 @@ async fn mock_plausible(app: &Application, router: axum::Router) -> tokio::task:
     )
     .await
     .unwrap();
+    certificate
+}
+
+async fn mock_plausible(app: &Application, router: axum::Router) -> tokio::task::JoinHandle<()> {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+
+    let certificate = seed_plausible_tls().await;
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     state(app)
         .await
@@ -443,7 +390,7 @@ async fn seed_production_instance(domain: &str) -> (i64, i64) {
 }
 
 #[laravel::test(app = testing)]
-async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: Application) {
+async fn instance_analytics_publish_tracking_without_a_plausible_api(app: Application) {
     const DOMAIN: &str = "shop.orbit";
     const TRACKER: &str = "analytics.shop.orbit";
     record_serving().await;
@@ -472,40 +419,10 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         .await
         .assert_status(409)
         .assert_json_path("error.code", "analytics.production_required");
-    app.request(Method::PUT, CREDENTIALS)
-        .json(json!({"api_key": API_KEY}))
-        .await
-        .assert_ok();
     let started = app.post(STACK).json(json!({"node": NODE})).await;
     started.assert_status(202);
     wait_for(&app, &started.json()["data"], "analytics.enable").await;
-    let sites = Arc::new(std::sync::Mutex::new(PlausibleSites::default()));
-    let server = mock_plausible(&app, plausible_sites(Arc::clone(&sites))).await;
-
-    sites.lock().unwrap().reject_create = true;
-    let started = app.post(&url).await;
-    started.assert_status(202);
-    let id = started.json()["data"]["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let host = app.resolve::<dyn Host>().await;
-    assert_eq!(
-        host.wait_operation(id, Duration::from_secs(5))
-            .await
-            .unwrap()
-            .status,
-        OperationStatus::Failed
-    );
-    let failed = db::get_operation(id).await.unwrap().unwrap();
-    assert_eq!(
-        failed.error_code.as_deref(),
-        Some("analytics.plausible_refused")
-    );
-    assert!(!failed.error.unwrap().contains(API_KEY));
-    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
-    sites.lock().unwrap().reject_create = false;
+    seed_plausible_tls().await;
 
     let instance_args = json!({"instance": production});
     let enable = || app.post(&url).header("Idempotency-Key", "track-shop");
@@ -514,7 +431,12 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
     let op = started.json()["data"].clone();
     wait_for(&app, &op, "instance_analytics.enable").await;
     assert_eq!(enable().await.json()["data"]["id"], op["id"]);
-    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
+    let dns = json!({"type": "CNAME", "name": TRACKER, "value": DOMAIN});
+    let snippet = "<script defer data-domain=\"shop.orbit\" data-api=\"https://analytics.shop.orbit/api/event\" src=\"https://analytics.shop.orbit/js/script.js\"></script>";
+    app.get(format!("/api/v1/operations/{}", op["id"].as_str().unwrap()))
+        .await
+        .assert_ok()
+        .assert_json_path("data.result", json!({"dns": dns, "snippet": snippet}));
 
     let tracker = db::routes::by_domain(TRACKER).await.unwrap().unwrap();
     let agent = state(&app).await.bus.agent().unwrap().clone();
@@ -560,19 +482,13 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         "https://analytics.shop.orbit/js/script.js"
     );
     assert_eq!(host["event_url"], "https://analytics.shop.orbit/api/event");
-    assert!(
-        shown["data"]["snippet"]
-            .as_str()
-            .unwrap()
-            .contains("data-domain=\"shop.orbit\"")
-    );
-    assert!(!shown.to_string().contains(API_KEY));
+    assert_eq!(host["dns"], dns);
+    assert_eq!(shown["data"]["snippet"], snippet);
 
     for _ in 0..2 {
         let disabled = tool(&app, "instance-analytics-disable", instance_args.clone()).await;
         wait_for(&app, &disabled["operation"], "instance_analytics.disable").await;
     }
-    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
     assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
     assert!(
         recent_sites()
@@ -595,13 +511,6 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
         .await
         .assert_ok()
         .assert_json_path("data.enabled", true);
-    assert_eq!(
-        sites.lock().unwrap().writes,
-        [(Method::POST, DOMAIN.into()), (Method::POST, DOMAIN.into())]
-    );
-
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
     app.post("/api/v1/extensions/analytics/disable")
         .await
         .assert_ok();
@@ -621,6 +530,4 @@ async fn instance_analytics_manage_the_site_and_inherit_the_instance_route(app: 
             .unwrap()
             .is_none()
     );
-    assert!(sites.lock().unwrap().domains.contains(DOMAIN));
-    assert_operations_hold_none_of(&[API_KEY]).await;
 }

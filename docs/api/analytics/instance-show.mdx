@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/analytics"
 description: "Show Plausible analytics tracking status for an Instance."
 ---
 
-Inspect whether Plausible tracking is enabled for an Instance and its configured tracking Route.
+Check whether an Instance has active tracking. Each tracking host includes its Route, script and event URLs, and a `dns` CNAME record pointing to the Instance domain. The `snippet` field contains the script tag when tracking is active.
 
 ```bash
 curl -s "$GATEWAY/api/v1/instances/12/analytics"

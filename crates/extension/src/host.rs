@@ -430,6 +430,32 @@ pub struct OperationFacts {
     pub error: Option<String>,
 }
 
+/// A serialized public result for a successful extension Operation.
+#[derive(Debug, Default)]
+pub struct OperationOutput(serde_json::Value);
+
+impl OperationOutput {
+    /// Encodes the result for use in the Operation response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal if serialization fails.
+    pub fn new(result: impl serde::Serialize) -> HostResult<Self> {
+        serde_json::to_value(result).map(Self).map_err(|_| {
+            Refusal::new(
+                500,
+                "operation.result_invalid",
+                "The Operation result could not be encoded.",
+            )
+        })
+    }
+
+    /// Returns the JSON value to store and render in the Operation response.
+    pub fn into_json(self) -> serde_json::Value {
+        self.0
+    }
+}
+
 /// Holds an extension-scoped claim until dropped.
 pub struct HostLock {
     _guard: Box<dyn Send + Sync>,
@@ -692,6 +718,19 @@ pub trait Host: Send + Sync + 'static {
         kind: &'static str,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        self.start_operation_with_output(
+            kind,
+            lock,
+            Box::pin(async move { job.await.map(|()| OperationOutput::default()) }),
+        )
+    }
+    /// Starts a Gateway-local Operation whose successful result is returned by operation:show.
+    fn start_operation_with_output(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
     /// Starts an in-flight internal Operation whose node orders can be cancelled.
     fn start_internal_operation(

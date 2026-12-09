@@ -5,11 +5,13 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/analytics"
 description: "Enable Plausible tracking for a production Instance."
 ---
 
-Enable Plausible tracking for a production Instance, provisioning its tracking Route (preserving visitor IP forwarding and site history).
+Publish `analytics.<instance domain>` for a production Instance with an active Route. The tracking Route matches the Instance Route's publication, preserves visitor IP forwarding, and serves `/js/*` and `/api/event`.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics"
 ```
+
+Create the site for the Instance domain in the Plausible UI. For a public Route, point the tracking hostname to the Instance domain with a CNAME in public DNS. When the Operation succeeds, read its result for the `dns` record and add the `snippet` script tag to the Instance's website.
 
 ## Behavior
 
@@ -24,4 +26,6 @@ curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | Instance not found. |
-| `409` | `extension.disabled` or `operation.target_busy` | The `analytics` switch is off, or another Operation holds the Instance. |
+| `409` | `extension.disabled`, `extension.busy` | The extension is off or another Operation holds an analytics lock. |
+| `409` | `analytics.production_required`, `analytics.domain_required`, `analytics.domain_invalid`, `analytics.domain_changed`, `analytics.host_taken` | The Instance or its domain is ineligible, the domain changed while tracking was enabled, or the tracking hostname is already in use. |
+| `409` | `analytics.assignment_missing`, `analytics.runtime_unavailable`, `analytics.route_taken`, `route.private_tls_unavailable` | The Plausible stack has no usable private Route. |

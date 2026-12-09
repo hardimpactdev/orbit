@@ -5,10 +5,12 @@ openapi: "/openapi.json POST /api/v1/analytics/update"
 description: "Update the managed Plausible Docker Process."
 ---
 
-Update the managed Plausible Docker Process to the requested image tag.
+Update the managed Plausible Docker Process to the requested version. To upgrade an existing deployment to CE 3.2.2, run the following command.
 
 ```bash
-curl -s -X POST "$GATEWAY/api/v1/analytics/update"
+curl -s -X POST "$GATEWAY/api/v1/analytics/update" \
+  -H "Content-Type: application/json" \
+  -d '{ "version": "3.2.2" }'
 ```
 
 ## Behavior

@@ -89,7 +89,7 @@ async fn report(host: &dyn Host, id: i64, period: Option<Period>) -> HostResult<
     if !host
         .route(&binding.host)
         .await?
-        .is_some_and(|route| tracking::enabled(&binding, &route))
+        .is_some_and(|route| tracking::enabled(&route))
     {
         return Ok(unavailable);
     }
@@ -105,7 +105,7 @@ async fn report(host: &dyn Host, id: i64, period: Option<Period>) -> HostResult<
     let result = if let Some(key) = store::api_key(&db).await? {
         match Plausible::connect(host, &placement, key).await {
             Ok(plausible) => plausible.stats(&binding.domain, period).await,
-            Err(_) => Err(ReadError::UNREACHABLE),
+            Err(error) => Err(error),
         }
     } else {
         Err(ReadError {

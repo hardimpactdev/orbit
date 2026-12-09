@@ -195,11 +195,10 @@ pub(super) async fn pin_image(
 pub(super) struct Tracking {
     pub domain: String,
     pub host: String,
-    pub provisioned: bool,
 }
 
 pub(super) async fn tracking(db: &Connection, instance: i64) -> HostResult<Option<Tracking>> {
-    db.query("SELECT domain, host, provisioned FROM analytics_tracking WHERE instance_id = ?1")
+    db.query("SELECT domain, host FROM analytics_tracking WHERE instance_id = ?1")
         .bind(instance)
         .select_one()
         .await
@@ -208,13 +207,12 @@ pub(super) async fn tracking(db: &Connection, instance: i64) -> HostResult<Optio
             Ok(Tracking {
                 domain: row.try_get(0).map_err(|_| storage_error())?,
                 host: row.try_get(1).map_err(|_| storage_error())?,
-                provisioned: row.try_get(2).map_err(|_| storage_error())?,
             })
         })
         .transpose()
 }
 
-pub(super) async fn begin_tracking(
+pub(super) async fn record_tracking(
     db: &Connection,
     instance: i64,
     tracking: &Tracking,
@@ -236,15 +234,6 @@ pub(super) async fn begin_tracking(
             "Another Instance already uses this tracking domain.",
         ));
     }
-    Ok(())
-}
-
-pub(super) async fn mark_provisioned(db: &Connection, instance: i64) -> HostResult<()> {
-    db.query("UPDATE analytics_tracking SET provisioned = 1 WHERE instance_id = ?1")
-        .bind(instance)
-        .statement()
-        .await
-        .map_err(|_| storage_error())?;
     Ok(())
 }
 

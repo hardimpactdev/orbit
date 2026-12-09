@@ -13211,7 +13211,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts PostgreSQL, ClickHouse, and Plausible as Docker Processes and publishes a private Route at analytics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address.",
+        "description": "Starts PostgreSQL, ClickHouse, and Plausible Community Edition as Docker Processes and publishes a private Route at analytics.orbit or the configured fleet suffix. The initial Plausible CE image is pinned to 3.2.2. The selected node needs Docker, an active Caddy role, and a WireGuard address.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -17240,7 +17240,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Returns the tracked domain, tracking Route and install snippet. An Instance without tracking reports disabled with an empty host list.",
+        "description": "Returns the tracked domain, tracking Route, CNAME record, and install snippet. An Instance without tracking reports disabled with an empty host list.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -17297,7 +17297,8 @@
                               "publication",
                               "status",
                               "script_url",
-                              "event_url"
+                              "event_url",
+                              "dns"
                             ],
                             "properties": {
                               "domain": {
@@ -17324,6 +17325,9 @@
                               },
                               "event_url": {
                                 "type": "string"
+                              },
+                              "dns": {
+                                "$ref": "#/components/schemas/AnalyticsTrackingCname"
                               }
                             }
                           }
@@ -17365,7 +17369,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts an `instance_analytics.enable` Operation. It reuses the Plausible site for the Instance domain or creates one if needed. It publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. The Plausible deployment must expose the Sites API and its encrypted API key must allow site lookup and creation. The default Plausible Community Edition image does not expose this API.",
+        "description": "Starts an `instance_analytics.enable` Operation that publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. Create the site for the Instance domain in the Plausible UI. The stored Stats API key is used for stats reads.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -17376,7 +17380,7 @@
         ],
         "responses": {
           "202": {
-            "description": "The Operation was started. Read tracking status after it succeeds.",
+            "description": "The Operation was started. After it succeeds, operation:show returns `result.dns` with the CNAME from the tracking host to the Instance domain and `result.snippet` with the script tag.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21393,6 +21397,24 @@
       "MetricsProcessStatus": {
         "type": "string",
         "enum": ["running", "stopped", "failed", "pending", "missing", "unknown"]
+      },
+      "AnalyticsTrackingCname": {
+        "type": "object",
+        "required": ["type", "name", "value"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "CNAME"
+          },
+          "name": {
+            "type": "string",
+            "description": "The tracking hostname."
+          },
+          "value": {
+            "type": "string",
+            "description": "The Instance domain."
+          }
+        }
       },
       "AnalyticsPeriodCounts": {
         "type": "object",

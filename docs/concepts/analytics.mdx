@@ -8,8 +8,8 @@ description: "Gateway extension running Plausible as managed Docker Processes wi
 ## Architecture
 
 - **Managed Docker Processes:** [`analytics:enable`](/api/analytics/enable) deploys the Plausible stack as Docker Processes on the target node, [`analytics:update`](/api/analytics/update) updates the Plausible Process, and [`analytics:disable`](/api/analytics/disable) removes the stack.
-- **Encrypted API key:** Store or remove the fleet Plausible API key with [`analytics:credentials:set`](/api/analytics/credentials-set) and [`analytics:credentials:unset`](/api/analytics/credentials-unset), and inspect key status with [`analytics:credentials`](/api/analytics/credentials). Credentials are stored encrypted in SQLite and covered by `APP_KEY` rotation even while `analytics` is disabled.
-- **Per-Instance tracking Routes:** Enable or disable Plausible tracking on a production Instance with [`instance:analytics:enable`](/api/analytics/instance-enable) and [`instance:analytics:disable`](/api/analytics/instance-disable), and inspect tracking status with [`instance:analytics:show`](/api/analytics/instance-show). Tracking Routes preserve visitor IP forwarding and site history.
+- Store or remove the fleet **Stats API key** with [`analytics:credentials:set`](/api/analytics/credentials-set) and [`analytics:credentials:unset`](/api/analytics/credentials-unset). Inspect key status with [`analytics:credentials`](/api/analytics/credentials). Orbit encrypts the key and rotates it with `APP_KEY` even while `analytics` is disabled.
+- Create the site for the Instance domain in the Plausible UI. Use [`instance:analytics:enable`](/api/analytics/instance-enable) to publish the **tracking Route** and get the CNAME and script tag. Use [`instance:analytics:show`](/api/analytics/instance-show) to check tracking status. [`instance:analytics:disable`](/api/analytics/instance-disable) withdraws the Route and preserves site history in Plausible.
 - **Live Stats API:** Read live visitor, pageview, and breakdown stats for an Instance via [`instance:analytics:stats`](/api/analytics/instance-stats).
 
 ## Endpoints
