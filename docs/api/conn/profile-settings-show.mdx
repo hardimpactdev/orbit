@@ -1,0 +1,26 @@
+---
+title: "conn:profile:settings:show"
+sidebarTitle: "conn:profile:settings:show"
+openapi: "/openapi.json GET /api/v1/conn/profiles/{profile}/settings"
+description: "Show a Conn profile's versioned settings document."
+---
+
+Read a Conn profile's settings document, including per-section version numbers used for optimistic concurrency on [`conn:profile:settings:patch`](/api/conn/profile-settings-patch).
+
+```bash
+curl -s "$GATEWAY/api/v1/conn/profiles/default/settings"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-profile-settings-show` when `conn` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Profile not found. |
+| `409` | `extension.disabled` | The `conn` extension switch is off. |

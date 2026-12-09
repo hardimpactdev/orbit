@@ -1,0 +1,39 @@
+---
+title: "Conn"
+description: "Gateway extension for Conn profiles, per-section versioned settings, unified 15-minute NATS WebSocket grants, Fleet Root CA WSS, and JetStream live event replay."
+---
+
+**Conn** (`conn`) is an Orbit [extension](/concepts/extensions) that stores shared Conn profiles and per-section versioned settings on the Gateway, while core [`conn:environment:session`](/api/conn/environment-session) handles held sessions into Instance Conn Servers.
+
+## Switch, profiles, and versioned settings
+
+- **Extension switch:** Enable `conn` with [`extension:enable`](/api/extension/enable). While off, the six profile/settings routes return `409 extension.disabled` and their MCP tools are omitted from `tools/list`.
+- **Node-to-profile binding:** Each calling node (identified by its WireGuard peer address) inspects its binding with [`conn:me`](/api/conn/me) and binds itself to a profile with [`conn:me:profile`](/api/conn/me-profile).
+- **Profiles and sections:** Create and list profiles with [`conn:profile:create`](/api/conn/profile-create) and [`conn:profile:list`](/api/conn/profile-list). Read the full settings document with [`conn:profile:settings:show`](/api/conn/profile-settings-show) and update sections with [`conn:profile:settings:patch`](/api/conn/profile-settings-patch).
+- **Per-section optimistic concurrency:** Each settings section carries its own version. Patching with a stale section version returns `409 conn.settings_version_conflict` without overwriting concurrent changes. Panels live as a section of the settings document, and attached threads are validated against `conn_environments`. Settings patch bodies are redacted in Activity records.
+
+## Unified realtime WebSocket auth and JetStream replay
+
+Both Orbit HUD and Conn connect to the Gateway's NATS TLS WebSocket listener using one unified authentication and event delivery model:
+
+- **Unified 15-minute WS grant:** Call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute signed NATS WebSocket grant bound to the calling node's WireGuard address (and, for Conn grants, verified against the caller's bound profile). WebSocket connections are admitted strictly by valid grant tokens—never by WireGuard IP alone.
+- **Fleet Root CA WSS:** The Gateway auto-issues the NATS WebSocket TLS leaf certificate from the Fleet Root CA and writes the TLS WebSocket stanza into `nats-config`. Discover the WSS URL and subjects via [`realtime:show`](/api/realtime/show).
+- **Direct post-commit JetStream `EVENTS` stream and replay:** Committed Instance, task, and profile-change mutations publish directly post-commit (after the SQLite transaction commits, with secret redaction) to the JetStream `EVENTS` stream (`<prefix>_events` / `<prefix>.events.>`). Gateway-managed pull consumers scoped to the grant's profile let Conn replay missed events cleanly after a disconnect, without leaking another profile's events.
+
+## Scope notes
+
+- **Push notifications:** Deferred; no push notification endpoints are active.
+- **Core endpoints reused:** Conn lists tasks via `task:list` / `task:show`, reads unpushed git work directly from each Instance's Conn Server, and connects to Instance Conn Servers exclusively through [`conn:environment:session`](/api/conn/environment-session). Orbit keeps no Conn thread index and no managed Conn Server registration endpoints.
+
+## Endpoints
+
+| Endpoint | MCP tool | Purpose |
+| --- | --- | --- |
+| [`conn:me`](/api/conn/me) | `conn-me` | Show the calling node and its bound Conn profile. |
+| [`conn:me:profile`](/api/conn/me-profile) | `conn-me-profile` | Bind the calling node to a Conn profile. |
+| [`conn:profile:list`](/api/conn/profile-list) | `conn-profile-list` | List Conn profiles. |
+| [`conn:profile:create`](/api/conn/profile-create) | `conn-profile-create` | Create a Conn profile. |
+| [`conn:profile:settings:show`](/api/conn/profile-settings-show) | `conn-profile-settings-show` | Show a Conn profile's versioned settings document. |
+| [`conn:profile:settings:patch`](/api/conn/profile-settings-patch) | `conn-profile-settings-patch` | Patch settings sections with per-section version checks. |
+| [`realtime:show`](/api/realtime/show) | `realtime-show` | Show the NATS WSS URL, subjects, and auth endpoint. |
+| [`realtime:auth`](/api/realtime/auth) | — (HTTP only) | Mint a 15-minute peer- and profile-scoped NATS WS grant. |

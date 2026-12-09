@@ -1,0 +1,36 @@
+---
+title: "conn:profile:settings:patch"
+sidebarTitle: "conn:profile:settings:patch"
+openapi: "/openapi.json PATCH /api/v1/conn/profiles/{profile}/settings"
+description: "Update sections of a Conn profile's settings with per-section optimistic concurrency."
+---
+
+Patch one or more sections of a Conn profile's settings document (including `panels`) in a single transaction, checking each section's expected version and publishing a post-commit profile-change live event.
+
+```bash
+curl -s -X PATCH "$GATEWAY/api/v1/conn/profiles/default/settings" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sections": {
+      "panels": { "expected_version": 1, "value": [] }
+    }
+  }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
+- **Per-section version check**: If any patched section's `expected_version` does not match the current stored version, the transaction aborts with HTTP `409` (`conn.settings_version_conflict`).
+- **Validation and redaction**: Attached threads are validated against `conn_environments`, and patch payloads are redacted in Activity records.
+- **Live event**: After the transaction commits, publishes a redacted profile-change event to the JetStream `EVENTS` stream for that profile.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-profile-settings-patch` when `conn` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Profile not found. |
+| `409` | `extension.disabled` or `conn.settings_version_conflict` | The `conn` extension switch is off, or a section version conflicted with a concurrent update. |
+| `422` | `validation.failed` | Invalid section name, payload, or unknown `conn_environments` reference. |

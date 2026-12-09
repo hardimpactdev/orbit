@@ -13,7 +13,7 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
   1. Verifies the caller's active WireGuard peer identity, browser origin (`403 peer.origin_forbidden` on cross-origin requests), and Gateway access (`403 node_access.required`).
   2. Signs an HMAC-SHA256 grant bound to the calling node, its canonical WireGuard peer address, the Gateway's subject prefix, and a 15-minute (`900` second) expiry.
   3. Returns HTTP `200 OK` with `Cache-Control: no-store` and `{"data": {"token", "expires_at"}}` (`expires_at` is a Unix timestamp in seconds).
-- **NATS auth callout**: When the client connects over WebSocket presenting `token`, the Gateway's NATS auth callout verifies the signature, expiry, subject prefix, and peer IP, then issues a user credential valid until `expires_at` that may only subscribe to `<prefix>.events.>` (no publishing).
+- **NATS auth callout**: When the client connects over TLS WebSocket (auto-issued under the Fleet Root CA) presenting `token`, the Gateway's NATS auth callout verifies the signature, expiry, subject prefix, peer IP, and (for Conn grants) bound profile, then issues a user credential valid until `expires_at` scoped to `<prefix>.events.>` and its profile-scoped JetStream `EVENTS` pull-consumer replay (no publishing).
 - **Activity**: Audited under `realtime:auth` with `input: null`; the minted token is never written to Activity or logs.
 - **Scope**: Contacts no node and starts no Operation.
 
@@ -31,4 +31,5 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, cross-origin browser request, or missing Gateway access. |
+| `422` | `validation.failed` | Invalid grant request or unknown/unbound Conn profile. |
 | `500` | `internal` | Internal server error. |

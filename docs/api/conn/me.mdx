@@ -1,0 +1,25 @@
+---
+title: "conn:me"
+sidebarTitle: "conn:me"
+openapi: "/openapi.json GET /api/v1/conn/me"
+description: "Show the calling node and its bound Conn profile."
+---
+
+Return the calling node's WireGuard identity and its currently bound Conn profile (if any).
+
+```bash
+curl -s "$GATEWAY/api/v1/conn/me"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-me` when `conn` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `conn` extension switch is off. |

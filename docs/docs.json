@@ -86,7 +86,8 @@
               "concepts/extensions",
               "concepts/ai-router",
               "concepts/vault",
-              "concepts/documents"
+              "concepts/documents",
+              "concepts/conn"
             ]
           },
           {
@@ -406,7 +407,13 @@
           {
             "group": "Conn",
             "pages": [
-              "api/conn/environment-session"
+              "api/conn/environment-session",
+              "api/conn/me",
+              "api/conn/me-profile",
+              "api/conn/profile-list",
+              "api/conn/profile-create",
+              "api/conn/profile-settings-show",
+              "api/conn/profile-settings-patch"
             ]
           },
           {

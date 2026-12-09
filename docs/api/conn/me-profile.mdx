@@ -1,0 +1,28 @@
+---
+title: "conn:me:profile"
+sidebarTitle: "conn:me:profile"
+openapi: "/openapi.json PUT /api/v1/conn/me/profile"
+description: "Bind the calling node to a Conn profile."
+---
+
+Bind the calling node (identified by its WireGuard peer address) to an existing Conn profile.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/conn/me/profile" \
+  -H "Content-Type: application/json" \
+  -d '{ "profile": "default" }'
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `conn` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `conn-me-profile` when `conn` is enabled.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `409` | `extension.disabled` | The `conn` extension switch is off. |
+| `422` | `validation.failed` | Missing or unknown profile identifier. |
