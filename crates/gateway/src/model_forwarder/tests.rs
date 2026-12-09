@@ -2,14 +2,16 @@ use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Extension, Json, Router,
+    body::Bytes,
     extract::ConnectInfo,
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use futures::{FutureExt as _, StreamExt as _};
 use laravel::{crypt::Encrypted, model::FillValue};
 use orbit_ai_forwarder::{
-    Forwarder, PORT, RELAY_PATH, connection_options, container_environment, follow, node_proof,
-    placeholder,
+    Forwarder, GuardStore, PORT, RELAY_PATH, activation_changed, activation_subject,
+    connection_options, container_environment, follow, node_proof, placeholder, snapshot_subject,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -19,7 +21,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::{db, nats_auth::tests::Live};
+use crate::{api::tests::GatewayRequests as _, db, nats_auth::tests::Live};
 
 const NODE: &str = "model-node";
 const CONTAINER: &str = "instance-93";
@@ -70,9 +72,12 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
     // The test auth callout expects omega, and the HTTP relay checks the application's prefix.
     let prefix = "omega";
     let nats = live.gateway.clone();
+    let gateway = bind().await;
+    let relay_address = gateway.local_addr().unwrap();
     let app = crate::app::testing_builder(move |state| {
         state.nats = nats.clone();
         state.subject_prefix = prefix.into();
+        state.node_http_address = Some(relay_address);
     })
     .create();
     app.scope(async || {
@@ -83,7 +88,6 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         db::access::set_address(NODE, Some("10.44.0.42")).await.unwrap();
         db::set_role(NODE, "app-dev", "active", now).await.unwrap();
         db::set_nats_key(NODE, &key.public_key()).await.unwrap();
-        db::extensions::set("ai-router", true).await.unwrap();
 
         let upstream = bind().await;
         let upstream_addr = upstream.local_addr().unwrap();
@@ -107,25 +111,31 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
             .bind(format!("http://{upstream_addr}/proxy")).bind(saved)
             .statement().await.unwrap();
 
-        let gateway = bind().await;
-        let relay_address = gateway.local_addr().unwrap();
         let router = app.clone().into_router().layer(Extension(ConnectInfo(peer)));
         let gateway = tokio::spawn(async move { axum::serve(gateway, router).await.unwrap() });
 
         let store = GuardStore::open(state.nats.clone(), prefix).await.unwrap();
         let model_policy = |model: &str| [(CONTAINER.to_owned(), [model.to_owned()].into())].into();
         store.replace(NODE, model_policy(GROK)).await.unwrap();
-        let mut requests = state.nats.subscribe(snapshot_subject(prefix, "*")).await.unwrap();
-        state.nats.flush().await.unwrap();
-        let (snapshots, mut requested) = tokio::sync::mpsc::unbounded_channel();
-        let service = GuardStore::open(state.nats.clone(), prefix).await.unwrap();
-        let snapshots_task = laravel::task::spawn(async move {
-            while let Some(request) = requests.next().await {
-                answer(&state, &service, Some(relay_address), request).await.unwrap();
-                snapshots.send(()).unwrap();
+        let config_client = async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+            .custom_inbox_prefix(orbit_proto::subject::inbox(NODE))
+            .connect(&live.url).await.unwrap();
+        let assert_inactive = || async {
+            for topic in [snapshot_subject(prefix, NODE), activation_subject(prefix, NODE)] {
+                let error = config_client.request(topic, Bytes::new()).await.unwrap_err();
+                assert_eq!(error.kind(), async_nats::RequestErrorKind::NoResponders);
             }
-        });
+        };
+        crate::extensions::reconcile_runtime("ai-router").await;
+        assert_inactive().await;
+        let mut updates = config_client.subscribe(activation_changed(prefix)).await.unwrap();
+        config_client.flush().await.unwrap();
+        crate::api::extensions::enable("ai-router").await.unwrap();
+        timeout(LIMIT, updates.next()).await.unwrap().unwrap();
+        config_client.request(activation_subject(prefix, NODE), Bytes::new()).await.unwrap();
 
+        let mut requested = live.gateway.subscribe(snapshot_subject(prefix, NODE)).await.unwrap();
+        live.gateway.flush().await.unwrap();
         let nats_bridge = bind().await;
         let nats_address = nats_bridge.local_addr().unwrap();
         let upstream_address = live.url.strip_prefix("nats://").unwrap().parse().unwrap();
@@ -138,7 +148,7 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         let client = options.ignore_discovered_servers().connect(format!("nats://{nats_address}")).await.unwrap();
         let (current, mut snapshot) = watch::channel(None);
         let watcher = tokio::spawn(async move { follow(&client, prefix, NODE, connection, current).await });
-        timeout(LIMIT, requested.recv()).await.unwrap().unwrap();
+        timeout(LIMIT, requested.next()).await.unwrap().unwrap();
         timeout(LIMIT, snapshot.wait_for(|s| s.as_ref().is_some_and(|s| s.guards.revision == 1))).await.unwrap().unwrap();
 
         let listener = bind().await;
@@ -188,7 +198,7 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
             store.replace(NODE, model_policy(OTHER)).await.unwrap();
             snapshot.wait_for(|s| s.as_ref().is_some_and(|s| s.guards.revision == 2)).await.unwrap();
         }).await.expect("a committed KV update reaches the running forwarder in under a second");
-        assert!(requested.try_recv().is_err(), "a KV push needs no snapshot request");
+        assert!(requested.next().now_or_never().is_none(), "a KV push needs no snapshot request");
         assert_eq!(completion().send().await.unwrap().status(), StatusCode::FORBIDDEN);
 
         disconnect.send(()).unwrap();
@@ -197,12 +207,24 @@ async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
         store.replace(NODE, model_policy(GROK)).await.unwrap();
         reconnect.send(()).unwrap();
 
-        timeout(LIMIT, requested.recv()).await.unwrap().unwrap();
+        timeout(LIMIT, requested.next()).await.unwrap().unwrap();
         timeout(LIMIT, snapshot.wait_for(|s| s.as_ref().is_some_and(|s| s.guards.revision == 3))).await.unwrap().unwrap();
         assert_eq!(completion().send().await.unwrap().status(), StatusCode::OK);
-        assert!(requested.try_recv().is_err(), "one snapshot per NATS connection");
+        assert!(requested.next().now_or_never().is_none(), "one snapshot per NATS connection");
+        requested.unsubscribe().await.unwrap();
+        live.gateway.flush().await.unwrap();
+        crate::api::extensions::disable("ai-router").await.unwrap();
+        timeout(LIMIT, updates.next()).await.unwrap().unwrap();
+        assert_inactive().await;
+        crate::api::extensions::enable("ai-router").await.unwrap();
+        timeout(LIMIT, updates.next()).await.unwrap().unwrap();
+        config_client.request(activation_subject(prefix, NODE), Bytes::new()).await.unwrap();
+        let response = app.request(axum::http::Method::DELETE, "/api/v1/ai-router").await;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+        timeout(LIMIT, updates.next()).await.unwrap().unwrap();
+        assert_inactive().await;
 
-        for handle in [upstream.abort_handle(), gateway.abort_handle(), snapshots_task.abort_handle(),
+        for handle in [upstream.abort_handle(), gateway.abort_handle(),
             transport.abort_handle(), watcher.abort_handle(), http.abort_handle()] {
             handle.abort();
         }

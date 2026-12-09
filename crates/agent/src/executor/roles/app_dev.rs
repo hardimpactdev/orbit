@@ -9,7 +9,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps.extend(instances::install(s, runtime::Flavor::Development));
     // After the container host: Mailpit's SMTP listens on the bridge's address.
     steps.extend(mailpit::install(s));
-    steps.extend(ai_forwarder::install(s));
+    steps.extend(ai_forwarder::steps(s));
     steps
 }
 
@@ -32,7 +32,14 @@ mod tests {
 
     #[test]
     fn installs_bridge_services_after_the_container_host() {
-        let s = settings("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit");
+        s.state = dir.path().to_str().unwrap().into();
+        assert!(install(&s).iter().any(|st| matches!(st,
+            Step::RemoveUnit { unit } if unit == "orbit-ai-forwarder.service")));
+        assert!(!install(&s).iter().any(|st| matches!(st,
+            Step::Service { unit, .. } if unit == "orbit-ai-forwarder.service")));
+        ai_forwarder::save(&s, ai_forwarder::Activation::Enabled).unwrap();
         let steps = install(&s);
         let host = steps
             .iter()

@@ -277,6 +277,8 @@ pub struct AppState {
     pub name_prefix: Arc<str>,
     /// The serving host acts with control-plane authority.
     pub serving_node: Option<Arc<str>>,
+    /// The private Gateway HTTP listener for authenticated node routes.
+    pub node_http_address: Option<std::net::SocketAddr>,
     /// Services that stop when a node access grant ends.
     pub(crate) access_hooks: access::AccessRemovalHooks,
     pub started_at: chrono::DateTime<chrono::Utc>,
@@ -338,6 +340,10 @@ impl AppState {
             subject_prefix: config.subject_prefix.as_str().into(),
             name_prefix: config.bootstrap.prefix.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
+            node_http_address: config.serving.as_ref().map(|serving| {
+                let (_, port) = app::listen_address(&config.listen).expect("validated listener");
+                std::net::SocketAddr::new(serving.address, port)
+            }),
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
@@ -386,6 +392,7 @@ impl AppState {
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(api::tests::SERVING_NODE.into()),
+            node_http_address: None,
             access_hooks: Arc::default(),
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),

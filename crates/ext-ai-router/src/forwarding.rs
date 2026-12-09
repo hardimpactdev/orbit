@@ -1,7 +1,7 @@
 //! Gateway model forwarding. Only this process decrypts the upstream client key.
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderValue, Response, StatusCode, Uri, header},
 };
 use laravel::{container::Inject, crypt::Encrypted, routing::Router};
@@ -148,5 +148,158 @@ fn upstream_failed() -> Refusal {
         502,
         "ai_router.model_upstream_unavailable",
         "CLIProxyAPI could not serve the model request.",
+    )
+}
+
+/// The two subscriptions that advertise active forwarding and bootstrap guard watchers.
+#[derive(Default)]
+pub(crate) struct GuardResponder {
+    worker: tokio::sync::Mutex<Option<Worker>>,
+}
+
+struct Worker {
+    stop: tokio::sync::oneshot::Sender<()>,
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl GuardResponder {
+    pub(crate) async fn reconcile(&self, host: Inject<dyn Host>) -> HostResult<()> {
+        let mut worker = self.worker.lock().await;
+        let enabled = host.extension_enabled(crate::SLUG).await? && configured(&*host).await?;
+        let nats = host.nats()?;
+        if enabled {
+            if !worker.as_mut().is_some_and(|worker| {
+                matches!(
+                    worker.done.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            }) {
+                *worker = Some(start_responder(host.clone(), &nats).await?);
+            }
+        } else if let Some(worker) = worker.take() {
+            let _ = worker.stop.send(());
+            let _ = worker.done.await;
+        }
+        // Subscribe first on enable and unsubscribe first on disable. Agents query the
+        // current state after this notification and again when their NATS connection returns.
+        nats.publish(
+            orbit_ai_forwarder::activation_changed(host.subject_prefix()),
+            Bytes::new(),
+        )
+        .await
+        .map_err(|_| guard_unavailable())
+    }
+}
+
+async fn configured(host: &dyn Host) -> HostResult<bool> {
+    Ok(host
+        .database()?
+        .query("SELECT 1 FROM ai_router_setups WHERE id = 1 AND client_key IS NOT NULL")
+        .select_one()
+        .await
+        .map_err(crate::lifecycle::database_error)?
+        .is_some())
+}
+
+async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> HostResult<Worker> {
+    use futures::StreamExt as _;
+    use laravel::context::Context;
+    use laravel_core::context::Internals as _;
+    use orbit_ai_forwarder::{GuardStore, activation_subject, snapshot_subject};
+
+    let prefix = host.subject_prefix();
+    let store = GuardStore::open(nats.clone(), prefix)
+        .await
+        .map_err(|_| guard_unavailable())?;
+    let mut guards = nats
+        .subscribe(snapshot_subject(prefix, "*"))
+        .await
+        .map_err(|_| guard_unavailable())?;
+    let mut activation = nats
+        .subscribe(activation_subject(prefix, "*"))
+        .await
+        .map_err(|_| guard_unavailable())?;
+    nats.flush().await.map_err(|_| guard_unavailable())?;
+    let nats = nats.clone();
+    let shutting_down = Context::current().ok_or_else(guard_unavailable)?.shutdown();
+    let (stop, mut cancel) = tokio::sync::oneshot::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    laravel::task::background(async move {
+        let serve = async {
+            loop {
+                let (request, store) = tokio::select! {
+                    request = guards.next() => (request, Some(&store)),
+                    request = activation.next() => (request, None),
+                };
+                let Some(request) = request else { break };
+                if let Err(error) = answer(&*host, &nats, request, store).await {
+                    tracing::warn!(code = error.code, "AI Router node request failed");
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut cancel => (),
+            () = shutting_down => (),
+            () = serve => tracing::warn!("AI Router guard subscriptions ended"),
+        }
+        let _ = guards.unsubscribe().await;
+        let _ = activation.unsubscribe().await;
+        let _ = nats.flush().await;
+        let _ = finished.send(());
+        Ok(())
+    })
+    .map_err(|_| guard_unavailable())?;
+    Ok(Worker { stop, done })
+}
+
+async fn answer(
+    host: &dyn Host,
+    nats: &async_nats::Client,
+    request: async_nats::Message,
+    store: Option<&orbit_ai_forwarder::GuardStore>,
+) -> HostResult<()> {
+    let Some(node) = request.subject.split('.').nth(2) else {
+        return Ok(());
+    };
+    let Some(reply) = request
+        .reply
+        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))
+    else {
+        return Ok(());
+    };
+    let payload = if let Some(store) = store {
+        if !host
+            .node(node)
+            .await?
+            .is_some_and(|node| node.roles.iter().any(|role| role == "app-dev"))
+        {
+            return Ok(());
+        }
+        let guards = store
+            .snapshot(node)
+            .await
+            .map_err(|_| guard_unavailable())?;
+        serde_json::to_vec(&orbit_ai_forwarder::Snapshot {
+            origin: host.node_http_address(),
+            guards,
+        })
+        .map_err(|_| guard_unavailable())?
+        .into()
+    } else {
+        // The activation reply carries no policy or credentials. All managed nodes can
+        // discover it so adding app-dev uses the current desired state on its first install.
+        Bytes::new()
+    };
+    nats.publish(reply, payload)
+        .await
+        .map_err(|_| guard_unavailable())
+}
+
+fn guard_unavailable() -> Refusal {
+    Refusal::new(
+        503,
+        "ai_router.guards_unavailable",
+        "AI Router guard snapshots are unavailable.",
     )
 }

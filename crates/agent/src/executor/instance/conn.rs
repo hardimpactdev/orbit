@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::incus::{self, exec, incus_error};
-use super::rebind::write_model_env;
+use super::rebind::sync_model_env;
 use super::{AGENT_UID, WORKSPACE, container_name, parse, project};
 use crate::executor::roles::{self, pins};
 use crate::executor::{Context, instance_lock};
@@ -37,7 +37,7 @@ pub const PORT: u16 = 3773;
 /// The Incus proxy device that publishes the server on the node.
 pub const DEVICE: &str = "conn";
 pub(crate) const UNIT: &str = "conn-server.service";
-const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
+pub(super) const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
 const ROOT: &str = "/opt/conn-server";
 const BINARY: &str = "/opt/conn-server/current/conn-server";
 const USER: &str = "agent";
@@ -256,8 +256,7 @@ pub fn start(
 ) -> Result<Value, String> {
     let client = Local::default();
     let binary = install(ctx, &client, project, name)?;
-    let environment_changed =
-        write_model_env(ctx, project, name, &super::bridge_gateway(&ctx.roles)?)?;
+    let environment_changed = sync_model_env(ctx, project, name)?;
     let changed = write_unit(&client, project, name, &unit(id, conn))? || environment_changed;
     start_service(changed, &binary, |secs, argv| {
         exec(project, name, secs, argv)

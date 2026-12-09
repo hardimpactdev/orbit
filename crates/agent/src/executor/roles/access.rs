@@ -47,7 +47,9 @@ pub fn bridge_ports(s: &Settings, flavor: Flavor) -> BTreeSet<u16> {
     let mut ports = BTreeSet::from([egress::PORT]);
     if flavor == Flavor::Development {
         ports.insert(s.mailpit_smtp_port);
-        ports.insert(orbit_ai_forwarder::PORT);
+        if super::ai_forwarder::enabled(&s) {
+            ports.insert(orbit_ai_forwarder::PORT);
+        }
     }
     ports
 }
@@ -217,8 +219,16 @@ mod tests {
 
     #[test]
     fn bridge_ports_include_egress_and_mailpit_for_dev_only() {
+        let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit-omega");
+        s.state = dir.path().to_str().unwrap().into();
         s.mailpit_smtp_port = 1125;
+        assert_eq!(
+            bridge_ports(&s, Flavor::Development),
+            BTreeSet::from([1125, 3128])
+        );
+        super::super::ai_forwarder::save(&s, super::super::ai_forwarder::Activation::Enabled)
+            .unwrap();
         assert_eq!(
             bridge_ports(&s, Flavor::Development),
             BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])

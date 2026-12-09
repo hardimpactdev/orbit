@@ -285,6 +285,9 @@ fn wake_container(
             },
         );
         let woke = woke.and_then(|(how, receipt)| {
+            if how == "resumed" {
+                super::rebind::sync_running_model_env(ctx, &project, &name)?;
+            }
             if env.is_some() || websocket_env.is_some() {
                 wait_systemd(&project, &name)?;
             }

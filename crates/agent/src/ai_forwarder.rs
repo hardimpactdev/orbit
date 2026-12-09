@@ -47,3 +47,60 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         result = forwarder.serve(listener, |ip| ip != gateway && subnet.contains(ip)) => result.map_err(Into::into),
     }
 }
+
+/// Tracks the extension state on the existing agent connection, including after offline changes.
+pub(crate) async fn watch_activation(
+    client: async_nats::Client,
+    ctx: std::sync::Arc<crate::executor::Context>,
+    mut connected: orbit_ai_forwarder::Connection,
+) -> anyhow::Result<()> {
+    use futures::StreamExt as _;
+    use orbit_ai_forwarder::{activation_changed, activation_subject};
+    use roles::ai_forwarder::Activation;
+
+    let mut updates = client
+        .subscribe(activation_changed(&ctx.subject_prefix))
+        .await?;
+    let topic = activation_subject(&ctx.subject_prefix, &ctx.node);
+    loop {
+        connected.wait_for(|(_, online)| *online).await?;
+        let sync = async {
+            client.flush().await?;
+            client
+                .request(topic.clone(), Default::default())
+                .await
+                .map_or_else(
+                    |error| {
+                        if error.kind() == async_nats::RequestErrorKind::NoResponders {
+                            Ok(Activation::Disabled)
+                        } else {
+                            Err(error.into())
+                        }
+                    },
+                    |_| Ok(Activation::Enabled),
+                )
+        };
+        let activation: anyhow::Result<_> = tokio::select! {
+            biased;
+            update = connected.changed() => { update?; continue; }
+            activation = sync => activation,
+        };
+        match activation {
+            Ok(activation) => {
+                let node = ctx.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    roles::ai_forwarder::reconcile(&node, activation)
+                })
+                .await?
+                {
+                    tracing::warn!(%error, "reconcile model forwarding");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "read model forwarding state"),
+        }
+        tokio::select! {
+            update = connected.changed() => update?,
+            update = updates.next() => { update.context("model forwarding notifications ended")?; }
+        }
+    }
+}

@@ -2,64 +2,14 @@
 
 use std::net::SocketAddr;
 
-use futures::StreamExt as _;
 use laravel::{
     container::Inject,
     http::{IntoResponse as _, Next, Request, Response, middleware},
 };
-use orbit_ai_forwarder::{GuardStore, NODE_PROOF, Snapshot, snapshot_subject};
+use orbit_ai_forwarder::NODE_PROOF;
 use orbit_extension::{HostResult, Refusal};
 
 use crate::{AppState, db};
-
-pub(crate) async fn start(state: &AppState, address: Option<SocketAddr>) -> anyhow::Result<()> {
-    let store = GuardStore::open(state.nats.clone(), &state.subject_prefix).await?;
-    let topic = snapshot_subject(&state.subject_prefix, "*");
-    let mut requests = state.nats.subscribe(topic).await?;
-    state.nats.flush().await?;
-    let state = state.clone();
-    laravel::task::spawn(async move {
-        while let Some(request) = requests.next().await {
-            if let Err(error) = answer(&state, &store, address, request).await {
-                tracing::warn!(%error, "AI Router guard snapshot response failed");
-            }
-        }
-        tracing::error!("AI Router guard snapshot subscription ended");
-        std::process::exit(1);
-    });
-    Ok(())
-}
-
-async fn answer(
-    state: &AppState,
-    store: &GuardStore,
-    address: Option<SocketAddr>,
-    request: async_nats::Message,
-) -> anyhow::Result<()> {
-    let Some(reply) = request.reply else {
-        return Ok(());
-    };
-    let Some(node) = request.subject.split('.').nth(2) else {
-        return Ok(());
-    };
-    if !crate::objects::own_inbox(node, &reply)
-        || !db::access::has_active_role(node, "app-dev")
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-    {
-        return Ok(());
-    }
-    let guards = store.snapshot(node).await?;
-    let snapshot = Snapshot {
-        origin: address,
-        guards,
-    };
-    state
-        .nats
-        .publish(reply, serde_json::to_vec(&snapshot)?.into())
-        .await?;
-    Ok(())
-}
 
 pub(crate) fn routes(router: &mut laravel::routing::Router) {
     router.middleware(authenticate).group(|router| {

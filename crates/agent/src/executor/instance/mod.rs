@@ -84,6 +84,45 @@ pub(crate) fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
 }
 
+/// Updates Conn in existing development Instances while holding each Instance's action lock.
+/// Frozen Instances reconcile their files and live process on wake.
+pub(super) fn sync_model_forwarding(ctx: &Context) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Container {
+        name: String,
+    }
+
+    let project = project(&ctx.roles);
+    let list = orbit_incus::Local::default()
+        .query_optional::<Vec<Container>>(
+            &format!("/1.0/instances?project={project}&recursion=1"),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(incus::incus_error)?;
+    for container in list.into_iter().flatten() {
+        let name = &container.name;
+        let Some(id) = name
+            .strip_prefix("instance-")
+            .and_then(|id| id.parse().ok())
+        else {
+            continue;
+        };
+        let _lock = super::instance_lock::hold(id);
+        let update = (|| match incus::instance(&project, name)?
+            .as_ref()
+            .map(|instance| instance.status.as_str())
+        {
+            Some("Running") => rebind::sync_running_model_env(ctx, &project, name),
+            Some("Stopped") => rebind::sync_model_env(ctx, &project, name).map(|_| ()),
+            _ => Ok(()),
+        })();
+        if let Err(error) = update {
+            tracing::warn!(instance = id, %error, "Instance model configuration could not be reconciled");
+        }
+    }
+    Ok(())
+}
+
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.
 fn mirror(s: &Settings, id: u64) -> String {
     format!("{}/instance-repositories/{id}.git", s.lib())

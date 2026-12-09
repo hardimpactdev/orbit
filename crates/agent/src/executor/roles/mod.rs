@@ -6,7 +6,7 @@
 //! the binary. Every name a step creates on the node starts with the configured prefix.
 
 pub mod access;
-mod ai_forwarder;
+pub(crate) mod ai_forwarder;
 mod app_dev;
 mod app_prod;
 pub mod caddy;

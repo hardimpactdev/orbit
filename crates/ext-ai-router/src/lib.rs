@@ -73,6 +73,7 @@ impl Extension for AiRouter {
     fn services(&self, services: &mut Registrar) {
         services.instance(runtime::Collector::default());
         services.instance(forwarding::Relay::default());
+        services.instance(forwarding::GuardResponder::default());
     }
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
@@ -83,7 +84,11 @@ impl Extension for AiRouter {
             let collector = laravel::resolve::<runtime::Collector>()
                 .await
                 .map_err(lifecycle::database_error)?;
-            collector.reconcile(&*host).await
+            let responder = laravel::resolve::<forwarding::GuardResponder>()
+                .await
+                .map_err(lifecycle::database_error)?;
+            let forwarding = responder.reconcile(host.clone()).await;
+            forwarding.and(collector.reconcile(&*host).await)
         })
     }
 

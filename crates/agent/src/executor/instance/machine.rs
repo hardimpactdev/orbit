@@ -742,12 +742,7 @@ impl Machine for Container<'_> {
             if self.seed_archive.is_some() {
                 super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())?;
             } else if stopped {
-                super::rebind::write_model_env(
-                    self.ctx,
-                    &self.project,
-                    &self.name,
-                    &super::bridge_gateway(&self.ctx.roles)?,
-                )?;
+                super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
             }
             start_container(&self.project, &self.name, unshift.as_deref())?;
             if self.seed_archive.is_some() {
@@ -1302,7 +1297,7 @@ impl Machine for Container<'_> {
 
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
         // A seed must never let a copy reuse its default Instance's model credential.
-        let env = super::rebind::MODEL_ENV;
+        let env = orbit_ai_forwarder::MODEL_ENV;
         let saved = incus::pull_file(&self.project, &self.name, env)?;
         if saved.is_some() {
             exec(&self.project, &self.name, 30, &["rm", "-f", "--", env])?;

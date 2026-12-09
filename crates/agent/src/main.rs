@@ -170,11 +170,20 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 }
 
 #[cfg(target_os = "linux")]
-async fn connect_nats(config: &Config) -> anyhow::Result<async_nats::Client> {
+async fn connect_nats(
+    config: &Config,
+    connection: tokio::sync::watch::Sender<(u64, bool)>,
+) -> anyhow::Result<async_nats::Client> {
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
         .custom_inbox_prefix(subject::inbox(&config.node))
         .name(format!("orbit-agent {}", config.node))
+        .event_callback(move |event| {
+            let connection = connection.clone();
+            async move {
+                orbit_ai_forwarder::track_connection(&connection, &event);
+            }
+        })
         .connect(&config.nats_url)
         .await
         .with_context(|| format!("connect to NATS at {}", config.nats_url))
@@ -232,8 +241,9 @@ async fn serve() -> anyhow::Result<()> {
         &config.roles.state,
     ))?);
     observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
+    let (connection, connected) = tokio::sync::watch::channel((0, false));
     let client = boot_connect(&config.roles, executor::firewall::restore, || {
-        connect_nats(&config)
+        connect_nats(&config, connection)
     })
     .await?;
     tracing::info!(
@@ -330,6 +340,11 @@ async fn serve() -> anyhow::Result<()> {
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let ctx = std::sync::Arc::new(ctx);
+    let model_forwarding = tokio::spawn(ai_forwarder::watch_activation(
+        client.clone(),
+        std::sync::Arc::clone(&ctx),
+        connected,
+    ));
     let running = executor::bus::Running::default();
     let calls = {
         let (client, prefix, node, seal, ctx, running, journal) = (
@@ -373,6 +388,7 @@ async fn serve() -> anyhow::Result<()> {
 
     let result = tokio::select! {
         res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = model_forwarding => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),

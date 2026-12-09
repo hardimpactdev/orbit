@@ -238,7 +238,7 @@ async fn answer(state: &AppState, msg: Message) -> Result<()> {
     let Some(reply) = msg
         .reply
         .as_ref()
-        .filter(|reply| crate::objects::own_inbox(node, reply))
+        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))
     else {
         return Ok(());
     };

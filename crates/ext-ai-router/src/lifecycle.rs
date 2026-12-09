@@ -12,6 +12,7 @@ use url::Url;
 
 use crate::{
     api::{Data, Status},
+    forwarding::GuardResponder,
     runtime::Collector,
     snapshot::BUCKET,
 };
@@ -75,6 +76,7 @@ fn invalid(message: impl Into<String>) -> Refusal {
 pub(super) async fn setup(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
+    responder: Inject<GuardResponder>,
     body: Bytes,
 ) -> HostResult<Json<Data<Status>>> {
     let input = SetupInput::parse(&body)?;
@@ -108,6 +110,7 @@ pub(super) async fn setup(
     .await
     .map_err(database_error)?;
 
+    responder.reconcile(host.clone()).await?;
     collector.reconcile(&*host).await?;
     Ok(Data::json(Status::configured(&*host, None)))
 }
@@ -115,6 +118,7 @@ pub(super) async fn setup(
 pub(super) async fn destroy(
     host: Inject<dyn Host>,
     collector: Inject<Collector>,
+    responder: Inject<GuardResponder>,
 ) -> HostResult<Json<Data<Status>>> {
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     if let Some(dependent) = host.enabled_dependents(super::SLUG).await?.first() {
@@ -129,6 +133,7 @@ pub(super) async fn destroy(
         let _ = collector.reconcile(&*host).await;
     }
     result?;
+    responder.reconcile(host.clone()).await?;
     Ok(Data::json(Status::unconfigured(&*host)))
 }
 

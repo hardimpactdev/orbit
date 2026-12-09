@@ -22,19 +22,24 @@ pub fn connection_options(seed: String, inbox: String) -> (ConnectOptions, Conne
         .event_callback(move |event| {
             let state = state.clone();
             async move {
-                state.send_if_modified(|(generation, connected)| {
-                    match event {
-                        Event::Connected => *connected = true,
-                        Event::Disconnected | Event::Closed => *connected = false,
-                        Event::SlowConsumer(_) if *connected => {}
-                        _ => return false,
-                    }
-                    *generation += 1;
-                    true
-                });
+                track_connection(&state, &event);
             }
         });
     (options, connection)
+}
+
+/// Records connection transitions, including a slow consumer that needs a fresh snapshot.
+pub fn track_connection(state: &watch::Sender<(u64, bool)>, event: &Event) {
+    state.send_if_modified(|(generation, connected)| {
+        match event {
+            Event::Connected => *connected = true,
+            Event::Disconnected | Event::Closed => *connected = false,
+            Event::SlowConsumer(_) if *connected => {}
+            _ => return false,
+        }
+        *generation += 1;
+        true
+    });
 }
 
 /// Subscribes before taking a snapshot, then pushes newer revisions without using `JetStream` APIs.

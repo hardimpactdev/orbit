@@ -67,6 +67,10 @@ impl Host for GatewayHost {
         Ok(self.state.nats.clone())
     }
 
+    fn node_http_address(&self) -> Option<std::net::SocketAddr> {
+        self.state.node_http_address
+    }
+
     fn subject_prefix(&self) -> &str {
         &self.state.subject_prefix
     }

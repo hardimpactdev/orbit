@@ -1,5 +1,6 @@
 //! Bridge-side model forwarding and the Gateway's typed guard protocol.
 
+mod files;
 mod http;
 #[cfg(feature = "guard-store")]
 mod store;
@@ -13,10 +14,11 @@ use hyper::{Method, Uri};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+pub use files::{MODEL_ENV, model_files};
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
-pub use watch::{Connection, connection_options, follow};
+pub use watch::{Connection, connection_options, follow, track_connection};
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;
@@ -38,6 +40,16 @@ pub fn guard_subject(prefix: &str, node: &str) -> String {
 /// The Core NATS subject for a node's initial guard snapshot.
 pub fn snapshot_subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.ai_router_guards")
+}
+
+/// The Core NATS subject that reports whether model forwarding is active.
+pub fn activation_subject(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.model_forwarding")
+}
+
+/// The Gateway notification that agents should re-read model forwarding activation.
+pub fn activation_changed(prefix: &str) -> String {
+    format!("{prefix}.model_forwarding.changed")
 }
 
 /// A full replacement of the policies for one node, with a monotonically increasing revision.

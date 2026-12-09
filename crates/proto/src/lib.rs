@@ -588,6 +588,14 @@ pub mod subject {
         format!("_INBOX.{node}")
     }
 
+    /// Checks that a node supplied a reply subject inside its own private inbox.
+    pub fn own_inbox(node: &str, reply: &str) -> bool {
+        reply
+            .strip_prefix(&inbox(node))
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|rest| !rest.is_empty())
+    }
+
     /// `<prefix>.events.<type>`: one record event, such as `omega.events.instance.updated`. Only the Gateway publishes
     /// here; API clients subscribe to [`events_all`].
     pub fn events(prefix: &str, event_type: &str) -> String {

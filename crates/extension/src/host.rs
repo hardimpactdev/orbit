@@ -344,6 +344,8 @@ pub trait Host: Send + Sync + 'static {
     ///
     /// Refuses while a Gateway database transaction is open.
     fn nats(&self) -> HostResult<async_nats::Client>;
+    /// The private Gateway HTTP listener that serves extension node routes, when configured.
+    fn node_http_address(&self) -> Option<std::net::SocketAddr>;
     /// The prefix of subjects for this fleet.
     fn subject_prefix(&self) -> &str;
     /// The DNS suffix used by private Routes in this fleet.

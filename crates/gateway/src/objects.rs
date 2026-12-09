@@ -304,7 +304,7 @@ pub(crate) async fn answer(
 ) -> Option<(async_nats::Subject, HeaderMap, axum::body::Bytes)> {
     let node = subject::object_read_node(prefix, &msg.subject)?;
     let reply = msg.reply.clone()?;
-    if !own_inbox(node, &reply) {
+    if !subject::own_inbox(node, &reply) {
         tracing::warn!(
             node,
             "node relay request with a reply subject outside the node's inbox"
@@ -353,14 +353,6 @@ pub(crate) async fn answer(
     }
 }
 
-/// Whether `reply` is in node `node`'s own inbox (`_INBOX.<node>.…`).
-pub(crate) fn own_inbox(node: &str, reply: &str) -> bool {
-    reply
-        .strip_prefix(&subject::inbox(node))
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|rest| !rest.is_empty())
-}
-
 struct Missing;
 
 /// The first chunk of object `request.name` in node `node`'s in-bucket stored after `request.after`, with its stream
@@ -401,12 +393,12 @@ mod tests {
 
     #[test]
     fn the_relay_answers_only_on_the_nodes_own_inbox() {
-        assert!(own_inbox("a", "_INBOX.a.x1y2"));
-        assert!(!own_inbox("a", "_INBOX.a"));
-        assert!(!own_inbox("a", "_INBOX.a."));
-        assert!(!own_inbox("a", "_INBOX.ab.x1"));
-        assert!(!own_inbox("a", "_INBOX.b.x1"));
-        assert!(!own_inbox("a", "omega.agent.b.orders"));
+        assert!(subject::own_inbox("a", "_INBOX.a.x1y2"));
+        assert!(!subject::own_inbox("a", "_INBOX.a"));
+        assert!(!subject::own_inbox("a", "_INBOX.a."));
+        assert!(!subject::own_inbox("a", "_INBOX.ab.x1"));
+        assert!(!subject::own_inbox("a", "_INBOX.b.x1"));
+        assert!(!subject::own_inbox("a", "omega.agent.b.orders"));
     }
 
     #[test]

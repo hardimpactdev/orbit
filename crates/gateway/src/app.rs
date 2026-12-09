@@ -200,10 +200,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
     let listen = config.listen.clone();
     let database = sqlite(&config.db_path);
     let serving = config.serving.clone();
-    let model_relay = serving.as_ref().map(|serving| {
-        let (_, port) = listen_address(&listen).expect("validated Gateway listener");
-        std::net::SocketAddr::new(serving.address, port)
-    });
     let network = config.wireguard_network;
     let config = Arc::new(config);
     let builder = configure(&listen, env, database)
@@ -235,8 +231,8 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
-            for slug in crate::db::extensions::enabled().await? {
-                crate::extensions::reconcile_runtime(&slug).await;
+            for extension in crate::extensions::registry().iter() {
+                crate::extensions::reconcile_runtime(extension.slug()).await;
             }
             // Agents can request a snapshot as soon as the auth callout admits them.
             let requests = crate::websocket_apps::start(&state)
@@ -251,9 +247,6 @@ pub fn serve(config: Config) -> Result<Application, StartupError> {
                 tracing::error!("websocket snapshot subscription ended");
                 std::process::exit(1);
             });
-            crate::model_forwarder::start(&state, model_relay)
-                .await
-                .map_err(|err| laravel::Error::msg(format!("AI Router guard registry: {err:#}")))?;
             let callout = (*state).clone();
             laravel::task::spawn(async move {
                 // Without the callout no agent can connect; systemd restarts the Gateway.

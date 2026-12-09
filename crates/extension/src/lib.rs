@@ -158,7 +158,7 @@ pub trait Extension: Send + Sync + 'static {
     fn services(&self, _services: &mut Registrar) {}
 
     /// Reconciles background work against the committed switch. The Gateway calls this at boot
-    /// for enabled extensions and after switch changes, outside the switch transaction.
+    /// and after switch changes, outside the switch transaction.
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
