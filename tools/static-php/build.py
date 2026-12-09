@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 DEFINITION = HERE / 'definition.json'
 CRAFT = HERE / 'craft.yml'
 CHECK = runpy.run_path(str(HERE / 'check.py'))
-RELEASES = 'https://github.com/hardimpactdev/orbit/releases/download'
+RELEASES = 'https://github.com/hardimpactdev/orbit-omega/releases/download'
 PLATFORM = 'linux-x86_64'
 # static-php-cli's Zig toolchain links everything statically except glibc, against glibc 2.17, so the binaries run on Ubuntu
 # 26.04 and every newer glibc. The named CPU keeps the baseline x86_64 instructions; a native target would use the runner's.

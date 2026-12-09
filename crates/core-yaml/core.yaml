@@ -14,7 +14,7 @@ packages:
     version: "8.5.13"
     artifacts:
       STATIC_PHP:
-        url: https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
+        url: https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
         sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57
   # Composer, Node and Vite+ come from the instances.runtime pins in Orbit’s previous Core YAML.
   composer:
