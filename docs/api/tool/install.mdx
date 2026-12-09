@@ -24,6 +24,8 @@ curl -H "Content-Type: application/json" \
   https://gateway.example/api/v1/tools
 ```
 
+To apply a release to the node's core agent Tool, use `manager: "agent"` and `package: "orbit-agent"` with an exact `desired_version` and a [release pin](#release-pin). Orbit updates the existing Tool record. If the agent swaps versions, the Operation waits for [confirmation from the node](/api/tool/update#updating-the-agent).
+
 ## Request body
 
 The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
@@ -31,12 +33,13 @@ The body is a JSON object. Unknown fields are refused (`422 validation_failed`).
 | Field | Required | Description |
 | --- | --- | --- |
 | `node` | yes | The node name. |
-| `manager` | yes | `apt` or `release`. `agent` is refused with `tool.core`: every node already has the agent Tool, and [`tool:update`](/api/tool/update) sets its version. |
-| `package` | yes | 2 to 128 characters: lowercase letters, digits, `+`, `.`, or `-`, starting with a letter or digit and holding at least one letter. |
-| `desired_version` | apt: no; release: yes | apt: an exact version (printable, no spaces, at most 255 characters), or left out for the candidate apt picks. Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, and not `current`. It names the version folder on the node. |
+| `manager` | yes | `apt`, `release`, or `agent`. |
+| `package` | yes | 2 to 128 characters from lowercase letters, digits, `+`, `.`, or `-`, starting with a letter or digit and holding at least one letter. For `agent`, use `orbit-agent`. |
+| `desired_version` | for `release` and `agent` | apt accepts an optional exact version with at most 255 printable characters and no spaces. Release versions name the version folder. Use 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The name `current` is reserved. |
 | `version_constraint` | no | apt only. A Composer range, at most 255 characters, that the installed version and apt's candidate must meet. See [Version constraints](/concepts/tools#version-constraints). A `desired_version` must be inside it. A Tool that already has a constraint keeps it; leave the field out or send the same one. |
 | `repository` | no | apt only. The name of a `ready` apt repository on the same node. |
-| `release` | release: yes | The release pin, described below. Refused for apt (`tool.package_invalid`). |
+| `release` | for `release` and `agent` | The release pin, described below. Refused for apt (`tool.package_invalid`). |
+| `enabled` | no | Agent Tool only. Setting `false` returns `409 tool.core`. |
 
 ### Release pin
 
@@ -69,7 +72,6 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 - The role-owned packages come from the agent's role definitions, so the list differs from Orbit's (no PHP packages: the PHP build is a static one).
 - `version_constraint` is apt only. Orbit's file mode and its `tool.file_override` and `tool.not_in_catalog` codes are gone with `tool:mode`.
 - Replaced Swamp and SSH steps with one whole-action `tool.install` order over NATS JetStream and a journaled receipt.
-- The agent Tool is not installed through this endpoint: every node has it, and `manager: "agent"` answers `409 tool.core`.
 </Accordion>
 
 ## Error codes
@@ -78,7 +80,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No node has this name. |
-| `409` | `tool.core` | `manager` is `agent`. |
+| `409` | `tool.core` | The request tries to disable the agent Tool. |
 | `409` | `tool.repository_not_ready` | The named repository is not `ready`. |
 | `409` | `tool.package_role_owned` | A Node role installs this package. |
 | `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
@@ -86,7 +88,7 @@ Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `f
 | `409` | `tool.state_invalid` | The Tool's removal failed; run [`tool:remove`](/api/tool/remove) again first. |
 | `409` | `node.busy` | Another Operation holds the node. |
 | `422` | `validation_failed` | The body is not a JSON object, or has a missing or unknown field. |
-| `422` | `tool.manager_unsupported` | `manager` is not `apt` or `release`. |
+| `422` | `tool.manager_unsupported` | The Tool Manager cannot write packages on this node. |
 | `422` | `tool.package_invalid` | `package` or an apt `desired_version` is invalid, or an apt Tool has a `release`. |
 | `422` | `tool.release_invalid` | A release Tool lacks a valid `desired_version` or `release`. |
 | `422` | `tool.constraint_invalid` | `version_constraint` is not a valid range, or the Tool is not an apt Tool. |

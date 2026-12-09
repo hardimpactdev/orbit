@@ -57,7 +57,12 @@ pub(super) fn view(
     let fresh = newest
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, now));
-    let items = converge::items(&converge::desired(&n, tools), fresh.map(|(s, _)| s));
+    let heartbeat = state.presence.online_heartbeat(&n.name);
+    let items = converge::items(
+        &converge::desired(&n, tools),
+        fresh.map(|(s, _)| s),
+        heartbeat.as_ref(),
+    );
     let mut out = json!({
         "name": n.name,
         "host": n.host,

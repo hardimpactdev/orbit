@@ -146,7 +146,7 @@ fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt and release run on Linux",
+                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux",
                 node.name, node.platform
             ),
         ));
@@ -160,6 +160,9 @@ fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
 fn retryable(tool: &Tool, verb: &str) -> bool {
     if tool.is_removing() {
         return tool.withdrawn() && verb == "remove";
+    }
+    if tool.is_core() && tool.status == "failed" {
+        return matches!(verb, "install" | "update");
     }
     let allowed = match tool.status.as_str() {
         "installed" => true,
@@ -547,27 +550,41 @@ struct InstallBody {
     repository: Option<String>,
     #[serde(default)]
     release: Option<Release>,
+    enabled: Option<bool>,
 }
 
 /// Checks the manager, node eligibility and package of a new Tool.
 fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
-    if manager == tdb::AGENT_MANAGER {
-        return Err(refuse(
-            "tool.core",
-            "every node has the agent Tool; set its version with tool:update",
-        ));
-    }
     check_manager(node, manager)?;
-    if !valid_package(package) {
+    if !valid_package(package) || (manager == tdb::AGENT_MANAGER && package != tdb::AGENT_PACKAGE) {
         return Err(invalid("tool.package_invalid", "package"));
     }
     Ok(())
+}
+
+fn check_enabled(manager: &str, enabled: Option<bool>) -> ApiResult<()> {
+    match (manager, enabled) {
+        (_, None) | (tdb::AGENT_MANAGER, Some(true)) => Ok(()),
+        (tdb::AGENT_MANAGER, Some(false)) => Err(core_refusal()),
+        (_, Some(_)) => Err(invalid(
+            "validation.failed",
+            "enabled is only defined for the agent",
+        )),
+    }
+}
+
+fn core_refusal() -> ApiError {
+    refuse(
+        "tool.core",
+        "the agent Tool cannot be removed or turned off",
+    )
 }
 
 async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: InstallBody = body(&bytes)?;
     let node = require_node(&b.node).await?;
     check_new(&node, &b.manager, &b.package)?;
+    check_enabled(&b.manager, b.enabled)?;
     check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
     check_reserved(&state, &b.node, &b.manager, &b.package)?;
     let claim = hold(&state, &b.node)?;
@@ -615,7 +632,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                         release: b.release.as_ref(),
                         status: "installing",
                         installed_version: None,
-                        owned: false,
+                        owned: b.manager == tdb::AGENT_MANAGER,
                     },
                     now,
                 )
@@ -644,6 +661,7 @@ struct UpdateBody {
     repository: Option<Option<String>>,
     #[serde(default)]
     release: Option<Release>,
+    enabled: Option<bool>,
 }
 
 async fn update(
@@ -657,6 +675,7 @@ async fn update(
         body(&bytes)?
     };
     let tool = find_tool(&raw).await?;
+    check_enabled(&tool.manager, b.enabled)?;
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
     let claim = hold(&state, &tool.node)?;
@@ -702,10 +721,7 @@ async fn update(
 async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
     let tool = find_tool(&raw).await?;
     if tool.is_core() {
-        return Err(refuse(
-            "tool.core",
-            "the agent Tool cannot be removed or turned off",
-        ));
+        return Err(core_refusal());
     }
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
@@ -833,6 +849,9 @@ struct AdoptBody {
 async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: AdoptBody = body(&bytes)?;
     let node = require_node(&b.node).await?;
+    if b.manager == tdb::AGENT_MANAGER {
+        return Err(refuse("tool.core", "Orbit already owns the agent Tool"));
+    }
     check_new(&node, &b.manager, &b.package)?;
     if b.manager != "apt" {
         return Err(refuse(

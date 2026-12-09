@@ -12,13 +12,13 @@ sequenceDiagram
   participant N as Target node<br/>apt · /opt/{prefix}/tools
   C->>GW: tool:install<br/>POST /api/v1/tools
   %%> Request:
-  %%> - `node`, `manager` (`apt` or `release`) and `package`
-  %%> - optional `desired_version`, `version_constraint` and `repository` (apt); `desired_version` and `release` (release Tools)
+  %%> - `node`, `manager` (`apt`, `release`, or `agent`) and `package`
+  %%> - apt accepts an optional `desired_version`, `version_constraint` and `repository`. Release and agent Tools require `desired_version` and `release`.
   %%> - MCP: `tools/call tool-install`
   Note over GW: Validate and record<br/>Tool: installing · tool.install
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and a body with known fields only (`422 validation_failed`)
-  %%> - the node exists (`404 not_found`); `agent` is refused (`409 tool.core`)
+  %%> - the node exists (`404 not_found`). The core agent Tool cannot be disabled (`409 tool.core`).
   %%> - the manager, package and pin are valid (`422 tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`)
   %%> - the package is not reserved on the node: a role installs it (`409 tool.package_role_owned`) or the host needs it (`409 tool.package_protected`)
   %%> - a constraint is a valid apt range (`422 tool.constraint_invalid`), holds `desired_version` (`422 tool.version_constraint_blocked`) and matches the Tool's own (`409 tool.constraint_conflict`)
@@ -41,6 +41,9 @@ sequenceDiagram
     else release Tool
       A->>N: Download, check, link, cycle unit<br/>sha256 · version folder · bin link
       %%> Checks the tarball digest (`tool.release_checksum_mismatch`) and the binary (`tool.release_layout_mismatch`), moves the link in one rename, cycles `unit` when set, and checks dependent Processes; restores the old link on failure.
+    else agent Tool
+      A->>N: Check the release and stage the agent swap
+      %%> The agent answers `unchanged` when the pin already matches. For a swap, the Gateway waits for the heartbeat that confirms the desired version and binary digest.
     end
     alt install succeeds
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts

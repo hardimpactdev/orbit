@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
-    ROLES,
+    Heartbeat, InstallOutcome, ROLES,
     state::{DesiredTool, NodeState, STATE_FRESH_SECS},
 };
 use serde::{Deserialize, Serialize};
@@ -119,12 +119,66 @@ pub struct WantedTool {
     id: i64,
     spec: DesiredTool,
     owned: bool,
+    binary_sha256: Option<String>,
 }
 
 impl WantedTool {
-    fn matches(&self, version: Option<&String>) -> bool {
-        self.owned && version.is_some_and(|version| self.spec.accepts_version(version))
+    fn is_agent(&self) -> bool {
+        self.spec.manager == db::tools::AGENT_MANAGER
     }
+
+    fn observe<'a>(
+        &self,
+        state: Option<&'a NodeState>,
+        heartbeat: Option<&'a Heartbeat>,
+    ) -> ToolObservation<'a> {
+        let version = if self.is_agent() {
+            let Some(hb) = heartbeat.filter(|hb| {
+                hb.install
+                    .as_ref()
+                    .is_none_or(|install| install.outcome != InstallOutcome::Swapping)
+                    && (hb.runtime_version.is_some() || hb.sha256.is_some())
+            }) else {
+                return ToolObservation::default();
+            };
+            if let Some(version) = hb.runtime_version.as_deref()
+                && self.spec.accepts_version(version)
+            {
+                return match (self.binary_sha256.as_deref(), hb.sha256.as_deref()) {
+                    (Some(expected), Some(actual)) => ToolObservation {
+                        version: Some(version),
+                        matches: self.owned && expected == actual,
+                        verified: true,
+                        binary_drift: expected != actual,
+                    },
+                    _ => ToolObservation {
+                        version: Some(version),
+                        ..ToolObservation::default()
+                    },
+                };
+            }
+            hb.runtime_version.as_deref()
+        } else {
+            let Some(packages) = state.and_then(|s| s.tools.get(&self.spec.manager)) else {
+                return ToolObservation::default();
+            };
+            packages.get(&self.spec.package).map(String::as_str)
+        };
+        ToolObservation {
+            version: version.or(Some("absent")),
+            matches: self.owned && version.is_some_and(|v| self.spec.accepts_version(v)),
+            verified: true,
+            binary_drift: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolObservation<'a> {
+    version: Option<&'a str>,
+    matches: bool,
+    verified: bool,
+    binary_drift: bool,
 }
 
 /// What a node should have.
@@ -191,6 +245,7 @@ pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
                 id: tool.id,
                 spec,
                 owned: tool.owned,
+                binary_sha256: tool.confirmed_agent_binary().map(str::to_owned),
             })
         })
         .collect()
@@ -233,16 +288,21 @@ pub struct Item {
 
 /// Compares `desired` with `observed` (a fresh report, or `None`) item by item. A role the node
 /// reports but should not have is an item that expects it `absent`.
-pub fn items(desired: &Desired, observed: Option<&Observation>) -> Vec<Item> {
+pub fn items(
+    desired: &Desired,
+    observed: Option<&Observation>,
+    heartbeat: Option<&Heartbeat>,
+) -> Vec<Item> {
     let ports = desired
         .transport_ports
         .or_else(|| observed.and_then(|report| report.transport_ports));
-    compare_items(desired, observed.map(Observation::deref), ports)
+    compare_items(desired, observed.map(Observation::deref), heartbeat, ports)
 }
 
 fn compare_items(
     desired: &Desired,
     observed: Option<&NodeState>,
+    heartbeat: Option<&Heartbeat>,
     ports: Option<TransportPorts>,
 ) -> Vec<Item> {
     let mut out = Vec::new();
@@ -282,8 +342,7 @@ fn compare_items(
     }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
-        let packages = observed.and_then(|s| s.tools.get(&tool.manager));
-        let installed = packages.and_then(|p| p.get(&tool.package));
+        let actual = wanted.observe(observed, heartbeat);
         out.push(Item {
             family: "tool",
             resource: format!("{}/{}", tool.manager, tool.package),
@@ -293,10 +352,14 @@ fn compare_items(
                 .or(tool.version_constraint.as_ref())
                 .cloned()
                 .unwrap_or_else(|| "any".into()),
-            observed: packages.map(|_| installed.cloned().unwrap_or_else(|| "absent".into())),
-            matches: wanted.matches(installed),
-            unverifiable: packages.is_none(),
-            drift: Vec::new(),
+            observed: actual.version.map(str::to_owned),
+            matches: actual.matches,
+            unverifiable: !actual.verified,
+            drift: if actual.binary_drift {
+                vec!["tool.agent_binary_mismatch".into()]
+            } else {
+                Vec::new()
+            },
         });
     }
     out
@@ -396,8 +459,14 @@ impl Plan {
 
 /// Compares `desired` with the node's fresh `observed` state. Without a state (none reported,
 /// or too old) every item needs work; with `full` too.
-pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan {
+pub fn plan(
+    desired: &Desired,
+    observed: Option<&NodeState>,
+    heartbeat: Option<&Heartbeat>,
+    full: bool,
+) -> Plan {
     let observed = observed.filter(|_| !full);
+    let heartbeat = heartbeat.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
         observed
             .and_then(|state| state.firewall)
@@ -428,16 +497,16 @@ pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan
     }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
-        let installed = observed
-            .and_then(|s| s.tools.get(&tool.manager))
-            .and_then(|packages| packages.get(&tool.package));
-        if let Some(version) = installed.filter(|version| wanted.matches(Some(version))) {
+        let actual = wanted.observe(observed, heartbeat);
+        if let Some(version) = actual.version.filter(|_| actual.matches) {
             out.unchanged
                 .push(format!("tool:{}/{}", tool.manager, tool.package));
-            out.met_tools.push(MetTool {
-                id: wanted.id,
-                version: version.clone(),
-            });
+            if !wanted.is_agent() {
+                out.met_tools.push(MetTool {
+                    id: wanted.id,
+                    version: version.to_owned(),
+                });
+            }
         } else {
             out.tools.push(PlannedTool {
                 id: wanted.id,
@@ -455,7 +524,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
-        compare_items(desired, observed, desired.transport_ports)
+        compare_items(desired, observed, None, desired.transport_ports)
     }
 
     fn role(in_sync: bool) -> RoleState {
@@ -497,6 +566,7 @@ mod tests {
                 version_constraint: None,
             },
             owned: true,
+            binary_sha256: None,
         }
     }
 
@@ -528,7 +598,7 @@ mod tests {
             in_sync: Some(true),
         };
         state.firewall = Some(healthy);
-        assert!(plan(&desired, Some(&state), false).is_empty());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
 
         state.firewall = Some(FirewallState {
             detected_mode: Some(PolicyMode::Coexist),
@@ -539,20 +609,20 @@ mod tests {
         assert_eq!(drift[0].expected, "coexist");
         assert_eq!(drift[0].observed.as_deref(), Some("enforce"));
         assert_eq!(drift[0].drift, ["firewall.mode_mismatch"]);
-        assert!(plan(&desired, Some(&state), false).firewall);
+        assert!(plan(&desired, Some(&state), None, false).firewall);
 
         state.firewall = Some(FirewallState {
             transport_ports: Some(TransportPorts::bootstrap(NonZeroU16::new(4254).unwrap())),
             ..healthy
         });
-        let work = plan(&desired, Some(&state), false);
+        let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
     }
 
     #[test]
     fn only_items_that_differ_get_work() {
-        let p = plan(&desired(), Some(&observed()), false);
+        let p = plan(&desired(), Some(&observed()), None, false);
         // database drifted, app-dev is not installed; both in ROLES order.
         assert_eq!(p.roles, ["app-dev", "database"]);
         assert_eq!(
@@ -581,14 +651,17 @@ mod tests {
         };
         let mut state = observed();
         state.pki = Some("old".into());
-        assert_eq!(plan(&desired, Some(&state), false).roles, ["websocket"]);
+        assert_eq!(
+            plan(&desired, Some(&state), None, false).roles,
+            ["websocket"]
+        );
         assert!(!items(&desired, Some(&state))[0].matches);
         state.pki = Some("new".into());
-        assert!(plan(&desired, Some(&state), false).is_empty());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
         // A node that serves no sites is not compared.
         desired.pki = None;
         state.pki = None;
-        assert!(plan(&desired, Some(&state), false).is_empty());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
     }
 
     #[test]
@@ -598,7 +671,7 @@ mod tests {
             tools: vec![tool("jq", None)],
             ..Default::default()
         };
-        let p = plan(&desired, Some(&observed()), false);
+        let p = plan(&desired, Some(&observed()), None, false);
         assert!(p.is_empty());
         assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
     }
@@ -606,8 +679,8 @@ mod tests {
     #[test]
     fn without_a_state_or_with_full_everything_runs() {
         for p in [
-            plan(&desired(), None, false),
-            plan(&desired(), Some(&observed()), true),
+            plan(&desired(), None, None, false),
+            plan(&desired(), Some(&observed()), None, true),
         ] {
             assert_eq!(p.roles, ["app-dev", "database", "websocket"]);
             assert_eq!(p.tools.len(), 2);

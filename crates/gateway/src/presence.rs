@@ -7,8 +7,8 @@
 //! deadline itself ([`Deadlines`]) and one timer for the nearest. When it fires, the node goes offline and clients get
 //! `node.updated`. Node states go into [`crate::converge::NodeStates`].
 //!
-//! Nothing here writes SQLite per heartbeat: a node's seal key is recorded once and its agent version when it changes
-//! ([`db::admit_presence`]), and `node.updated` is queued only when a node goes online or offline.
+//! Unchanged heartbeats do not write SQLite. Admission records the seal key once and records changes to the agent's
+//! build or running runtime version ([`db::admit_presence`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
@@ -22,7 +22,7 @@ use async_nats::jetstream::{
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use orbit_proto::{
-    Heartbeat,
+    Heartbeat, InstallOutcome,
     kv::{self, NODE_STATE_MAX_AGE_SECS, PRESENCE_MAX_AGE_SECS},
     seal,
     state::NodeState,
@@ -156,9 +156,15 @@ impl Presence {
     }
 
     /// The node's newest heartbeat, online or not.
+    #[cfg(test)]
     #[must_use]
     pub fn newest(&self, node: &str) -> Option<Heartbeat> {
         self.seen(node).map(|s| s.heartbeat)
+    }
+
+    /// The heartbeat of a node whose presence has yet to expire.
+    pub fn online_heartbeat(&self, node: &str) -> Option<Heartbeat> {
+        self.seen(node).filter(|s| s.online).map(|s| s.heartbeat)
     }
 
     /// When the bucket stored the node's newest put.
@@ -541,18 +547,18 @@ pub(crate) async fn take_put(
         tracing::warn!(node = %hb.node, "heartbeat with an unusable seal key ignored");
         return None;
     }
-    // A node online with the same seal key and version was admitted by an earlier put: no database access per
-    // heartbeat.
-    let admitted = state.presence.is_online(&hb.node)
-        && state
-            .presence
-            .newest(&hb.node)
-            .is_some_and(|k| k.seal_key == hb.seal_key && k.version == hb.version);
-    if !admitted && !admit(&hb).await {
-        return None;
-    }
     let left = PRESENCE_WINDOW.saturating_sub((now - at).to_std().unwrap_or_default());
     if left.is_zero() {
+        return None;
+    }
+    // Unchanged presence does not touch SQLite. A swap only updates the Tool's running
+    // version after it finishes.
+    let admitted = state.presence.online_heartbeat(&hb.node).is_some_and(|k| {
+        k.seal_key == hb.seal_key
+            && k.version == hb.version
+            && (stable_runtime(&hb).is_none() || stable_runtime(&k) == stable_runtime(&hb))
+    });
+    if !admitted && !admit(&hb).await {
         return None;
     }
     let node = hb.node.clone();
@@ -560,10 +566,18 @@ pub(crate) async fn take_put(
     Some((node, left, came_online))
 }
 
+fn stable_runtime(hb: &Heartbeat) -> Option<&str> {
+    hb.install
+        .as_ref()
+        .is_none_or(|install| install.outcome != InstallOutcome::Swapping)
+        .then_some(hb.runtime_version.as_deref())
+        .flatten()
+}
+
 /// Whether the Gateway takes a put from `hb.node`: the node is known and holds a NATS key. Records its seal key when
 /// it has none, and its agent version when it changed.
 async fn admit(hb: &Heartbeat) -> bool {
-    match db::admit_presence(&hb.node, &hb.seal_key, &hb.version).await {
+    match db::admit_presence(&hb.node, &hb.seal_key, &hb.version, stable_runtime(hb)).await {
         Ok(Some(SealKeyRecord::Recorded)) => {
             tracing::info!(node = %hb.node, "seal key recorded");
             true

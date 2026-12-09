@@ -146,7 +146,7 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -
         Err(e) => Err(e),
     };
     let res = match res {
-        Ok(out) => settle_swap(&state, &tool, out).await,
+        Ok(out) => settle_write(&state, &tool, out).await,
         Err(e) => Err(e),
     };
     record_write(&tool, verb, tool.rollback_intent().as_ref(), &res).await?;
@@ -158,51 +158,96 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -
 /// again.
 pub const ROLLED_BACK: &str = "tool.upgrade_rolled_back";
 
-/// When `out` is an agent swap, waits for its outcome; the answer then reports the version that
-/// runs.
-async fn settle_swap(state: &AppState, tool: &Tool, mut out: Value) -> JobResult {
-    if out["status"] != "swapping" {
+/// Checks the agent's release receipt and, for a swap, waits for the terminal heartbeat.
+async fn settle_write(state: &AppState, tool: &Tool, mut out: Value) -> JobResult {
+    if !tool.is_core() {
         return Ok(out);
     }
-    let id = out["install_id"]
-        .as_str()
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| {
-            JobError::coded(
-                "tool.agent_swap_unconfirmed",
-                "the swap answer has no install_id",
-            )
-        })?;
-    let version = tool.desired_version.as_deref().unwrap_or_default();
-    wait_for_swap(state, &tool.node, id, version).await?;
-    out["status"] = json!("installed");
-    out["installed_version"] = json!(version);
+    let (Some(version), Some(release)) = (tool.desired_version.as_deref(), tool.release.as_ref())
+    else {
+        return Err(JobError::coded(
+            "tool.release_invalid",
+            "the agent Tool has no pin",
+        ));
+    };
+    if out["source_sha256"].as_str() != Some(release.sha256.as_str()) {
+        return Err(unconfirmed(
+            "the receipt does not confirm the pinned release digest",
+        ));
+    }
+    if out["status"] == "swapping" {
+        let id = out["install_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| unconfirmed("the swap answer has no install_id"))?;
+        let digest = wait_for_swap(state, &tool.node, id, version).await?;
+        out["status"] = json!("installed");
+        out["installed_version"] = json!(version);
+        out["binary_sha256"] = json!(digest);
+    } else if out["status"] != "installed"
+        || out["outcome"] != "unchanged"
+        || out["installed_version"].as_str() != Some(version)
+    {
+        return Err(unconfirmed(
+            "the receipt does not confirm the pinned version",
+        ));
+    }
+    let digest = binary_digest(out["binary_sha256"].as_str())?;
+    if tool
+        .confirmed_agent_binary()
+        .is_some_and(|expected| expected != digest)
+    {
+        return Err(JobError::coded(
+            "tool.agent_runtime_drift",
+            "the running agent binary differs from the confirmed release",
+        ));
+    }
     Ok(out)
+}
+
+fn unconfirmed(detail: &str) -> JobError {
+    JobError::coded("tool.agent_swap_unconfirmed", detail)
+}
+
+fn binary_digest(digest: Option<&str>) -> Result<&str, JobError> {
+    digest
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| unconfirmed("the agent did not report its binary digest"))
 }
 
 /// Waits for the heartbeat that reports swap `id` on `node`, then judges it ([`swap_outcome`]). It wakes on each change
 /// of the presence view.
-pub async fn wait_for_swap(
+async fn wait_for_swap(
     state: &AppState,
     node: &str,
     id: Uuid,
     version: &str,
-) -> Result<(), JobError> {
+) -> Result<String, JobError> {
     let deadline = tokio::time::Instant::now() + SWAP_WAIT;
     let mut changes = state.presence.changes();
     loop {
         changes.mark_unchanged();
-        if let Some(outcome) = state
-            .presence
-            .newest(node)
-            .and_then(|hb| swap_outcome(&hb, id, version))
+        if let Some(hb) = state.presence.online_heartbeat(node)
+            && let Some(outcome) = swap_outcome(&hb, id, version)
         {
-            return outcome;
+            if hb
+                .install
+                .as_ref()
+                .is_some_and(|install| install.outcome == InstallOutcome::RollbackFailed)
+            {
+                tracing::error!(node, %id, version, "agent rollback failed; check the node");
+            }
+            return outcome.map(str::to_owned);
         }
         if tokio::time::timeout_at(deadline, changes.changed())
             .await
             .is_err()
         {
+            tracing::error!(node, %id, version, "agent swap unconfirmed; check the node");
             return Err(JobError::coded(
                 "tool.agent_swap_unconfirmed",
                 format_args!(
@@ -215,12 +260,20 @@ pub async fn wait_for_swap(
 }
 
 /// What a heartbeat says about swap `id`: `None` while it does not report the swap's end.
-pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<(), JobError>> {
-    let install = hb.install.as_ref().filter(|i| i.id == id)?;
-    let error = || install.error.clone().unwrap_or_default();
+fn swap_outcome<'a>(
+    hb: &'a Heartbeat,
+    id: Uuid,
+    version: &str,
+) -> Option<Result<&'a str, JobError>> {
+    let install = hb
+        .install
+        .as_ref()
+        .filter(|i| i.id == id && i.version == version)?;
     match install.outcome {
         InstallOutcome::Swapping => None,
-        InstallOutcome::Installed if hb.runtime_version.as_deref() == Some(version) => Some(Ok(())),
+        InstallOutcome::Installed if hb.runtime_version.as_deref() == Some(version) => {
+            Some(binary_digest(hb.sha256.as_deref()))
+        }
         InstallOutcome::Installed => Some(Err(JobError::coded(
             "tool.agent_runtime_drift",
             format_args!(
@@ -231,14 +284,19 @@ pub fn swap_outcome(hb: &Heartbeat, id: Uuid, version: &str) -> Option<Result<()
             ),
         ))),
         InstallOutcome::RolledBack | InstallOutcome::RollbackFailed => {
-            let code = install.error_code.clone().unwrap_or_else(|| {
-                match install.outcome {
-                    InstallOutcome::RolledBack => "tool.agent_health_check_failed",
-                    _ => "tool.agent_rollback_failed",
-                }
-                .into()
-            });
-            Some(Err(JobError::from_parts(error(), Some(code), None)))
+            let detail = install.error.as_deref().unwrap_or("the agent swap failed");
+            let (embedded_code, message) = detail
+                .split_once(": ")
+                .filter(|(code, _)| code.starts_with("tool."))
+                .map_or((None, detail), |(code, message)| (Some(code), message));
+            let code = install.error_code.as_deref().or(embedded_code).unwrap_or(
+                if install.outcome == InstallOutcome::RolledBack {
+                    "tool.agent_health_check_failed"
+                } else {
+                    "tool.agent_rollback_failed"
+                },
+            );
+            Some(Err(JobError::coded(code, message)))
         }
     }
 }
@@ -255,7 +313,17 @@ async fn record_write(
         (Err(e), Some(before)) if error_code(e) == ROLLED_BACK => {
             tdb::restore(tool.id, before, ROLLED_BACK, now).await
         }
-        (Ok(out), _) => tdb::set_installed(tool.id, out["installed_version"].as_str(), now).await,
+        (Ok(out), _) => {
+            tdb::set_installed(
+                tool.id,
+                out["installed_version"].as_str(),
+                tool.is_core()
+                    .then(|| out["binary_sha256"].as_str())
+                    .flatten(),
+                now,
+            )
+            .await
+        }
         (Err(e), _) => tdb::set_failed(tool.id, verb, error_code(e), now).await,
     }
     .map_err(db_err)
@@ -265,6 +333,12 @@ async fn record_write(
 /// preference); then the record goes. On failure the Tool stays, `failed` with `remove`.
 pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
     let tool = load(id).await?;
+    if tool.is_core() {
+        return Err(JobError::coded(
+            "tool.core",
+            "the agent Tool cannot be removed",
+        ));
+    }
     let res = match require_online(&state, &tool.node).await {
         Ok(()) => match input(&tool, true).await {
             Ok(params) => send_action(&state, &tool.node, action::TOOL_REMOVE, params).await,
@@ -343,6 +417,8 @@ pub async fn converge_tools(
         }
     };
     let mut failures = Vec::new();
+    let core = tools.iter().find(|t| t.is_core());
+    let mut core_result = None;
     if let Some(repositories) = out["repositories"].as_array() {
         record_repository_outcomes(node, repositories, &mut failures).await?;
     }
@@ -359,7 +435,7 @@ pub async fn converge_tools(
                     result["error"].as_str().unwrap_or("failed"),
                 ))
             } else {
-                settle_swap(state, tool, result.clone()).await
+                settle_write(state, tool, result.clone()).await
             };
             match &settled {
                 Ok(v) => *result = v.clone(),
@@ -376,6 +452,22 @@ pub async fn converge_tools(
                 &settled,
             )
             .await?;
+            if tool.is_core() {
+                core_result = Some(settled);
+            }
+        }
+    }
+    if let Some(tool) = core {
+        match core_result {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.map_message(|_| failures.join("; "))),
+            None => {
+                let e = unconfirmed("the converge receipt omitted the agent Tool");
+                tdb::set_failed(tool.id, verb_of(tool), error_code(&e), Utc::now())
+                    .await
+                    .map_err(db_err)?;
+                return Err(e);
+            }
         }
     }
     if failures.is_empty() {
@@ -530,6 +622,8 @@ mod tests {
     use super::*;
     use orbit_proto::InstallRecord;
 
+    const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     fn heartbeat(install: Option<InstallRecord>, runtime: Option<&str>) -> Heartbeat {
         Heartbeat {
             node: "n1".into(),
@@ -537,7 +631,7 @@ mod tests {
             started_at: Utc::now(),
             sent_at: Utc::now(),
             runtime_version: runtime.map(Into::into),
-            sha256: None,
+            sha256: Some(DIGEST.into()),
             install,
             seal_key: String::new(),
         }
@@ -568,9 +662,10 @@ mod tests {
         let done = swap(id, InstallOutcome::Installed, None);
         assert_eq!(
             swap_outcome(&heartbeat(Some(done.clone()), Some("v2")), id, "v2"),
-            Some(Ok(()))
+            Some(Ok(DIGEST))
         );
-        let drift = swap_outcome(&heartbeat(Some(done), Some("v1")), id, "v2").unwrap();
+        let hb = heartbeat(Some(done), Some("v1"));
+        let drift = swap_outcome(&hb, id, "v2").unwrap();
         assert!(
             drift
                 .unwrap_err()
@@ -583,13 +678,15 @@ mod tests {
             InstallOutcome::RolledBack,
             Some("tool.agent_health_check_failed: no heartbeat"),
         );
-        let err = swap_outcome(&heartbeat(Some(back), Some("v1")), id, "v2").unwrap();
+        let hb = heartbeat(Some(back), Some("v1"));
+        let err = swap_outcome(&hb, id, "v2").unwrap();
         assert_eq!(
             error_code(&err.unwrap_err()),
             "tool.agent_health_check_failed"
         );
         let lost = swap(id, InstallOutcome::RollbackFailed, Some("x"));
-        let err = swap_outcome(&heartbeat(Some(lost), None), id, "v2").unwrap();
+        let hb = heartbeat(Some(lost), None);
+        let err = swap_outcome(&hb, id, "v2").unwrap();
         assert_eq!(error_code(&err.unwrap_err()), "tool.agent_rollback_failed");
     }
 

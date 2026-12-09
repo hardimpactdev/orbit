@@ -286,9 +286,10 @@ async fn prepare(
             .map(|p| p.digest()),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
+    let heartbeat = state.presence.online_heartbeat(&target.node);
     Ok(Prepared {
         started,
-        work: plan(&desired, observed.as_ref(), full),
+        work: plan(&desired, observed.as_ref(), heartbeat.as_ref(), full),
         observed_at: observed.as_ref().map(|s| s.observed_at),
     })
 }
@@ -429,7 +430,10 @@ async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), JobError> {
     }
     let current = db::tools::list(node).await.map_err(db_err)?;
     for item in met {
-        let Some(tool) = current.iter().find(|tool| tool.id == item.id && tool.owned) else {
+        let Some(tool) = current
+            .iter()
+            .find(|tool| tool.id == item.id && tool.owned && !tool.is_core())
+        else {
             continue;
         };
         if !desired_tool(tool).is_some_and(|desired| desired.accepts_version(&item.version)) {
@@ -439,7 +443,7 @@ async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), JobError> {
             || tool.installed_version.as_deref() != Some(item.version.as_str())
             || tool.failed_operation.is_some()
         {
-            db::tools::set_installed(tool.id, Some(&item.version), Utc::now())
+            db::tools::set_installed(tool.id, Some(&item.version), None, Utc::now())
                 .await
                 .map_err(db_err)?;
         }

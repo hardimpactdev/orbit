@@ -59,9 +59,9 @@ sequenceDiagram
     Note over GW: Compare each node's state<br/>roles · Tools
     %%> What it does:
     %%> - a role matches when its last apply used its current steps and nothing has drifted
-    %%> - an owned Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool
-    %%> - the agent Tool counts only once its version is pinned
-    %%> - with no state from the last 75 s, or with `full`, nothing matches
+    %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
+    %%> - a pinned agent Tool matches when its heartbeat reports the desired runtime version and the confirmed binary digest
+    %%> - `full` runs every item. Without a node state report from the last 75 seconds, Orbit reapplies other Tools and roles.
     %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent

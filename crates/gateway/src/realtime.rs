@@ -605,6 +605,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             let items = converge::items(
                 &converge::desired(&db_node, &[]),
                 fresh.as_ref().map(|(s, _)| s),
+                None,
             );
             let health = converge::health(liveness, &items);
             Some(json!({

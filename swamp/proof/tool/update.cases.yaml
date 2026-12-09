@@ -55,7 +55,7 @@ cases:
     batch: enrolled-nodes
     read_only: true
     covers: [refused, core-agent, validation]
-    summary: Updating the core orbit-agent Tool with a release unit or missing pin returns 422 tool.release_invalid.
+    summary: Disabling orbit-agent returns 409 tool.core. A release pin with a unit returns 422 tool.release_invalid.
     act:
       - api:
           method: GET
@@ -63,6 +63,11 @@ cases:
           query: {node: app-dev}
           save: {data.0.id: agent_tool_id}
           expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: "tools/${agent_tool_id}/update"
+          body: {enabled: false}
+          expect: {status: 409, code: tool.core, request: none}
       - api:
           method: POST
           path: "tools/${agent_tool_id}/update"

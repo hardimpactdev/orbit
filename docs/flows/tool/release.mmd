@@ -13,14 +13,14 @@ sequenceDiagram
   participant N as Target node<br/>/opt/orbit/tools · /opt/orbit-agent
   C->>GW: tool:install · tool:update<br/>POST /api/v1/tools · POST /api/v1/tools/{tool}/update
   %%> Request:
-  %%> - `manager`: `release` (or `agent` via `tool:update`)
+  %%> - `manager` is `release` or `agent`
   %%> - exact `desired_version` and `release` (`url`, `sha256`, `source`, optional `unit` for `release` only)
   Note over GW: Validate pin and hold node<br/>Tool: installing or updating
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and node (`404 not_found`)
   %%> - `desired_version` is a safe version folder name (not `current`) and `release.url` is `https` without login, query, or fragment (`422 tool.release_invalid`)
   %%> - `release.sha256` is 64 lowercase hex characters and `release.source` is a relative path in the tarball (`422 tool.release_invalid`)
-  %%> - the core `agent` Tool cannot be installed anew or removed (`409 tool.core`) and never takes `release.unit` (`422 tool.release_invalid`)
+  %%> - install and update apply the pin to the existing agent Tool. Removing or disabling it returns `409 tool.core`. Omit `release.unit` for the agent Tool.
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422

@@ -9136,7 +9136,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Starts a `tool.converge` Operation that sends the chosen Tools, or every Tool converge compares, to the agent whatever the node reports.",
+        "description": "Starts a `tool.converge` Operation that reapplies the chosen Tools on one node. The Gateway waits for a matching terminal heartbeat when the pinned agent Tool swaps versions.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -9580,7 +9580,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Stores a new intent for a Tool Orbit owns and starts a `tool.update` Operation. Sets the agent Tool's version; the Gateway then waits for the heartbeat that reports the swap.",
+        "description": "Stores a new intent for a Tool Orbit owns and starts a `tool.update` Operation. For the agent Tool, the Gateway confirms a version swap through the node's heartbeat.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
@@ -9620,7 +9620,11 @@
                         "type": "null"
                       }
                     ],
-                    "description": "New release pin; the agent Tool's pin has no `unit`. Omitting it or passing `null` keeps the stored pin."
+                    "description": "New release pin. Omit `unit` for the agent Tool. Omitting `release` or passing `null` keeps the stored pin."
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Agent Tool only. Setting `false` returns `409 tool.core`."
                   }
                 }
               }
@@ -9645,7 +9649,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`tool.state_invalid`, `tool.repository_not_ready`, or `node.busy`.",
+            "description": "`tool.core`, `tool.state_invalid`, `tool.repository_not_ready`, or `node.busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9674,7 +9678,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts one `node.converge` Operation with node `*` that converges the named nodes, or all managed Linux nodes, in parallel. Orbit skips matching roles and owned Tools unless `full` is true. A change of the agent Tool goes to one node first. Other agent changes wait for it to succeed.",
+        "description": "Starts one `node.converge` Operation with node `*` for the named nodes or all managed Linux nodes. Orbit skips matching roles and owned Tools unless `full` is true. Orbit converges one node that needs an agent change first and confirms its agent release before dispatching to the other nodes that need agent changes.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -9799,7 +9803,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Records an apt or release Tool and starts a `tool.install` Operation.",
+        "description": "Starts a `tool.install` Operation for an apt package or a pinned release. For `orbit-agent`, sets the pin on the node's core Tool and confirms any version swap through the node's heartbeat.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -9826,9 +9830,10 @@
                     "type": "string",
                     "enum": [
                       "apt",
-                      "release"
+                      "release",
+                      "agent"
                     ],
-                    "description": "Tool Manager. `agent` answers `409 tool.core`."
+                    "description": "Tool Manager. The `agent` manager accepts only `orbit-agent`."
                   },
                   "package": {
                     "type": "string",
@@ -9841,7 +9846,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "apt: exact version (printable, no spaces, at most 255 characters). Release: 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit, not `current`. Required for `release`."
+                    "description": "apt accepts an optional exact version with at most 255 printable characters and no spaces. `release` and `agent` require a version of 1 to 64 letters, digits, `.`, `_`, `+`, or `-`, starting with a letter or digit. The name `current` is reserved."
                   },
                   "version_constraint": {
                     "type": [
@@ -9868,7 +9873,11 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Required for `release`; refused for `apt`."
+                    "description": "Required for `release` and `agent`. Omit `unit` for the agent Tool. apt Tools cannot use a release pin."
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Agent Tool only. Setting `false` returns `409 tool.core`."
                   }
                 }
               }
@@ -10255,7 +10264,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Starts a `tool.remove` Operation. The record is deleted when the agent succeeds.",
+        "description": "Starts a `tool.remove` Operation and deletes the record on success. Removing the core agent Tool returns `409 tool.core`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
@@ -21106,7 +21115,7 @@
               "string",
               "null"
             ],
-            "description": "Version the last successful action reported."
+            "description": "Last reported installed version. For the agent Tool, this is the runtime folder version."
           },
           "failed_operation": {
             "type": [
@@ -21140,7 +21149,7 @@
               "string",
               "null"
             ],
-            "description": "Pinned version, or null for any version."
+            "description": "Pinned version. Null means any version for apt or that the agent Tool has yet to receive a pin."
           },
           "version_constraint": {
             "type": [

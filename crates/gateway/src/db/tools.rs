@@ -10,6 +10,7 @@ use super::{Encrypted, Result, encrypt, json, sql, time, ts};
 
 /// The manager of the agent Tool every node has (`orbit-agent`).
 pub const AGENT_MANAGER: &str = "agent";
+pub const AGENT_PACKAGE: &str = "orbit-agent";
 
 /// A release Tool's pin: the tarball, its SHA-256, the binary in it and an optional unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,9 @@ pub struct Intent {
     pub apt_repository_id: Option<i64>,
     pub release: Option<Release>,
     pub installed_version: Option<String>,
+    /// The running binary confirmed for this agent release pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
 }
 
 impl Tool {
@@ -69,6 +73,7 @@ impl Tool {
             apt_repository_id: self.apt_repository_id,
             release: self.release.clone(),
             installed_version: self.installed_version.clone(),
+            binary_sha256: None,
         }
     }
 
@@ -77,12 +82,24 @@ impl Tool {
         self.manager == AGENT_MANAGER
     }
 
+    /// Only a digest confirmed for the current pin can be used to check the running agent.
+    pub fn confirmed_agent_binary(&self) -> Option<&str> {
+        let intent = self.confirmed_intent.as_ref()?;
+        let current = self.release.as_ref()?;
+        let confirmed = intent.release.as_ref()?;
+        (current.sha256 == confirmed.sha256
+            && current.source == confirmed.source
+            && intent.desired_version == self.desired_version)
+            .then_some(intent.binary_sha256.as_deref())
+            .flatten()
+    }
+
     /// The last installed and confirmed [`Intent`] a rolled-back write can put back.
     pub fn rollback_intent(&self) -> Option<Intent> {
         if !self.owned {
             return None;
         }
-        if self.status == "installed" {
+        if self.status == "installed" && !self.is_core() {
             Some(self.intent())
         } else {
             self.confirmed_intent.clone()
@@ -209,6 +226,7 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
         apt_repository_id: t.apt_repository_id,
         release: t.release.cloned(),
         installed_version: t.installed_version.map(str::to_owned),
+        binary_sha256: None,
     });
     let id = sql(
         "INSERT INTO tools (node, manager, package, desired_version, apt_repository_id, release, status,
@@ -245,12 +263,14 @@ pub async fn set_intent(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let confirmed = match get(id).await? {
+        Some(t) if t.is_core() => t.confirmed_intent,
         Some(t) if status == "installed" && t.owned => Some(Intent {
             desired_version: desired_version.map(str::to_owned),
             version_constraint: t.version_constraint,
             apt_repository_id,
             release: release.cloned(),
             installed_version: t.installed_version,
+            binary_sha256: None,
         }),
         Some(t) if t.status == "installed" && t.owned => Some(t.intent()),
         Some(t) => t.confirmed_intent,
@@ -294,7 +314,7 @@ pub async fn relinquish(id: i64) -> Result<()> {
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tools SET status = ?2, updated_at = ?3,
-             confirmed_intent = CASE WHEN status = 'installed' AND owned = 1 THEN
+             confirmed_intent = CASE WHEN status = 'installed' AND owned = 1 AND manager <> ?4 THEN
                  json_object('desired_version', desired_version, 'version_constraint', version_constraint,
                      'apt_repository_id', apt_repository_id, 'release', json(release),
                      'installed_version', installed_version)
@@ -303,6 +323,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(id)
         .bind(status)
         .bind(ts(now))
+        .bind(AGENT_MANAGER)
         .update()
         .await?;
     Ok(())
@@ -310,13 +331,19 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
 
 /// Records a write the agent finished: installed at `version`, owned, nothing failed, and keeps
 /// this confirmed intent for future rollbacks.
-pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+pub async fn set_installed(
+    id: i64,
+    version: Option<&str>,
+    binary_sha256: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let confirmed = get(id).await?.map(|t| Intent {
         desired_version: t.desired_version,
         version_constraint: t.version_constraint,
         apt_repository_id: t.apt_repository_id,
         release: t.release,
         installed_version: version.map(str::to_owned).or(t.installed_version),
+        binary_sha256: binary_sha256.map(str::to_owned),
     });
     sql("UPDATE tools SET status = 'installed', installed_version = coalesce(?2, installed_version), owned = 1,
              failed_operation = NULL, error_code = NULL, confirmed_intent = ?3, updated_at = ?4 WHERE id = ?1")?
@@ -327,6 +354,24 @@ pub async fn set_installed(id: i64, version: Option<&str>, now: DateTime<Utc>) -
     .update()
     .await?;
     Ok(())
+}
+
+/// Projects the running agent independently of its desired pin and any in-flight Tool operation.
+pub(super) async fn record_agent_version(
+    node: &str,
+    version: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let updated = sql("UPDATE tools SET installed_version = ?4, updated_at = ?5
+         WHERE node = ?1 AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4")?
+    .bind(node)
+    .bind(AGENT_MANAGER)
+    .bind(AGENT_PACKAGE)
+    .bind(version)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(updated > 0)
 }
 
 /// Puts back the intent `before` of Tool `id` after the agent rolled the Tool back to it: installed, with `code` kept as
@@ -383,6 +428,7 @@ pub async fn adopt(
         apt_repository_id,
         release: None,
         installed_version: Some(version.to_owned()),
+        binary_sha256: None,
     };
     sql("UPDATE tools SET status = 'installed', desired_version = ?2, apt_repository_id = ?3, installed_version = ?4,
              owned = 1, failed_operation = NULL, error_code = NULL, confirmed_intent = ?5, updated_at = ?6 WHERE id = ?1")?

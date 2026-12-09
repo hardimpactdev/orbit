@@ -6,13 +6,15 @@ use std::collections::BTreeMap;
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
-use orbit_proto::state::NodeState;
+use orbit_proto::{Heartbeat, InstallOutcome, InstallRecord, action, state::NodeState};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::api::tests::{TestState, assert_operations_hold_none_of, call, finished, state};
 use crate::db::{self, tools as tdb};
 
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BINARY_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const FINGERPRINT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
 
 async fn node(name: &str) {
@@ -115,7 +117,15 @@ async fn every_node_has_the_agent_tool_and_it_cannot_be_removed(app: Application
     let (status, body) = post(
         &state,
         "/api/v1/tools",
-        json!({"node": "n1", "manager": "agent", "package": "orbit-agent"}),
+        json!({"node": "n1", "manager": "agent", "package": "orbit-agent", "enabled": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tool.core");
+    let (status, body) = post(
+        &state,
+        &format!("/api/v1/tools/{id}/update"),
+        json!({"enabled": false}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -274,6 +284,175 @@ async fn the_agent_version_is_set_with_update_and_needs_a_pin_without_a_unit(app
     let (status, answer) = post(&state, &uri, json!({})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+}
+
+fn with_release_agent() -> Application {
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        let tool = if kind == action::TOOL_CONVERGE {
+            &params["tools"][0]
+        } else {
+            assert!(matches!(kind, action::TOOL_INSTALL | action::TOOL_UPDATE));
+            params
+        };
+        assert_eq!(tool["manager"], "agent");
+        assert_eq!(tool["package"], "orbit-agent");
+        assert_eq!(tool["package_owned"], true);
+        assert_eq!(tool["release"]["sha256"], SHA);
+        assert!(tool["release"].get("unit").is_none());
+        let mut result = json!({
+            "id": tool["id"], "status": "installed", "outcome": "unchanged",
+            "installed_version": tool["desired_version"],
+            "source_sha256": SHA, "binary_sha256": BINARY_SHA,
+        });
+        if tool["desired_version"] == "v2" {
+            result = json!({
+                "id": tool["id"], "status": "swapping", "outcome": "applied",
+                "installed_version": "v1", "source_sha256": SHA,
+                "install_id": Uuid::from_u128(tool["id"].as_u64().unwrap().into()),
+            });
+        }
+        Ok(if kind == action::TOOL_CONVERGE {
+            json!({"tools": [result]})
+        } else {
+            result
+        })
+    });
+    crate::app::testing_builder(move |state| {
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(agent.clone()),
+        );
+    })
+    .create()
+}
+
+async fn put_heartbeat(state: &TestState, heartbeat: &Heartbeat) {
+    let now = Utc::now();
+    assert!(
+        crate::presence::take_put(
+            state,
+            &heartbeat.node,
+            &serde_json::to_vec(heartbeat).unwrap(),
+            now,
+            now,
+        )
+        .await
+        .is_some()
+    );
+}
+
+async fn release_node(state: &TestState, name: &str, version: &str) -> Heartbeat {
+    node(name).await;
+    db::set_nats_key(name, &format!("key-{name}"))
+        .await
+        .unwrap();
+    report(state, name, &[]);
+    let mut hb = crate::presence::test_beat(name);
+    hb.seal_key = state.bus.agent().unwrap().seal_key(name);
+    hb.runtime_version = Some(version.into());
+    hb.sha256 = Some(BINARY_SHA.into());
+    put_heartbeat(state, &hb).await;
+    hb
+}
+
+#[laravel::test(app = with_release_agent)]
+async fn install_confirms_the_agent_pin_and_tracks_runtime_drift_by_node(app: Application) {
+    let state = state(&app).await;
+    let mut hb = release_node(&state, "n1", "v1").await;
+    release_node(&state, "n2", "v3").await;
+    let core = agent_tool("n1").await;
+    assert_eq!(core.installed_version.as_deref(), Some("v1"));
+    assert!(core.desired_version.is_none());
+    assert_eq!(
+        agent_tool("n2").await.installed_version.as_deref(),
+        Some("v3")
+    );
+
+    let (status, reply) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "n1", "manager": "agent", "package": "orbit-agent",
+               "desired_version": "v1", "release": release()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["outcome"], "unchanged");
+    let confirmed = agent_tool("n1").await;
+    assert_eq!(confirmed.id, core.id);
+    assert_eq!(confirmed.confirmed_agent_binary(), Some(BINARY_SHA));
+    assert!(agent_tool("n2").await.desired_version.is_none());
+
+    let (_, reply) = post(&state, "/api/v1/nodes/n1/converge", json!({})).await;
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        done["result"]["nodes"]["n1"]["unchanged"],
+        json!(["tool:agent/orbit-agent"])
+    );
+    assert_eq!(state.bus.agent().unwrap().runs().len(), 1);
+
+    hb.sha256 = Some(SHA.into());
+    put_heartbeat(&state, &hb).await;
+    let (_, shown) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(shown["data"]["health"], "drifted");
+    assert!(
+        shown["data"]["drift"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["resource"] == "agent/orbit-agent"
+                    && item["observed"] == "v1"
+                    && item["drift"] == json!(["tool.agent_binary_mismatch"])
+            })
+    );
+    assert_eq!(
+        agent_tool("n1").await.confirmed_agent_binary(),
+        Some(BINARY_SHA)
+    );
+}
+
+#[laravel::test(app = with_release_agent)]
+async fn agent_update_records_the_version_and_binary_after_the_swap_is_confirmed(app: Application) {
+    let state = state(&app).await;
+    let mut hb = release_node(&state, "n1", "v1").await;
+    let core = agent_tool("n1").await;
+    let agent = state.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_UPDATE);
+    let (status, reply) = post(
+        &state,
+        &format!("/api/v1/tools/{}/update", core.id),
+        json!({"desired_version": "v2", "release": release()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    hb.runtime_version = Some("v2".into());
+    hb.install = Some(InstallRecord {
+        id: Uuid::from_u128(core.id.try_into().unwrap()),
+        version: "v2".into(),
+        previous: "v1".into(),
+        outcome: InstallOutcome::Swapping,
+        error: None,
+        error_code: None,
+        at: Utc::now(),
+    });
+    put_heartbeat(&state, &hb).await;
+    assert_eq!(
+        agent_tool("n1").await.installed_version.as_deref(),
+        Some("v1")
+    );
+
+    hb.install.as_mut().unwrap().outcome = InstallOutcome::Installed;
+    put_heartbeat(&state, &hb).await;
+    state.bus.release_held();
+    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["binary_sha256"], BINARY_SHA);
+    let core = agent_tool("n1").await;
+    assert_eq!(core.installed_version.as_deref(), Some("v2"));
+    assert_eq!(core.confirmed_agent_binary(), Some(BINARY_SHA));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -604,6 +783,9 @@ async fn node_converge_compares_tools_and_skips_the_ones_that_match(app: Applica
             ("agent", "orbit-agent", "v1"),
         ],
     );
+    let mut heartbeat = crate::presence::test_beat("n1");
+    heartbeat.runtime_version = Some("v1".into());
+    state.presence.test_put(heartbeat, Utc::now());
     let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
     let items = show["data"]["drift"]["items"].as_array().unwrap();
     let agent_item = items
@@ -617,6 +799,7 @@ async fn node_converge_compares_tools_and_skips_the_ones_that_match(app: Applica
         ),
         (json!("v2"), json!("v1"))
     );
+    state.presence.forget("n1");
     let (_, body) = post(&state, "/api/v1/nodes/n1/converge", json!({})).await;
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["error"], "n1: node is offline");
@@ -676,12 +859,13 @@ async fn scan_and_manager_list_need_an_online_node(app: Application) {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn an_agent_change_goes_to_one_node_first_and_stops_there_when_it_fails(app: Application) {
+#[laravel::test(app = with_release_agent)]
+async fn agent_converge_holds_other_nodes_after_a_canary_rollback(app: Application) {
     let state = state(&app).await;
     let pin: tdb::Release = serde_json::from_value(release()).unwrap();
+    let mut canary = release_node(&state, "n1", "v1").await;
+    release_node(&state, "n2", "v1").await;
     for n in ["n1", "n2"] {
-        node(n).await;
         let agent = agent_tool(n).await;
         tdb::set_intent(
             agent.id,
@@ -693,15 +877,47 @@ async fn an_agent_change_goes_to_one_node_first_and_stops_there_when_it_fails(ap
         )
         .await
         .unwrap();
-        report(&state, n, &[("agent", "orbit-agent", "v1")]);
     }
-    // Both nodes are offline, so the first one fails; the second is never sent the change.
-    let (_, body) = post(&state, "/api/v1/nodes/converge", json!({})).await;
+    let agent = state.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_CONVERGE);
+    let (_, body) = post(
+        &state,
+        "/api/v1/nodes/converge",
+        json!({"nodes": ["n1", "n2"]}),
+    )
+    .await;
+    agent.wait_for_held_receipt().await;
+    assert_eq!(agent.runs()[0].node, "n1");
+
+    let core = agent_tool("n1").await;
+    canary.install = Some(InstallRecord {
+        id: Uuid::from_u128(core.id.try_into().unwrap()),
+        version: "v2".into(),
+        previous: "v1".into(),
+        outcome: InstallOutcome::RolledBack,
+        error: Some("new binary did not stay running".into()),
+        error_code: Some("tool.agent_health_check_failed".into()),
+        at: Utc::now(),
+    });
+    put_heartbeat(&state, &canary).await;
+    state.bus.release_held();
+
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(
-        done["error"],
-        "n1: node is offline; n2: not converged: the agent change failed on node n1 first"
+        done["error_code"], "tool.agent_health_check_failed",
+        "{done}"
     );
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("n2: not converged")
+    );
+    assert_eq!(agent.runs().len(), 1);
+    let core = agent_tool("n1").await;
+    assert_eq!(core.installed_version.as_deref(), Some("v1"));
+    assert_eq!(core.desired_version.as_deref(), Some("v2"));
+    assert_eq!(core.status, "failed");
 }
 
 #[laravel::test(app = crate::app::testing)]

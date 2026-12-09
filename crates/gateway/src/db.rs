@@ -274,13 +274,14 @@ pub async fn reenroll_node_with_settings(
 }
 
 /// Admits a presence put from a node, only while the node holds an active NATS key (`nats_key IS NOT NULL`): records
-/// its seal key once, and its agent `version` when that changed. A node whose enrollment key was revoked (or not yet
+/// its seal key once, and its agent build and installed runtime versions when they change. A node whose enrollment key was revoked (or not yet
 /// issued) cannot check in even if an earlier NATS connection lingers. Returns `Ok(None)` when the node is unknown or
 /// has no active NATS key.
 pub async fn admit_presence(
     name: &str,
     seal_key: &str,
     version: &str,
+    runtime_version: Option<&str>,
 ) -> Result<Option<SealKeyRecord>> {
     crate::db::transaction(async |_| {
         let keyed = sql("SELECT 1 FROM nodes WHERE name = ?1 AND nats_key IS NOT NULL")?
@@ -292,8 +293,13 @@ pub async fn admit_presence(
         }
         // Clients hear of a new agent version, never of a heartbeat alone.
         let new_version = record_version(name, version).await?;
+        let new_runtime = if let Some(runtime_version) = runtime_version {
+            tools::record_agent_version(name, runtime_version, Utc::now()).await?
+        } else {
+            false
+        };
         let seal = record_seal_key(name, seal_key).await?;
-        if new_version && seal != SealKeyRecord::Recorded {
+        if (new_version || new_runtime) && seal != SealKeyRecord::Recorded {
             realtime::updated(Record::Node(name)).await?;
         }
         Ok(Some(seal))
@@ -987,7 +993,10 @@ mod tests {
 
     #[laravel::test(app = crate::app::testing)]
     async fn only_a_keyed_node_is_admitted_and_its_seal_key_is_recorded_once() {
-        assert_eq!(admit_presence("ghost", "k1", "v1").await.unwrap(), None);
+        assert_eq!(
+            admit_presence("ghost", "k1", "v1", None).await.unwrap(),
+            None
+        );
         assert!(get_node("ghost").await.unwrap().is_none());
         assert!(
             insert_node("a", "h", &["database".into()], Utc::now())
@@ -996,18 +1005,18 @@ mod tests {
         );
         assert!(!insert_node("a", "h", &[], Utc::now()).await.unwrap());
         assert_eq!(
-            admit_presence("a", "k1", "v1").await.unwrap(),
+            admit_presence("a", "k1", "v1", None).await.unwrap(),
             None,
             "no NATS key yet"
         );
         assert!(!get_node("a").await.unwrap().unwrap().has_checked_in());
         assert!(set_nats_key("a", "nkey").await.unwrap());
         assert_eq!(
-            admit_presence("a", "k1", "v1").await.unwrap(),
+            admit_presence("a", "k1", "v1", None).await.unwrap(),
             Some(SealKeyRecord::Recorded)
         );
         assert_eq!(
-            admit_presence("a", "k2", "v2").await.unwrap(),
+            admit_presence("a", "k2", "v2", None).await.unwrap(),
             Some(SealKeyRecord::Different)
         );
         let n = get_node("a").await.unwrap().unwrap();

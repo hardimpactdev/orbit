@@ -19,7 +19,7 @@ curl "https://gateway.example/api/v1/tools?node=web-1"
 
 ## Response
 
-`data` holds the node's Tools ordered by ID, without pagination. Every node has the agent Tool (`manager: "agent"`, `package: "orbit-agent"`, `core: true`). Each Tool has:
+`data` holds the node's Tools ordered by ID, without pagination. Every managed node has the agent Tool (`manager: "agent"`, `package: "orbit-agent"`, `core: true`). Each Tool has these fields.
 
 | Field | Description |
 | --- | --- |
@@ -28,15 +28,15 @@ curl "https://gateway.example/api/v1/tools?node=web-1"
 | `manager` | `apt`, `release`, or `agent`. |
 | `package` | The package name, such as `jq`, `conn-server`, or `orbit-agent`. |
 | `status` | `installing`, `installed`, `updating`, `removing`, or `failed`. |
-| `installed_version` | The version the last successful action reported, or `null`. |
+| `installed_version` | The last reported installed version, or `null`. For the agent Tool, this is the running version reported by the node. |
 | `failed_operation` | `install`, `update`, or `remove` when the last action failed, otherwise `null`. |
 | `error_code` | The code of the last failure, such as `tool.package_held`, or `null`. |
 | `repository` | The name of the [apt repository](/api/tool/apt-repository-list) the package comes from, or `null`. |
-| `desired_version` | The pinned version, or `null` for any version. |
+| `desired_version` | The pinned version. `null` means any version for apt or that the agent Tool has yet to receive a pin. |
 | `version_constraint` | An apt Tool's [version constraint](/concepts/tools#version-constraints), or `null`. |
 | `release` | The release pin `{url, sha256, source, unit?}` of a `release` or `agent` Tool, or `null`. |
 | `owned` | `true` when Orbit installed or adopted the package on this node. |
-| `core` | `true` for the agent Tool, which cannot be removed. |
+| `core` | `true` for the agent Tool, which cannot be removed or disabled. |
 | `created_at`, `updated_at` | Timestamps for the Tool record. |
 
 A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) stays listed until [`tool:remove`](/api/tool/remove) succeeds.

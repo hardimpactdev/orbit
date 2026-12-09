@@ -137,7 +137,7 @@ An action that leaves the Tool `unchanged` cycles nothing.
 
 ## The agent Tool
 
-The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, and it cannot be removed or turned off: `tool.remove` refuses it with `tool.core`. Its desired version per node is stored in the Gateway database and set with [`tool:update`](/api/tool/update). Until a version is pinned, converge does not compare it. When the agent Tool differs on several nodes, [`node:converge`](/api/node/converge) converges one node, checks it, then converges the rest.
+The core Tool `orbit-agent` uses the `agent` manager. Each managed node has its own running version and release pin. Set the pin with [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update). Attempts to remove or disable the Tool return `tool.core`. Converge compares the agent once it has a pin. When several nodes need an agent change, [`node:converge`](/api/node/converge) checks the first node before it starts the rest.
 
 It takes the release Tools' pin: an exact `desired_version` and `release: {url, sha256, source}`, without `unit`. An install or update:
 
@@ -147,7 +147,7 @@ It takes the release Tools' pin: an exact `desired_version` and `release: {url, 
 4. Once the receipt is sent, starts a swap in the transient unit `orbit-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
-The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). The Gateway waits up to 80 seconds for that heartbeat. A version that already runs with the pinned digest is `unchanged`.
+The heartbeat reports the running version, the binary digest, and the swap outcome. The Gateway waits up to 80 seconds for a swap's result. It checks for drift using the running version and the binary digest confirmed when the release was applied or verified.
 
 ## Agent actions
 

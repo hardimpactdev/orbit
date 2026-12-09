@@ -20,7 +20,7 @@ The body is optional. Unknown fields are refused (`422 validation_failed`).
 | --- | --- | --- |
 | `tool_ids` | every Tool converge compares | At least one ID of a Tool on this node. A repeated ID counts once. Naming the agent Tool before its version is pinned is refused (`tool.release_invalid`). |
 
-Without `tool_ids`, the node's Tools are chosen except a Tool being removed, a Tool whose removal failed, and the agent Tool before [`tool:update`](/api/tool/update) pins its version.
+Without `tool_ids`, Orbit includes the agent Tool once [`tool:install`](/api/tool/install) or [`tool:update`](/api/tool/update) pins its version. Tools with a removal in progress or a failed removal are omitted.
 
 ## What happens
 

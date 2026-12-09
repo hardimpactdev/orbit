@@ -335,6 +335,8 @@ async fn tools_list_advertises_http_arguments(app: Application) {
         ("env-update", &["instance", "key", "value"]),
         ("tool-list", &["node"]),
         ("tool-scan", &["node"]),
+        ("tool-install", &["manager", "node", "package"]),
+        ("tool-converge", &["node"]),
     ] {
         let fields: BTreeSet<_> = schema(name)["required"]
             .as_array()
@@ -385,6 +387,16 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     let update = &schema("process-update")["properties"];
     assert_eq!(update["ports"]["items"]["type"], "string");
     assert_eq!(update["tool"]["type"], json!(["string", "null"]));
+    let install = &schema("tool-install")["properties"];
+    assert_eq!(
+        install["manager"]["enum"],
+        json!(["apt", "release", "agent"])
+    );
+    assert_eq!(install["enabled"]["type"], "boolean");
+    assert_eq!(
+        schema("tool-update")["properties"]["enabled"]["type"],
+        "boolean"
+    );
     assert_eq!(schema("project-update")["additionalProperties"], true);
     for tool in ["project-create", "project-update"] {
         assert_eq!(

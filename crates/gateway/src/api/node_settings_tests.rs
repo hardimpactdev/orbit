@@ -681,11 +681,11 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         firewall: None,
     };
     // Observed node has not yet applied the new role settings -> converge plans app-dev.
-    let p = crate::converge::plan(&desired, Some(&observed), false);
+    let p = crate::converge::plan(&desired, Some(&observed), None, false);
     assert_eq!(p.roles, vec!["app-dev"]);
     // Once observed reports the matching digest -> unchanged.
     observed.role_settings = Some(rs.digest());
-    let p = crate::converge::plan(&desired, Some(&observed), false);
+    let p = crate::converge::plan(&desired, Some(&observed), None, false);
     assert!(p.roles.is_empty());
     assert_eq!(p.unchanged, vec!["role:app-dev"]);
 }
@@ -808,11 +808,11 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         let loaded = db::get_node("beast-clear").await.unwrap().unwrap();
         let desired = crate::converge::desired(&loaded, &[]);
         let observed = state.node_states.newest(&loaded.name).unwrap().0;
-        let items = crate::converge::items(&desired, Some(&observed));
+        let items = crate::converge::items(&desired, Some(&observed), None);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].observed.as_deref(), Some("changed"));
         assert!(!items[0].matches);
-        let plan = crate::converge::plan(&desired, Some(&old_state), false);
+        let plan = crate::converge::plan(&desired, Some(&old_state), None, false);
         assert_eq!(plan.roles, vec!["app-dev"]);
 
         // Running node:converge must send `"settings": {}` explicitly to the agent.

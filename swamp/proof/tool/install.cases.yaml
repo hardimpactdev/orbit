@@ -58,10 +58,10 @@ cases:
     read_only: true
     covers: [refused, reserved, core]
     variants:
-      - {name: agent-manager, body: {node: app-dev, manager: agent, package: orbit-agent}, code: tool.core}
+      - {name: disable-agent, body: {node: app-dev, manager: agent, package: orbit-agent, enabled: false}, code: tool.core}
       - {name: protected-openssh-server, body: {node: app-dev, manager: apt, package: openssh-server}, code: tool.package_protected}
       - {name: role-owned-caddy, body: {node: app-dev, manager: apt, package: caddy}, code: tool.package_role_owned}
-    summary: Installing the core agent manager or a protected/role-owned apt package returns 409 with no Operation.
+    summary: Disabling the core agent Tool or installing a protected or role-owned apt package returns 409 with no Operation.
     act:
       - api:
           method: POST
@@ -79,6 +79,7 @@ cases:
       - {name: unsupported-manager, body: {node: app-dev, manager: brew, package: jq}, code: tool.manager_unsupported}
       - {name: invalid-package, body: {node: app-dev, manager: apt, package: BAD_PKG}, code: tool.package_invalid}
       - {name: release-missing-pin, body: {node: app-dev, manager: release, package: conn-server}, code: tool.release_invalid}
+      - {name: agent-missing-pin, body: {node: app-dev, manager: agent, package: orbit-agent}, code: tool.release_invalid}
       - name: release-non-https-url
         body:
           node: app-dev

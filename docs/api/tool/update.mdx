@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/tools/{tool}/update"
 description: "Change a Tool's pinned version, repository, or release, including the version of the agent itself."
 ---
 
-Use `tool:update` to move a Tool Orbit owns to a new version or source. It is also how you set the version of the agent on a node: the agent Tool (`orbit-agent`) has no other write endpoint. The Gateway stores the new intent, holds the node, and sends one `tool.update` action.
+Use `tool:update` to move a Tool Orbit owns to a new version or source. You can update the core agent Tool (`orbit-agent`) by its Tool ID. The Gateway stores the pin for that node and sends a `tool.update` action.
 
 ```sh
 curl -H "Content-Type: application/json" \
@@ -35,10 +35,13 @@ The body is optional. A field you leave out keeps its stored value, so an empty 
 | `desired_version` | The new version, with the rules of [`tool:install`](/api/tool/install#request-body). It must be inside the Tool's `version_constraint`. `null` clears an apt pin, so any version matches. `release` and `agent` Tools always need one. |
 | `repository` | apt only. The name of a `ready` apt repository on the Tool's node, or `null` to take the package from the node's other sources. |
 | `release` | A new [release pin](/api/tool/install#release-pin) for a `release` or `agent` Tool. It replaces the stored pin. Omitting it or passing `null` keeps the stored pin. The agent Tool's pin has no `unit`. |
+| `enabled` | Agent Tool only. Setting `false` returns `409 tool.core`. |
 
 ## When an update is allowed
 
 An update moves a package Orbit owns and has installed. The Tool keeps its `version_constraint`; update takes no constraint. Without a `desired_version`, an apt candidate outside the constraint leaves the package as it is and the update succeeds with `outcome: blocked_by_constraint` (see [Version constraints](/concepts/tools#version-constraints)). A [reserved package](/concepts/tools#reserved-packages) is never updated. It is refused with `409 tool.state_invalid` when Orbit does not own the package, when the Tool is still `installing`, when its first install failed (run [`tool:install`](/api/tool/install) again), or when its removal failed.
+
+The core agent Tool accepts either install or update after a failed attempt.
 
 ## What happens
 
@@ -52,9 +55,9 @@ An update moves a package Orbit owns and has installed. The Tool keeps its `vers
 
 The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. A transient unit then flips `current` to the new version and cycles the agent, which must publish a heartbeat within 30 seconds and stay active 5 seconds more. Otherwise the swap flips back. [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
 
-The Gateway waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds only when the heartbeat reports `installed` and the agent runs the desired version.
+The Gateway waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds when the heartbeat reports `installed`, the desired runtime version, and the binary digest. When the swap rolls back, the Tool keeps the requested pin and reports the previous running version.
 
-To roll a new agent out to many nodes, set each node's version with `tool:update`, then run [`node:converge`](/api/node/converge#converge-several-nodes). Converge sends the agent change to one node first and the others only when it succeeds.
+When several nodes need to apply their stored pins, [`node:converge`](/api/node/converge#converge-several-nodes) confirms the first node's agent release before sending changes to the other nodes.
 
 ## Flow
 
@@ -72,6 +75,7 @@ To roll a new agent out to many nodes, set each node's version with `tool:update
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Tool has this ID. |
+| `409` | `tool.core` | The request tries to disable the agent Tool. |
 | `409` | `tool.state_invalid` | Orbit does not own an installed package for this Tool. |
 | `409` | `tool.package_role_owned` | A Node role installs this package. |
 | `409` | `tool.package_protected` | Orbit protects this package on its hosts. |
@@ -89,10 +93,10 @@ The Operation fails with the codes of [`tool:install`](/api/tool/install#error-c
 
 | Code | Meaning |
 | --- | --- |
-| `tool.agent_swap_unconfirmed` | No heartbeat reported the swap within 80 seconds. Check the node. |
+| `tool.agent_swap_unconfirmed` | The agent's receipt or heartbeat did not confirm the pinned release. Check the node. |
 | `tool.agent_health_check_failed` | The new agent did not come up; the previous version runs again. |
 | `tool.agent_rollback_failed` | The previous version did not come back either. The node needs a person. |
-| `tool.agent_runtime_drift` | The swap reported `installed`, but the agent runs another version. |
+| `tool.agent_runtime_drift` | The agent reports an unexpected runtime version or binary digest. |
 | `tool.agent_version_conflict` | The desired version already runs with another digest. Pin a new version. |
 | `tool.agent_runtime_read_only` | The agent folder is a read-only mount; update the host that owns it. |
 | `tool.agent_update_busy` | A swap already runs on this node. |
