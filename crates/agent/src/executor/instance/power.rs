@@ -16,12 +16,14 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use orbit_power::{Paths, Power, WebProbe};
 use orbit_proto::websocket_apps::InstanceEnv;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::roles::Settings;
+use super::super::roles::{instances, runtime::Flavor};
 use super::dev_env::DevEnv;
 use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
 use crate::caddy::{self, Dial};
@@ -48,7 +50,7 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
                 Paths {
                     state: format!("{}/power", s.state).into(),
                     incus_socket: INCUS_SOCKET.into(),
-                    projects: vec![project(s)],
+                    projects: vec![project(s), instances::project(s, Flavor::Production)],
                 },
             )
             .map_err(|e| format!("power: {e}"))
@@ -69,7 +71,7 @@ fn locked<T>(power: &Power, id: &str, f: impl FnOnce() -> T) -> T {
 /// Swaps Instance `instance_id`'s sites to `wake.sock` (`asleep`) or back to the container.
 fn swap(s: &Settings, instance_id: u64, asleep: bool) -> Result<(), String> {
     let dial = asleep.then(|| Dial::unix(&wake_socket(s)));
-    caddy::block_on(caddy::node(s).swap_upstream(instance_id, dial))?.map(drop)
+    caddy::block_on(caddy::node(s).swap_upstream(instance_id, dial, None))?.map(drop)
 }
 
 /// Whether Instance `instance_id`'s sites point at `wake.sock`.
@@ -89,6 +91,8 @@ fn swapped(s: &Settings, instance_id: u64) -> Result<bool, String> {
 #[derive(Debug, Deserialize)]
 struct SleepParams {
     instance_id: u64,
+    #[serde(default)]
+    production: bool,
     /// The address the Gateway records as the container's upstream. The sleep reserves it on the NIC first, so a
     /// container that sleep stops boots with it again.
     #[serde(default)]
@@ -106,6 +110,9 @@ fn sleep_instance(
     p: &SleepParams,
     idle: bool,
 ) -> Result<Value, orbit_proto::ActionError> {
+    if p.production {
+        return sleep_live(ctx, p.instance_id);
+    }
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
     locked(power, &id, || {
@@ -130,14 +137,99 @@ fn sleep_instance(
     })
 }
 
-/// Sleeps a routed development Instance locally, if its route and idle eligibility still hold.
+fn sleep_live(ctx: &Context, instance_id: u64) -> Result<Value, orbit_proto::ActionError> {
+    let live = super::live(ctx, instance_id)?.ok_or("instance has no live release")?;
+    let id = live_power_id(&live.name)?;
+    let power = power(&ctx.roles)?;
+    locked(power, id, || {
+        let at = if power.target_running(id) {
+            crate::wake::calendar::read(&ctx.roles.prefix, |args| {
+                super::exec(&live.project, &live.name, 10, args)
+            })?
+        } else {
+            caddy::block_on(async {
+                let held = caddy::node(&ctx.roles).hold().await?;
+                let state = held.state();
+                if !state.sleeping.contains_key(&instance_id) {
+                    return Err(orbit_proto::ActionError::coded(
+                        "instance.container_inactive",
+                        "The live release is not running.",
+                    ));
+                }
+                Ok(state.wake_at.get(&instance_id).copied())
+            })??
+        };
+        sleep_with(
+            || {
+                caddy::block_on(caddy::node(&ctx.roles).swap_upstream(
+                    instance_id,
+                    Some(Dial::unix(&wake_socket(&ctx.roles))),
+                    at,
+                ))?
+                .map(drop)
+            },
+            || power.sleep(id, orbit_proto::action::INSTANCE_SLEEP),
+            || power.target_running(id),
+            || swap(&ctx.roles, instance_id, false),
+        )
+    })
+}
+
+fn live_power_id(name: &str) -> Result<&str, String> {
+    name.strip_prefix("instance-")
+        .ok_or_else(|| "invalid live release name".into())
+}
+
+/// Resumes a frozen release and restores its swap limits while the caller holds its release lock.
+pub(super) fn resume_release(
+    settings: &Settings,
+    name: &str,
+    probe: WebProbe,
+    ready: Option<Duration>,
+) -> Result<orbit_power::WakeReceipt, String> {
+    let id = live_power_id(name)?;
+    let power = power(settings)?;
+    locked(power, id, || {
+        power
+            .wake(id, probe, ready)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Wakes a selected live release while the caller holds its release lock.
+pub(in crate::executor) fn wake_live(
+    ctx: &Context,
+    instance_id: u64,
+    live: &super::Live,
+    ready: Option<Duration>,
+) -> Result<orbit_power::WakeReceipt, String> {
+    let receipt = resume_release(&ctx.roles, &live.name, WebProbe::Required, ready)?;
+    swap(&ctx.roles, instance_id, false)?;
+    Ok(receipt)
+}
+
+/// Wakes a sleeping release before a caller changes its guest units.
+pub(in crate::executor) fn ensure_live_awake(
+    ctx: &Context,
+    instance_id: u64,
+    live: &super::Live,
+) -> Result<(), String> {
+    if swapped(&ctx.roles, instance_id)? {
+        wake_live(ctx, instance_id, live, None)?;
+        crate::wake::notify(ctx, instance_id, orbit_proto::PowerState::Awake, Utc::now());
+    }
+    Ok(())
+}
+
+/// Sleeps a routed Instance locally, if its route and idle eligibility still hold.
 pub fn sleep_idle(
     ctx: &Context,
     instance_id: u64,
     idle: Duration,
     ip: String,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
-    let Some(_order) = crate::executor::instance_lock::try_hold_idle(instance_id, idle) else {
+    production: bool,
+) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(mut order) = crate::executor::instance_lock::try_hold_idle(instance_id, idle) else {
         return Ok(None);
     };
     let still_routed = caddy::block_on(async {
@@ -148,7 +240,8 @@ pub fn sleep_idle(
                     .state()
                     .sites
                     .values()
-                    .any(|site| site.dev_address(instance_id) == Some(ip.as_str())),
+                    .filter(|site| site.instance() == Some(instance_id))
+                    .any(|site| held.state().idle_address(site) == Some(ip.as_str())),
         )
     })??;
     if !still_routed {
@@ -156,18 +249,31 @@ pub fn sleep_idle(
     }
     let params = SleepParams {
         instance_id,
+        production,
         address: Some(ip),
     };
     match sleep_instance(ctx, &params, true) {
-        Ok(_) => Ok(Some(chrono::Utc::now())),
-        Err(error) if error.code() == "instance.container_inactive" => Ok(None),
+        Ok(_) => {
+            if production {
+                order.preserve_activity();
+            }
+            Ok(Some(chrono::Utc::now()))
+        }
+        Err(error)
+            if matches!(
+                error.code(),
+                "instance.container_inactive" | "instance.schedule_running"
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => {
             if swapped(&ctx.roles, instance_id)? {
                 let wake = Wake {
                     probe: WebProbe::Required,
                     ..Wake::headless(Visitors::Release)
                 };
-                if let Err(restore) = wake_container(ctx, instance_id, wake) {
+                if let Err(restore) = wake_selected(ctx, instance_id, production, wake) {
                     tracing::warn!(instance_id, %error, %restore, "idle sleep failed and the Instance still needs a wake");
                     return Ok(Some(chrono::Utc::now()));
                 }
@@ -200,6 +306,13 @@ fn sleep_with(
             {
                 return Err(failure.with_code(orbit_power::SLEEP_INCOMPLETE));
             }
+            if matches!(
+                failure.message(),
+                "instance.container_freeze_failed" | "instance.container_frozen_unmanaged"
+            ) {
+                let code = failure.message().to_owned();
+                return Err(failure.with_code(code));
+            }
             Err(failure)
         }
     }
@@ -208,6 +321,8 @@ fn sleep_with(
 #[derive(Deserialize)]
 struct WakeParams {
     instance_id: u64,
+    #[serde(default)]
+    production: bool,
     /// Whether the Instance serves web traffic; without it the wake does not wait for the web port.
     #[serde(default = "yes")]
     web: bool,
@@ -504,10 +619,25 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         websocket_env: p.websocket_env.as_ref(),
         visitors: Visitors::Release,
     };
-    let (how, receipt) = wake_container(ctx, p.instance_id, wake)?;
+    let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
     Ok(answer)
+}
+
+fn wake_selected(
+    ctx: &Context,
+    instance_id: u64,
+    production: bool,
+    wake: Wake<'_>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    if production {
+        let live = super::live(ctx, instance_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("instance has no live release")?;
+        return wake_live(ctx, instance_id, &live, wake.ready).map(|receipt| ("resumed", receipt));
+    }
+    wake_container(ctx, instance_id, wake)
 }
 
 /// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
@@ -517,8 +647,8 @@ pub fn wake_on_visit(
     ctx: &Context,
     instance_id: u64,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
-    let _order = crate::executor::instance_lock::hold(instance_id);
-    let (sleeping, address) = caddy::block_on(async {
+    let mut order = crate::executor::instance_lock::hold(instance_id);
+    let (sleeping, address, production) = caddy::block_on(async {
         let held = caddy::node(&ctx.roles).hold().await?;
         let state = held.state();
         let address = state
@@ -526,8 +656,16 @@ pub fn wake_on_visit(
             .values()
             .find_map(|site| site.dev_address(instance_id))
             .map(str::to_owned);
-        Ok::<_, String>((state.sleeping.contains_key(&instance_id), address))
+        Ok::<_, String>((
+            state.sleeping.contains_key(&instance_id),
+            address,
+            state.releases.contains_key(&instance_id),
+        ))
     })??;
+    if production {
+        // HTTP activity comes from Caddy. Calendar wakes add no activity of their own.
+        order.preserve_activity();
+    }
     if !sleeping {
         return Ok(None);
     }
@@ -536,7 +674,7 @@ pub fn wake_on_visit(
         pin: address.as_deref(),
         ..Wake::headless(Visitors::Release)
     };
-    let (how, receipt) = wake_container(ctx, instance_id, wake)?;
+    let (how, receipt) = wake_selected(ctx, instance_id, production, wake)?;
     tracing::info!(
         instance = instance_id,
         wake = how,

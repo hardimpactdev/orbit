@@ -67,7 +67,18 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
 
 /// The hold on one Instance; dropping it lets the next order of that Instance run.
 #[must_use = "the Instance is free again as soon as the guard drops"]
-pub struct Guard(u64);
+pub struct Guard {
+    id: u64,
+    previous: Option<Instant>,
+    record_activity: bool,
+}
+
+impl Guard {
+    /// Keep a power transition from starting a fresh idle window.
+    pub fn preserve_activity(&mut self) {
+        self.record_activity = false;
+    }
+}
 
 /// Waits until no other order holds Instance `id`, then holds it.
 pub fn hold(id: u64) -> Guard {
@@ -75,8 +86,15 @@ pub fn hold(id: u64) -> Guard {
     while matches!(ids.get(&id), Some(Activity::Held)) {
         ids = HELD.freed.wait(ids).unwrap_or_else(PoisonError::into_inner);
     }
-    ids.insert(id, Activity::Held);
-    Guard(id)
+    let previous = match ids.insert(id, Activity::Held) {
+        Some(Activity::Finished(at)) => Some(at),
+        _ => None,
+    };
+    Guard {
+        id,
+        previous,
+        record_activity: true,
+    }
 }
 
 /// Holds an idle Instance only if no action has started or finished in its idle window.
@@ -90,15 +108,21 @@ pub fn try_hold_idle(id: u64, idle: Duration) -> Option<Guard> {
         return None;
     }
     ids.insert(id, Activity::Held);
-    Some(Guard(id))
+    Some(Guard {
+        id,
+        previous: None,
+        record_activity: true,
+    })
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        HELD.ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(self.0, Activity::Finished(Instant::now()));
+        let mut ids = HELD.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = self.record_activity.then(Instant::now).or(self.previous) {
+            ids.insert(self.id, Activity::Finished(at));
+        } else {
+            ids.remove(&self.id);
+        }
         HELD.freed.notify_all();
     }
 }
@@ -163,6 +187,20 @@ mod tests {
         drop(order);
         assert!(try_hold_idle(id, idle).is_none());
         assert!(try_hold_idle(900_004, idle).is_some());
+    }
+
+    #[test]
+    fn a_power_transition_can_preserve_idle_time() {
+        let id = 900_005;
+        let idle = Duration::from_secs(3600);
+        let mut sleep = try_hold_idle(id, idle).unwrap();
+        sleep.preserve_activity();
+        drop(sleep);
+        let mut wake = hold(id);
+        assert!(try_hold_idle(id, idle).is_none());
+        wake.preserve_activity();
+        drop(wake);
+        assert!(try_hold_idle(id, idle).is_some());
     }
 
     #[test]

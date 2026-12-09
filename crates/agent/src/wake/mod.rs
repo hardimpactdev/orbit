@@ -5,6 +5,7 @@
 //! shares one wake per Instance; [`Node`] runs that wake through the same power path as the Gateway's `instance.wake`
 //! (resume, `instance.env`, web check, sites swapped back) and then tells the Gateway, which only records it.
 
+pub(crate) mod calendar;
 pub mod idle;
 pub mod server;
 
@@ -101,7 +102,7 @@ async fn upstream(ctx: &Context, instance_id: u64) -> Result<Option<String>, Str
 }
 
 /// Reports a local power transition. The node-state snapshot also carries the current power.
-fn notify(
+pub(crate) fn notify(
     ctx: &Context,
     instance_id: u64,
     power: PowerState,
@@ -168,8 +169,9 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
     tracing::info!(socket = %path, "serving wake.sock");
     let waker = Arc::new(server::Waker::new(Arc::new(Node::new(Arc::clone(&ctx)))));
     tokio::select! {
-        result = server::serve(listener, waker) => result?,
-        () = idle::run(ctx, settings) => {}
+        result = server::serve(listener, Arc::clone(&waker)) => result?,
+        result = calendar::run(caddy::node(&ctx.roles), waker) => result?,
+        () = idle::run(Arc::clone(&ctx), settings) => {}
     }
     Ok(())
 }

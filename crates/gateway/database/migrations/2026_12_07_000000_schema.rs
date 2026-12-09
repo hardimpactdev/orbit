@@ -655,6 +655,18 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_clusters(tx).await?;
     ensure_service_schema(tx).await?;
     ensure_vpn(tx).await?;
+    if tx
+        .query("SELECT 1 FROM pragma_table_info('instances') WHERE name = 'never_sleep'")
+        .scalar::<i64>()
+        .await?
+        .is_none()
+    {
+        tx.query(
+            "ALTER TABLE instances ADD COLUMN never_sleep INTEGER CHECK (never_sleep IN (0, 1))",
+        )
+        .statement()
+        .await?;
+    }
     ensure_audit_scrub(tx).await
 }
 

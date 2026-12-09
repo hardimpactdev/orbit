@@ -439,11 +439,11 @@ fn host(domain: &str) -> Matcher {
 
 /// What Caddy dials for this site.
 pub fn upstream(state: &State, site: &Site) -> Option<Dial> {
+    if let Some(swap) = site.instance().and_then(|id| state.sleeping.get(&id)) {
+        return Some(swap.clone());
+    }
     if let Some(id) = site.release {
         return state.releases.get(&id).cloned();
-    }
-    if let Some(swap) = site.instance_id.and_then(|id| state.sleeping.get(&id)) {
-        return Some(swap.clone());
     }
     site.upstream
         .as_deref()

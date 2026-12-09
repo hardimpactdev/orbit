@@ -57,21 +57,17 @@ pub(crate) async fn idle_eligibility(
         let Ok(id) = i64::try_from(request.idle_instance_id) else {
             return Ok(false);
         };
-        let Some(instance) = db::instances::get(id).await? else {
-            return Ok(false);
-        };
-        if instance.node != node
-            || instance.is_production()
-            || instance.status != db::instances::status::ACTIVE
-            || instances::busy(id, &instances::busy_kinds()).await
-        {
+        if instances::busy(id, &instances::busy_kinds()).await {
             return Ok(false);
         }
-        Ok::<_, laravel::Error>(!db::node_services::never_sleep(id).await?)
+        db::instances::allows_idle_sleep(id, node).await
     }
     .await;
     IdleSleepReply {
-        eligible: eligible.unwrap_or(false),
+        eligible: eligible.unwrap_or_else(|err| {
+            tracing::warn!(instance_id = request.idle_instance_id, %err, "read idle sleep policy");
+            false
+        }),
     }
 }
 
@@ -81,7 +77,7 @@ pub async fn answer(state: &AppState, subject: &str, payload: &[u8]) -> PowerNot
     let Some(node) = subject::power_node(&state.subject_prefix, subject) else {
         return PowerNoticeReply { ok: false };
     };
-    let notice: PowerNotice = match serde_json::from_slice(payload) {
+    let notice = match serde_json::from_slice::<PowerNotice>(payload) {
         Ok(notice) => notice,
         Err(err) => {
             tracing::warn!(%node, %err, "bad power notice");
@@ -107,15 +103,16 @@ pub async fn reconcile(state: &AppState, observed: &orbit_proto::state::NodeStat
         return;
     }
     let rows = async {
-        crate::db::sql("SELECT id, power FROM instances WHERE node = ?1 AND status = 'active' AND kind != 'production'")?
+        crate::db::sql("SELECT id, power FROM instances WHERE node = ?1 AND status = 'active'")?
             .bind(&observed.node)
             .select()
             .await
-    }.await;
+    }
+    .await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(node = %observed.node, %error, "read development Instance power");
+            tracing::warn!(node = %observed.node, %error, "read Instance power");
             return;
         }
     };
@@ -134,7 +131,7 @@ pub async fn reconcile(state: &AppState, observed: &orbit_proto::state::NodeStat
             && let Err(error) =
                 power::follow_node(state, id, &observed.node, power, observed.observed_at).await
         {
-            tracing::debug!(node = %observed.node, instance_id = id, %error, "reconcile development Instance power");
+            tracing::debug!(node = %observed.node, instance_id = id, %error, "reconcile Instance power");
         }
     }
 }

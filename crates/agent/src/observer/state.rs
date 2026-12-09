@@ -119,7 +119,7 @@ fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>
         Ok(state
             .sites
             .values()
-            .filter_map(|site| site.instance_id)
+            .filter_map(|site| site.instance())
             .map(|id| (id, Awake))
             .chain(state.sleeping.keys().map(|&id| (id, Asleep)))
             .collect())

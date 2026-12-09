@@ -28,6 +28,9 @@ pub struct State {
     /// The upstream each sleeping Instance's sites use instead of their own, by Instance id.
     #[serde(default)]
     pub sleeping: BTreeMap<u64, Dial>,
+    /// Next Schedule fire for a sleeping live release, in UTC.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wake_at: BTreeMap<u64, chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub websocket: Websocket,
 }
@@ -92,6 +95,16 @@ impl State {
             .filter(|s| s.instance() == Some(instance_id))
             .map(|s| s.id)
             .collect()
+    }
+
+    /// A routed site's current container address, before any sleep swap.
+    pub(crate) fn idle_address<'a>(&'a self, site: &'a Site) -> Option<&'a str> {
+        let id = site.instance()?;
+        if site.release.is_some() {
+            return self.releases.get(&id).map(|dial| dial.address.as_str());
+        }
+        // The development address comes from the site and is needed to pin its NIC.
+        site.dev_address(id)
     }
 }
 

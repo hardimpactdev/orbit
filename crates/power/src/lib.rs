@@ -165,7 +165,7 @@ pub struct Paths {
     pub state: PathBuf,
     /// The local Incus API socket.
     pub incus_socket: PathBuf,
-    /// The Incus projects that hold development Instance containers, searched in order.
+    /// The Incus projects that hold Instance containers, searched in order.
     pub projects: Vec<String>,
 }
 
@@ -466,6 +466,9 @@ impl Power {
         let base = self.state.join(id);
         private_dir(&base)?;
         if instance.status == "stopped" {
+            if id.contains('-') {
+                return Err(invalid("instance.container_inactive"));
+            }
             self.discard(id)?;
             let receipt = stopped_receipt(started);
             publish(&base.join("receipt.json"), &receipt)?;
@@ -626,6 +629,9 @@ impl Power {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.close_limits(base, identity)?;
+        if id.contains('-') {
+            return Err(invalid("instance.container_freeze_failed"));
+        }
         api.change(instance, "stop")?;
         // Incus can answer a stop that did not stop this container; never discard the state of a live guest.
         if !api.instance(id)?.is_some_and(|live| {
@@ -700,8 +706,18 @@ fn stopped_receipt(started: Instant) -> Receipt {
 }
 
 fn valid_id(id: &str) -> bool {
-    id.parse::<u64>()
-        .is_ok_and(|n| n > 0 && n.to_string() == id)
+    let number = match id.split_once('-') {
+        Some((number, release))
+            if release.len() == 12 && release.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            number
+        }
+        Some(_) => return false,
+        None => id,
+    };
+    number
+        .parse::<u64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == number)
 }
 fn number(path: &Path) -> io::Result<u64> {
     read(path)?.parse().map_err(io::Error::other)

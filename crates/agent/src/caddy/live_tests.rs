@@ -350,7 +350,7 @@ async fn failed_admin_changes_leave_the_route_and_saved_state_unchanged() {
     unix_backend(&wake, "waker").await;
     assert!(
         restarted
-            .swap_upstream(1, Some(Dial::unix(wake.to_str().unwrap())))
+            .swap_upstream(1, Some(Dial::unix(wake.to_str().unwrap())), None)
             .await
             .is_err()
     );
@@ -634,7 +634,7 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
     // Sleep patches the development site to the local socket.
     let swapped = live
         .caddy
-        .swap_upstream(7, Some(Dial::unix(wake.to_str().unwrap())))
+        .swap_upstream(7, Some(Dial::unix(wake.to_str().unwrap())), None)
         .await
         .unwrap();
     assert_eq!(swapped, Applied::Patched);
@@ -656,7 +656,10 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
     serves(live.http, "dev.orbit", 200, "waker").await;
     serves(live.http, "shop.orbit", 200, "release").await;
     assert!(next.hold().await.unwrap().state().sleeping.contains_key(&7));
-    assert_eq!(next.swap_upstream(7, None).await.unwrap(), Applied::Patched);
+    assert_eq!(
+        next.swap_upstream(7, None, None).await.unwrap(),
+        Applied::Patched
+    );
     serves(live.http, "dev.orbit", 200, "app").await;
 }
 
@@ -686,7 +689,7 @@ async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
             let caddy = Arc::clone(&self.caddy);
             let address = self.address.clone();
             async move {
-                assert_eq!(caddy.swap_upstream(id, None).await?, Applied::Patched);
+                assert_eq!(caddy.swap_upstream(id, None, None).await?, Applied::Patched);
                 Ok(address)
             }
             .boxed()
@@ -719,7 +722,7 @@ async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
     ));
     assert_eq!(
         caddy
-            .swap_upstream(7, Some(Dial::unix(socket.to_str().unwrap())))
+            .swap_upstream(7, Some(Dial::unix(socket.to_str().unwrap())), None)
             .await
             .unwrap(),
         Applied::Patched,

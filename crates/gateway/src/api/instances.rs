@@ -121,6 +121,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
         "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
         "power": i.power,
+        "never_sleep": i.never_sleep,
         "conn": conn.map(|c| json!({"environment_id": c.environment_id, "url": c.url})),
         "created_at": i.created_at,
         "updated_at": i.updated_at,
@@ -149,6 +150,11 @@ async fn settled(id: &str, inactive: &'static str) -> ApiResult<Instance> {
             "This accepts only a development Instance.",
         ));
     }
+    active_unbusy(&i, inactive).await?;
+    Ok(i)
+}
+
+async fn active_unbusy(i: &Instance, inactive: &'static str) -> ApiResult<()> {
     if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
@@ -161,7 +167,7 @@ async fn settled(id: &str, inactive: &'static str) -> ApiResult<Instance> {
             format!("instance {} is {}, not active", i.id, i.status),
         ));
     }
-    Ok(i)
+    Ok(())
 }
 
 // ---- create ----

@@ -2,10 +2,10 @@
 title: "instance:sleep"
 sidebarTitle: "instance:sleep"
 openapi: "/openapi.json POST /api/v1/instances/{instance}/sleep"
-description: "Put a development Instance to sleep to free its node's memory."
+description: "Put an Instance to sleep to free its node's memory."
 ---
 
-Puts a development Instance to sleep. The node freezes its container, or stops it when its memory does not fit in swap, so an Instance nobody visits costs almost no memory. The next visit to one of its Routes wakes it again on its node (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)), and [`instance:wake`](/api/instance/wake) wakes it on request. The node's agent starts the same sleep for an Instance nobody visited for a whole idle window (see [How Orbit knows an Instance is idle](/concepts/sleep-transfer-and-logs#how-orbit-knows-an-instance-is-idle)).
+Puts an Instance to sleep. The node freezes its container to free memory. A development container stops if its memory does not fit in swap. A production live release resumes service in that case. The next visit to one of its Routes wakes it again on its node (see [How a visit wakes the Instance](/concepts/sleep-transfer-and-logs#how-a-visit-wakes-the-instance)), and [`instance:wake`](/api/instance/wake) wakes it on request. The node's agent starts the same sleep for an Instance nobody visited for a whole idle window (see [How Orbit knows an Instance is idle](/concepts/sleep-transfer-and-logs#how-orbit-knows-an-instance-is-idle)).
 
 ```sh
 curl -X POST https://gateway.example/api/v1/instances/12/sleep
@@ -31,7 +31,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 - Added automatic recovery inside the Operation: `instance.container_sleep_incomplete` triggers `instance.wake` so the container is not left unavailable.
 - The node points the Instance's Routes at its agent's wake socket before the freeze, instead of an asleep marker that sends visits to the Gateway; no wake handler check or Route render precedes the sleep.
 - The node's agent reads Caddy's per-host request counters once per sleep interval.
-- Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing, and production Instance sleep are kept in the flow as not built yet.
+- Conn-triggered sleep, task liveness guard (and last read of T3 threads), container schedule timer quiescing are kept in the flow as not built yet.
 </Accordion>
 
 ## Error codes
@@ -42,6 +42,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance, including a running `instance:clone` that uses this Instance as its candidate. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |
+| `409` | `instance.release_unavailable` | The production Instance has no live release. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.sleep` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

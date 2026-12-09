@@ -78,6 +78,8 @@ pub struct Instance {
     pub auto_deploy: AutoDeploy,
     /// `awake`, or `asleep` after instance:sleep until a wake.
     pub power: String,
+    /// Effective idle sleep exemption, including the default for attached Node services.
+    pub never_sleep: bool,
 }
 
 /// Automatic deployment of a production Instance: on or off, the check run that gates a commit, the deployment history
@@ -105,13 +107,25 @@ impl Instance {
     }
 }
 
+macro_rules! never_sleep {
+    () => {
+        "COALESCE(never_sleep, EXISTS (
+            SELECT 1 FROM instance_node_service_targets AS target
+            JOIN processes AS service ON service.id = target.process_id
+            WHERE target.instance_id = instances.id
+              AND (instances.kind = 'development'
+                   OR service.name = 'powersync' OR service.name GLOB 'powersync-*')
+        ))"
+    };
+}
+
 /// The `instances` columns [`row`] reads, in its order.
 macro_rules! columns {
     () => {
-        "id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
+        concat!("id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
-         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power"
+         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!())
     };
 }
 
@@ -157,7 +171,34 @@ fn row(r: &Row) -> Result<Instance> {
                 .map_err(|e| laravel::Error::msg(format!("stored auto_deploy_state: {e}")))?,
         },
         power: r.try_get(27)?,
+        never_sleep: r.try_get::<i64>(28)? != 0,
     })
+}
+
+/// Sets the Instance's idle sleep override. A missing value follows its service-based default.
+pub async fn set_never_sleep(id: i64, value: Option<bool>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET never_sleep = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(value.map(i64::from))
+        .bind(ts(now))
+        .update()
+        .await?;
+    realtime::updated(Record::Instance(id)).await
+}
+
+/// Reads the current idle sleep policy for an active Instance on its own node.
+pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
+    Ok(sql(concat!(
+        "SELECT NOT ",
+        never_sleep!(),
+        " FROM instances
+                    WHERE id = ?1 AND node = ?2 AND status = 'active'"
+    ))?
+    .bind(id)
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+        == Some(1))
 }
 
 /// The Instance with its `.env` values.
@@ -786,6 +827,58 @@ pub(crate) mod tests {
             source_instance_id: source,
             environment: Map::from_iter([("APP_KEY".into(), Value::from("k"))]),
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn production_idle_sleep_follows_the_powersync_attachment_until_overridden(
+        app: laravel::Application,
+    ) {
+        let id = instance("shop").await;
+        set_status(id, status::ACTIVE, Utc::now()).await.unwrap();
+        set_production(id, id, "main", &"1".repeat(40), Utc::now())
+            .await
+            .unwrap();
+        let state = crate::api::tests::state(&app).await;
+        let subject = orbit_proto::subject::power(&state.subject_prefix, "n1");
+        let request = orbit_proto::IdleSleepRequest {
+            idle_instance_id: id.unsigned_abs(),
+        };
+        let eligible = || crate::power_notices::idle_eligibility(&state, &subject, request);
+        let process = db::processes::insert_process(
+            &db::processes::NewProcess {
+                node: "n1".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: "powersync-shop".into(),
+                runtime: "docker".into(),
+                spec: Map::new(),
+                desired_state: "running".into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(!get(id).await.unwrap().unwrap().never_sleep);
+        sql("INSERT INTO instance_node_service_targets (instance_id, process_id, node, address, port, host_env_key, port_env_key)
+            VALUES (?1, ?2, 'n1', '192.0.2.1', 8080, 'POWERSYNC_HOST', 'POWERSYNC_PORT')")
+            .unwrap().bind(id).bind(process.id).statement().await.unwrap();
+        assert!(get(id).await.unwrap().unwrap().never_sleep);
+        assert!(!eligible().await.eligible);
+        set_never_sleep(id, Some(false), Utc::now()).await.unwrap();
+        assert!(!get(id).await.unwrap().unwrap().never_sleep);
+        assert!(eligible().await.eligible);
+        assert!(!allows_idle_sleep(id, "other-node").await.unwrap());
+        set_never_sleep(id, None, Utc::now()).await.unwrap();
+        assert!(get(id).await.unwrap().unwrap().never_sleep);
+        sql("DELETE FROM instance_node_service_targets WHERE instance_id = ?1")
+            .unwrap()
+            .bind(id)
+            .statement()
+            .await
+            .unwrap();
+        assert!(!get(id).await.unwrap().unwrap().never_sleep);
+        set_never_sleep(id, Some(true), Utc::now()).await.unwrap();
+        assert!(get(id).await.unwrap().unwrap().never_sleep);
     }
 
     #[laravel::test(app = crate::app::testing)]

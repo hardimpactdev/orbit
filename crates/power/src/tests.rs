@@ -258,6 +258,23 @@ fn recovery_after_the_swap_full_stop_finishes_successfully() {
 }
 
 #[test]
+fn swap_pressure_thaws_the_live_release_and_restores_its_limits() {
+    let (_dir, power, api) = fixture();
+    fs::write(
+        api.root.join("memory.stat"),
+        format!("anon {}\nfile 0\n", RESIDUAL_ANON + 1),
+    )
+    .expect("anon");
+    let error = power
+        .sleep_with(&api, "2-012345abcdef", "op1")
+        .expect_err("swap cannot fit a live release");
+    assert_eq!(error.to_string(), "instance.container_freeze_failed");
+    assert_eq!(*api.actions.lock().unwrap(), ["freeze", "unfreeze"]);
+    assert_eq!(read(&api.root.join("memory.swap.max")).unwrap(), "0");
+    assert_eq!(api.instance.lock().unwrap().status, "running");
+}
+
+#[test]
 fn threaded_subgroups_without_a_memory_controller_do_not_block_sleep() {
     let (_dir, power, api) = fixture();
     fs::remove_file(api.root.join("child/memory.swap.max")).expect("threaded controller");

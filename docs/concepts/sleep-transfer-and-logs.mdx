@@ -13,7 +13,7 @@ A sleeping Instance keeps its [Route](/concepts/routes) and its address. Its fir
 
 ### What sleep does
 
-Sleep first points the Instance's Routes on the node at the node agent's wake socket (`/run/orbit/wake.sock`), so no visit reaches a container that is freezing. The node's web proxy reads each development Route's upstream from a small file on every request, so this switch changes no proxy configuration and drops no request. Then sleep freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so wake can read those pages back. When the container's memory does not fit in swap, sleep powers the container off instead, and the next wake boots it. A sleep that fails while the container still runs points the Routes back at it.
+Sleep first points the Instance's Routes on the node at the node agent's wake socket (`/run/orbit/wake.sock`), so no visit reaches a container that is freezing. The node updates the upstream on each affected Route. Then sleep freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so wake can read those pages back. When a development container's memory does not fit in swap, sleep powers it off and the next wake boots it. A production live release resumes service if its memory does not fit in swap. A sleep that fails while the container still runs points the Routes back at it.
 
 Sleep first reserves the container's recorded address on its network interface, so a booted container comes back at the same address that its Route sends visits to, however long it was off. A running container whose address is not reserved yet, such as one that never sleeps, gets it reserved by the next [`node:converge`](/api/node/converge) of its node's `app-dev` role. A [`route:converge`](/api/route/converge) while an Instance sleeps keeps its Routes on the wake socket.
 
@@ -26,7 +26,7 @@ While the Instance sleeps, the node's web proxy sends each visit to the agent's 
 | Development | Until the wake ends. | `503` with `Retry-After: 30`. |
 | Production | 10 seconds. | `503` with `Retry-After: 30`; the wake goes on. |
 
-Production Instances do not sleep yet, so only development Instances use this path today.
+After a failed production wake, the next request at least 30 seconds later starts another attempt. A due [Schedule](/concepts/schedules) also wakes a sleeping live release and retries after 30 seconds if the wake fails. The timer in the release starts the Schedule after the container resumes.
 
 Wake prefetches the recorded memory pages back from swap and unfreezes the container, or boots a container that sleep powered off at its recorded address. A container that comes up with another address, booted or resumed, is stopped again and fails the wake with `instance.address_changed`. Before visitors reach the app, wake writes the container's [`instance.env`](/concepts/processes#the-dev-servers-origin) when its domain changed while it slept, and cycles its running dev server. The node keeps a new `instance.env` that the Gateway sends to a sleeping Instance and writes it on this wake, also when a visit starts it. Wake then waits up to 30 seconds for the app's web port to answer. A wake that fails keeps the Routes on the wake socket, so visitors never reach an app that does not answer.
 
@@ -36,11 +36,11 @@ Lifecycle actions that need a sleeping development container running ([`instance
 
 The node's web proxy counts the requests of every host it serves. The agent reads those counters once per sleep interval. An increase records a visit. When the agent starts, its first read starts a new idle window.
 
-An Instance can sleep when its development container is running, its node serves a Route for it, and the agent has seen neither a visit nor Instance work for a whole idle window. The agent skips Instances that it is working on and starts at most five sleeps per check. Configure the idle window and exceptions on each app-dev node.
+An Instance can sleep when its development container or production live release is running, its node serves a Route for it, and the agent has seen neither a visit nor recent Instance work for a whole idle window. A running production Schedule keeps its release awake. The agent checks the Instance's policy with the Gateway before it starts an idle sleep. It starts at most five sleeps per check. Set `never_sleep` with [`instance:update`](/api/instance/update) to keep an Instance awake.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets idle development Instances sleep by themselves. |
+| `ORBIT_HIBERNATION_CONTAINER_SLEEP` | `false` | `true` lets idle Instances sleep by themselves. |
 | `ORBIT_HIBERNATION_IDLE_SECONDS` | `3600` | How long an Instance is idle before it sleeps. |
 | `ORBIT_HIBERNATION_SWEEP_SECONDS` | `600` (at least `60`) | The sleep interval: how often the agent checks. |
 | `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` | none | Comma-separated Instance IDs that never sleep by themselves. |

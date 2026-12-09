@@ -4218,11 +4218,11 @@
       },
       "patch": {
         "operationId": "instance-update",
-        "summary": "Change a production Instance's deployment branch or shared paths",
+        "summary": "Change an Instance's idle sleep policy or production deployment settings",
         "tags": [
           "Instances"
         ],
-        "description": "Stores the deployment branch override and the shared paths (`null` restores the Project type's default) for the next deploy. Touches no node.",
+        "description": "Stores deployment settings for the next production deploy and the Instance's idle sleep policy for the next idle check. Send at least one field.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -4286,6 +4286,10 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "never_sleep": {
+                    "type": ["boolean", "null"],
+                    "description": "Keeps the Instance awake when true. A null value follows the default. Any attached Node service keeps a development Instance awake by default. An attached PowerSync service keeps a production Instance awake by default."
                   }
                 }
               }
@@ -15978,11 +15982,11 @@
     "/api/v1/instances/{instance}/sleep": {
       "post": {
         "operationId": "instance-sleep",
-        "summary": "Put a development Instance to sleep",
+        "summary": "Put an Instance to sleep",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.sleep` Operation. The node freezes the container, or stops it when its memory does not fit in swap. The Instance's sites then send the next visit to the node's agent, which wakes it on the node. When automatic idle sleep is enabled, the node's agent uses the same sleep path based on its HTTP request counters.",
+        "description": "Starts an `instance.sleep` Operation on the development container or production live release. The node freezes the container. When its memory does not fit in swap, a development container stops and a production live release resumes service. Visits to a sleeping Instance wake it on its node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -16009,7 +16013,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`), is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`), is not active (`instance.lifecycle_conflict`), has no live release (`instance.release_unavailable`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -16027,11 +16031,11 @@
     "/api/v1/instances/{instance}/wake": {
       "post": {
         "operationId": "instance-wake",
-        "summary": "Wake a sleeping development Instance",
+        "summary": "Wake a sleeping Instance",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.wake` Operation. The node resumes or boots the container and waits up to 30 s until the web answers.",
+        "description": "Starts an `instance.wake` Operation. The node resumes the live release of a production Instance or resumes or boots a development container. It waits up to 30 seconds for the web port when the Instance serves web traffic.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -16058,7 +16062,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`), is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`), is not active (`instance.lifecycle_conflict`), has no live release (`instance.release_unavailable`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -20175,6 +20179,7 @@
           "kind",
           "candidate_instance_id",
           "release",
+          "never_sleep",
           "created_at",
           "updated_at"
         ],
@@ -20401,6 +20406,10 @@
               "type": "string"
             },
             "description": "Effective shared paths on production Instances; null on development Instances."
+          },
+          "never_sleep": {
+            "type": "boolean",
+            "description": "Whether the Instance is exempt from idle sleep."
           },
           "auto_deploy": {
             "type": [

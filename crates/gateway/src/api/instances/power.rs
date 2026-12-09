@@ -7,7 +7,7 @@ use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
 use serde_json::json;
 
-use super::settled;
+use super::{active_unbusy, find};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted},
@@ -24,7 +24,14 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
 pub(crate) async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Response> {
     // The check and the record share one transaction, so two requests cannot both pass the check.
     let op = crate::api::transaction(async || {
-        let i = settled(id, "instance.lifecycle_conflict").await?;
+        let i = find(id).await?;
+        active_unbusy(&i, "instance.lifecycle_conflict").await?;
+        if i.is_production() && i.release_live.is_none() {
+            return Err(ApiError::conflict(
+                "instance.release_unavailable",
+                "The Instance has no live release.",
+            ));
+        }
         Ok(operations::record(&i.node, kind, json!({"instance_id": i.id})).await?)
     })
     .await?;

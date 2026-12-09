@@ -48,6 +48,13 @@ pub async fn wake_params(
     ready_seconds: u64,
     address: Option<&str>,
 ) -> Result<Value, String> {
+    if i.is_production() {
+        return Ok(json!({
+            "instance_id": i.id,
+            "production": true,
+            "ready_seconds": ready_seconds,
+        }));
+    }
     let mut params = json!({
         "instance_id": i.id,
         "web": serves_web(i).await?,
@@ -104,6 +111,9 @@ async fn attached_websocket_environment(
 /// The agent's `instance.sleep` params. `address` is the container's recorded upstream, which the sleep reserves on the
 /// NIC, so a container the sleep stops boots with it again.
 pub fn sleep_params(i: &Instance) -> Value {
+    if i.is_production() {
+        return json!({"instance_id": i.id, "production": true});
+    }
     let mut params = json!({"instance_id": i.id});
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
@@ -260,7 +270,7 @@ pub(crate) async fn follow_node(
         tracing::warn!(%node, instance = id, "a node that does not host the Instance reported its power");
         return Ok(());
     }
-    if i.is_production() || i.status != idb::status::ACTIVE || i.updated_at > observed_at {
+    if i.status != idb::status::ACTIVE || i.updated_at > observed_at {
         return Ok(());
     }
     // A newer notice can confirm the stored power before an older notice reporting the opposite
