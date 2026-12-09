@@ -16593,6 +16593,11 @@
           "Tasks"
         ],
         "description": "Starts a todo task. The Operation clones the Project’s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. Retry a failed provisioning Operation with this endpoint.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "requestBody": {
           "required": false,
           "content": {
@@ -16684,6 +16689,11 @@
           "Tasks"
         ],
         "description": "Cancels a task and removes its Instance and model guard. Task, subtask, handoff and agent history remains available. Repeat to retry cleanup or confirm a prior cancellation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
           "202": {
             "description": "Accepted. Returns the `tasks.cancel` Operation.",
@@ -16744,6 +16754,11 @@
           "Tasks"
         ],
         "description": "Completes a task that is waiting for review and removes its Instance and model guard. Task, subtask, handoff and agent history remains available. Repeat to retry cleanup or confirm a prior completion.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
           "202": {
             "description": "Accepted. Returns the `tasks.cancel` Operation.",
