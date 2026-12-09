@@ -718,6 +718,8 @@ mod tests {
             "DROP TABLE task_project_settings".to_owned(),
             "DROP TABLE vault_items".to_owned(),
             "DROP TABLE vault_setups".to_owned(),
+            "DROP TABLE conn_profile_bindings".to_owned(),
+            "DROP TABLE conn_profiles".to_owned(),
             "DROP TRIGGER project_document_search_insert".to_owned(),
             "DROP TRIGGER project_document_search_move".to_owned(),
             "DROP TRIGGER project_document_search_delete".to_owned(),

@@ -140,7 +140,7 @@ const QUERY_FIELDS: &[(&str, &[&str])] = &[
 ];
 
 fn input_fields(command: &str) -> &'static [&'static str] {
-    // SQL, environment updates, arbitrary payloads, and new commands keep no input by default.
+    // SQL, environment updates, and Conn settings patches keep no input. New commands default to the same rule.
     approved_fields(INPUT_FIELDS, command)
 }
 

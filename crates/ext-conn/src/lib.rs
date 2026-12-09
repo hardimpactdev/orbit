@@ -1,6 +1,28 @@
 //! The `conn` extension: what Conn devices read from the Gateway besides held sessions.
+//!
+//! Profiles: a profile is a named settings document that the nodes bound to it share (Conn on the Mac, the Mini and
+//! the iPhone). Its sections are versioned one by one, so devices that change different sections never conflict.
+//!
+//! | Command | Route | MCP tool |
+//! | --- | --- | --- |
+//! | `conn:me` | `GET /conn/me` | `conn-me` |
+//! | `conn:me:profile` | `PUT /conn/me/profile` | `conn-me-profile` |
+//! | `conn:profile:list` | `GET /conn/profiles` | `conn-profile-list` |
+//! | `conn:profile:create` | `POST /conn/profiles` | `conn-profile-create` |
+//! | `conn:profile:settings:show` | `GET /conn/profiles/{profile}/settings` | `conn-profile-settings-show` |
+//! | `conn:profile:settings:patch` | `PATCH /conn/profiles/{profile}/settings` | `conn-profile-settings-patch` |
 
-use orbit_extension::{Extension, Registry};
+use axum::{Extension as RequestExtension, Json, body::Bytes, extract::Path, http::StatusCode};
+use laravel::{container::Inject, db::Migrations};
+use orbit_extension::{Api, Caller, Extension, Host, Refusal, Registry};
+use serde_json::Value;
+
+mod profiles;
+mod sections;
+mod store;
+mod validation;
+
+laravel::db::migrations!(fn conn_migrations = "database/migrations");
 
 /// The extension's switch slug.
 pub const SLUG: &str = "conn";
@@ -16,9 +38,84 @@ impl Extension for Conn {
     fn description(&self) -> &'static str {
         "Conn devices share their settings through profiles."
     }
+
+    fn routes(&self, route: &mut Api<'_>) {
+        route.get("conn:me", "/conn/me", me);
+        route.put("conn:me:profile", "/conn/me/profile", bind);
+        route.get("conn:profile:list", "/conn/profiles", list);
+        route.post("conn:profile:create", "/conn/profiles", create);
+        route.get(
+            "conn:profile:settings:show",
+            "/conn/profiles/{profile}/settings",
+            show,
+        );
+        route.patch(
+            "conn:profile:settings:patch",
+            "/conn/profiles/{profile}/settings",
+            patch,
+        );
+    }
+
+    fn migrations(&self) -> Migrations {
+        conn_migrations()
+    }
 }
 
 /// Adds the conn extension to the Gateway's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Conn);
+}
+
+fn json_body(body: &Bytes) -> Result<Value, Refusal> {
+    serde_json::from_slice(body)
+        .map_err(|_| Refusal::new(422, "validation.failed", "The request body must be JSON."))
+}
+
+fn caller_node(caller: Option<&RequestExtension<Caller>>) -> Result<&str, Refusal> {
+    caller
+        .and_then(|RequestExtension(caller)| caller.node())
+        .ok_or_else(|| {
+            Refusal::new(
+                403,
+                "peer.identity_unknown",
+                "Active WireGuard peer identity required.",
+            )
+        })
+}
+
+async fn me(caller: Option<RequestExtension<Caller>>) -> Result<Json<Value>, Refusal> {
+    profiles::me(caller_node(caller.as_ref())?).await.map(Json)
+}
+
+async fn bind(
+    caller: Option<RequestExtension<Caller>>,
+    body: Bytes,
+) -> Result<Json<Value>, Refusal> {
+    let node = caller_node(caller.as_ref())?;
+    profiles::bind(node, &json_body(&body)?).await.map(Json)
+}
+
+async fn list() -> Result<Json<Value>, Refusal> {
+    profiles::list().await.map(Json)
+}
+
+async fn create(body: Bytes) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let profile = profiles::create(&json_body(&body)?).await?;
+    Ok((StatusCode::CREATED, Json(profile)))
+}
+
+async fn show(host: Inject<dyn Host>, Path(profile): Path<String>) -> Result<Json<Value>, Refusal> {
+    profiles::show(&*host, &profile).await.map(Json)
+}
+
+async fn patch(
+    host: Inject<dyn Host>,
+    caller: Option<RequestExtension<Caller>>,
+    Path(profile): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, Refusal> {
+    let node = caller_node(caller.as_ref())?;
+    profiles::patch(&*host, node, &profile, &json_body(&body)?)
+        .await
+        .map(Json)
 }

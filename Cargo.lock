@@ -3210,9 +3210,13 @@ dependencies = [
 name = "orbit-ext-conn"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "chrono",
  "laravel-rust",
  "orbit-extension",
+ "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

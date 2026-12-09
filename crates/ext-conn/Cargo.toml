@@ -8,8 +8,12 @@ description = "The conn extension: Conn profiles and their settings documents."
 
 [dependencies]
 orbit-extension = { path = "../extension" }
+axum.workspace = true
+chrono.workspace = true
 laravel-rust.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

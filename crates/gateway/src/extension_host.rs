@@ -8,10 +8,10 @@ use laravel::{
     db::{Connection, Row},
 };
 use orbit_extension::{
-    DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
-    DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
-    OperationStatus, ProcessFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts,
-    Secret, live::PendingEvent,
+    ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
+    DatabaseCredentialTarget, DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
+    OperationFacts, OperationStatus, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
+    RouteCreate, RouteFacts, Secret, live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -121,6 +121,29 @@ impl Host for GatewayHost {
                         .map(|r| r.role)
                         .collect(),
                 }))
+        })
+    }
+
+    fn conn_environment_access<'a>(
+        &'a self,
+        environment: &'a str,
+        consumer: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>> {
+        Box::pin(async move {
+            let Some(environment) = db::conn::by_environment(environment)
+                .await
+                .map_err(db_error)?
+            else {
+                return Ok(ConnEnvironmentAccess::Missing);
+            };
+            if let Some(consumer) = consumer
+                && !crate::access::allows(consumer, &environment.node)
+                    .await
+                    .map_err(db_error)?
+            {
+                return Ok(ConnEnvironmentAccess::Denied);
+            }
+            Ok(ConnEnvironmentAccess::Allowed)
         })
     }
 

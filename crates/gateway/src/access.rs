@@ -305,6 +305,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "conn/environments/{environment}/session" => param("environment")
             .cloned()
             .map_or(Scope::Gateway, Scope::Conn),
+        "conn/me" | "conn/me/profile" | "conn/profiles" | "conn/profiles/{profile}/settings" => {
+            Scope::Collection
+        }
         path if path.starts_with("nodes/{node}") => {
             param("node").cloned().map_or(Scope::Gateway, Scope::Node)
         }

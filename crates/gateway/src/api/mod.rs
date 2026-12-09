@@ -32,6 +32,8 @@ pub(crate) mod websockets;
 #[cfg(test)]
 mod conn_client_tests;
 #[cfg(test)]
+mod conn_profiles_tests;
+#[cfg(test)]
 mod conn_tests;
 #[cfg(test)]
 mod idempotency_tests;

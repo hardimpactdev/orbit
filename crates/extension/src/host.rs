@@ -359,6 +359,18 @@ impl fmt::Debug for HostLock {
     }
 }
 
+/// Whether a registered Conn environment exists and is visible to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnEnvironmentAccess {
+    /// There is no registered environment with this ID.
+    Missing,
+    /// The environment exists, but the consumer cannot reach its serving node.
+    Denied,
+    /// The environment exists and the access check passed or was not requested.
+    Allowed,
+}
+
 /// The Gateway services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
@@ -385,6 +397,14 @@ pub trait Host: Send + Sync + 'static {
     fn domain_suffix(&self) -> &str;
     /// A node by name.
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>>;
+
+    /// Looks up a registered Conn environment and checks the consumer's access to its serving node.
+    /// With no consumer, only the environment's existence is checked.
+    fn conn_environment_access<'a>(
+        &'a self,
+        environment: &'a str,
+        consumer: Option<&'a str>,
+    ) -> BoxFuture<'a, HostResult<ConnEnvironmentAccess>>;
     /// A managed database connection by slug.
     fn database_connection<'a>(
         &'a self,
