@@ -159,6 +159,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn openapi_documents_the_canonical_gateway_release_repository() {
+        let repository = crate::github::release::DEFAULT_REPOSITORY;
+        assert_eq!(repository, "hardimpactdev/orbit");
+        let spec: Value = serde_json::from_str(OPENAPI).unwrap();
+        let description = spec["paths"]["/api/v1/gateway/release-automation"]["get"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(description.contains(&format!("The source defaults to `{repository}`")));
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn served_openapi_matches_the_digest_and_registered_routes(app: Application) {
         record_peer().await;

@@ -24,7 +24,7 @@ pub struct Config {
     /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
     pub nats_seed: String,
     /// `ORBIT_REALTIME_URL`: the NATS URL API clients subscribe to record events on, such as
-    /// `wss://gateway.omega:4223`. None when unset.
+    /// `wss://gateway.orbit:4223`. None when unset.
     pub realtime_url: Option<String>,
     /// The idle sleep of development containers (`ORBIT_HIBERNATION_*`).
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
@@ -159,7 +159,7 @@ impl Config {
         );
         anyhow::ensure!(
             api::valid_domain_suffix(&self.domain_suffix),
-            "ORBIT_DOMAIN_SUFFIX must be a domain such as orbit or omega"
+            "ORBIT_DOMAIN_SUFFIX must be a domain such as orbit"
         );
         anyhow::ensure!(
             orbit_proto::is_name_prefix(&self.bootstrap.prefix),

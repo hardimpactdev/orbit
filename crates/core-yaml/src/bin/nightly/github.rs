@@ -78,7 +78,7 @@ impl Workflow {
     pub(super) fn from_env(source: String) -> Result<Self> {
         let repository = env::var("GITHUB_REPOSITORY")?;
         ensure!(
-            repository == "hardimpactdev/orbit" || repository == "hardimpactdev/orbit-omega",
+            repository == "hardimpactdev/orbit",
             "Core YAML nightly requires the Orbit repository"
         );
         let run_id = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;

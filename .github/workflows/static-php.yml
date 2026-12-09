@@ -229,7 +229,7 @@ jobs:
   publish:
     name: Publish PHP ${{ matrix.build.php_version }}
     needs: [definition, prove]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit-omega'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
     runs-on: ubuntu-26.04
     permissions:
       contents: write

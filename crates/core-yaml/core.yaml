@@ -54,16 +54,16 @@ packages:
         url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz
         sha256: 9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08
   # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
-  # Upstream no longer serves this build, so the URLs use Orbit’s artifact mirror.
+  # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
   incus:
     proofs: [app-roles]
     version: "7.0.2"
     artifacts:
       INCUS_BASE_DEB:
-        url: https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-base_a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c.deb
+        url: https://github.com/hardimpactdev/orbit-php/releases/download/php-build-mirror/incus-base_a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c.deb
         sha256: a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c
       INCUS_CLIENT_DEB:
-        url: https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb
+        url: https://github.com/hardimpactdev/orbit-php/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb
         sha256: 4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128
   # The app-dev mail catcher uses the upstream release tarball, replacing the unpinned instances.mailpit Docker Process.
   mailpit:

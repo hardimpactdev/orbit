@@ -655,7 +655,7 @@ pub mod subject {
             .is_some_and(|rest| !rest.is_empty())
     }
 
-    /// `<prefix>.events.<type>`: one record event, such as `omega.events.instance.updated`. Only the Gateway publishes
+    /// `<prefix>.events.<type>`: one record event, such as `orbit.events.instance.updated`. Only the Gateway publishes
     /// here; API clients subscribe to [`events_all`].
     pub fn events(prefix: &str, event_type: &str) -> String {
         format!("{prefix}.events.{event_type}")

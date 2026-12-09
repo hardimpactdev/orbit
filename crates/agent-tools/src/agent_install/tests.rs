@@ -108,7 +108,7 @@ impl Drop for Box_ {
 fn tool(version: &str, sha: &str) -> ToolInput {
     serde_json::from_value(json!({
         "manager": "agent", "package": "orbit-agent", "desired_version": version, "package_owned": true,
-        "release": {"url": "https://github.com/hardimpactdev/orbit-omega/releases/download/x/orbit-agent.tar.gz",
+        "release": {"url": "https://github.com/hardimpactdev/orbit/releases/download/x/orbit-agent.tar.gz",
                     "sha256": sha, "source": "orbit-agent"},
     }))
     .unwrap()

@@ -1,20 +1,18 @@
 # Orbit
 
-A fresh start for Orbit: a Rust Gateway and a Rust node agent that talk over NATS. Core families (node, project, instance, process, route) come first; extensions come later.
+Orbit manages nodes, Projects, Instances, processes, and routes. Its Rust Gateway and node agents communicate over NATS. [GitHub](https://github.com/hardimpactdev/orbit)
 
 ```
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
 crates/agent     orbit-agent: observer/ and executor/ in one binary
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 crates/incus, crates/host, crates/git, crates/docker
-                 executor libraries ported from the old Orbit agent; the agent's actions call them
+                 executor libraries that the agent's actions call
 node/            files the agent installs on a node
 docs/            Mintlify docs site
 dev/             sync, build and restart scripts
 apps/hud         Orbit HUD: the live fleet panel (Conn panel and browser page), see apps/hud/README.md
 ```
-
-The stage plan lives in the Orbit Omega panel (hardimpactdev/orbit-omega-panel).
 
 ## Run it locally
 
@@ -117,8 +115,6 @@ The `node.add` Operation:
 5. Sends `role.add` for each requested role.
 
 The result shows what the bootstrap and `node.setup` did, and `timings_ms` from the call to the end of the SSH step and to the first presence put. The Gateway ignores presence puts from node names it does not know.
-
-Rules from Orbit's node add: the login user `orbit` and the bootstrap user `root` (`NodeEnrollmentPolicy`), the sudo rule (`NativeNodeEnrollmentInput`), the unit (`NodeAgentSshExecutor`) and the pinned host key (`node.ssh_host_fingerprint_required`). Orbit never closes root SSH login; that step is Orbit Omega's own. Orbit's unit also sets sandboxing options tied to its own paths; this unit leaves them out.
 
 ### The agent folder
 

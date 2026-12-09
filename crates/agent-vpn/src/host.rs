@@ -55,7 +55,7 @@ pub struct Host {
     pub wireguard: PathBuf,
     /// `/etc/sysctl.d`, where the hub keeps IPv4 forwarding on.
     pub sysctl: PathBuf,
-    /// The interface: the name prefix, so `orbit` or `orbit-omega` on a node shared with the running Orbit.
+    /// The WireGuard interface name. It defaults to the name prefix.
     pub interface: String,
     /// The lock every WireGuard and peer DNS change on the node shares.
     pub lock: PathBuf,
