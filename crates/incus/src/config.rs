@@ -76,10 +76,12 @@ pub fn config_ensure(input: &Input) -> Result<u32, Failure> {
     }
 }
 
-/// Admitted keys for [`config_ensure`]: every key [`crate::instance::admitted`] admits plus the
-/// five release identity keys (`user.orbit.release.*`), each checked against its strict grammar.
+/// Admitted keys for [`config_ensure`]: the Instance keys, the restricted-guest marker, and the
+/// release identity keys (`user.orbit.release.*`), each checked against its strict grammar.
 fn admitted(key: &str, value: &str) -> bool {
-    crate::instance::admitted(key, value) || release_key(key, value)
+    crate::instance::admitted(key, value)
+        || (key == "user.orbit.restricted_guest" && value == "true")
+        || release_key(key, value)
 }
 
 fn release_key(key: &str, value: &str) -> bool {

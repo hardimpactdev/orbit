@@ -10,8 +10,8 @@ use laravel::{
 use orbit_extension::{
     DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
     DockerProcess, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
-    OperationStatus, ProcessFacts, ProjectFacts, Refusal, RouteCreate, RouteFacts, Secret,
-    live::PendingEvent,
+    OperationStatus, ProcessFacts, ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts,
+    Secret, live::PendingEvent,
 };
 use uuid::Uuid;
 
@@ -251,6 +251,7 @@ impl Host for GatewayHost {
 
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
+            let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
             Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
                 let production = i.is_production();
                 InstanceFacts {
@@ -261,10 +262,47 @@ impl Host for GatewayHost {
                     branch: i.branch,
                     domain: i.domain,
                     production,
+                    restricted,
                     status: i.status,
                     power: i.power,
                 }
             }))
+        })
+    }
+
+    fn restricted_instance<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(async move {
+            let Some(instance) = instances::by_name(project, name).await.map_err(db_error)? else {
+                return Ok(None);
+            };
+            let restricted = instances::restricted_guest(instance.id)
+                .await
+                .map_err(db_error)?;
+            Ok(restricted.then_some(instance.id))
+        })
+    }
+
+    fn instance_clone(
+        &self,
+        clone: RestrictedClone,
+    ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let (id, operation) = api::instances::clone_restricted(&self.state, clone).await?;
+            Ok((id, operation_facts(operation)))
+        })
+    }
+
+    fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            Ok(api::instances::destroy_instance(&self.state, id)
+                .await?
+                .map(operation_facts))
         })
     }
 

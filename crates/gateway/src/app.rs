@@ -700,6 +700,8 @@ mod tests {
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
+            "DROP TABLE task_instances".to_owned(),
+            "DROP TABLE instance_restricted_guests".to_owned(),
             "DROP TABLE tasks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),
             "DROP TABLE vault_items".to_owned(),

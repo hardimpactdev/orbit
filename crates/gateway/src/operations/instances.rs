@@ -275,11 +275,12 @@ pub async fn create(
     id: i64,
     seed_archive: Option<Value>,
     databases: Vec<AttachDatabase>,
+    files: Option<Vec<orbit_proto::instance::AgentHomeFile>>,
 ) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_failed_provision_rollback(&state, id, &rollback).await;
     }
-    match create_phases(&state, id, seed_archive, &databases).await {
+    match create_phases(&state, id, seed_archive, &databases, files.as_deref()).await {
         Ok(out) => {
             idb::set_status(id, status::ACTIVE, Utc::now())
                 .await
@@ -506,6 +507,7 @@ async fn create_phases(
     id: i64,
     seed_archive: Option<Value>,
     databases: &[AttachDatabase],
+    files: Option<&[orbit_proto::instance::AgentHomeFile]>,
 ) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
@@ -558,6 +560,7 @@ async fn create_phases(
                 "seed": i.is_default(),
                 "php_index": php_index_policy(&i, &p),
                 "seed_archive": seed_archive,
+                "agent_home_files": files,
                 "attachments": attachments.order,
                 "conn": conn,
             });

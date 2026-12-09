@@ -377,3 +377,78 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
     .await?
         > 0)
 }
+
+/// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.
+pub(crate) struct TaskInstance {
+    pub name: String,
+    pub instance_id: Option<i64>,
+}
+
+pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
+    sql("SELECT name, instance_id FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .select_one()
+        .await?
+        .map(|r| {
+            Ok(TaskInstance {
+                name: r.try_get(0)?,
+                instance_id: r.try_get(1)?,
+            })
+        })
+        .transpose()
+}
+
+pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
+    sql("INSERT INTO task_instances (task_id, name) VALUES (?1, ?2)")?
+        .bind(task)
+        .bind(name)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE task_instances SET instance_id = ?2 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(instance)
+        .statement()
+        .await?;
+    sql("UPDATE tasks SET status = ?2, started_at = ?3, updated_at = ?3 WHERE id = ?1")?
+        .bind(task)
+        .bind(crate::model::TaskStatus::Running.as_str())
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn end(
+    task: i64,
+    status: crate::model::TaskStatus,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    sql(
+        "UPDATE tasks SET status = ?2, ended_at = COALESCE(ended_at, ?3), updated_at = ?3,
+            attention_reason = NULL, attention_message = NULL, attention_since = NULL
+         WHERE id = ?1 AND status != ?2",
+    )?
+    .bind(task)
+    .bind(status.as_str())
+    .bind(&now)
+    .statement()
+    .await?;
+    sql(
+        "UPDATE tasks SET status = 'cancelled', ended_at = ?2, updated_at = ?2
+         WHERE parent_id = ?1 AND status IN ('todo', 'running', 'reviewing')",
+    )?
+    .bind(task)
+    .bind(&now)
+    .statement()
+    .await?;
+    sql("DELETE FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    Ok(())
+}

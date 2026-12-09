@@ -1,7 +1,7 @@
 //! `instance.create` and `instance.deploy`: the params, their checks, and the Instance's real container as the
 //! [`Machine`] the phases run on.
 
-use orbit_proto::ActionError;
+use orbit_proto::{ActionError, instance::AgentHomeFile};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,6 +60,9 @@ struct CreateParams {
     /// The default's seed to copy; none makes the container from the Instance image.
     #[serde(default)]
     source: Option<Source>,
+    /// A restricted seed clone's files, installed before its workspace setup.
+    #[serde(default)]
+    agent_home_files: Option<Vec<AgentHomeFile>>,
     /// A default's container from a seed archive in place of the Instance image: an existing seed it adopts.
     #[serde(default)]
     seed_archive: Option<SeedArchive>,
@@ -199,6 +202,12 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if p.source.as_ref().is_some_and(|s| !valid_seed(&s.snapshot)) {
         return Err("params.source.snapshot is not seed-<commit>".into());
     }
+    if let Some(files) = &p.agent_home_files {
+        if p.source.is_none() {
+            return Err("agent home files require a seed clone".into());
+        }
+        super::bootstrap::validate(files)?;
+    }
     if p.seed && p.source.is_some() {
         return Err(ActionError::coded(
             "params.seed",
@@ -229,6 +238,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.conn = Some(p.conn);
     m.branch = p.branch;
     m.source = p.source;
+    m.agent_home_files = p.agent_home_files;
     m.seed_archive = p.seed_archive;
     m.application = p.application;
     m.environment = Some(p.environment);
@@ -358,6 +368,7 @@ struct Container<'a> {
     token: Option<String>,
     branch: Option<String>,
     source: Option<Source>,
+    agent_home_files: Option<Vec<AgentHomeFile>>,
     seed_archive: Option<SeedArchive>,
     application: String,
     environment: Option<Environment>,
@@ -390,6 +401,7 @@ impl<'a> Container<'a> {
             token: None,
             branch: None,
             source: None,
+            agent_home_files: None,
             seed_archive: None,
             application: WORKSPACE.to_owned(),
             environment: None,
@@ -725,6 +737,9 @@ impl Machine for Container<'_> {
                     &self.project,
                     &self.name,
                 )?;
+                if self.agent_home_files.is_some() {
+                    super::github::restrict(&self.project, &self.name)?;
+                }
                 copy::remove_foreign_conn_state(
                     &mut copy::Container {
                         project: &self.project,
@@ -745,6 +760,10 @@ impl Machine for Container<'_> {
                 super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
             }
             start_container(&self.project, &self.name, unshift.as_deref())?;
+            if let Some(files) = &self.agent_home_files {
+                // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
+                super::bootstrap::install(&self.project, &self.name, files)?;
+            }
             if self.seed_archive.is_some() {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }

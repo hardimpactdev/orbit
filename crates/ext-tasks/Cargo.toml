@@ -8,12 +8,14 @@ description = "The tasks extension: task and subtask records, the todo brief con
 
 [dependencies]
 orbit-extension = { path = "../extension" }
+orbit-ext-ai-router = { path = "../ext-ai-router" }
 axum.workspace = true
 chrono.workspace = true
 futures.workspace = true
 laravel-rust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

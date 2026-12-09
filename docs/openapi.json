@@ -16357,6 +16357,217 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/start": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-start",
+        "summary": "Start a task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Starts a todo task. The Operation clones the Project’s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. Retry a failed provisioning Operation with this endpoint.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "allowed_models": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "maxItems": 128,
+                    "description": "Exact model IDs without whitespace or control characters. Omit or send an empty list to deny all models until a guard is configured."
+                  },
+                  "max_requests": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "description": "Lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.provision` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off, the task is in a different lifecycle state, or another task Operation holds it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/cancel": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-cancel",
+        "summary": "Cancel a task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Cancels a task and removes its Instance and model guard. Task, subtask, handoff and agent history remains available. Repeat to retry cleanup or confirm a prior cancellation.",
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.cancel` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off, the task is in a different lifecycle state, or another task Operation holds it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/complete": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-complete",
+        "summary": "Complete a task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Completes a task that is waiting for review and removes its Instance and model guard. Task, subtask, handoff and agent history remains available. Repeat to retry cleanup or confirm a prior completion.",
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.cancel` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off, the task is in a different lifecycle state, or another task Operation holds it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}": {
       "parameters": [
         {
@@ -22126,6 +22337,7 @@
           "issue",
           "needs_attention",
           "attention",
+          "instance_id",
           "subtasks",
           "todo_readiness",
           "ready_at"
@@ -22207,6 +22419,14 @@
                 "type": "string"
               }
             }
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The provisioned task Instance ID, or null until ready and after teardown."
           },
           "status": {
             "type": "string",

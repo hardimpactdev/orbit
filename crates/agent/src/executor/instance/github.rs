@@ -21,6 +21,7 @@ pub(crate) fn host_directory(prefix: &str) -> String {
 const GUEST_DIRECTORY: &str = "/opt/orbit-github-credentials";
 pub(crate) const SOCKET_NAME: &str = "credentials.sock";
 const DEVICE_NAME: &str = "orbit-github";
+const RESTRICTED: &str = "user.orbit.restricted_guest";
 
 fn socket_request(socket: &str, operation: &str) -> String {
     format!(
@@ -94,6 +95,34 @@ fn has_device(project: &str, name: &str) -> Result<bool, String> {
         .contains_key(DEVICE_NAME))
 }
 
+/// Keeps the seed's GitHub credential socket out of a restricted clone.
+pub(super) fn restrict(project: &str, name: &str) -> Result<(), String> {
+    orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
+        project: project.into(),
+        instance: name.into(),
+        config: BTreeMap::from([(RESTRICTED.into(), "true".into())]),
+        timeout_ms: 60_000,
+        ..Default::default()
+    })
+    .map_err(incus_error)?;
+    orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: DEVICE_NAME.into(),
+        timeout_ms: 60_000,
+        ..DeviceRequest::default()
+    })
+    .map(drop)
+    .map_err(incus_error)
+}
+
+fn restricted(instance: &super::incus::ExpandedInstance) -> bool {
+    instance
+        .config
+        .get(RESTRICTED)
+        .is_some_and(|value| value == "true")
+}
+
 /// Remaps an imported Instance's configured socket device before boot on this node.
 pub(super) fn rebind(prefix: &str, project: &str, name: &str) -> Result<(), String> {
     if has_device(project, name)? {
@@ -129,7 +158,9 @@ pub(crate) fn converge_existing(
     name: &str,
     running: bool,
 ) -> Result<bool, String> {
-    if has_device(project, name)? {
+    let instance =
+        super::incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if restricted(&instance) || instance.expanded_devices.contains_key(DEVICE_NAME) {
         return Ok(false);
     }
     let files = Local::default();
@@ -213,7 +244,11 @@ pub(super) fn converge(prefix: &str, project: &str, name: &str, url: &str) -> Re
     let files = Local::default();
     remove_pushed_credentials(&files, prefix, project, name)?;
     let guest = Guest::new(project, name)?;
-    guest.install_clients(&files, prefix)?;
+    let instance =
+        super::incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    if !restricted(&instance) {
+        guest.install_clients(&files, prefix)?;
+    }
     guest.configure_origin(url)
 }
 

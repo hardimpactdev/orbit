@@ -334,6 +334,25 @@ pub async fn list(f: &Filter<'_>, limit: usize) -> Result<Vec<Instance>> {
     Ok(out)
 }
 
+/// Disables guest credentials as part of the Instance's admission transaction.
+pub(crate) async fn restrict_guest(id: i64) -> Result<()> {
+    sql("INSERT INTO instance_restricted_guests (instance_id) VALUES (?1)")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn restricted_guest(id: i64) -> Result<bool> {
+    Ok(
+        sql("SELECT 1 FROM instance_restricted_guests WHERE instance_id = ?1")?
+            .bind(id)
+            .select_one()
+            .await?
+            .is_some(),
+    )
+}
+
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE instances SET status = ?2, updated_at = ?3 WHERE id = ?1")?
         .bind(id)

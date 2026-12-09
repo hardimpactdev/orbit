@@ -3,26 +3,28 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
-//! - MCP tools: `task-list`, `task-create`, `task-show`, `task-update` and `task-destroy`, with the same JSON.
+//! - Lifecycle: `POST /tasks/{task}/start`, `/cancel` and `/complete`.
+//! - MCP exposes the same routes and JSON.
 //! - Project setting: `task_orchestration`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
 mod brief;
 mod deliverable;
+mod lifecycle;
 mod model;
 mod store;
 mod tasks;
 
-use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Json, body::Bytes};
 use chrono::Utc;
 use futures::future::BoxFuture;
-use laravel::db::Migrations;
-use orbit_extension::{Api, Extension, HostResult, Refusal, Registry};
+use laravel::{container::Inject, db::Migrations};
+use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskOrchestration};
@@ -53,6 +55,9 @@ impl Extension for Tasks {
         route.get("task:show", "/tasks/{task}", show_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
+        route.post("task:start", "/tasks/{task}/start", start_route);
+        route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
+        route.post("task:complete", "/tasks/{task}/complete", complete_route);
     }
 
     fn migrations(&self) -> Migrations {
@@ -186,6 +191,37 @@ async fn update_route(
 
 async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
     Ok(data(tasks::destroy(tasks::task_id(&json!(task))?).await?))
+}
+
+async fn start_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::start(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        lifecycle::Start::parse(&body)?,
+    )
+    .await
+}
+
+async fn cancel_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
+    lifecycle::end(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        lifecycle::End::Cancel,
+    )
+    .await
+}
+
+async fn complete_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
+    lifecycle::end(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        lifecycle::End::Complete,
+    )
+    .await
 }
 
 #[cfg(test)]

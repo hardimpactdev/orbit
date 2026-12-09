@@ -21,6 +21,7 @@
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
 mod attach;
+mod bootstrap;
 pub(crate) mod conn;
 pub(super) mod dev_env;
 mod env;

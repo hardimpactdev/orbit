@@ -24,7 +24,9 @@ pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;
 
 /// Runs `work` in one database transaction; any refusal rolls its writes back.
-async fn transaction<T>(work: impl AsyncFnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
+pub(crate) async fn transaction<T>(
+    work: impl AsyncFnOnce() -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
     let db = laravel::db::default_connection().map_err(crate::database_error)?;
     db.transaction(async |_| {
         work()
@@ -40,7 +42,7 @@ async fn transaction<T>(work: impl AsyncFnOnce() -> Result<T, Refusal>) -> Resul
     })
 }
 
-fn status_of(row: &Row) -> Result<TaskStatus, Refusal> {
+pub(crate) fn status_of(row: &Row) -> Result<TaskStatus, Refusal> {
     row.status.parse().map_err(|e| {
         crate::database_error(laravel::Error::msg(format!(
             "stored task status {:?}: {e}",
@@ -111,6 +113,9 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
     let status = status_of(r)?;
+    let instance = store::task_instance(r.id)
+        .await?
+        .and_then(|i| i.instance_id);
     let readiness = if status == TaskStatus::Backlog {
         json!(brief::readiness(
             &r.brief,
@@ -124,6 +129,7 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "id": r.id,
         "parent_id": null,
         "project": project_view(project.as_ref(), r.project_id),
+        "instance_id": instance,
         "title": r.title,
         "brief": r.brief,
         "status": r.status,
@@ -156,7 +162,7 @@ async fn view(r: &Row) -> Result<Value, Refusal> {
     Ok(v)
 }
 
-async fn find(id: i64) -> Result<Row, Refusal> {
+pub(crate) async fn find(id: i64) -> Result<Row, Refusal> {
     store::get(id)
         .await?
         .ok_or_else(|| Refusal::new(404, "not_found", format!("task {id} not found")))
@@ -750,6 +756,12 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
 
 async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
     let current = status_of(&task)?;
+    if current == TaskStatus::Todo && store::task_instance(task.id).await?.is_some() {
+        return Err(Refusal::conflict(
+            "tasks.provisioning",
+            "The task has reserved an Instance. Retry start or cancel the task.",
+        ));
+    }
     let subtasks = store::subtasks(task.id).await?;
     if (c.title.is_some() || c.brief.is_some()) && current != TaskStatus::Backlog {
         return Err(not_in_backlog());

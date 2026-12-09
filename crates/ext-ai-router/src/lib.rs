@@ -11,6 +11,7 @@ mod quota;
 mod runtime;
 mod snapshot;
 mod task_guard;
+pub use task_guard::TaskPolicy;
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};

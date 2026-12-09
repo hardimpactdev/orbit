@@ -258,6 +258,7 @@ pub async fn take_registration(
 pub async fn instance_repository(node: &str, instance_id: i64) -> Result<Option<String>> {
     sql("SELECT p.repository_identity FROM instances i JOIN projects p ON p.id = i.project_id
         WHERE i.id = ? AND i.node = ? AND i.kind = 'development' AND i.status IN ('creating', 'active')
+        AND NOT EXISTS (SELECT 1 FROM instance_restricted_guests r WHERE r.instance_id = i.id)
         AND p.source_access = 'github_app' AND p.repository_identity LIKE 'github.com/%'")?
     .bind(instance_id)
     .bind(node)

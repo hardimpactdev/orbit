@@ -1,0 +1,56 @@
+#!/usr/bin/env node
+
+// Store a turn receipt inside the current checkout's Git metadata.
+const fs = process.getBuiltinModule("node:fs");
+const path = process.getBuiltinModule("node:path");
+const { execFileSync } = process.getBuiltinModule("node:child_process");
+
+function receiptDirectory(gitDir) {
+  let directory = gitDir;
+  for (const name of ["orbit", "receipts"]) {
+    directory = path.join(directory, name);
+    try {
+      fs.mkdirSync(directory, { mode: 0o700 });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    if (!fs.lstatSync(directory).isDirectory()) {
+      throw new Error(`The receipt directory is not a directory: ${directory}`);
+    }
+  }
+  return directory;
+}
+
+function main() {
+  const [turn] = process.argv.slice(2);
+  if (process.argv.length !== 3 || !/^[a-zA-Z0-9_-]{1,128}$/.test(turn)) {
+    throw new Error("Usage: orbit-receipt <turn-id> < receipt.json");
+  }
+
+  const receipt = JSON.parse(fs.readFileSync(0, "utf8"));
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) {
+    throw new Error("The receipt must be a JSON object.");
+  }
+
+  const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
+    encoding: "utf8",
+  }).replace(/\n$/, "");
+  const directory = receiptDirectory(gitDir);
+  const target = path.join(directory, `${turn}.json`);
+  const scratch = fs.mkdtempSync(path.join(directory, ".tmp-"));
+  try {
+    const staged = path.join(scratch, "receipt.json");
+    fs.writeFileSync(staged, JSON.stringify(receipt) + "\n", { mode: 0o600 });
+    fs.renameSync(staged, target);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  process.stdout.write(target + "\n");
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(error instanceof SyntaxError ? "The receipt must be valid JSON." : error.message);
+  process.exitCode = 1;
+}

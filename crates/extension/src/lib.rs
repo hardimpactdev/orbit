@@ -10,6 +10,7 @@
 //! the switch, and turning an extension off keeps its data.
 
 mod host;
+pub use orbit_proto::instance::AgentHomeFile;
 pub mod live;
 mod rotation;
 
@@ -31,7 +32,7 @@ pub use host::{
     DatabaseConnection, DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget,
     DockerPort, DockerProcess, DockerRestart, DockerVolume, Host, HostLock, HostResult,
     InstanceFacts, NodeFacts, OperationFacts, OperationStatus, ProcessFacts, ProjectFacts,
-    RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
+    RestrictedClone, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

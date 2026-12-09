@@ -604,3 +604,281 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert_eq!(refused["status"], 409);
     assert_eq!(refused["error"]["code"], "tasks.not_a_subtask");
 }
+
+async fn lifecycle_done(
+    app: &Application,
+    operation: &Value,
+    kind: &str,
+) -> orbit_extension::OperationFacts {
+    assert_eq!(operation["kind"], kind, "{operation}");
+    let id = operation["id"].as_str().unwrap().parse().unwrap();
+    app.resolve::<dyn orbit_extension::Host>()
+        .await
+        .wait_operation(id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn task_lifecycle_checks_admission_and_retries_cancellation_without_a_container(
+    app: Application,
+) {
+    use orbit_extension::OperationStatus;
+
+    let (s, project) = ready(&app).await;
+    let (_, body) = create(
+        &s,
+        json!({"project_id": project, "title": "Plan", "brief": "Draft"}),
+    )
+    .await;
+    let id = &body["data"]["id"];
+    for (action, expected) in [
+        ("start", "tasks.not_ready"),
+        ("complete", "tasks.not_completable"),
+    ] {
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{id}/{action}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), expected);
+    }
+    for _ in 0..2 {
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{id}/cancel"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+        assert_eq!(show(&s, id).await["status"], "cancelled");
+    }
+}
+
+/// Uses the Gateway's real JetStream guard store and a sealed in-process node.
+#[tokio::test]
+async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
+    use orbit_extension::OperationStatus;
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
+        return;
+    };
+    const NODE: &str = "tasks-dev";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let nats = live.gateway.clone();
+    let app = crate::app::testing_mcp_with(move |state| {
+        state.nats = nats.clone();
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            let id = params["instance_id"].as_i64().unwrap();
+            Ok(match kind {
+                action::INSTANCE_CREATE => json!({
+                    "container": format!("instance-{id}"),
+                    "address": "10.253.0.21",
+                    "branch": params["branch"],
+                    "commit": COMMIT,
+                    "conn": {"environment_id": format!("env-{id}")},
+                    "started": [],
+                    "phases": {},
+                }),
+                action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
+                    json!({})
+                }
+                _ => panic!("unexpected task order {kind}"),
+            })
+        });
+        state.bus =
+            Arc::new(crate::bus::Bus::new(nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        let now = chrono::Utc::now();
+        db::insert_node(NODE, "10.44.0.42", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::access::set_address(NODE, Some("10.44.0.42"))
+            .await
+            .unwrap();
+        db::set_role(NODE, "app-dev", "active", now).await.unwrap();
+        crate::presence::test_seen(NODE, "0.1.0", now)
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        db::record_seal_key(NODE, &agent.seal_key(NODE))
+            .await
+            .unwrap();
+        let seed = db::instances::insert(
+            &db::instances::NewInstance {
+                project_id: project,
+                node: NODE.into(),
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let snapshot = format!("seed-{COMMIT}");
+        db::instances::set_seed(seed.id, &snapshot, COMMIT, now)
+            .await
+            .unwrap();
+        db::instances::set_status(seed.id, "active", now)
+            .await
+            .unwrap();
+        assert!(
+            db::github::instance_repository(NODE, seed.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // These records will be owned by the receipt state machine. Attach them to the task, as that card will.
+        for sql in [
+            "CREATE TABLE task_handoffs (task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE)",
+            "CREATE TABLE task_agents (task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE)",
+        ] {
+            db::sql(sql).unwrap().statement().await.unwrap();
+        }
+
+        for (ending, final_status) in [("cancel", "cancelled"), ("complete", "completed")] {
+            let (status, body) = create(
+                &s,
+                json!({
+                    "project_id": project, "title": "Fix checkout", "status": "todo",
+                    "brief": READY, "deliverables": command(),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let task = &body["data"]["id"];
+            let (started, error) = tool(
+                &s,
+                "task-start",
+                json!({
+                    "task": task, "allowed_models": ["model-1"], "max_requests": 2,
+                }),
+            )
+            .await;
+            assert!(!error, "{started}");
+            let done = lifecycle_done(&app, &started["operation"], "tasks.provision").await;
+            assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+            let record = show(&s, task).await;
+            assert_eq!(record["status"], "running");
+            assert!(record["started_at"].is_string());
+            let instance = record["instance_id"].as_i64().unwrap();
+            let cloned = db::instances::get(instance).await.unwrap().unwrap();
+            assert_eq!(cloned.source_instance_id, Some(seed.id));
+            assert_eq!(cloned.node, NODE);
+            assert!(
+                db::github::instance_repository(NODE, instance)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let runs = agent.runs();
+            let create = runs
+                .iter()
+                .find(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == instance)
+                .unwrap();
+            assert_eq!(
+                create.params["source"],
+                json!({"instance_id": seed.id, "snapshot": snapshot})
+            );
+            assert_eq!(create.params["seed"], false);
+            let files: Vec<orbit_proto::instance::AgentHomeFile> =
+                serde_json::from_value(create.params["agent_home_files"].clone()).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].path, ".orbit/receipt/SKILL.md");
+            assert!(files[0].content.contains("candidate_commit"));
+            assert!(!files[0].executable);
+            assert_eq!(files[1].path, ".orbit/orbit-receipt");
+            assert!(files[1].content.starts_with("#!"));
+            assert!(files[1].executable);
+
+            let kv = async_nats::jetstream::new(s.nats.clone())
+                .get_key_value(orbit_ai_forwarder::bucket(&s.subject_prefix))
+                .await
+                .unwrap();
+            let key = format!("task.instance-{instance}");
+            let entry = kv.get(&key).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&entry).unwrap()["guard"],
+                json!({"allowed_models": ["model-1"], "max_requests": 2})
+            );
+
+            for sql in [
+                "INSERT INTO task_handoffs VALUES (?1)",
+                "INSERT INTO task_agents VALUES (?1)",
+            ] {
+                db::sql(sql)
+                    .unwrap()
+                    .bind(task.as_i64().unwrap())
+                    .statement()
+                    .await
+                    .unwrap();
+            }
+            if ending == "complete" {
+                db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
+                    .unwrap()
+                    .bind(task.as_i64().unwrap())
+                    .statement()
+                    .await
+                    .unwrap();
+            } else {
+                // Simulate a restart after writing the guard but before marking the task provisioned.
+                for sql in [
+                    "UPDATE task_instances SET instance_id = NULL WHERE task_id = ?1",
+                    "UPDATE tasks SET status = 'todo', started_at = NULL WHERE id = ?1",
+                ] {
+                    db::sql(sql)
+                        .unwrap()
+                        .bind(task.as_i64().unwrap())
+                        .statement()
+                        .await
+                        .unwrap();
+                }
+            }
+            let mut ended_at = Value::Null;
+            for _ in 0..2 {
+                let (status, body) =
+                    call(&s, Method::POST, &format!("{T}/{task}/{ending}"), None).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+                assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+                assert!(db::instances::get(instance).await.unwrap().is_none());
+                assert!(kv.get(&key).await.unwrap().is_none());
+                let record = show(&s, task).await;
+                assert_eq!(record["status"], final_status);
+                assert!(record["instance_id"].is_null());
+                assert!(record["ended_at"].is_string());
+                if !ended_at.is_null() {
+                    assert_eq!(record["ended_at"], ended_at);
+                }
+                ended_at = record["ended_at"].clone();
+            }
+            let destroys = agent
+                .runs()
+                .into_iter()
+                .filter(|r| {
+                    r.kind == action::INSTANCE_DESTROY && r.params["instance_id"] == instance
+                })
+                .count();
+            assert_eq!(destroys, 1);
+            for sql in [
+                "SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1",
+                "SELECT COUNT(*) FROM task_agents WHERE task_id = ?1",
+            ] {
+                assert_eq!(
+                    db::sql(sql)
+                        .unwrap()
+                        .bind(task.as_i64().unwrap())
+                        .scalar::<i64>()
+                        .await
+                        .unwrap(),
+                    Some(1)
+                );
+            }
+        }
+        assert!(db::instances::get(seed.id).await.unwrap().is_some());
+    })
+    .await;
+}

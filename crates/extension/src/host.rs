@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::db::Connection;
-use orbit_proto::HealthCheck;
+use orbit_proto::{HealthCheck, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{Refusal, live::PendingEvent};
@@ -155,10 +155,23 @@ pub struct InstanceFacts {
     pub domain: Option<String>,
     /// Whether this Instance serves a production deployment.
     pub production: bool,
+    /// Whether the guest is restricted to node-mediated services.
+    pub restricted: bool,
     /// Its lifecycle state.
     pub status: String,
     /// Its power state.
     pub power: String,
+}
+
+/// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
+#[derive(Debug, Clone)]
+pub struct RestrictedClone {
+    /// The owning Project.
+    pub project: i64,
+    /// A unique name that the caller keeps for retries and cleanup.
+    pub name: String,
+    /// Files to install in the agent user's home before workspace setup.
+    pub files: Vec<AgentHomeFile>,
 }
 
 /// A node-owned Process, with its lifecycle facts.
@@ -388,6 +401,19 @@ pub trait Host: Send + Sync + 'static {
     fn project<'a>(&'a self, slug: &'a str) -> BoxFuture<'a, HostResult<Option<ProjectFacts>>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// Looks up a restricted clone by its Project and reserved name.
+    fn restricted_instance<'a>(
+        &'a self,
+        project: i64,
+        name: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<i64>>>;
+    /// Uses core Instance admission to clone a Project's development seed on the same node.
+    fn instance_clone(
+        &self,
+        clone: RestrictedClone,
+    ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
+    /// Uses core Instance admission to destroy an Instance, if it still exists.
+    fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
     /// A node-owned Process by node and name.
     fn process<'a>(
         &'a self,

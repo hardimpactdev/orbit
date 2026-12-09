@@ -584,7 +584,7 @@ async fn ensure_create_route(
 
 enum CreateOutcome {
     Start(i64, db::Operation),
-    Replay(db::Operation),
+    Replay(i64, db::Operation),
 }
 
 /// Records the Instance as `creating` and starts instance.create. A retry of the same create returns the same
@@ -594,7 +594,47 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    let c = validate_create(&body)?;
+    let (_, operation) = create_instance(&state, validate_create(&body)?, None).await?;
+    Ok(accepted(operation))
+}
+
+pub(crate) async fn clone_restricted(
+    state: &AppState,
+    clone: orbit_extension::RestrictedClone,
+) -> ApiResult<(i64, db::Operation)> {
+    let project = pdb::get_project_by_id(clone.project)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Project"))?;
+    if !valid_name(&clone.name) {
+        return Err(ApiError::validation(
+            "name",
+            "a restricted clone needs its own Instance name",
+        ));
+    }
+    let seed = idb::by_name(project.id, DEFAULT).await?.ok_or_else(|| {
+        ApiError::conflict(
+            "instance.default_missing",
+            "The Project has no default Instance.",
+        )
+    })?;
+    let request = Create {
+        project: project.slug,
+        node: seed.node,
+        name: clone.name,
+        branch: None,
+        root: seed.root,
+        domain: None,
+        seed_archive: None,
+        databases: Vec::new(),
+    };
+    create_instance(state, request, Some(clone.files)).await
+}
+
+async fn create_instance(
+    state: &AppState,
+    c: Create,
+    files: Option<Vec<orbit_proto::instance::AgentHomeFile>>,
+) -> ApiResult<(i64, db::Operation)> {
     if let Some(domain) = &c.domain {
         crate::api::routes::assert_domain_available(domain, &state.domain_suffix)?;
     }
@@ -631,6 +671,12 @@ async fn create(
             ));
         }
         let name = resolve_name(&p, &c.name);
+        if files.is_some() && name == DEFAULT {
+            return Err(ApiError::validation(
+                "name",
+                "a restricted clone needs its own Instance name",
+            ));
+        }
         if c.seed_archive.is_some() && name != DEFAULT {
             return Err(ApiError::validation(
                 "seed_archive",
@@ -648,6 +694,12 @@ async fn create(
         }
         if let Some(existing) = idb::by_name(p.id, &name).await? {
             assert_retry(&existing, &p, &node.name, &c)?;
+            if idb::restricted_guest(existing.id).await? != files.is_some() {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "An Instance's guest credential restrictions are immutable.",
+                ));
+            }
             let mut input = json!({
                 "instance_id": existing.id,
                 "project": c.project,
@@ -657,20 +709,23 @@ async fn create(
             if !c.databases.is_empty() {
                 input["databases"] = json!(c.databases);
             }
+            if let Some(files) = &files {
+                input["agent_home_files"] = json!(files);
+            }
             match existing.status.as_str() {
                 status::CREATING => {
                     if let Some(op) =
                         db::latest_instance_operation(existing.id, ops::CREATE).await?
                         && op.status == db::Status::Running
                     {
-                        return Ok(CreateOutcome::Replay(op));
+                        return Ok(CreateOutcome::Replay(existing.id, op));
                     }
                     ready_default(&p, &node.name, &name).await?;
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
                     if let Some(domain) = &c.domain {
-                        ensure_create_route(&state, existing.id, &existing.node, domain, &routes)
+                        ensure_create_route(state, existing.id, &existing.node, domain, &routes)
                             .await?;
                     }
                     let op = operations::record(&existing.node, ops::CREATE, input).await?;
@@ -681,7 +736,7 @@ async fn create(
                         db::latest_instance_operation(existing.id, ops::CREATE).await?
                         && op.status == db::Status::Succeeded
                     {
-                        return Ok(CreateOutcome::Replay(op));
+                        return Ok(CreateOutcome::Replay(existing.id, op));
                     }
                     let now = Utc::now();
                     let op = db::Operation {
@@ -697,7 +752,7 @@ async fn create(
                         finished_at: Some(now),
                     };
                     db::insert_operation(&op).await?;
-                    return Ok(CreateOutcome::Replay(op));
+                    return Ok(CreateOutcome::Replay(existing.id, op));
                 }
                 _ => {
                     if crate::operations::instances::busy(existing.id, &ops::holding_kinds()).await
@@ -714,7 +769,7 @@ async fn create(
                     let now = Utc::now();
                     idb::set_status(existing.id, status::CREATING, now).await?;
                     if let Some(domain) = &c.domain {
-                        ensure_create_route(&state, existing.id, &existing.node, domain, &routes)
+                        ensure_create_route(state, existing.id, &existing.node, domain, &routes)
                             .await?;
                     }
                     for r in routes {
@@ -754,6 +809,9 @@ async fn create(
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
+        if files.is_some() {
+            idb::restrict_guest(instance.id).await?;
+        }
         // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the T3 port.
         let address = super::private_address(&node)?;
         if cdb::reserve(
@@ -775,7 +833,7 @@ async fn create(
             ));
         }
         if let Some(domain) = &c.domain {
-            ensure_create_route(&state, instance.id, &instance.node, domain, &[]).await?;
+            ensure_create_route(state, instance.id, &instance.node, domain, &[]).await?;
         }
         let mut input = json!({
             "instance_id": instance.id,
@@ -786,6 +844,9 @@ async fn create(
         if !c.databases.is_empty() {
             input["databases"] = json!(c.databases);
         }
+        if let Some(files) = &files {
+            input["agent_home_files"] = json!(files);
+        }
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
         Ok(CreateOutcome::Start(instance.id, op))
     })
@@ -794,12 +855,12 @@ async fn create(
     let databases = c.databases.clone();
     match outcome {
         CreateOutcome::Start(id, op) => {
-            operations::run(&state, op.clone(), move |s| async move {
-                ops::create(s, id, archive, databases).await
+            operations::run(state, op.clone(), move |s| async move {
+                ops::create(s, id, archive, databases, files).await
             });
-            Ok(accepted(op))
+            Ok((id, op))
         }
-        CreateOutcome::Replay(op) => Ok(accepted(op)),
+        CreateOutcome::Replay(id, op) => Ok((id, op)),
     }
 }
 
@@ -871,9 +932,25 @@ async fn record(id: &str) -> ApiResult<Value> {
 /// Starts instance.destroy. Refuses while another Operation runs on the Instance, and for a default that still has
 /// copies (Orbit's `instance.default_has_copies`).
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    wait_for_processes(&state, find(&id).await?.id).await?;
-    let (i, op) = crate::api::transaction(async || {
-        let i = find(&id).await?;
+    let id = find(&id).await?.id;
+    let operation = destroy_instance(&state, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Instance"))?;
+    Ok(accepted(operation))
+}
+
+pub(crate) async fn destroy_instance(
+    state: &AppState,
+    id: i64,
+) -> ApiResult<Option<db::Operation>> {
+    if idb::get(id).await?.is_none() {
+        return Ok(None);
+    }
+    wait_for_processes(state, id).await?;
+    let operation = crate::api::transaction(async || {
+        let Some(i) = idb::get(id).await? else {
+            return Ok(None);
+        };
         if idb::clone_candidate(i.id).await? {
             return Err(ApiError::conflict(
                 "instance.clone_in_progress",
@@ -897,14 +974,15 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         }
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
         let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;
-        Ok((i, op))
+        Ok(Some(op))
     })
     .await?;
-    let id = i.id;
-    operations::run(&state, op.clone(), move |s| async move {
-        ops::destroy(s, id).await
-    });
-    Ok(accepted(op))
+    if let Some(op) = &operation {
+        operations::run(state, op.clone(), move |s| async move {
+            ops::destroy(s, id).await
+        });
+    }
+    Ok(operation)
 }
 
 /// Orbit's Process admission lock from the Instance's side: a change of the Instance waits up to 30 s while a change of

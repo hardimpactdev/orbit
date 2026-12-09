@@ -662,6 +662,10 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 None | Some(Value::Null) => Vec::new(),
                 Some(v) => serde_json::from_value(v.clone()).ok()?,
             };
+            let files = match op.input.get("agent_home_files") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).ok()?),
+            };
             Box::pin(instances::create(
                 s,
                 int("instance_id")?,
@@ -670,6 +674,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                     .filter(|v| !v.is_null())
                     .cloned(),
                 databases,
+                files,
             ))
         }
         instances::DEPLOY => Box::pin(instances::deploy(

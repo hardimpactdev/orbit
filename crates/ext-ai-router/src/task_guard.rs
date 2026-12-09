@@ -33,6 +33,24 @@ impl Input {
         let models = input
             .allowed_models
             .ok_or_else(|| invalid("allowed_models is required when writing a guard."))?;
+        Ok((
+            input.instance_id,
+            Some(TaskPolicy::new(models, input.max_requests)?.0),
+        ))
+    }
+}
+
+/// A validated task-level model allowlist and request limit.
+#[derive(Debug)]
+pub struct TaskPolicy(TaskGuard);
+
+impl TaskPolicy {
+    /// Validates the model IDs. An empty allowlist denies all models.
+    ///
+    /// # Errors
+    ///
+    /// Refuses malformed model IDs or a list longer than 128.
+    pub fn new(models: Vec<String>, max_requests: Option<u64>) -> HostResult<Self> {
         if models.len() > 128
             || models.iter().any(|model| {
                 model.is_empty()
@@ -44,13 +62,20 @@ impl Input {
                 "Provide at most 128 model IDs of 1 to 256 characters without whitespace or control characters.",
             ));
         }
-        Ok((
-            input.instance_id,
-            Some(TaskGuard {
-                allowed_models: models.into_iter().collect(),
-                max_requests: input.max_requests,
-            }),
-        ))
+        Ok(Self(TaskGuard {
+            allowed_models: models.into_iter().collect(),
+            max_requests,
+        }))
+    }
+
+    /// Applies this policy using the same lock, admission, and KV write as `ai_router.task_guard`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unavailable Instance or an unavailable guard store.
+    pub async fn apply(self, host: &dyn Host, id: i64) -> HostResult<()> {
+        let _lock = host.lock(super::SLUG, &lock_key(id)).await?;
+        write(host, id, self.0).await
     }
 }
 
@@ -144,7 +169,7 @@ pub(super) async fn check(
     let Some(instance) = host.instance(id).await? else {
         return Ok(TaskGuardDecision::InstanceDenied);
     };
-    if instance.production || instance.node != node {
+    if instance.production || instance.node != node || instance.status == "destroying" {
         return Ok(TaskGuardDecision::InstanceDenied);
     }
     if marked(host, id).await? {
@@ -153,7 +178,7 @@ pub(super) async fn check(
             .await
             .map_err(|_| unavailable());
     }
-    Ok(if instance.status == "destroying" {
+    Ok(if instance.restricted {
         TaskGuardDecision::InstanceDenied
     } else {
         TaskGuardDecision::Allow
