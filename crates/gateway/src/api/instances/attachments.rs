@@ -4,8 +4,7 @@
 //! As in Orbit, an add that would change stored keys needs `replace` (databases), an add that changes nothing is skipped
 //! (`changed: false`, no Operation), and a remove of something not attached is `*.attachment_missing`. Unlike Orbit, a
 //! change writes `.env` at once (slice 2): it answers 202 with a short Operation, and records the attachment only after
-//! the node wrote the file, with the container's access to its servers ([`attach::access`]). Left out: `network` (no LAN
-//! addresses), `shared` (copies take no attachment along) and `public` (no public Reverb paths).
+//! the node wrote the file, with the container's access to its servers ([`attach::access`]). Left out: `shared` (copies take no attachment along) and `public` (no public Reverb paths).
 
 use axum::{
     Extension,
@@ -159,6 +158,7 @@ async fn access_after(
         env,
         listener.as_ref(),
         suffix,
+        &crate::db::node_services::list(i.id).await?,
     ))
 }
 
@@ -198,6 +198,8 @@ fn unchanged(mut summary: Value, i: &Instance) -> Response {
 struct DatabaseAddBody {
     prefix: Option<String>,
     #[serde(default)]
+    network: ddb::Network,
+    #[serde(default)]
     replace: bool,
 }
 
@@ -219,10 +221,11 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
 }
 
 /// The address the Instance's container reaches an active database server at.
-fn attachable_address(
+async fn attachable_address(
     i: &Instance,
     d: &Database,
     server: &Server,
+    network: ddb::Network,
 ) -> ApiResult<std::net::Ipv4Addr> {
     if d.status != "active" {
         return Err(ApiError::conflict(
@@ -230,16 +233,11 @@ fn attachable_address(
             format!("database {} is {}", d.slug, d.status),
         ));
     }
-    attach::server_address(
-        &i.node,
-        &server.node,
-        server.address.as_deref(),
-        server.bridge_address.as_deref(),
-    )
+    attach::database_address(&i.node, server, network).await?
     .ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "database.network_unavailable",
+            if network == ddb::Network::Lan { "database.lan_unavailable" } else { "database.network_unavailable" },
             format!(
                 "database server {} records no address instance {} can reach; run database:server:create again",
                 server.slug, i.id
@@ -273,13 +271,13 @@ async fn database_add(
             .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
         let server = server
             .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
-        let host = attachable_address(&i, &d, &server)?;
+        let host = attachable_address(&i, &d, &server, body.network).await?;
         let values = attach::database_values(&prefix, &d, &server, host);
         let recorded = ddb::targets(i.id)
             .await?
             .into_iter()
             .find(|t| t.prefix == prefix);
-        if recorded.as_ref().is_some_and(|t| t.database.id == d.id)
+        if recorded.as_ref().is_some_and(|t| t.database.id == d.id && t.network == body.network)
             && attach::stored(&i.environment, &values)
         {
             let mut s = database_summary(&i, &d, &prefix, Some((host, server.port)));
@@ -298,7 +296,10 @@ async fn database_add(
         }
         let plan =
             database_add_change(&state, &i, application, &d, &server, host, &prefix).await?;
-        let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        let mut input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        if body.network == ddb::Network::Lan {
+            input["network"] = json!(body.network);
+        }
         let op = operations::record(&i.node, kind::DATABASE_ADD, input).await?;
         Ok(Admit::Start(Box::new(Admitted {
             op,
@@ -316,7 +317,7 @@ async fn database_add(
                 target_id,
             } = *admitted;
             operations::run(&state, op.clone(), move |s| {
-                database_add_run(s, plan, target_id, prefix)
+                database_add_run(s, plan, target_id, prefix, body.network)
             });
             Ok(accepted(op))
         }
@@ -382,10 +383,11 @@ async fn database_add_run(
     (change, summary): (Change, Value),
     connection_id: i64,
     prefix: String,
+    network: ddb::Network,
 ) -> JobResult {
     let instance_id = change.instance_id;
     attach::run(state, change, summary, move || async move {
-        ddb::set_target(instance_id, &prefix, connection_id, Utc::now()).await
+        ddb::set_target_network(instance_id, &prefix, connection_id, network, Utc::now()).await
     })
     .await
 }
@@ -577,6 +579,7 @@ async fn websocket_add_change(
         &env_after(&i.environment, &values, &[]),
         Some(listener),
         &state.domain_suffix,
+        &crate::db::node_services::list(i.id).await?,
     );
     let change = Change {
         instance_id: i.id,
@@ -805,6 +808,49 @@ mod tests {
             attach::current_access(&i, "omega").await.unwrap()["endpoints"],
             json!([{"address": "10.253.0.1", "port": 5433}])
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn lan_database_address_is_preserved_and_rechecked_during_transfer(app: Application) {
+        let s = state(&app).await;
+        let instance = fleet().await;
+        let path = uri(instance, "database-connections/far-db");
+        for (node, ip) in [("dev", "192.168.6.10"), ("far", "192.168.6.40")] {
+            db::node_settings::set_lan_ip(node, Some(ip.parse().unwrap()))
+                .await
+                .unwrap();
+        }
+        let server = ddb::get_server("far-pg").await.unwrap().unwrap();
+        let (status, response) =
+            call(&s, Method::PUT, &path, Some(json!({"network": "lan"}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(code(&response), "database.lan_unavailable");
+
+        ddb::set_server_bindings(
+            server.id,
+            "10.44.0.40",
+            None,
+            Some("192.168.6.40"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let database = ddb::get_database("far-db").await.unwrap().unwrap();
+        ddb::set_target_network(instance, "DB", database.id, ddb::Network::Lan, Utc::now())
+            .await
+            .unwrap();
+        let i = idb::get(instance).await.unwrap().unwrap();
+        let (env, access) = attach::for_node(&i, "dev", "orbit").await.unwrap();
+        assert_eq!(env["DB_HOST"], "192.168.6.40");
+        assert_eq!(
+            access["endpoints"],
+            json!([{"address": "192.168.6.40", "port": 5432}])
+        );
+
+        db::node_settings::set_lan_ip("dev", Some("192.168.7.10".parse().unwrap()))
+            .await
+            .unwrap();
+        assert!(attach::for_node(&i, "dev", "orbit").await.is_err());
     }
 
     #[laravel::test(app = crate::app::testing)]

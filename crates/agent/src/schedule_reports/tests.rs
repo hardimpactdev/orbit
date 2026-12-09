@@ -136,7 +136,7 @@ async fn each_ended_run_reaches_the_queue_with_its_status_and_exit_code() {
     let queued = guest.queued();
     assert_eq!(queued.len(), 2, "{queued:?}");
     assert_eq!(queued[0].schedule_id, ID);
-    assert_eq!(queued[0].instance_id, 9);
+    assert_eq!(queued[0].instance_id, Some(9));
     assert_eq!(queued[0].status, ScheduleRunStatus::Success);
     assert_eq!(queued[0].exit_code, Some(0));
     assert_eq!(

@@ -54,7 +54,7 @@ pub struct Ended {
 /// Parses one line `<id> <record> <is-enabled> <is-active>`. Answers `None` for a line that is not a whole, valid record.
 #[cfg(test)]
 pub fn parse(instance_id: u64, line: &str) -> Option<Ended> {
-    parse_in("", "", instance_id, line)
+    parse_in("", "", Some(instance_id), line)
 }
 
 fn observed_timer_state(enabled: &str, active: &str) -> ScheduleTimerState {
@@ -65,7 +65,7 @@ fn observed_timer_state(enabled: &str, active: &str) -> ScheduleTimerState {
     }
 }
 
-fn parse_in(project: &str, container: &str, instance_id: u64, line: &str) -> Option<Ended> {
+fn parse_in(project: &str, container: &str, instance_id: Option<u64>, line: &str) -> Option<Ended> {
     let parts: Vec<&str> = line.split(' ').collect();
     let [id, seconds, result, code, status, enabled, active] = parts.as_slice() else {
         return None;
@@ -140,8 +140,12 @@ pub fn accept(s: &Settings, caller: &Caller, report: &str) -> Result<String, Str
 pub(crate) fn accept_in(queue: &Path, caller: &Caller, report: &str) -> Result<String, String> {
     let mut held = String::new();
     for line in report.lines().take(MAX_REPORT_LINES) {
-        let Some(ended) = parse_in(&caller.project, &caller.container, caller.instance_id, line)
-        else {
+        let Some(ended) = parse_in(
+            &caller.project,
+            &caller.container,
+            Some(caller.instance_id),
+            line,
+        ) else {
             continue;
         };
         enqueue(queue, &ended)?;
@@ -161,6 +165,24 @@ fn release_instance_id(name: &str) -> Option<u64> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     valid_sha.then_some(id)
+}
+
+/// Enqueues a host service's completed run in the same queue as Instance runs.
+pub(super) fn enqueue_host(
+    settings: &Settings,
+    id: &str,
+    content: &str,
+    enabled: &str,
+    active: &str,
+) -> Result<(), String> {
+    let line = format!("{id} {} {enabled} {active}", content.trim());
+    let Some(mut ended) = parse_in("", "node", None, &line) else {
+        return Err("invalid Node Schedule run record".into());
+    };
+    if enabled == "-" || active == "-" {
+        ended.run.timer_state = None;
+    }
+    enqueue(&queue(settings), &ended)
 }
 
 /// The Incus calls that move a stopped release's records into the queue.
@@ -410,7 +432,7 @@ fn drain_with(
             continue;
         };
         let line = format!("{entry} {} - -", content.trim());
-        let Some(mut record) = parse_in(project, container, id, &line) else {
+        let Some(mut record) = parse_in(project, container, Some(id), &line) else {
             continue;
         };
         record.run.timer_state = states.get(&timer_name(&entry)).copied();
@@ -450,7 +472,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.record, "1765000000 success exited 0");
-        assert_eq!(ok.run.instance_id, 7);
+        assert_eq!(ok.run.instance_id, Some(7));
         assert_eq!(ok.run.schedule_id, ID);
         assert_eq!(ok.run.finished_at.timestamp(), 1_765_000_000);
         assert_eq!(ok.run.status, ScheduleRunStatus::Success);
@@ -547,7 +569,7 @@ mod tests {
         let mut queued = read_queue(queue.path()).expect("queue");
         queued.sort_by_key(|a| a.run.finished_at);
         assert_eq!(queued.len(), 2);
-        assert_eq!(queued[0].run.instance_id, 9);
+        assert_eq!(queued[0].run.instance_id, Some(9));
         assert_eq!(queued[0].run.status, ScheduleRunStatus::Success);
         assert_eq!(queued[0].run.exit_code, Some(0));
         assert_eq!(queued[1].run.status, ScheduleRunStatus::Error);
@@ -683,7 +705,7 @@ mod tests {
         assert_eq!(queued[0].run.status, ScheduleRunStatus::Success);
         assert_eq!(queued[0].run.timer_state, None);
         assert_eq!(queued[1].run.schedule_id, OTHER);
-        assert_eq!(queued[1].run.instance_id, 7);
+        assert_eq!(queued[1].run.instance_id, Some(7));
         assert_eq!(queued[1].run.exit_code, Some(2));
         assert_eq!(queued[1].run.timer_state, Some(ScheduleTimerState::Enabled));
         let left = backend.files.borrow()[&(prod.clone(), parked.into())].clone();

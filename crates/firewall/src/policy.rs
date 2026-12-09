@@ -208,6 +208,17 @@ pub struct ServicePort {
     pub port: u16,
 }
 
+/// A managed database published on a private IPv4 LAN address.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct LanDatabase {
+    /// Original IPv4 destination before Docker DNAT.
+    pub address: std::net::Ipv4Addr,
+    /// Published TCP port.
+    pub port: std::num::NonZeroU16,
+}
+
 /// Host-level firewall configuration rendered around operator rules in [`PolicyMode::Enforce`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostPolicy {
@@ -225,6 +236,8 @@ pub struct HostPolicy {
     pub bridge_input_ports: Vec<u16>,
     /// Public role service ports allowed on `input` and via `ct status dnat` on `forward` (never database ports).
     pub role_ports: Vec<ServicePort>,
+    /// TCP listeners reachable from the /24 of their LAN address.
+    pub lan_databases: Vec<LanDatabase>,
 }
 
 impl HostPolicy {
@@ -245,6 +258,7 @@ impl HostPolicy {
             incus_bridge: None,
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
+            lan_databases: Vec::new(),
         }
     }
 
@@ -426,6 +440,10 @@ fn range(first: &[u8], last: &[u8]) -> Vec<Expr> {
 
 /// `ip saddr`/`ip6 saddr` within a CIDR.
 fn address(text: &str) -> Vec<Expr> {
+    ip_address(text, false)
+}
+
+fn ip_address(text: &str, destination: bool) -> Vec<Expr> {
     let (ip, bits) = cidr(text).expect("checked");
     let (offset, len, net, mask): (u32, u32, Vec<u8>, Vec<u8>) = match ip {
         IpAddr::V4(v4) => (
@@ -445,7 +463,7 @@ fn address(text: &str) -> Vec<Expr> {
     out.push(Expr::Payload {
         dreg: R,
         base: Base::NETWORK,
-        offset,
+        offset: if destination { offset + len } else { offset },
         len,
     });
     if mask.iter().any(|b| *b != 0xff) {
@@ -729,6 +747,13 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                     e.extend(ifname(MetaKey::OIFNAME, docker_if, CmpOp::EQ));
                     out.push(accept("bridge-docker".into(), e));
                 }
+                // The Incus NIC ACL grants each attached destination and TCP port.
+                for net in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
+                    e.extend(l4(Protocol::Tcp.number()));
+                    e.extend(ip_address(net, true));
+                    out.push(accept("bridge-private-tcp".into(), e));
+                }
                 // Cross-node attached DB/Reverb over WireGuard, guarded by per-Instance Incus NIC ACLs.
                 if let Some(wg) = &host.wireguard_interface {
                     let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
@@ -747,6 +772,30 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 let mut hub = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
                 hub.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
                 out.push(accept("wireguard-forward".into(), hub));
+            }
+            for database in host
+                .lan_databases
+                .iter()
+                .filter(|database| database.address.is_private())
+            {
+                let [a, b, c, _] = database.address.octets();
+                for docker_if in DOCKER_BRIDGES {
+                    let mut e = Vec::from(ifname(MetaKey::OIFNAME, docker_if, CmpOp::EQ));
+                    e.extend(original(&Original {
+                        protocol: Protocol::Tcp,
+                        dport: database.port.to_string(),
+                        saddr: Some(format!("{a}.{b}.{c}.0/24")),
+                    }));
+                    e.extend([
+                        Expr::Ct {
+                            dreg: R,
+                            key: CtKey::DST_IP,
+                            direction: Some(0),
+                        },
+                        cmp(CmpOp::EQ, database.address.octets()),
+                    ]);
+                    out.push(accept("lan-database".into(), e));
+                }
             }
             // Public role ports published via Docker DNAT (never database ports: WAN stays locked out of DBs).
             for svc in unique_roles {

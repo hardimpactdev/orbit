@@ -4,7 +4,7 @@
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
 use futures::StreamExt as _;
-use orbit_proto::{PowerNotice, PowerNoticeReply, subject};
+use orbit_proto::{IdleSleepReply, IdleSleepRequest, PowerNotice, PowerNoticeReply, subject};
 
 use crate::{
     AppState,
@@ -24,8 +24,13 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
     let state = &state;
     sub.for_each_concurrent(32, |msg| async move {
         if let Some(reply) = msg.reply {
-            let answer = answer(state, &msg.subject, &msg.payload).await;
-            match serde_json::to_vec(&answer) {
+            let payload =
+                if let Ok(request) = serde_json::from_slice::<IdleSleepRequest>(&msg.payload) {
+                    serde_json::to_vec(&idle_eligibility(state, &msg.subject, request).await)
+                } else {
+                    serde_json::to_vec(&answer(state, &msg.subject, &msg.payload).await)
+                };
+            match payload {
                 Ok(payload) => {
                     if let Err(err) = state.nats.publish(reply, payload.into()).await {
                         tracing::warn!(%err, "answer a power notice");
@@ -37,6 +42,37 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
     })
     .await;
     anyhow::bail!("power notice subscription ended")
+}
+
+pub(crate) async fn idle_eligibility(
+    state: &AppState,
+    topic: &str,
+    request: IdleSleepRequest,
+) -> IdleSleepReply {
+    use crate::{db, operations::instances};
+    let eligible = async {
+        let Some(node) = subject::power_node(&state.subject_prefix, topic) else {
+            return Ok(false);
+        };
+        let Ok(id) = i64::try_from(request.idle_instance_id) else {
+            return Ok(false);
+        };
+        let Some(instance) = db::instances::get(id).await? else {
+            return Ok(false);
+        };
+        if instance.node != node
+            || instance.is_production()
+            || instance.status != db::instances::status::ACTIVE
+            || instances::busy(id, &instances::busy_kinds()).await
+        {
+            return Ok(false);
+        }
+        Ok::<_, laravel::Error>(!db::node_services::never_sleep(id).await?)
+    }
+    .await;
+    IdleSleepReply {
+        eligible: eligible.unwrap_or(false),
+    }
 }
 
 /// The answer to one notice: `ok` once the record follows, or when it never can (an unknown Instance, another node's

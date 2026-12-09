@@ -264,6 +264,7 @@ struct AddBody {
     name: String,
     host: Option<String>,
     wireguard_ip: Option<String>,
+    lan_ip: Option<String>,
     #[serde(default = "default_agent")]
     agent: bool,
     platform: Option<String>,
@@ -347,6 +348,7 @@ async fn add(
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
+    let lan_ip = crate::lan::validate(body.lan_ip.as_deref())?;
     let network = access::WireGuardNetwork::configured();
     let wireguard_ip = network
         .address(body.wireguard_ip.as_deref().unwrap_or_default())
@@ -357,7 +359,7 @@ async fn add(
             )
         })?;
     if !body.agent {
-        return add_without_agent(&state, body, wireguard_ip).await;
+        return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
     }
     if body.platform.as_deref().is_some_and(|p| p != "linux") {
         return Err(ApiError::validation(
@@ -510,6 +512,9 @@ async fn add(
                 format!("node {name} already exists"),
             ));
         }
+        if let Some(lan_ip) = lan_ip {
+            db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
+        }
         Ok(operations::record(&name, kind::NODE_ADD, input.clone()).await?)
     })
     .await?;
@@ -593,6 +598,7 @@ async fn add_without_agent(
     state: &AppState,
     body: AddBody,
     ip: std::net::IpAddr,
+    lan_ip: Option<std::net::Ipv4Addr>,
 ) -> ApiResult<Response> {
     if !body.roles.is_empty() {
         return Err(ApiError::validation(
@@ -626,6 +632,9 @@ async fn add_without_agent(
                 "node.exists",
                 format!("node {} already exists", body.name),
             ));
+        }
+        if let Some(lan_ip) = lan_ip {
+            db::node_settings::set_lan_ip(&body.name, Some(lan_ip)).await?;
         }
         crate::vpn::adopt_peer(&body.name).await?;
         find_node(&body.name).await

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use orbit_proto::PowerState;
+use orbit_proto::{IdleSleepReply, IdleSleepRequest, PowerState, subject};
 
 use crate::{
     caddy::{
@@ -137,6 +137,27 @@ impl Watch {
     }
 }
 
+async fn eligible(ctx: &Context, id: u64) -> bool {
+    let Some(nats) = &ctx.nats else {
+        return false;
+    };
+    let Ok(payload) = serde_json::to_vec(&IdleSleepRequest {
+        idle_instance_id: id,
+    }) else {
+        return false;
+    };
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        nats.client.request(
+            subject::power(&ctx.subject_prefix, &ctx.node),
+            payload.into(),
+        ),
+    )
+    .await;
+    matches!(reply, Ok(Ok(reply)) if serde_json::from_slice::<IdleSleepReply>(&reply.payload)
+        .is_ok_and(|reply| reply.eligible))
+}
+
 pub async fn run(ctx: Arc<Context>, settings: Settings) {
     if !settings.enabled {
         std::future::pending::<()>().await;
@@ -184,6 +205,9 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
         let mut slept = 0;
         let idle = Duration::from_secs(settings.idle_seconds.unsigned_abs());
         for (id, address) in candidates {
+            if !eligible(&ctx, id).await {
+                continue;
+            }
             let local = Arc::clone(&ctx);
             match tokio::task::spawn_blocking(move || {
                 instance::sleep_idle(&local, id, idle, address)

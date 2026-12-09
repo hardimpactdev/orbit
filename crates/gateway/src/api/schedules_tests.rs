@@ -717,3 +717,106 @@ async fn schedule_and_instance_operations_block_and_wait_for_each_other(app: App
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     settle(&s, &res["data"]).await;
 }
+
+fn node_schedule_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            assert!(params["instance_id"].is_null(), "{params}");
+            match kind {
+                orbit_proto::action::SCHEDULE_CREATE => {
+                    assert_eq!(params["working_directory"], "/srv/report");
+                    assert_eq!(params["user"], "scheduler");
+                    assert_eq!(params["desired"], "disabled");
+                    Ok(json!({"enabled": false, "active": false}))
+                }
+                orbit_proto::rpc::kind::SCHEDULE_LOGS => Ok(
+                    json!({"unit": "node-schedule.service", "output": "wrote report", "truncated": false}),
+                ),
+                orbit_proto::action::SCHEDULE_DESTROY => Ok(json!({"removed": true})),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = node_schedule_agent)]
+async fn node_schedules_use_host_placement_and_keep_a_stable_timer_id(app: Application) {
+    let s = state(&app).await;
+    let node = "services";
+    db::insert_node(node, "192.168.6.40", &[], Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key(node, &agent.seal_key(node))
+        .await
+        .unwrap();
+    crate::presence::test_seen(node, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let body = json!({
+        "target_type": "node", "node": node, "name": "daily-report", "calendar": "daily",
+        "command": "run-report", "working_directory": "/srv/report", "user": "scheduler", "start": false
+    });
+    let (status, op) = post(&s, S, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    settle(&s, &op["data"]).await;
+    let first = sdb::by_node_name(node, "daily-report")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, status::ACTIVE);
+    assert_eq!(first.instance_id, None);
+    assert_eq!(first.node.as_deref(), Some(node));
+    assert_eq!(first.desired_timer_state, sdb::desired::DISABLED);
+
+    let (_, retry) = post(&s, S, Some(body)).await;
+    settle(&s, &retry["data"]).await;
+    let (_, listed) = call(&s, Method::GET, &format!("{S}?node={node}"), None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["id"], first.id);
+    assert!(listed["data"][0].get("command").is_none());
+    assert_eq!(listed["data"][0]["user"], "scheduler");
+
+    let report = orbit_proto::ScheduleRun {
+        instance_id: None,
+        schedule_id: first.id.clone(),
+        finished_at: Utc::now(),
+        status: orbit_proto::ScheduleRunStatus::Success,
+        result: "success".into(),
+        exit_code: Some(0),
+        timer_state: Some(orbit_proto::ScheduleTimerState::Disabled),
+    };
+    let payload = serde_json::to_vec(&report).unwrap();
+    let subject = orbit_proto::subject::schedule_runs(&s.subject_prefix, node);
+    assert!(
+        crate::schedule_runs::answer(&s.subject_prefix, &subject, &payload)
+            .await
+            .ok
+    );
+    assert_eq!(
+        sdb::get(&first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run
+            .last_run_exit_code,
+        Some(0)
+    );
+
+    let schedule_path = format!("{S}/{}", first.id);
+    for verb in ["enable", "run", "disable"] {
+        let (status, op) = post(&s, &format!("{schedule_path}/{verb}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{verb}: {op}");
+        settle(&s, &op["data"]).await;
+    }
+    let (status, logs) = call(&s, Method::GET, &format!("{schedule_path}/logs"), None).await;
+    assert_eq!(status, StatusCode::OK, "{logs}");
+    assert_eq!(logs["data"]["output"], "wrote report");
+    let (status, op) = call(&s, Method::DELETE, &schedule_path, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    settle(&s, &op["data"]).await;
+    assert!(sdb::get(&first.id).await.unwrap().is_none());
+}

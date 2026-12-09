@@ -179,6 +179,7 @@ async fn update_validates_its_fields(app: Application) {
     for body in [
         json!({}),
         json!({"lan_ip": "::1"}),
+        json!({"lan_ip": "203.0.113.1"}),
         json!({"name": "bad name"}),
         json!({"name": 5}),
         json!({"name": "n2"}),
@@ -1274,4 +1275,50 @@ async fn gateway_role_relocate_activates_destination_before_retiring_source(app:
     let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(db::get_role("source", "gateway").await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn lan_address_can_be_set_read_and_cleared(app: Application) {
+    let state = state(&app).await;
+    node("local", &[]).await;
+    let (status, res) = patch(&state, "local", json!({"lan_ip": "192.168.6.10"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["lan_ip"], "192.168.6.10");
+    assert_eq!(
+        db::get_node("local")
+            .await
+            .unwrap()
+            .unwrap()
+            .lan_ip
+            .as_deref(),
+        Some("192.168.6.10")
+    );
+    let (status, res) = patch(&state, "local", json!({"lan_ip": null})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert!(res["data"]["lan_ip"].is_null());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_and_show_round_trip_an_explicit_lan_ip(app: Application) {
+    let state = state(&app).await;
+    let (status, added) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "local-lan-operator", "wireguard_ip": "10.44.0.200", "agent": false,
+            "lan_ip": "192.168.6.10"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let (status, shown) = call(
+        &state,
+        Method::GET,
+        "/api/v1/nodes/local-lan-operator",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["lan_ip"], "192.168.6.10");
 }

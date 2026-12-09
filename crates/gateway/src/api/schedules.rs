@@ -32,6 +32,7 @@ pub const MAX_COMMAND_BYTES: usize = 4096;
 pub const DEFAULT_LOG_LINES: u32 = 100;
 pub const MAX_LOG_LINES: u32 = 1000;
 const INSTANCE: &str = "instance";
+const NODE: &str = "node";
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("schedule:list", "/schedules", list);
@@ -119,8 +120,12 @@ pub fn check_spec(
 fn view(s: &Schedule, with_command: bool) -> Value {
     let mut v = json!({
         "id": s.id,
-        "target_type": INSTANCE,
+        "target_type": if s.node.is_some() { NODE } else { INSTANCE },
         "target_id": s.instance_id,
+        "instance_id": s.instance_id,
+        "node": s.node,
+        "working_directory": s.working_directory,
+        "user": s.user,
         "project_schedule_id": s.project_schedule_id,
         "name": s.name,
         "calendar": s.calendar,
@@ -166,6 +171,7 @@ fn busy(s: &Schedule) -> ApiError {
 struct ListQuery {
     target_type: Option<String>,
     target_id: Option<i64>,
+    node: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
@@ -174,7 +180,12 @@ struct ListQuery {
 async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
-    if q.target_type.as_deref().is_some_and(|t| t != INSTANCE) {
+    if q.target_type
+        .as_deref()
+        .is_some_and(|t| !matches!(t, INSTANCE | NODE))
+        || q.node.is_some() && (q.target_id.is_some() || q.target_type.as_deref() == Some(INSTANCE))
+        || q.target_id.is_some() && q.target_type.as_deref() == Some(NODE)
+    {
         return Err(invalid(
             "schedule.target_invalid",
             "The Schedule target is invalid.",
@@ -190,6 +201,8 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     };
     let filter = sdb::Filter {
         instance_id: q.target_id,
+        node: q.node,
+        target_type: q.target_type,
         after,
     };
     let mut rows = sdb::list(&filter, limit + 1).await?;
@@ -216,7 +229,10 @@ async fn show(Path(id): Path<String>, tool: Option<Extension<crate::mcp::ToolCal
 #[serde(deny_unknown_fields)]
 struct CreateBody {
     target_type: String,
-    target_id: i64,
+    target_id: Option<i64>,
+    node: Option<String>,
+    working_directory: Option<String>,
+    user: Option<String>,
     name: String,
     calendar: String,
     command: String,
@@ -231,33 +247,68 @@ async fn create(
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(b) = body?;
-    if b.target_type != INSTANCE {
-        return Err(invalid(
-            "schedule.target_invalid",
-            "The Schedule target is invalid: Schedules run in an Instance.",
-        ));
-    }
-    if b.target_id < 1 {
-        return Err(invalid(
-            "schedule.target_invalid",
-            "The Schedule target is invalid.",
-        ));
-    }
+    let (instance_id, node, working_directory, user) =
+        match (b.target_type.as_str(), b.target_id, b.node.as_deref()) {
+            (INSTANCE, Some(id), None)
+                if id > 0 && b.working_directory.is_none() && b.user.is_none() =>
+            {
+                (Some(id), None, None, None)
+            }
+            (NODE, None, Some(node)) => {
+                let directory = b.working_directory.as_deref().unwrap_or("/");
+                if !directory.starts_with('/') || directory.chars().any(char::is_control) {
+                    return Err(ApiError::validation(
+                        "working_directory",
+                        "Enter an absolute path.",
+                    ));
+                }
+                let user = b.user.as_deref().unwrap_or("orbit");
+                if !orbit_proto::is_login_user(user) {
+                    return Err(ApiError::validation(
+                        "user",
+                        "Enter a Linux user name other than root.",
+                    ));
+                }
+                (None, Some(node), Some(directory), Some(user))
+            }
+            _ => {
+                return Err(invalid(
+                    "schedule.target_invalid",
+                    "Choose an Instance ID or a Node name.",
+                ));
+            }
+        };
     let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
     check_spec(&b.name, &b.calendar, &b.command, timeout).map_err(|(c, m)| invalid(c, m))?;
-    wait_for_instance(&state, b.target_id).await?;
+    if let Some(id) = instance_id {
+        wait_for_instance(&state, id).await?;
+    }
     let (s, op) = super::transaction(async || {
-        let i = idb::get(b.target_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", b.target_id)))?;
-        require_active(&i)?;
-        release_free(&i).await?;
+        let (serving, old) = if let Some(node) = node {
+            let serving = super::nodes::find_node(node).await?;
+            super::nodes::check_managed_node_eligible(
+                &serving,
+                "Schedules require a managed Linux Node.",
+            )?;
+            super::require_named_node_online(&state, node, "schedule.node_unreachable").await?;
+            (node.to_owned(), sdb::by_node_name(node, &b.name).await?)
+        } else {
+            let id = instance_id
+                .ok_or_else(|| invalid("schedule.target_invalid", "Choose a Schedule target."))?;
+            let i = schedule_instance(id).await?;
+            require_active(&i)?;
+            release_free(&i).await?;
+            (i.node, sdb::by_name(id, &b.name).await?)
+        };
         let now = Utc::now();
-        let s = match sdb::by_name(i.id, &b.name).await? {
+        let s = match old {
             Some(s) => {
+                require_schedule_free(&state, &s)?;
                 let same = s.calendar == b.calendar
                     && s.command == b.command
-                    && s.timeout_seconds == timeout;
+                    && s.timeout_seconds == timeout
+                    && s.working_directory.as_deref() == working_directory
+                    && s.user.as_deref() == user;
                 if !same {
                     return Err(ApiError::conflict(
                         "schedule.retry_conflict",
@@ -277,7 +328,10 @@ async fn create(
             }
             None => Schedule {
                 id: uuid::Uuid::new_v4().to_string(),
-                instance_id: i.id,
+                instance_id,
+                node: node.map(str::to_owned),
+                working_directory: working_directory.map(str::to_owned),
+                user: user.map(str::to_owned),
                 project_schedule_id: None,
                 name: b.name.clone(),
                 calendar: b.calendar.clone(),
@@ -298,7 +352,7 @@ async fn create(
             },
         };
         sdb::save(&s).await?;
-        let op = record_op(&i.node, ops::CREATE, &s).await?;
+        let op = record_op(&serving, ops::CREATE, &s).await?;
         Ok((s, op))
     })
     .await?;
@@ -389,6 +443,44 @@ fn require_active(i: &crate::db::instances::Instance) -> ApiResult<()> {
     require_awake(i)
 }
 
+fn require_schedule_free(state: &AppState, schedule: &Schedule) -> ApiResult<()> {
+    if state.locks.held_by(&ops::key(&schedule.id), &ops::ALL) {
+        return Err(busy(schedule));
+    }
+    Ok(())
+}
+
+async fn schedule_instance(id: i64) -> ApiResult<crate::db::instances::Instance> {
+    idb::get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))
+}
+
+async fn admit_placement(
+    state: &AppState,
+    schedule: &Schedule,
+    destroy: bool,
+) -> ApiResult<String> {
+    require_schedule_free(state, schedule)?;
+    if let Some(id) = schedule.instance_id {
+        let i = schedule_instance(id).await?;
+        if destroy {
+            require_awake(&i)?;
+        } else {
+            require_active(&i)?;
+        }
+        release_free(&i).await?;
+        Ok(i.node)
+    } else {
+        let node = schedule
+            .node
+            .as_deref()
+            .ok_or_else(|| invalid("schedule.target_invalid", "Choose a Schedule target."))?;
+        super::require_named_node_online(state, node, "schedule.node_unreachable").await?;
+        Ok(node.to_owned())
+    }
+}
+
 /// Admits a change of an `active` Schedule that no other Operation holds, waiting for any running
 /// Operation on its Instance before recording the Operation in one transaction.
 async fn admit_active(
@@ -401,18 +493,16 @@ async fn admit_active(
     if held.status != status::ACTIVE {
         return Err(state_invalid(refusal));
     }
-    wait_for_instance(state, held.instance_id).await?;
+    if let Some(id) = held.instance_id {
+        wait_for_instance(state, id).await?;
+    }
     super::transaction(async || {
         let s = find(id).await?;
         if s.status != status::ACTIVE {
             return Err(state_invalid(refusal));
         }
-        let i = idb::get(s.instance_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-        require_active(&i)?;
-        release_free(&i).await?;
-        let op = record_op(&i.node, kind, &s).await?;
+        let node = admit_placement(state, &s, false).await?;
+        let op = record_op(&node, kind, &s).await?;
         Ok((s, op))
     })
     .await
@@ -457,19 +547,17 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
     if held.status == status::REMOVING {
         return Err(busy(&held));
     }
-    wait_for_instance(&state, held.instance_id).await?;
+    if let Some(id) = held.instance_id {
+        wait_for_instance(&state, id).await?;
+    }
     let (s, op) = super::transaction(async || {
         let s = find(&id).await?;
         if s.status == status::REMOVING {
             return Err(busy(&s));
         }
-        let i = idb::get(s.instance_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-        require_awake(&i)?;
-        release_free(&i).await?;
+        let node = admit_placement(&state, &s, true).await?;
         sdb::set_state(&s.id, status::REMOVING, None, Utc::now()).await?;
-        let op = record_op(&i.node, ops::DESTROY, &s).await?;
+        let op = record_op(&node, ops::DESTROY, &s).await?;
         Ok((s, op))
     })
     .await?;
@@ -502,30 +590,39 @@ async fn logs(
             "The Schedule logs are unavailable in its current state.",
         ));
     }
-    let i = idb::get(s.instance_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-    require_awake(&i)?;
-    if i.is_production() && i.release_live.is_none() {
-        return Err(ApiError::conflict(
-            "schedule.target_unavailable",
-            format!("production Instance {} has no live release yet", i.id),
-        ));
-    }
-    super::require_named_node_online(&state, &i.node, "schedule.node_unreachable").await?;
-    let mut values = redact::values([&i.environment]);
+    let (node, instance_id, production, mut values) = if let Some(id) = s.instance_id {
+        let i = schedule_instance(id).await?;
+        require_awake(&i)?;
+        if i.is_production() && i.release_live.is_none() {
+            return Err(ApiError::conflict(
+                "schedule.target_unavailable",
+                format!("production Instance {} has no live release yet", i.id),
+            ));
+        }
+        let production = i.is_production();
+        (
+            i.node,
+            Some(id.unsigned_abs()),
+            production,
+            redact::values([&i.environment]),
+        )
+    } else {
+        let node = s
+            .node
+            .clone()
+            .ok_or_else(|| invalid("schedule.target_invalid", "Choose a Schedule target."))?;
+        (node, None, false, Vec::new())
+    };
+    super::require_named_node_online(&state, &node, "schedule.node_unreachable").await?;
     values.push(s.command.clone());
-    let instance_id = u64::try_from(i.id).map_err(|_| {
-        ApiError::conflict("schedule.target_unavailable", "The Instance ID is invalid.")
-    })?;
     let call = ScheduleLogs {
         instance_id,
         schedule_id: s.id.clone(),
-        production: i.is_production(),
+        production,
         lines,
         redact: values,
     };
-    let out = operations::call(&state, &i.node, &call)
+    let out = operations::call(&state, &node, &call)
         .await
         .map_err(|message| {
             let code = message.split_once(':').map_or("", |(code, _)| code);

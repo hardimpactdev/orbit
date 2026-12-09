@@ -317,18 +317,6 @@ pub async fn fail_unfinished(now: DateTime<Utc>) -> Result<()> {
     .await
 }
 
-/// Whether a running Operation holds the Process (its input names it as `process`).
-pub async fn process_busy(id: i64) -> Result<bool> {
-    sql(
-        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running'
-             AND kind LIKE 'process.%' AND json_extract(params, '$.process') = ?1)",
-    )?
-    .bind(id)
-    .scalar()
-    .await?
-    .ok_or_else(|| laravel::Error::msg("query returned no row"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

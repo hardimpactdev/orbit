@@ -29,6 +29,7 @@ use crate::{
     db::{
         databases::{self as ddb, Database, Server},
         instances::{self as idb, Instance},
+        node_services as nsdb,
         websockets::{self as wdb, App},
     },
 };
@@ -106,6 +107,35 @@ pub fn server_address(
     pick.parse().ok()
 }
 
+/// Resolves the selected network against addresses the server actually published.
+pub async fn database_address(
+    consumer: &str,
+    server: &Server,
+    network: ddb::Network,
+) -> crate::db::Result<Option<Ipv4Addr>> {
+    if network == ddb::Network::Wireguard {
+        return Ok(server_address(
+            consumer,
+            &server.node,
+            server.address.as_deref(),
+            server.bridge_address.as_deref(),
+        ));
+    }
+    let from = crate::db::get_node(consumer).await?;
+    let to = crate::db::get_node(&server.node).await?;
+    Ok(crate::lan::peer(
+        from.as_ref().and_then(|n| n.lan_ip.as_deref()),
+        to.as_ref().and_then(|n| n.lan_ip.as_deref()),
+    )
+    .filter(|ip| {
+        server
+            .lan_address
+            .as_deref()
+            .and_then(|address| address.parse().ok())
+            == Some(*ip)
+    }))
+}
+
 /// A PostgreSQL database's keys under `prefix` (Orbit's projection for pgsql), with the server at `host`. The password
 /// is a secret.
 pub fn database_values(
@@ -148,6 +178,7 @@ pub fn access(
     env: &Map<String, Value>,
     listener: Option<&wdb::NodeRecord>,
     suffix: &str,
+    services: &[nsdb::Target],
 ) -> Value {
     let mut endpoints: Vec<Value> = prefixes
         .iter()
@@ -177,6 +208,11 @@ pub fn access(
         endpoints.push(json!({"address": address.to_string(), "port": REVERB_PORT}));
         hosts.push(json!({"address": address.to_string(), "name": format!("reverb.{suffix}")}));
     }
+    endpoints.extend(
+        services
+            .iter()
+            .map(|s| json!({"address": s.address, "port": s.port})),
+    );
     endpoints.sort_by_key(Value::to_string);
     endpoints.dedup();
     json!({"endpoints": endpoints, "hosts": hosts})
@@ -184,6 +220,14 @@ pub fn access(
 
 /// The Instance's whole access from what it has attached now ([`access`]): what each of its release containers gets.
 pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Value> {
+    current_access_with_services(i, suffix, &nsdb::list(i.id).await?).await
+}
+
+pub async fn current_access_with_services(
+    i: &Instance,
+    suffix: &str,
+    services: &[nsdb::Target],
+) -> crate::db::Result<Value> {
     let prefixes: Vec<String> = ddb::targets(i.id)
         .await?
         .into_iter()
@@ -199,6 +243,7 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
         &i.environment,
         listener_for(&i.node, &records),
         suffix,
+        services,
     ))
 }
 
@@ -208,6 +253,7 @@ pub enum NodeRenderError {
     Database(laravel::Error),
     NetworkUnavailable(String),
     WebsocketUnavailable(String),
+    ServiceUnavailable,
 }
 
 impl NodeRenderError {
@@ -218,6 +264,10 @@ impl NodeRenderError {
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                 "database.network_unavailable",
                 msg,
+            ),
+            Self::ServiceUnavailable => crate::api::ApiError::conflict(
+                "instance.node_service_transfer_conflict",
+                "Detach services whose current endpoints are unreachable from the transfer destination.",
             ),
             Self::WebsocketUnavailable(msg) => {
                 crate::api::ApiError::conflict("websocket.runtime_unavailable", msg)
@@ -231,6 +281,10 @@ impl NodeRenderError {
             Self::NetworkUnavailable(msg) => {
                 super::JobError::coded("database.network_unavailable", msg)
             }
+            Self::ServiceUnavailable => super::JobError::coded(
+                "instance.node_service_transfer_conflict",
+                "A Node service endpoint is unreachable from the transfer destination.",
+            ),
             Self::WebsocketUnavailable(msg) => {
                 super::JobError::coded("websocket.runtime_unavailable", msg)
             }
@@ -262,18 +316,15 @@ pub async fn for_node(
                     t.database.slug
                 ))
             })?;
-        let host = server_address(
-            target_node,
-            &server.node,
-            server.address.as_deref(),
-            server.bridge_address.as_deref(),
-        )
-        .ok_or_else(|| {
-            NodeRenderError::NetworkUnavailable(format!(
-                "database server {} records no address node {target_node} can reach",
-                server.slug
-            ))
-        })?;
+        let host = database_address(target_node, &server, t.network)
+            .await
+            .map_err(NodeRenderError::Database)?
+            .ok_or_else(|| {
+                NodeRenderError::NetworkUnavailable(format!(
+                    "database server {} records no address node {target_node} can reach",
+                    server.slug
+                ))
+            })?;
         env.extend(database_values(&t.prefix, &t.database, &server, host));
         prefixes.push(t.prefix);
     }
@@ -296,7 +347,32 @@ pub async fn for_node(
     } else {
         None
     };
-    let access = access(target_node, &prefixes, &env, listener, suffix);
+    let services = nsdb::list(i.id).await.map_err(NodeRenderError::Database)?;
+    if target_node != i.node && !services.is_empty() {
+        let consumer = crate::db::get_node(target_node)
+            .await
+            .map_err(NodeRenderError::Database)?;
+        for service in &services {
+            if service.node == i.node || service.node == target_node {
+                return Err(NodeRenderError::ServiceUnavailable);
+            }
+            let host = crate::db::get_node(&service.node)
+                .await
+                .map_err(NodeRenderError::Database)?;
+            let wireguard = host
+                .as_ref()
+                .and_then(|node| node.wireguard_ip.as_deref())
+                .and_then(|ip| ip.parse().ok());
+            let lan = crate::lan::peer(
+                consumer.as_ref().and_then(|node| node.lan_ip.as_deref()),
+                host.as_ref().and_then(|node| node.lan_ip.as_deref()),
+            );
+            if wireguard != Some(service.address) && lan != Some(service.address) {
+                return Err(NodeRenderError::ServiceUnavailable);
+            }
+        }
+    }
+    let access = access(target_node, &prefixes, &env, listener, suffix, &services);
     Ok((env, access))
 }
 
@@ -415,6 +491,7 @@ pub(super) async fn rebind_websocket(
             &i.environment,
             listener,
             &state.domain_suffix,
+            &nsdb::list(i.id).await.map_err(db_err)?,
         ),
     };
     send_step(
@@ -516,6 +593,7 @@ mod tests {
                 status: "active".into(),
                 address: Some("10.0.0.7".into()),
                 bridge_address: Some("10.253.0.1".into()),
+                lan_address: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -612,6 +690,7 @@ mod tests {
             &env,
             listener,
             "omega",
+            &[],
         );
         assert_eq!(
             a["endpoints"],
@@ -624,7 +703,7 @@ mod tests {
         );
         // Elsewhere the first websocket node by name, at its private address; with nothing attached, nothing.
         assert_eq!(listener_for("far", &records).unwrap().node, "a-ws");
-        let none = access("far", &[], &env, None, "omega");
+        let none = access("far", &[], &env, None, "omega", &[]);
         assert_eq!(none, json!({"endpoints": [], "hosts": []}));
     }
 

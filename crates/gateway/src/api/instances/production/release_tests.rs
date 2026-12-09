@@ -118,7 +118,10 @@ fn schedule(instance_id: i64, name: &str) -> Schedule {
     let now = Utc::now();
     Schedule {
         id: uuid::Uuid::new_v4().to_string(),
-        instance_id,
+        instance_id: Some(instance_id),
+        node: None,
+        working_directory: None,
+        user: None,
         project_schedule_id: None,
         name: name.into(),
         calendar: "minutely".into(),

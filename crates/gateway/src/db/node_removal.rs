@@ -87,6 +87,18 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "The Node still owns firewall rules.",
         )));
     }
+    if owns("SELECT EXISTS (SELECT 1 FROM schedules WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_schedules",
+            "Remove the Node's Schedules first.",
+        )));
+    }
+    if owns("SELECT EXISTS (SELECT 1 FROM instance_node_service_targets WHERE node = ?1)").await? {
+        return Ok(Some(refusal(
+            "node.has_attached_services",
+            "Detach the Node's services from their Instances first.",
+        )));
+    }
     if !offline && owns("SELECT EXISTS (SELECT 1 FROM processes WHERE node = ?1)").await? {
         return Ok(Some(refusal(
             "node.has_processes",

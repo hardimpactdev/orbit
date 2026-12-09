@@ -878,12 +878,12 @@ impl ScheduleRunStatus {
     }
 }
 
-/// One ended run of a Schedule's service, read from its Instance's container. It replaces the old agent's
+/// One ended run of a Schedule's service, on a Node or in an Instance. It replaces the old agent's
 /// `POST /schedules/{id}/complete`. Values never hold the command or its output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleRun {
-    pub instance_id: u64,
+    pub instance_id: Option<u64>,
     pub schedule_id: String,
     /// When the service stopped, by the container's clock.
     pub finished_at: DateTime<Utc>,
@@ -909,6 +909,19 @@ pub struct PowerNotice {
     pub power: PowerState,
     /// Captured while the node still holds the Instance, so delayed notices cannot reverse newer changes.
     pub observed_at: DateTime<Utc>,
+}
+
+/// A Node checks registry dependencies before automatically sleeping an idle Instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleSleepRequest {
+    pub idle_instance_id: u64,
+}
+
+/// Whether the attached services permit an idle sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleSleepReply {
+    pub eligible: bool,
 }
 
 /// An Instance's power, as the Gateway records it.

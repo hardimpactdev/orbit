@@ -555,11 +555,17 @@ impl Rebind {
             });
         };
         let bridge = observed.bridge_address.as_deref();
+        let node = db::get_node(&target.node).await.map_err(db_err)?;
+        let lan = node
+            .as_ref()
+            .and_then(|n| n.lan_ip.as_deref())
+            .and_then(crate::lan::private_host)
+            .map(|ip| ip.to_string());
         Ok(Self {
             websocket: listener.is_some_and(|r| r.bridge_address.as_deref() != bridge),
             servers: servers
                 .into_iter()
-                .filter(|s| s.bridge_address.as_deref() != bridge)
+                .filter(|s| s.bridge_address.as_deref() != bridge || s.lan_address != lan)
                 .collect(),
         })
     }

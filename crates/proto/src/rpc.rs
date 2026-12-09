@@ -145,7 +145,7 @@ impl Call for ProcessLogs {
 /// redact the reply include the Instance's environment and the Schedule command.
 #[derive(Serialize, Deserialize)]
 pub struct ScheduleLogs {
-    pub instance_id: u64,
+    pub instance_id: Option<u64>,
     pub schedule_id: String,
     pub production: bool,
     pub lines: u32,

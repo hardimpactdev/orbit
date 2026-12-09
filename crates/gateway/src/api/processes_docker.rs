@@ -32,22 +32,33 @@ pub const SYSTEMD_ONLY: &[&str] = &[
 /// Orbit's restart policies; `never` is Docker's `no`, and Docker has no `on-failure` without a count here.
 const RESTART_POLICIES: &[&str] = &["never", "always", "unless-stopped"];
 
-/// One of Orbit's port strings, `[host_ip:]host_port:container_port[/tcp]`, as the agent's
-/// `{host_ip, host_port, container_port}`. A host address defaults to 127.0.0.1, so a port is never published on every
-/// address by accident. UDP is refused: the agent publishes TCP only.
-pub fn port(spec: &str) -> Option<Value> {
+/// A TCP port published by a Docker Process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) struct Binding {
+    pub host_ip: std::net::Ipv4Addr,
+    pub host_port: u16,
+    pub container_port: u16,
+}
+
+/// Parses `[host_ip:]host_port:container_port[/tcp]`. An omitted host address binds only to loopback.
+pub(crate) fn port(spec: &str) -> Option<Binding> {
     let spec = spec.strip_suffix("/tcp").unwrap_or(spec);
-    let parts: Vec<&str> = spec.split(':').collect();
-    let (ip, host, container) = match parts.as_slice() {
-        [h, c] => ("127.0.0.1", *h, *c),
-        [ip, h, c] => (*ip, *h, *c),
-        _ => return None,
-    };
-    let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+    let (listen, container) = spec.rsplit_once(':')?;
+    let (ip, host) = listen.split_once(':').unwrap_or(("127.0.0.1", listen));
     let num = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
-    Some(
-        json!({"host_ip": ip.to_string(), "host_port": num(host)?, "container_port": num(container)?}),
-    )
+    Some(Binding {
+        host_ip: ip.parse().ok()?,
+        host_port: num(host)?,
+        container_port: num(container)?,
+    })
+}
+
+pub(crate) fn bindings(spec: &Map<String, Value>) -> impl Iterator<Item = Binding> + '_ {
+    spec.get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| port(value.as_str()?))
 }
 
 /// One of Orbit's volumes, `{source, target, read_only}`, as the agent's mount: an absolute source is a bind mount, any
@@ -179,10 +190,7 @@ pub fn agent_spec(spec: &Map<String, Value>) -> Map<String, Value> {
             .filter_map(f)
             .collect()
     };
-    out.insert(
-        "ports".into(),
-        json!(list("ports", |p| p.as_str().and_then(port))),
-    );
+    out.insert("ports".into(), json!(bindings(spec).collect::<Vec<_>>()));
     out.insert("mounts".into(), json!(list("volumes", mount)));
     if let Some(policy) = spec.get("restart_policy").and_then(Value::as_str) {
         let policy = if policy == "never" { "no" } else { policy };
@@ -201,12 +209,12 @@ mod tests {
     #[test]
     fn orbit_ports_and_volumes_become_the_agents_shape() {
         assert_eq!(
-            port("6379:6379"),
-            Some(json!({"host_ip": "127.0.0.1", "host_port": 6379, "container_port": 6379}))
+            json!(port("6379:6379")),
+            json!({"host_ip": "127.0.0.1", "host_port": 6379, "container_port": 6379})
         );
         assert_eq!(
-            port("10.0.0.5:8080:80/tcp"),
-            Some(json!({"host_ip": "10.0.0.5", "host_port": 8080, "container_port": 80}))
+            json!(port("10.0.0.5:8080:80/tcp")),
+            json!({"host_ip": "10.0.0.5", "host_port": 8080, "container_port": 80})
         );
         for bad in ["80", "1:2:3:4", "0:80", "80:80/udp", "x:80:80", "70000:80"] {
             assert_eq!(port(bad), None, "{bad}");
