@@ -18,7 +18,7 @@ use super::{
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
     in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, own_machine_id, parse, project,
     project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
-    step_command::StepCommand, valid_branch, valid_seed, wait_active, wait_port, write_env,
+    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -1216,9 +1216,9 @@ impl Machine for Container<'_> {
             php_bin: &php_bin,
         };
         let mut units = Vec::new();
-        if let Some(web) = &self.web {
+        let (web_unit, web_unit_changed, web_port) = if let Some(web) = &self.web {
             let proxy = bridge_gateway(s)?;
-            push_file(
+            incus::push_file_changed(
                 project,
                 name,
                 &n.web_config(),
@@ -1227,47 +1227,128 @@ impl Machine for Container<'_> {
                 "0644",
                 render::web_config(web, &proxy, render::Mode::Development)?.as_bytes(),
             )?;
-            push_file(
+            let unit = n.web_unit();
+            let changed = incus::push_file_changed(
                 project,
                 name,
-                &format!("/etc/systemd/system/{}", n.web_unit()),
+                &format!("/etc/systemd/system/{unit}"),
                 0,
                 0,
                 "0644",
                 render::web_unit(&n, web).as_bytes(),
             )?;
-            let unit = n.web_unit();
-            exec(project, name, 60, &["systemctl", "daemon-reload"])?;
-            exec(
-                project,
-                name,
-                60,
-                &["systemctl", "enable", "--quiet", "--", &unit],
-            )?;
-            exec(project, name, 120, &["systemctl", "restart", "--", &unit])?;
-            units.push(unit);
-        }
+            units.push(unit.clone());
+            (unit, changed, render::WEB_PORT)
+        } else {
+            (String::new(), false, 0)
+        };
+
         let mut processes = Vec::new();
+        let mut process_units = Vec::new();
         for p in self
             .processes
             .iter()
             .filter(|p| p["start"].as_bool() == Some(true))
         {
-            let out = crate::executor::processes::start_action(
-                self.ctx,
-                &json!({"instance_id": self.id, "process_id": p["process_id"], "name": p["name"]}),
-            )?;
-            let unit = out["unit"].as_str().unwrap_or_default().to_owned();
+            let process_id = p["process_id"]
+                .as_u64()
+                .ok_or_else(|| ActionError::from("process.invalid: process_id is missing"))?;
+            let pname = p["name"]
+                .as_str()
+                .ok_or_else(|| ActionError::from("process.invalid: name is missing"))?;
+            let unit = crate::executor::processes::unit::unit_name(&s.prefix, process_id, pname)?;
+            let unit_path = format!("/etc/systemd/system/{unit}");
+            match pull_file(project, name, &unit_path)? {
+                None => {
+                    return Err(ActionError::coded(
+                        "process.not_found",
+                        format_args!("the Process {unit} has no unit"),
+                    ));
+                }
+                Some(text) if !crate::executor::processes::unit::marked(&text, process_id) => {
+                    return Err(ActionError::coded(
+                        "process.name_collision",
+                        format_args!("unit {unit_path} is not the Process's own"),
+                    ));
+                }
+                Some(_) => {}
+            }
             units.push(unit.clone());
-            processes.push(json!({"process_id": p["process_id"], "unit": unit}));
+            process_units.push(unit.clone());
+            processes.push(json!({"process_id": process_id, "unit": unit, "state": "active"}));
         }
-        wait_active(project, name, &units)?;
-        for p in &mut processes {
-            p["state"] = json!("active");
+
+        if !units.is_empty() {
+            let script = r#"
+set -eu
+web_unit=$1 web_changed=$2 web_port=$3
+shift 3
+if [ -n "$web_unit" ]; then
+    if [ "$web_changed" = 1 ]; then
+        systemctl daemon-reload
+    else
+        load_state=$(systemctl show --property=LoadState --value -- "$web_unit" 2>/dev/null || true)
+        if [ "$load_state" != loaded ]; then
+            systemctl daemon-reload
+        fi
+    fi
+    systemctl enable --no-reload --quiet -- "$web_unit"
+    systemctl restart --no-block -- "$web_unit"
+fi
+if [ $# -gt 0 ]; then
+    systemctl enable --no-reload --quiet -- "$@"
+    systemctl start --no-block -- "$@"
+fi
+if [ -n "$web_unit" ]; then
+    set -- "$web_unit" "$@"
+fi
+ok=0
+for i in $(seq 1 600); do
+    if systemctl is-active --quiet -- "$@"; then
+        ok=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$ok" -ne 1 ]; then
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            printf '%s did not become active within 30s\n' "$u" >&2
+            exit 1
+        fi
+    done
+    exit 1
+fi
+if [ "$web_port" -gt 0 ]; then
+    port_ok=0
+    for i in $(seq 1 600); do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$web_port") 2>/dev/null; then
+            port_ok=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [ "$port_ok" -ne 1 ]; then
+        printf 'nothing answers on port %s within 30s\n' "$web_port" >&2
+        exit 1
+    fi
+fi
+"#;
+            let changed_flag = if web_unit_changed { "1" } else { "0" };
+            let port_str = web_port.to_string();
+            let mut argv = vec![
+                "bash",
+                "-c",
+                script,
+                "bash",
+                web_unit.as_str(),
+                changed_flag,
+                port_str.as_str(),
+            ];
+            argv.extend(process_units.iter().map(String::as_str));
+            exec(project, name, 120, &argv)?;
         }
-        if self.web.is_some() {
-            wait_port(project, name, render::WEB_PORT)?;
-        }
+
         self.units.clone_from(&units);
         Ok(json!({"units": units, "processes": processes}))
     }

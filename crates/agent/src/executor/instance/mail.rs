@@ -221,12 +221,6 @@ pub struct Target<'a> {
 /// Sets up the mail path in a running container. Answers `{status, units}`: `applied` or `unchanged` with the units it
 /// wrote, or `skipped` with a `reason` (`mail_unit_conflict`, `mail_port_in_use`) and nothing changed.
 pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError> {
-    if exec(project, name, 30, &["test", "-x", PROXYD]).is_err() {
-        return Err(ActionError::coded(
-            "instance.host_unavailable",
-            format_args!("{name} has no {PROXYD}"),
-        ));
-    }
     let wanted = units(t.prefix, t.host, t.smtp_port);
     let mut changed = Vec::new();
     for (unit, content) in &wanted {
@@ -265,35 +259,68 @@ pub fn proxy(project: &str, name: &str, t: &Target) -> Result<Value, ActionError
         Ok(parse_show(&exec(project, name, 30, &argv)?))
     };
     let every = all_units(t.prefix);
-    let rows = show(&every)?;
+    // Run the 5 read-only guest checks (proxyd presence, systemctl show, ss, and both socket enablement links) in one
+    // exec so an already-configured container needs only one round-trip.
+    let probe_script = r#"
+set -eu
+proxyd=$1 wants=$2 s1=$3 s2=$4
+shift 4
+if [ ! -x "$proxyd" ]; then
+    printf 'NO_PROXYD\n'
+    exit 0
+fi
+printf 'OK_PROXYD\n'
+systemctl show --property=Id --property=ActiveState --property=Listen --property=UnitFileState --property=LoadState --property=FragmentPath --property=DropInPaths -- "$@"
+printf '\n===ORBIT_MAIL_SS===\n'
+ss -H -ltn '( sport = :1025 or sport = :2525 )'
+printf '\n===ORBIT_MAIL_LINKS===\n'
+for sock in "$s1" "$s2"; do
+    p="$wants/$sock"
+    if [ -L "$p" ]; then printf 'link:%s\n' "$(readlink -- "$p")"
+    elif [ -e "$p" ]; then printf 'other\n'
+    else printf 'absent\n'; fi
+done
+"#;
+    let mut probe_argv = vec![
+        "sh",
+        "-c",
+        probe_script,
+        "sh",
+        PROXYD,
+        WANTS,
+        names[0].as_str(),
+        names[1].as_str(),
+    ];
+    probe_argv.extend(every.iter().map(String::as_str));
+    let probed = exec(project, name, 30, &probe_argv)?;
+    let Some((first_line, rest)) = probed.split_once('\n') else {
+        return Err(ActionError::coded(
+            "instance.host_unavailable",
+            format_args!("{name} mail probe returned unexpected output"),
+        ));
+    };
+    if first_line.trim() == "NO_PROXYD" {
+        return Err(ActionError::coded(
+            "instance.host_unavailable",
+            format_args!("{name} has no {PROXYD}"),
+        ));
+    }
+    let (show_out, after_show) = rest
+        .split_once("\n===ORBIT_MAIL_SS===\n")
+        .ok_or_else(|| ActionError::from("mail probe missing ss section"))?;
+    let (ss, links_out) = after_show
+        .split_once("\n===ORBIT_MAIL_LINKS===\n")
+        .ok_or_else(|| ActionError::from("mail probe missing links section"))?;
+    let rows = parse_show(show_out);
     if every.iter().any(|u| !owned_fragment(&rows, u)) {
         return Ok(json!({"status": "skipped", "reason": "mail_unit_conflict", "units": []}));
     }
-    let ss = exec(
-        project,
-        name,
-        30,
-        &["ss", "-H", "-ltn", "( sport = :1025 or sport = :2525 )"],
-    )?;
-    if port_in_use(&ss, &rows, t.prefix) {
+    if port_in_use(ss, &rows, t.prefix) {
         return Ok(json!({"status": "skipped", "reason": "mail_port_in_use", "units": []}));
     }
     let mut unlinked = Vec::new();
-    for socket in &names {
-        let link = format!("{WANTS}/{socket}");
-        let found = exec(
-            project,
-            name,
-            30,
-            &[
-                "sh",
-                "-c",
-                "if [ -L \"$1\" ]; then printf 'link:%s' \"$(readlink -- \"$1\")\"; elif [ -e \"$1\" ]; then printf other; else printf absent; fi",
-                "sh",
-                &link,
-            ],
-        )?;
-        match enablement(&found, socket) {
+    for (socket, found) in names.iter().zip(links_out.lines()) {
+        match enablement(found, socket) {
             Enablement::Linked => {}
             Enablement::Absent => unlinked.push(socket.clone()),
             Enablement::Foreign => {

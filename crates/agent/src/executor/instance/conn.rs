@@ -230,7 +230,7 @@ else
     fi
 fi
 if [ ! -L "$wants_dir/$unit" ]; then
-    systemctl enable --quiet -- "$unit"
+    systemctl enable --no-reload --quiet -- "$unit"
 fi
 if [ "$changed" = 1 ]; then
     systemctl restart -- "$unit"
@@ -997,7 +997,7 @@ mod tests {
             [
                 "loginctl enable-linger agent",
                 "systemctl daemon-reload",
-                "systemctl enable --quiet -- conn-server.service",
+                "systemctl enable --no-reload --quiet -- conn-server.service",
                 "systemctl restart -- conn-server.service",
             ]
         );
@@ -1050,7 +1050,7 @@ mod tests {
             not_loaded,
             [
                 "systemctl daemon-reload",
-                "systemctl enable --quiet -- conn-server.service",
+                "systemctl enable --no-reload --quiet -- conn-server.service",
                 "systemctl start -- conn-server.service",
             ]
         );

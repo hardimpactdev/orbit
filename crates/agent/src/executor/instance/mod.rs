@@ -509,7 +509,7 @@ fn address(project: &str, name: &str) -> Result<String, String> {
         if Instant::now() >= deadline {
             return Err(format!("container {name} got no IPv4 address within 60s"));
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -701,38 +701,26 @@ fn bridge_gateway(s: &Settings) -> Result<String, String> {
 }
 
 fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for unit in units {
-        loop {
-            if exec(
-                project,
-                name,
-                15,
-                &["systemctl", "is-active", "--quiet", "--", unit],
-            )
-            .is_ok()
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("{unit} did not become active within 30s"));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
+    if units.is_empty() {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn wait_port(project: &str, name: &str, port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let probe = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
-    while exec(project, name, 10, &["bash", "-c", &probe]).is_err() {
-        if Instant::now() >= deadline {
-            return Err(format!("nothing answers on port {port} within 30s"));
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    Ok(())
+    let script = r#"
+for i in $(seq 1 600); do
+    if systemctl is-active --quiet -- "$@"; then
+        exit 0
+    fi
+    sleep 0.05
+done
+for u in "$@"; do
+    if ! systemctl is-active --quiet -- "$u"; then
+        printf '%s did not become active within 30s\n' "$u" >&2
+        exit 1
+    fi
+done
+"#;
+    let mut argv = vec!["sh", "-c", script, "sh"];
+    argv.extend(units.iter().map(String::as_str));
+    exec(project, name, 45, &argv).map(drop)
 }
 
 /// One snapshot of the container, `present` or `absent`.

@@ -14,6 +14,7 @@ use orbit_proto::ActionError;
 
 use super::conn;
 use super::incus::incus_error;
+use crate::executor::processes::unit::marked as process_marked;
 use crate::executor::schedules;
 
 /// Where systemd links a unit enabled at boot, and the names of the prefix's units it may hold there.
@@ -36,6 +37,8 @@ const BOOT_LINKS: [(&str, &str, &str); 2] = [
 pub trait Stopped {
     /// The names in folder `dir`; none when it is not there.
     fn list(&mut self, dir: &str) -> Result<Vec<String>, String>;
+    /// The text of file `path`, or `None` when it is absent.
+    fn read(&mut self, path: &str) -> Result<Option<String>, String>;
     /// Removes the file or link at `path` itself, or the folder at `path` with its tree.
     fn remove(&mut self, path: &str) -> Result<(), String>;
 }
@@ -73,11 +76,44 @@ pub fn disable_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<Vec<Str
     Ok(removed)
 }
 
-/// Disables inherited boot units and removes Schedule artifacts while the container is stopped.
+/// Disables inherited boot units and removes Schedule and Process artifacts while the container is stopped.
 pub fn prepare_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
     disable_boot_units(fs, prefix)
         .and_then(|_| purge_schedules(fs, prefix))
+        .and_then(|_| purge_processes(fs, prefix))
         .map_err(|error| ActionError::coded("schedule.container_clone_cleanup_failed", error))
+}
+
+/// Removes inherited `<prefix>-process-<id>-<name>.service` unit files carrying Orbit's process marker and their
+/// environment folders while the copy is stopped, so `processes` does not have to disable/delete/reload them after
+/// boot.
+fn purge_processes(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
+    let unit_prefix = format!("{prefix}-process-");
+    let env_root = format!("/etc/{prefix}/processes");
+    for name in fs.list("/etc/systemd/system")? {
+        let Some((id, process_name)) = name
+            .strip_prefix(&unit_prefix)
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        let Some(id) = id.parse::<u64>().ok().filter(|id| *id > 0) else {
+            continue;
+        };
+        if !orbit_proto::is_process_name(process_name) {
+            continue;
+        }
+        let path = format!("/etc/systemd/system/{name}");
+        if fs
+            .read(&path)?
+            .is_some_and(|text| process_marked(&text, id))
+        {
+            fs.remove(&path)?;
+            fs.remove(&format!("{env_root}/{id}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn purge_schedules(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
@@ -128,6 +164,15 @@ impl Stopped for Container<'_> {
         Local::default()
             .list_files(path, Instant::now() + Duration::from_secs(60))
             .map_err(incus_error)
+    }
+
+    fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+        let path = FilePath::new(self.project, self.name, path).map_err(incus_error)?;
+        let mut bytes = Vec::new();
+        Ok(Local::default()
+            .get_file(path, &mut bytes, Instant::now() + Duration::from_secs(60))
+            .map_err(incus_error)?
+            .map(|_| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     fn remove(&mut self, path: &str) -> Result<(), String> {
@@ -202,13 +247,18 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         dirs: BTreeMap<String, Vec<String>>,
+        files: BTreeMap<String, String>,
     }
 
     impl Stopped for Fake {
         fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
             Ok(self.dirs.get(dir).cloned().unwrap_or_default())
         }
+        fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+            Ok(self.files.get(path).cloned())
+        }
         fn remove(&mut self, path: &str) -> Result<(), String> {
+            self.files.remove(path);
             if self.dirs.remove(path).is_none()
                 && let Some((dir, name)) = path.rsplit_once('/')
                 && let Some(names) = self.dirs.get_mut(dir)
@@ -386,6 +436,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stopped_copy_purges_inherited_marked_processes_and_keeps_unmarked_units() {
+        let mut fake = seed();
+        fake.dirs.insert(
+            "/etc/systemd/system".into(),
+            vec![
+                "orbit-process-7-queue.service".into(),
+                "orbit-process-9-foreign.service".into(),
+                "orbit-frankenphp.service".into(),
+            ],
+        );
+        fake.files.insert(
+            "/etc/systemd/system/orbit-process-7-queue.service".into(),
+            "[Unit]\nX-Orbit-Process-ID=7\n".into(),
+        );
+        fake.files.insert(
+            "/etc/systemd/system/orbit-process-9-foreign.service".into(),
+            "[Unit]\nDescription=Not Orbit\n".into(),
+        );
+        fake.dirs
+            .insert("/etc/orbit/processes/7".into(), vec!["abc.env".into()]);
+
+        prepare_boot_units(&mut fake, "orbit").unwrap();
+        assert_eq!(
+            fake.dirs["/etc/systemd/system"],
+            ["orbit-process-9-foreign.service", "orbit-frankenphp.service"]
+        );
+        assert!(!fake.dirs.contains_key("/etc/orbit/processes/7"));
     }
 
     #[test]
