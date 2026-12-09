@@ -24,10 +24,23 @@ use crate::{
 const MAX_JSON: usize = 32 * 1024 * 1024;
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
-/// Conn and task runners can pass these values to Grok. The token is only a bridge credential.
+/// Conn and task runners pass these values to Claude, Codex, and Grok. The token is only a bridge credential.
 pub fn container_environment(gateway: std::net::Ipv4Addr, token: &str) -> String {
     format!(
-        "GROK_MODELS_BASE_URL=http://{gateway}:{PORT}/v1\nGROK_AUTH_PROVIDER_COMMAND='printf %s \"$ROUTER_TOKEN\"'\nROUTER_TOKEN={token}\n"
+        concat!(
+            "ANTHROPIC_BASE_URL=http://{gateway}:{port}\n",
+            "ANTHROPIC_AUTH_TOKEN={token}\n",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n",
+            "DISABLE_TELEMETRY=1\n",
+            "DISABLE_ERROR_REPORTING=1\n",
+            "ORBIT_MODEL_KEY={token}\n",
+            "GROK_MODELS_BASE_URL=http://{gateway}:{port}/v1\n",
+            "GROK_AUTH_PROVIDER_COMMAND='printf %s \"$ROUTER_TOKEN\"'\n",
+            "ROUTER_TOKEN={token}\n",
+        ),
+        gateway = gateway,
+        port = PORT,
+        token = token,
     )
 }
 

@@ -137,12 +137,41 @@ pub fn files(
     Ok(files)
 }
 
+const LEGACY_RUNTIME_MARKER: &str = "# Managed by Orbit.";
+
+fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
+    if prefix == "orbit" {
+        &[]
+    } else {
+        // Legacy `90-orbit-runtime.*` sorts after `90-orbit-omega-runtime.*` and overwrites PATH and proxy settings.
+        &[
+            "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
+            "/etc/profile.d/90-orbit-runtime.sh",
+        ]
+    }
+}
+
 /// Writes this node's [`files`] into container `name`.
 pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
     let s = ctx.roles.effective();
     super::github::rebind(&s.prefix, project, name)?;
     let gateway = bridge_gateway(&s)?;
     sync_model_env(ctx, project, name)?;
+    let client = orbit_incus::Local::default();
+    for stale in stale_runtime_files(&s.prefix) {
+        let managed = incus::pull_file(project, name, stale)?
+            .is_some_and(|(bytes, _)| bytes.starts_with(LEGACY_RUNTIME_MARKER.as_bytes()));
+        if managed {
+            let path =
+                orbit_incus::FilePath::new(project, name, stale).map_err(incus::incus_error)?;
+            client
+                .delete_file(
+                    path,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                )
+                .map_err(incus::incus_error)?;
+        }
+    }
     for file in files(&s, &gateway, s.mailpit_smtp_port, web)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
@@ -245,5 +274,17 @@ mod tests {
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );
+    }
+
+    #[test]
+    fn non_default_prefix_clears_legacy_orbit_runtime_drop_ins() {
+        assert_eq!(
+            stale_runtime_files("orbit-omega"),
+            &[
+                "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
+                "/etc/profile.d/90-orbit-runtime.sh",
+            ]
+        );
+        assert!(stale_runtime_files("orbit").is_empty());
     }
 }

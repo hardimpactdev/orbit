@@ -14,7 +14,9 @@ pub fn model_files(config: Option<(Ipv4Addr, &str)>) -> [(&'static str, Option<S
         (
             MODEL_DROP_IN,
             config.map(|_| {
-                format!("[Service]\nEnvironmentFile=-{MODEL_ENV}\nUnsetEnvironment=XAI_API_KEY\n")
+                format!(
+                    "[Service]\nEnvironmentFile=-{MODEL_ENV}\nUnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY\n"
+                )
             }),
         ),
     ]
@@ -41,10 +43,17 @@ mod tests {
         };
         assert!(apply(None).is_empty());
         let enabled = apply(Some((Ipv4Addr::new(10, 253, 7, 1), "fixture")));
+        assert!(enabled[MODEL_ENV].contains("ANTHROPIC_BASE_URL=http://10.253.7.1:8319\n"));
+        assert!(enabled[MODEL_ENV].contains("ANTHROPIC_AUTH_TOKEN=fixture\n"));
+        assert!(enabled[MODEL_ENV].contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n"));
+        assert!(enabled[MODEL_ENV].contains("ORBIT_MODEL_KEY=fixture\n"));
         assert!(enabled[MODEL_ENV].contains("GROK_MODELS_BASE_URL=http://10.253.7.1:8319/v1"));
         assert!(enabled[MODEL_ENV].contains("GROK_AUTH_PROVIDER_COMMAND="));
         assert!(enabled[MODEL_ENV].contains("ROUTER_TOKEN=fixture"));
-        assert!(enabled[MODEL_DROP_IN].contains("UnsetEnvironment=XAI_API_KEY"));
+        assert!(
+            enabled[MODEL_DROP_IN]
+                .contains("UnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY")
+        );
         assert!(apply(None).is_empty());
     }
 }

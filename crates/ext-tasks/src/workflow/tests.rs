@@ -391,3 +391,70 @@ async fn task_orchestration_reuses_the_configured_agents_across_subtasks(_app: A
         }
     }
 }
+
+#[laravel::test(app = app)]
+async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Application) {
+    tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(Commit::parse(HEAD).unwrap()),
+        &format!("Independently review checked commit {HEAD}."),
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (_, thread) = accept(group.id, "review-1", Role::Reviewer, HEAD).await;
+
+    let failed = Observation {
+        instance_id: 1,
+        event_id: "failed-review-1".into(),
+        thread_id: thread,
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::TurnFailed {
+            run_id: "review-1".into(),
+            error_class: Some("provider_error".into()),
+            error_code: None,
+        },
+    };
+    let turn = prepare(group.id, &failed).await.unwrap().unwrap();
+    tasks::transaction(async || advance(group.id, &failed, turn).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks::find(group.id)
+            .await
+            .unwrap()
+            .attention
+            .unwrap()
+            .reason,
+        AttentionReason::TurnFailed
+    );
+
+    assert!(
+        tasks::transaction(async || prepare_start(group.id).await)
+            .await
+            .unwrap()
+    );
+    let requeued = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = requeued.step else {
+        panic!("expected active reviewer agent");
+    };
+    assert_eq!(active.candidate.as_ref().map(Commit::as_str), Some(HEAD));
+    let Turn::Pending { prompt, .. } = active.turn else {
+        panic!("expected Turn::Pending after TurnFailed retry");
+    };
+    assert!(prompt.contains(HEAD), "{prompt}");
+    assert_eq!(store::agent(active.id).await.unwrap().state, "working");
+}

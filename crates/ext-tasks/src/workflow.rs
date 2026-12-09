@@ -481,10 +481,9 @@ async fn queue(
     })
 }
 
-pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
-    // The provisioning Operation owns the task lock until this handoff finishes.
-    tasks::transaction(async || {
-        if store::workflow(task).await?.is_none() {
+async fn prepare_start(task: i64) -> HostResult<bool> {
+    match store::workflow(task).await? {
+        None => {
             let group = tasks::find(task).await?;
             let subtask = next_subtask(task).await?;
             let work = subtask.as_ref().unwrap_or(&group);
@@ -499,6 +498,51 @@ pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
             )
             .await?;
             store::save(task, &workflow).await?;
+            Ok(true)
+        }
+        Some(mut workflow) => {
+            let group = tasks::find(task).await?;
+            if group
+                .attention
+                .as_ref()
+                .is_some_and(|attention| attention.reason == AttentionReason::TurnFailed)
+                && let Step::Agent(active) = &mut workflow.step
+                && matches!(active.turn, Turn::Accepted { terminal: true, .. })
+            {
+                let work = tasks::find(workflow.work).await?;
+                let project = tasks_store::project(group.project_id).await?;
+                let instruction = match &active.candidate {
+                    Some(commit) => format!(
+                        "Retry the previous failed turn and independently review checked commit {}.",
+                        commit.as_str(),
+                    ),
+                    None => "Retry the previous failed turn and implement the requested work."
+                        .to_owned(),
+                };
+                active.nudged = false;
+                active.turn = Turn::Pending {
+                    request_id: Uuid::new_v4(),
+                    prompt: prompt(
+                        &group,
+                        &work,
+                        &instruction,
+                        project.as_ref().and_then(|p| p.instructions.as_deref()),
+                    ),
+                    event_id: None,
+                };
+                store::state(active.id, AgentState::Working).await?;
+                store::save(task, &workflow).await?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+}
+
+pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    // The provisioning Operation owns the task lock until this handoff finishes.
+    tasks::transaction(async || {
+        if prepare_start(task).await? {
             changed(task).await?;
         }
         Ok(())
