@@ -269,14 +269,49 @@ async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     Ok(n)
 }
 
-async fn ensure_ingress_free(node: &str) -> ApiResult<()> {
-    if db::role_relocation_running("ingress", Some(node)).await? {
+/// Keeps the set of public sites being moved stable. A new private site can stay
+/// on the source when another active role will continue serving it.
+pub(crate) async fn guard_ingress_route_addition(node: &str, publication: &str) -> ApiResult<()> {
+    if rdb::ingress_leaving(node).await?
+        && (publication == "public"
+            || !db::get_node(node).await?.is_some_and(|node| {
+                node.roles.iter().any(|r| {
+                    r.status == "active"
+                        && r.role != "ingress"
+                        && CADDY_ROLES.contains(&r.role.as_str())
+                })
+            }))
+    {
         return Err(ApiError::conflict(
             "operation.target_busy",
-            "Ingress is being relocated on this Node.",
+            "The Route would change the sites moving with ingress.",
         ));
     }
     Ok(())
+}
+
+/// A Cluster member can serve its Cluster's private domain as well as the fleet suffix.
+pub(crate) async fn private_domain(domain: &str, suffix: &str, node: &str) -> db::Result<bool> {
+    let under = |suffix: &str| {
+        domain
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+    };
+    Ok(under(suffix)
+        || db::clusters::for_member(node)
+            .await?
+            .and_then(|cluster| cluster.tld)
+            .is_some_and(|suffix| under(&suffix)))
+}
+
+async fn require_private_domain(domain: &str, suffix: &str, node: &str) -> ApiResult<()> {
+    if private_domain(domain, suffix, node).await? {
+        return Ok(());
+    }
+    Err(ApiError::validation(
+        "domain",
+        format!("a private domain must end in .{suffix} or the Node's Cluster suffix"),
+    ))
 }
 
 /// Keep the Router's private hostname and member set consistent with the Cluster record.
@@ -304,7 +339,7 @@ pub(crate) async fn guard_private_routing(node: &str) -> ApiResult<bool> {
     Ok(false)
 }
 
-fn route_key(id: i64) -> Key {
+pub(crate) fn route_key(id: i64) -> Key {
     Key::new(ResourceKind::Route, id.to_string())
 }
 
@@ -380,12 +415,6 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
         return Err(ApiError::validation(
             "publication",
             "publication must be private or public",
-        ));
-    }
-    if publication == "private" && !domain.ends_with(&format!(".{suffix}")) {
-        return Err(ApiError::validation(
-            "domain",
-            format!("a private domain must end in .{suffix}"),
         ));
     }
     if b.process_id.is_some() || b.ingress_node_id.is_some() {
@@ -508,9 +537,12 @@ async fn create_operation(state: &AppState, body: CreateBody) -> ApiResult<db::O
         servable(&target)?;
         new.node = target.node;
     }
-    serving_node(state, &new.node).await?;
     let (route, routed, op) = super::transaction(async || {
-        ensure_ingress_free(&new.node).await?;
+        if new.publication == "private" {
+            require_private_domain(&new.domain, &state.domain_suffix, &new.node).await?;
+        }
+        serving_node(state, &new.node).await?;
+        guard_ingress_route_addition(&new.node, &new.publication).await?;
         let routed = new.publication == "private" && guard_private_routing(&new.node).await?;
         if let Some(instance) = new.instance_id {
             ensure_instances_free(&[instance]).await?;
@@ -670,7 +702,6 @@ async fn destroy_operation(
         if route.publication == "private" && route.status == "active" {
             guard_private_routing(&route.node).await?;
         }
-        ensure_ingress_free(&route.node).await?;
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         let previous = route.status.clone();
@@ -746,7 +777,7 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
 
 // ---- update ----
 
-const UPDATE_KEYS: [&str; 3] = ["domain", "publication", "web_root"];
+const UPDATE_KEYS: [&str; 4] = ["domain", "publication", "web_root", "upstream"];
 
 /// route:update (Orbit's `UpdateRouteRequest`): a new domain or publication, then the node's Caddy renders it again.
 /// `web_root` is accepted only as null: a Route serves its Instance's own root or its upstream, as on create.
@@ -797,7 +828,15 @@ async fn update(
             })?
             .to_owned(),
     };
-    let op = start_update(&state, route, domain, publication).await?;
+    let upstream = body
+        .get("upstream")
+        .map(|value| {
+            value.as_str().and_then(normalize_upstream).ok_or_else(|| {
+                ApiError::validation("upstream", "Use an HTTP or HTTPS upstream with no path.")
+            })
+        })
+        .transpose()?;
+    let op = start_update(&state, route, domain, publication, upstream).await?;
     Ok(accepted(op))
 }
 
@@ -807,50 +846,70 @@ pub(crate) async fn start_update(
     route: Route,
     domain: String,
     publication: String,
+    upstream: Option<String>,
 ) -> ApiResult<db::Operation> {
     assert_user_managed(&route)?;
-    if publication == "private" && !domain.ends_with(&format!(".{}", state.domain_suffix)) {
-        return Err(ApiError::validation(
-            "domain",
-            format!("a private domain must end in .{}", state.domain_suffix),
-        ));
-    }
     assert_domain_available(&domain, &state.domain_suffix)?;
     require_active(&route)?;
-    serving_node(state, &route.node).await?;
     let (route, routed, op) = super::transaction(async || {
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
         assert_user_managed(&route)?;
         require_active(&route)?;
+        if upstream.is_some() && (route.instance_id.is_some() || route.upstream.is_none()) {
+            return Err(ApiError::validation(
+                "upstream",
+                "Only a custom proxy Route can change its upstream.",
+            ));
+        }
+        if publication == "private" {
+            require_private_domain(&domain, &state.domain_suffix, &route.node).await?;
+        }
+        serving_node(state, &route.node).await?;
         let routed = (route.publication == "private" || publication == "private")
             && (route.domain != domain || route.publication != publication)
             && guard_private_routing(&route.node).await?;
-        ensure_ingress_free(&route.node).await?;
+        if publication == "public" && route.publication != "public" {
+            guard_ingress_route_addition(&route.node, &publication).await?;
+        }
         ensure_route_free(state, route.id)?;
         ensure_instances_free(route.instance_id.as_slice()).await?;
         if rdb::domain_taken(&domain, Some(route.id)).await? {
             return Err(domain_conflict(&domain));
         }
-        let input = json!({"route_id": route.id, "domain": domain, "publication": publication,
+        let mut input = json!({"route_id": route.id, "domain": domain, "publication": publication,
             "instance_id": route.instance_id,
             "previous": {"domain": route.domain, "publication": route.publication}});
+        if let Some(upstream) = &upstream {
+            input["upstream"] = json!(upstream);
+        }
         let op = operations::record(&route.node, kind::UPDATE, input).await?;
         Ok((route, routed, op))
     })
     .await?;
+    let switch = route.domain == domain && route.publication == publication && upstream.is_some();
     let mut candidate = route;
     let previous_domain = std::mem::replace(&mut candidate.domain, domain);
     candidate.publication = publication;
+    if upstream.is_some() {
+        candidate.upstream = upstream;
+    }
     candidate.web_root = None;
-    Change::Update { previous_domain }.run(state, op.clone(), candidate, routed);
+    Change::Update {
+        previous_domain,
+        switch,
+    }
+    .run(state, op.clone(), candidate, routed);
     Ok(op)
 }
 
 enum Change {
     Create,
-    Update { previous_domain: String },
+    Update {
+        previous_domain: String,
+        switch: bool,
+    },
     Target,
 }
 
@@ -891,14 +950,30 @@ impl Change {
         let creating = matches!(self, Self::Create);
         let publishing = [route.id];
         let publishing = if creating { publishing.as_slice() } else { &[] };
-        let caddy =
-            match converge_step(state, &route.node, publishing, Some(&route), "forward").await {
-                Ok(caddy) => caddy,
-                Err(error) => {
-                    self.fail_create(&route).await?;
-                    return Err(error);
-                }
-            };
+        let send = if matches!(self, Self::Update { switch: true, .. }) {
+            let _send = claim_send(state, &route.node).await?;
+            let upstream = route.upstream.clone().ok_or("proxy upstream missing")?;
+            operations::send_step(
+                state,
+                &route.node,
+                action::ROUTE_CADDY_SWITCH,
+                "forward",
+                json!(orbit_proto::ingress::Switch {
+                    id: route.id,
+                    upstream
+                }),
+            )
+            .await
+        } else {
+            converge_step(state, &route.node, publishing, Some(&route), "forward").await
+        };
+        let caddy = match send {
+            Ok(caddy) => caddy,
+            Err(error) => {
+                self.fail_create(&route).await?;
+                return Err(error);
+            }
+        };
         let mut published = PublishedRoute {
             change: self,
             route,
@@ -927,7 +1002,9 @@ impl Change {
 
 impl PublishedRoute {
     fn app_url_instance(&self) -> Option<i64> {
-        if let Change::Update { previous_domain } = &self.change
+        if let Change::Update {
+            previous_domain, ..
+        } = &self.change
             && *previous_domain == self.route.domain
         {
             return None;
@@ -940,7 +1017,9 @@ impl PublishedRoute {
             return Ok(false);
         };
         self.set_instance_domain = match &self.change {
-            Change::Update { previous_domain } => i.domain.as_ref() == Some(previous_domain),
+            Change::Update {
+                previous_domain, ..
+            } => i.domain.as_ref() == Some(previous_domain),
             Change::Create | Change::Target => true,
         };
         if i.status != idb::status::ACTIVE {
@@ -992,7 +1071,7 @@ impl PublishedRoute {
         match self.change {
             Change::Create => rdb::set_status(route.id, "active", now).await?,
             Change::Update { .. } => {
-                if !rdb::update(route.id, &route.domain, &route.publication, None, now).await? {
+                if !rdb::update(route, now).await? {
                     return Err(laravel::Error::msg("Route domain reservation lost"));
                 }
             }
@@ -1053,7 +1132,6 @@ async fn target_set(
                 ApiError::not_found(format!("instance {} not found", body.instance_id))
             })?;
         check_target(&route, &target).await?;
-        ensure_ingress_free(&route.node).await?;
         ensure_route_free(&state, route.id)?;
         let mut touched = vec![target.id];
         touched.extend(route.instance_id.filter(|&previous| previous != target.id));
@@ -1197,14 +1275,8 @@ async fn converge_node(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     serving_node(&state, &body.node).await?;
-    let op = super::transaction(async || {
-        ensure_ingress_free(&body.node).await?;
-        Ok(
-            operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node}))
-                .await?,
-        )
-    })
-    .await?;
+    let op =
+        operations::record(&body.node, kind::CADDY_CONVERGE, json!({"node": body.node})).await?;
     let node = body.node.clone();
     operations::run(&state, op.clone(), move |s| async move {
         converge(&s, &node, &[], None).await
@@ -1297,7 +1369,10 @@ async fn converge_with(
     converge_locked(state, node, publishing, candidate, step).await
 }
 
-async fn claim_send(state: &AppState, node: &str) -> Result<crate::locks::Claim, JobError> {
+pub(crate) async fn claim_send(
+    state: &AppState,
+    node: &str,
+) -> Result<crate::locks::Claim, JobError> {
     // One send to the node at a time, computed under the same claim: the node applies the sets in the order they were
     // computed. Held only for this send.
     state
@@ -1322,10 +1397,13 @@ async fn converge_locked(
 ) -> JobResult {
     let current = operations::current_operation();
     let (sites, keep) = {
+        // After a stage drops out, its sites are gone or already in the committed Routes.
+        let staged = rdb::staged_ingress_routes(node).await.map_err(db_err)?;
         let all = rdb::on_node(node).await.map_err(db_err)?;
         // Another running Operation changes these Routes: the node keeps them as it serves them.
         let held = |r: &Route| {
-            state.locks.held_by_other(&route_key(r.id), current)
+            staged.contains(&r.id)
+                || state.locks.held_by_other(&route_key(r.id), current)
                 || r.instance_id.is_some_and(|i| {
                     state
                         .locks
@@ -1335,7 +1413,11 @@ async fn converge_locked(
         let (kept, own): (Vec<Route>, Vec<Route>) = all.into_iter().partition(|r| {
             !publishing.contains(&r.id) && candidate.is_none_or(|next| next.id != r.id) && held(r)
         });
-        let keep: Vec<i64> = kept.iter().map(|r| r.id).collect();
+        let mut keep: Vec<i64> = kept.iter().map(|r| r.id).collect();
+        // Staged ingress sites live on the destination before their Route rows move there.
+        keep.extend(staged);
+        keep.sort_unstable();
+        keep.dedup();
         let routes = published(own, publishing);
         let mut sites = Vec::with_capacity(routes.len());
         for stored in &routes {

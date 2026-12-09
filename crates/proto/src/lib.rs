@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 mod action_error;
 pub use action_error::{ACTION_FAILED, ActionError};
+pub mod ingress;
 
 pub mod apt_repository;
 pub mod cluster;
@@ -297,8 +298,8 @@ pub mod database_limits {
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
 }
 
-/// How long a staged ingress publication waits for public HTTPS to reach the destination.
-pub const INGRESS_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// How long ingress waits for public HTTPS and DNS cache expiry before it gives up.
+pub const INGRESS_CUTOVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 pub mod action {
     /// Answers with the hostname and uptimes.
@@ -327,6 +328,8 @@ pub mod action {
     /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
+    pub const ROUTE_CADDY_SWITCH: &str = "route.caddy_switch";
+    pub const ROUTE_INGRESS_WATCH: &str = "route.ingress_watch";
     /// Installs managed Caddy on a candidate and applies its sealed Fleet PKI.
     pub const CLUSTER_ROUTER_PREPARE: &str = "cluster.router_prepare";
     /// Applies Cluster routing and source rules to managed Caddy.
@@ -532,6 +535,9 @@ pub mod action {
         CLUSTER_CADDY_CONFIGURE,
         CLUSTER_ROUTER_PROBE,
         ROUTE_CADDY_CONVERGE,
+        ROUTE_CADDY_CHANGE,
+        ROUTE_CADDY_SWITCH,
+        ROUTE_INGRESS_WATCH,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,
         DATABASE_REGISTER,

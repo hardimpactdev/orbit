@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     AppState,
+    api::routes as route_api,
     db::{self, Operation, routes, websockets},
     locks::{Claim, Key, ResourceKind},
 };
@@ -42,22 +43,6 @@ pub async fn job(state: AppState, op: Operation, _nodes: Claim) -> JobResult {
         .as_str()
         .ok_or("relocation has no source")?;
     let to = &op.node;
-    // Serialize the ingress handoff with full route publication on both nodes, including
-    // publication by Instance jobs. Acquiring the two keys together also orders resumed work.
-    let _publication = if role == "ingress" {
-        Some(
-            state
-                .locks
-                .claim(
-                    [from, to].map(|n| Key::new(ResourceKind::RouteSend, n)),
-                    None,
-                )
-                .await
-                .map_err(|_| "the route publishers stayed busy")?,
-        )
-    } else {
-        None
-    };
     let route_ids = ids(&op.input, "route_ids");
     let instance_ids = ids(&op.input, "instance_ids");
     let movement = Movement {
@@ -101,11 +86,15 @@ fn ids(input: &Value, field: &str) -> Vec<i64> {
         .collect()
 }
 
-pub(super) fn held_instances(input: &Value) -> Vec<Key> {
+pub(super) fn held_keys(input: &Value) -> impl Iterator<Item = Key> {
     ids(input, "instance_ids")
         .into_iter()
         .map(super::instances::instance_key)
-        .collect()
+        .chain(
+            ids(input, "route_ids")
+                .into_iter()
+                .map(route_api::route_key),
+        )
 }
 
 struct Movement<'a> {
@@ -134,6 +123,7 @@ impl Movement<'_> {
         let mut target = install_role(state, to, role).await?;
         orbit_redact::redact_command_output(action::ROLE_ADD, &mut target);
         let mut registry = Value::Null;
+        let mut watch = Value::Null;
         match role {
             "websocket" => {
                 let order = step_order_id(action::WEBSOCKET_LISTENER, "role-websocket");
@@ -147,35 +137,38 @@ impl Movement<'_> {
                 self.rebind_instances(false).await?;
             }
             "ingress" if !self.route_ids.is_empty() => {
-                let mut sites = Vec::with_capacity(self.route_ids.len());
-                for &id in self.route_ids {
-                    let route = routes::get(id)
-                        .await
-                        .map_err(db_err)?
-                        .filter(|r| {
-                            r.node == from
-                                && r.status == "active"
-                                && r.publication == "public"
-                                && r.instance_id.is_none()
-                                && r.upstream.is_some()
-                        })
-                        .ok_or_else(|| format!("public Route {id} changed during relocation"))?;
-                    sites.extend(crate::api::routes::site(&route, None)?);
+                let (sites, names) = self.ingress_sites(from).await?;
+                let check =
+                    super::current_operation().ok_or("ingress relocation has no Operation")?;
+                {
+                    // A previously computed full projection must reach Caddy before we stage new sites.
+                    let _send = route_api::claim_send(state, to).await?;
+                    record_step("target.publishing", &json!({})).await?;
+                    send_step(
+                        state,
+                        to,
+                        action::ROUTE_CADDY_CHANGE,
+                        "publish",
+                        json!({"sites": sites, "remove": [], "check": check}),
+                    )
+                    .await?;
                 }
-                record_step("target.publishing", &json!({})).await?;
-                send_step(
+                watch = send_step(
                     state,
                     to,
-                    action::ROUTE_CADDY_CHANGE,
-                    "publish",
-                    json!({"sites": sites, "remove": [], "check": super::current_operation()}),
+                    action::ROUTE_INGRESS_WATCH,
+                    "watch",
+                    json!(orbit_proto::ingress::Watch { names, check }),
                 )
                 .await?;
             }
             _ => {}
         }
-        let result =
+        let mut result =
             json!({"role": role, "from": from, "to": to, "target": target, "registry": registry});
+        if !watch.is_null() {
+            result["watch"] = watch;
+        }
         db::transaction(async |_| {
             let now = Utc::now();
             for &id in self.route_ids {
@@ -236,6 +229,27 @@ impl Movement<'_> {
         .await
     }
 
+    async fn ingress_sites(&self, owner: &str) -> Result<(Vec<Value>, Vec<String>), JobError> {
+        let mut sites = Vec::with_capacity(self.route_ids.len());
+        let mut names = Vec::with_capacity(self.route_ids.len());
+        for &id in self.route_ids {
+            let route = routes::get(id)
+                .await
+                .map_err(db_err)?
+                .filter(|r| {
+                    r.node == owner
+                        && r.status == "active"
+                        && r.publication == "public"
+                        && r.instance_id.is_none()
+                        && r.upstream.is_some()
+                })
+                .ok_or_else(|| format!("public Route {id} changed during relocation"))?;
+            sites.extend(route_api::site(&route, None)?);
+            names.push(route.domain);
+        }
+        Ok((sites, names))
+    }
+
     async fn retire(&self) -> JobResult {
         let Self {
             state, role, from, ..
@@ -256,6 +270,15 @@ impl Movement<'_> {
             && !self.route_ids.is_empty()
             && load_step("source.withdrawn").await?.is_none()
         {
+            let (sites, _) = self.ingress_sites(self.to).await?;
+            send_step(
+                state,
+                self.to,
+                action::ROUTE_CADDY_CHANGE,
+                "unmark-target",
+                json!({"sites": sites, "remove": []}),
+            )
+            .await?;
             self.withdraw(from, "unpublish-source").await?;
             record_step("source.withdrawn", &json!({})).await?;
         }

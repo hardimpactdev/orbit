@@ -331,20 +331,21 @@ async fn clone(
             Utc::now(),
         )
         .await?;
-        let suffix = format!(".{}", state.domain_suffix);
         let route = rdb::NewRoute {
             domain: domain.clone(),
-            publication: if domain.ends_with(&suffix) {
-                "private"
-            } else {
-                "public"
-            }
-            .into(),
+            publication:
+                if crate::api::routes::private_domain(&domain, &state.domain_suffix, &node).await? {
+                    "private"
+                } else {
+                    "public"
+                }
+                .into(),
             node: n.name.clone(),
             instance_id: Some(i.id),
             web_root: None,
             upstream: None,
         };
+        crate::api::routes::guard_ingress_route_addition(&route.node, &route.publication).await?;
         if route.publication == "private" {
             crate::api::routes::guard_private_routing(&route.node).await?;
         }

@@ -730,7 +730,12 @@ fn relocation_busy() -> ApiError {
 }
 
 async fn ingress_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i64>> {
-    if db::routes::operation_running(&source.name, &target.name).await? {
+    if let Some(refusal) = db::node_removal::role_refusal(&source.name, "ingress").await?
+        && refusal.code == "node.has_cluster"
+    {
+        return Err(ApiError::conflict(refusal.code, refusal.message));
+    }
+    if db::routes::public_operation_running(&source.name).await? {
         return Err(relocation_busy());
     }
     if db::routes::serves_public_route(&target.name).await? {
@@ -742,6 +747,9 @@ async fn ingress_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i
     let mut moving = Vec::new();
     let mut staying = false;
     for route in db::routes::on_node(&source.name).await? {
+        if route.status == "pending" && route.publication == "public" {
+            return Err(relocation_busy());
+        }
         if route.status == "active" && route.publication == "public" {
             if route.instance_id.is_some()
                 || !route.upstream.as_deref().is_some_and(remote_upstream)

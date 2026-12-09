@@ -21,6 +21,9 @@ use uuid::Uuid;
 use super::Context;
 use crate::caddy::{self, Applied, Site};
 
+mod ingress;
+pub(super) use ingress::watch;
+
 /// The folder of the production Instances' release files on the node.
 pub fn production(s: &super::roles::Settings) -> String {
     format!("{}/production", s.lib())
@@ -75,16 +78,20 @@ pub fn change(ctx: &Context, p: &Value) -> Result<Value, String> {
         let Some(check) = check else {
             return caddy.change_sites(sites, &remove, None).await;
         };
-        let client = ingress_client()?;
-        verify_upstreams(&client, &sites).await?;
-        let applied = caddy
-            .change_sites(sites.clone(), &remove, Some(check))
-            .await?;
-        verify_public_cutover(&client, &sites, check).await?;
-        caddy.change_sites(sites, &[], None).await?;
-        Ok(applied)
+        let settings = ctx.roles.effective();
+        let pki = settings.pki.as_ref().map(|pki| pki.root.as_str());
+        ingress::verify_upstreams(&sites, pki).await?;
+        caddy.change_sites(sites, &remove, Some(check)).await
     })??;
     Ok(answer(applied, &ids))
+}
+
+/// Changes the upstream of one proxy Route without loading Caddy's entire configuration.
+pub fn switch(ctx: &Context, p: &Value) -> Result<Value, String> {
+    let orbit_proto::ingress::Switch { id, upstream } = params(p)?;
+    let caddy = caddy::node(&ctx.roles);
+    let applied = caddy::block_on(caddy.switch_proxy(id, upstream))??;
+    Ok(answer(applied, &[id]))
 }
 
 /// Saves a Cluster's routing and source rules alongside the node's ordinary Routes.
@@ -164,136 +171,9 @@ pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
     })?
 }
 
-fn ingress_client() -> Result<reqwest::Client, String> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // Another thread may install the same process-wide provider first.
-        #[expect(
-            deprecated,
-            reason = "Use the same ring provider as the agent's database clients"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|_| "could not start the public ingress check".into())
-}
-
-async fn verify_upstreams(client: &reqwest::Client, sites: &[Site]) -> Result<(), String> {
-    let checks = async {
-        let mut results = futures::stream::iter(sites)
-            .map(|site| async move {
-                site.check()?;
-                let upstream = site
-                    .upstream
-                    .as_ref()
-                    .ok_or("ingress needs a proxy upstream")?;
-                client
-                    .head(upstream)
-                    .header(reqwest::header::HOST, &site.domain)
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        format!("ingress cannot reach the upstream for {}", site.domain)
-                    })?;
-                Ok::<(), String>(())
-            })
-            .buffer_unordered(16);
-        while let Some(result) = results.next().await {
-            result?;
-        }
-        Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(15), checks)
-        .await
-        .map_err(|_| "ingress upstream checks timed out".to_owned())?
-}
-
-/// Wait for public HTTPS to reach the staging configuration before the Gateway retires the source.
-/// Public DNS and upstream load balancers have no local change events to subscribe to.
-async fn verify_public_cutover(
-    client: &reqwest::Client,
-    sites: &[Site],
-    check: Uuid,
-) -> Result<(), String> {
-    let marker = check.to_string();
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
-    let finished = async {
-        loop {
-            interval.tick().await;
-            super::cancellation::checkpoint().map_err(|error| error.to_string())?;
-            let reached: Vec<bool> = futures::stream::iter(sites)
-                .map(|site| {
-                    let marker = &marker;
-                    async move {
-                        let path = caddy::build::ingress_check_path(check);
-                        let answer = client
-                            .get(format!("https://{}{path}", site.domain))
-                            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-                            .send()
-                            .await;
-                        answer.is_ok_and(|r| {
-                            r.status() == reqwest::StatusCode::NO_CONTENT
-                                && r.headers()
-                                    .get(caddy::build::INGRESS_CHECK_HEADER)
-                                    .is_some_and(|h| h == marker.as_str())
-                        })
-                    }
-                })
-                .buffer_unordered(16)
-                .collect()
-                .await;
-            if reached.into_iter().all(|ok| ok) {
-                return Ok(());
-            }
-        }
-    };
-    tokio::time::timeout(orbit_proto::INGRESS_CUTOVER_TIMEOUT, finished)
-        .await
-        .map_err(|_| {
-            "ingress.cutover_unverified: public HTTPS did not reach the destination".to_owned()
-        })?
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn ingress_probes_the_upstream_as_the_public_host() {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let site = serde_json::from_value(json!({
-            "id": 1, "domain": "shop.example.test", "publication": "public",
-            "upstream": format!("http://{}", listener.local_addr().unwrap()),
-        }))
-        .unwrap();
-        let sites = [site];
-        let client = ingress_client().unwrap();
-        let reply = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut request = String::new();
-            while !request.ends_with("\r\n\r\n") {
-                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
-            }
-            assert!(request.starts_with("HEAD / HTTP/1.1"));
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("host: shop.example.test")
-            );
-            stream
-                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            Ok(())
-        };
-        tokio::try_join!(verify_upstreams(&client, &sites), reply).unwrap();
-    }
 
     #[test]
     fn params_are_typed() {

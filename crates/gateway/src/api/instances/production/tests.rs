@@ -32,12 +32,26 @@ fn clone_url(id: i64) -> String {
 async fn a_clone_records_a_production_instance_with_its_route_and_secret_env(app: Application) {
     let s = state(&app).await;
     prod_node().await;
+    let now = Utc::now();
+    let cluster = db::clusters::insert(
+        &db::clusters::Fields {
+            name: "Production".into(),
+            tld: Some("prod".into()),
+            old_orbit_upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::clusters::add_member(cluster, "prod", now)
+        .await
+        .unwrap();
     let candidate = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
     let (st, body) = call(
         &s,
         Method::POST,
         &clone_url(candidate),
-        Some(json!({"node": "prod", "name": "production", "domain": "shop.orbit"})),
+        Some(json!({"node": "prod", "name": "production", "domain": "shop.prod"})),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
@@ -66,7 +80,8 @@ async fn a_clone_records_a_production_instance_with_its_route_and_secret_env(app
     assert_eq!(i.status, status::FAILED);
     let routes = db::routes::for_instance(id).await.unwrap();
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].domain, "shop.orbit");
+    assert_eq!(routes[0].domain, "shop.prod");
+    assert_eq!(routes[0].publication, "private");
     let (_, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
     assert_eq!(shown["data"]["kind"], "production");
     assert_eq!(shown["data"]["release"]["live"], json!(null));

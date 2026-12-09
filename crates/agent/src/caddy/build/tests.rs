@@ -128,7 +128,9 @@ fn public_sites_use_acme_and_private_sites_the_internal_authority() {
     assert_eq!(
         config["apps"]["tls"]["automation"]["policies"],
         json!([
-            {"subjects": ["a.old.test", "shop.example"]},
+            {"subjects": ["a.old.test", "shop.example"], "issuers": [
+                {"module": "acme", "ca": "https://acme-v02.api.letsencrypt.org/directory"}
+            ]},
             {"subjects": ["docs.orbit", "*.old.test"], "issuers": [{"module": "internal", "ca": "orbit"}]},
         ])
     );
@@ -164,7 +166,10 @@ fn the_fleet_authority_signs_private_sites() {
             format: "pem_file".into(),
         }),
     });
-    let config = json_of(&config(&b, &State::default()));
+    let st = state(&[json!({
+        "id": 8, "domain": "shop.example", "publication": "public", "upstream": "https://shop.prod"
+    })]);
+    let config = json_of(&config(&b, &st));
     assert_eq!(
         config["apps"]["pki"]["certificate_authorities"]["orbit"],
         json!({
@@ -175,6 +180,40 @@ fn the_fleet_authority_signs_private_sites() {
                 "private_key": "/var/lib/orbit/pki/intermediate.key", "format": "pem_file"},
         })
     );
+    let proxy = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"][0]
+        ["handle"][0];
+    assert_eq!(proxy["upstreams"], json!([{"dial": "shop.prod:443"}]));
+    assert_eq!(
+        proxy["headers"]["request"]["set"]["Host"],
+        json!(["shop.prod"])
+    );
+    assert_eq!(proxy["transport"]["tls"]["server_name"], "shop.prod");
+    assert_eq!(
+        proxy["transport"]["tls"]["ca"]["pem_files"],
+        json!(["/var/lib/orbit/pki/root.crt"])
+    );
+}
+
+#[test]
+fn private_production_sites_admit_loopback_health_checks_beside_cluster_traffic() {
+    let b = base(80, 443);
+    let mut st = state(&[json!({
+        "id": 8, "domain": "shop.prod", "publication": "private", "release": 5
+    })]);
+    st.clusters.insert(
+        1,
+        orbit_proto::cluster::Config {
+            member_sources: vec!["192.168.6.1".into()],
+            ..Default::default()
+        },
+    );
+    let config = json_of(&config(&b, &st));
+    let routes = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"];
+    assert_eq!(
+        routes[0]["match"][0]["not"][0]["remote_ip"]["ranges"],
+        json!(["192.168.6.1", "127.0.0.0/8", "::1"])
+    );
+    assert_eq!(routes[0]["handle"][0]["status_code"], 421);
 }
 
 #[test]

@@ -1011,7 +1011,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     crate::pki::import(cert, key, false).await.unwrap();
     let cluster = create(
         &s,
-        json!({"name": "Lab", "tld": "test", "old_orbit_upstream": "192.168.6.20:443"}),
+        json!({"name": "Production", "tld": "prod", "old_orbit_upstream": "192.168.6.20:443"}),
     )
     .await;
     assert_eq!(cluster["id"], 1);
@@ -1025,22 +1025,20 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         .await;
         assert_eq!(status, StatusCode::OK, "{reply}");
     }
-    for (domain, name) in [("a-site.test", "a"), ("member-site.orbit", "member")] {
-        let route = db::routes::insert(
-            &db::routes::NewRoute {
-                domain: domain.into(),
-                publication: "private".into(),
-                node: name.into(),
-                instance_id: None,
-                web_root: None,
-                upstream: Some("http://127.0.0.1:8080".into()),
-            },
-            now,
+    for (domain, name) in [("a-site.prod", "a"), ("shop.prod", "member")] {
+        db::set_role(name, "app-prod", "active", now).await.unwrap();
+        let route = router_operation(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": domain, "node": name, "upstream": "http://127.0.0.1:8080"
+            })),
+            "route.create",
         )
-        .await
-        .unwrap()
-        .unwrap();
-        db::routes::set_status(route, "active", now).await.unwrap();
+        .await;
+        assert_eq!(route["status"], "succeeded", "{route}");
+        assert_eq!(route["result"]["route"]["publication"], "private");
     }
 
     let a = "/api/v1/clusters/1/router/a";
@@ -1135,13 +1133,18 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     let sites = router.config.unwrap().proxies;
     let old = sites
         .iter()
-        .find(|site| site.domain == "*.old.test")
+        .find(|site| site.domain == "*.old.prod")
         .unwrap();
     assert_eq!(old.upstream, "192.168.6.20:443");
-    assert_eq!(old.upstream_name(), "{http.regexp.old_orbit.1}.test");
-    assert_eq!(steps[4].params["dns"]["suffixes"]["test"], "10.44.0.11");
+    assert_eq!(old.upstream_name(), "{http.regexp.old_orbit.1}.prod");
+    assert!(
+        sites
+            .iter()
+            .any(|site| site.domain == "shop.prod" && site.upstream == "192.168.6.12:443")
+    );
+    assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.11");
     assert_eq!(
-        steps[4].params["dns"]["overrides"]["member"]["test"],
+        steps[4].params["dns"]["overrides"]["member"]["prod"],
         "192.168.6.11"
     );
     assert_eq!(steps[5].params["config"]["proxies"], json!([]));
@@ -1159,10 +1162,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         clusters::get(1).await.unwrap().unwrap().router.as_deref(),
         Some("b")
     );
-    let route = db::routes::by_domain("member-site.orbit")
-        .await
-        .unwrap()
-        .unwrap();
+    let route = db::routes::by_domain("shop.prod").await.unwrap().unwrap();
     db::set_role("member", "app-dev", "active", now)
         .await
         .unwrap();
@@ -1171,20 +1171,20 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         &s,
         Method::PATCH,
         &route_path,
-        Some(json!({"domain": "renamed.orbit"})),
+        Some(json!({"domain": "renamed.prod"})),
         "route.update",
     )
     .await;
     assert_eq!(updated["status"], "succeeded", "{updated}");
     assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].names,
-        ["a-site.test", "renamed.orbit"]
+        ["a-site.prod", "renamed.prod"]
     );
     let deleted = router_operation(&s, Method::DELETE, &route_path, None, "route.destroy").await;
     assert_eq!(deleted["status"], "succeeded", "{deleted}");
     assert_eq!(
         db::vpn::cluster_answers().await.unwrap()[0].names,
-        ["a-site.test"]
+        ["a-site.prod"]
     );
 
     let result = router_operation(

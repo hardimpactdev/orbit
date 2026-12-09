@@ -240,7 +240,7 @@ pub struct Automation {
     pub policies: Vec<Policy>,
 }
 
-/// Who issues certificates for `subjects`. No issuers means Caddy's public ACME issuers (Let's Encrypt, then ZeroSSL).
+/// Who issues certificates for `subjects`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Policy {
     pub subjects: Vec<String>,
@@ -253,6 +253,8 @@ pub struct Policy {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "module", rename_all = "snake_case")]
 pub enum Issuer {
+    /// An ACME issuer at the specified directory.
+    Acme { ca: &'static str },
     /// A certificate authority of the PKI app.
     Internal { ca: String },
 }

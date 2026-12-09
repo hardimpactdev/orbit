@@ -31,6 +31,7 @@ pub const AUTHORITY: &str = "orbit";
 const HOUR: u64 = 3_600_000_000_000;
 /// The answer of a production Route before its first release.
 const UNAVAILABLE: &str = "Orbit Route unavailable";
+const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 /// What the configuration takes from the node's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +93,7 @@ pub fn config(base: &Base, state: &State) -> Config {
         |hash| format!("{AUTHORITY}-{hash}"),
     );
     for site in &sites {
-        let inner = site_routes(state, site);
+        let inner = site_routes(base, state, site);
         https.push(Route {
             id: Some(route_id(site.id)),
             matches: vec![host(&site.domain)],
@@ -233,7 +234,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     if !public.is_empty() {
         policies.push(Policy {
             subjects: public,
-            issuers: Vec::new(),
+            issuers: vec![Issuer::Acme { ca: LETS_ENCRYPT }],
             on_demand: false,
         });
     }
@@ -450,17 +451,16 @@ pub fn upstream(state: &State, site: &Site) -> Option<Dial> {
         .and_then(|url| Dial::from_url(url).ok())
 }
 
-/// The routes inside a site's subroute: the application (a proxy, or a 503 before a first release). A development
-/// container's FrankenPHP proxies `/__orbit/vite` itself.
+/// The response header of a staged ingress probe.
 pub const INGRESS_CHECK_HEADER: &str = "x-orbit-ingress-check";
 
 pub fn ingress_check_path(id: uuid::Uuid) -> String {
     format!("/__orbit/ingress/{id}")
 }
 
-fn site_routes(state: &State, site: &Site) -> Vec<Route> {
+fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     let application = match upstream(state, site) {
-        Some(dial) => proxy(&dial),
+        Some(dial) => proxy(&dial, base.authority.as_ref()),
         None => Handler::StaticResponse {
             status_code: Some(503),
             abort: false,
@@ -469,19 +469,25 @@ fn site_routes(state: &State, site: &Site) -> Vec<Route> {
         },
     };
     let mut routes = Vec::new();
-    if site.publication == Publication::Private
-        && let Some(sources) = state
-            .clusters
-            .values()
+    if site.publication == Publication::Private {
+        let scopes = state.clusters.values();
+        let member = scopes
+            .clone()
             .map(|c| &c.member_sources)
-            .find(|s| !s.is_empty())
-    {
-        routes.push(refuse_sources(sources.clone(), Some(421)));
+            .find(|s| !s.is_empty());
+        let router = scopes.map(|c| &c.router_sources).find(|s| !s.is_empty());
+        let sources = member.or_else(|| router.filter(|_| site.domain.ends_with(".prod")));
+        if let Some(sources) = sources {
+            // The release switch probes the same HTTPS site from its own node.
+            let mut sources = sources.clone();
+            sources.extend(["127.0.0.0/8".into(), "::1".into()]);
+            routes.push(refuse_sources(sources, Some(421)));
+        }
     }
     if let Some(check) = state.ingress_checks.get(&site.id) {
         routes.push(Route {
             matches: vec![Matcher {
-                path: vec![ingress_check_path(*check)],
+                path: vec![format!("{}/*", ingress_check_path(*check))],
                 ..Matcher::default()
             }],
             handle: vec![Handler::StaticResponse {
@@ -505,14 +511,29 @@ fn site_routes(state: &State, site: &Site) -> Vec<Route> {
 }
 
 /// The streaming proxy every site uses: no buffering and long requests allowed.
-fn proxy(dial: &Dial) -> Handler {
+fn proxy(dial: &Dial, authority: Option<&Authority>) -> Handler {
+    let mut transport = transport(dial, true);
+    let headers = dial.production_host().map(|name| {
+        transport.tls = Some(TransportTls {
+            server_name: Some(name.into()),
+            ca: authority.map(|authority| FileCaPool {
+                provider: "file".into(),
+                pem_files: vec![authority.root.certificate.clone()],
+            }),
+        });
+        ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([("Host".into(), vec![name.into()])]),
+            },
+        }
+    });
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream {
             dial: dial.address.clone(),
         }],
-        transport: Some(transport(dial, true)),
+        transport: Some(transport),
         flush_interval: Some(-1),
-        headers: None,
+        headers,
     }))
 }
 

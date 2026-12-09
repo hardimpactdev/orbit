@@ -159,6 +159,10 @@ impl Live {
     /// Starts Caddy from its base configuration. Behind a coexistence port, so private sites answer plain HTTP from
     /// loopback and the tests need no TLS.
     async fn start() -> Option<Self> {
+        Self::start_with_storage(|_| ()).await
+    }
+
+    async fn start_with_storage(seed: impl FnOnce(&Path)) -> Option<Self> {
         let Some(binary) = binary() else {
             eprintln!("no Caddy binary: set ORBIT_TEST_CADDY to run the live Caddy tests");
             return None;
@@ -176,6 +180,7 @@ impl Live {
             authority: None,
             root_sha256: None,
         };
+        seed(Path::new(&base.storage));
         let config = serde_json::to_vec(&build::config(&base, &State::default())).unwrap();
         std::fs::write(dir.path().join("base.json"), config).unwrap();
         let socket = base.admin_socket.clone();
@@ -793,6 +798,108 @@ async fn a_restarted_caddy_resumes_its_routes() {
     live.stop().await;
     live.run().await;
     serves(live.http, "a.orbit", 200, "a").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_restart() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+    let domain = "shop.example.test";
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root_key = KeyPair::generate().unwrap();
+    let root = params.self_signed(&root_key).unwrap();
+    let issuer = Issuer::new(params, root_key);
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec![domain.into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let metadata = json!({"sans": [domain], "issuer_data": {
+        "ca": "https://acme-v02.api.letsencrypt.org/directory"
+    }});
+    let Some(live) = Live::start_with_storage(|storage| {
+        // Seed all three files before Caddy's first storage cleanup starts.
+        let store = storage
+            .join("certificates/acme-v02.api.letsencrypt.org-directory")
+            .join(domain);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(format!("{domain}.crt")), cert.pem()).unwrap();
+        std::fs::write(store.join(format!("{domain}.key")), key.serialize_pem()).unwrap();
+        std::fs::write(store.join(format!("{domain}.json")), metadata.to_string()).unwrap();
+    })
+    .await
+    else {
+        return;
+    };
+    let base = live.caddy.base();
+
+    let first = backend("first").await;
+    let second = backend("second").await;
+    let other = backend("other").await;
+    let mut site = custom(17, domain, first);
+    site.publication = site::Publication::Public;
+    let check = uuid::Uuid::new_v4();
+    live.caddy
+        .reconcile(vec![custom(18, "other.orbit", other)], &[])
+        .await
+        .unwrap();
+    live.caddy
+        .change_sites(vec![site], &[], Some(check))
+        .await
+        .unwrap();
+    let untouched = live.caddy.admin().route("route-18").await.unwrap();
+
+    #[expect(deprecated, reason = "Use the same provider as the agent")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certificate = reqwest::Certificate::from_pem(root.pem().as_bytes()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([certificate])
+        .resolve(domain, ([127, 0, 0, 1], base.https_port).into())
+        .timeout(SETTLE)
+        .build()
+        .unwrap();
+    let url = format!("https://{domain}:{}", base.https_port);
+    let path = build::ingress_check_path(check);
+    let probe = client
+        .get(format!("{url}{path}/fresh-probe"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        probe.headers()[build::INGRESS_CHECK_HEADER],
+        check.to_string().as_str()
+    );
+    let get = || client.get(&url).send();
+    assert_eq!(get().await.unwrap().text().await.unwrap(), "first");
+
+    // Drop the agent's in-memory cache while leaving Caddy and its autosave running.
+    let caddy = Caddy::new(
+        base.admin_socket.clone(),
+        base,
+        live.path().join("agent/caddy.json"),
+    );
+    assert_eq!(
+        caddy
+            .switch_proxy(17, format!("http://127.0.0.1:{second}"))
+            .await
+            .unwrap(),
+        Applied::Patched
+    );
+    let after = async {
+        loop {
+            if let Ok(reply) = get().await
+                && reply.text().await.is_ok_and(|body| body == "second")
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(SETTLE, after).await.unwrap();
+    assert_eq!(caddy.admin().route("route-18").await.unwrap(), untouched);
+    serves(live.http, "other.orbit", 200, "other").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
