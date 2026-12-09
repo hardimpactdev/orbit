@@ -170,7 +170,8 @@ pub fn action_timeout(kind: &str) -> Duration {
 /// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]).
 pub fn call_timeout(kind: &str) -> Duration {
     match kind {
-        rpc::kind::WEBSOCKET_HEALTH => Duration::from_secs(4),
+        rpc::kind::WEBSOCKET_HEALTH | rpc::kind::DOCKER_PROCESS_STATE => Duration::from_secs(4),
+        rpc::kind::WEB_METRICS => Duration::from_secs(8),
         rpc::kind::DATABASE_TABLES | rpc::kind::DATABASE_SCHEMA | rpc::kind::DATABASE_QUERY => {
             DATABASE_READ_TIMEOUT
         }

@@ -237,6 +237,16 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/metrics", "metrics.enable"),
     endpoint("DELETE", "/api/v1/metrics", "metrics.disable"),
     endpoint(
+        "PUT",
+        "/api/v1/metrics/exporters/{}",
+        "metrics.exporter_enable",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/metrics/exporters/{}",
+        "metrics.exporter_disable",
+    ),
+    endpoint(
         "POST",
         "/api/v1/metrics/credentials/reset",
         "metrics.credentials_reset",

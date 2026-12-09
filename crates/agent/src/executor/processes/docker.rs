@@ -394,6 +394,10 @@ fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, Proc
                 .startup
                 .as_ref()
                 .is_some_and(|startup| startup.host_network),
+            host_inspection: input
+                .startup
+                .as_ref()
+                .and_then(|startup| startup.host_inspection),
             environment: input
                 .environment
                 .iter()
@@ -698,6 +702,15 @@ fn container_name(
     Ok(unit_name(prefix, process_id, name)?
         .trim_end_matches(".service")
         .to_owned())
+}
+
+pub(in crate::executor) fn runtime_state(
+    prefix: &str,
+    id: u64,
+    name: &str,
+) -> Result<Option<String>, ProcessError> {
+    let name = container_name(prefix, id, name, "docker")?;
+    Ok(owned(&Docker, &name, id)?.map(|container| container.status))
 }
 
 /// The Process's container name, when the node has it and it carries the Process's marks: the one container a live

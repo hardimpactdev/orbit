@@ -3,6 +3,7 @@
     admin off
     auto_https off
     frankenphp
+    metrics
     servers {
         trusted_proxies static __ORBIT_PROXY__/32
     }
@@ -11,3 +12,14 @@
 :__ORBIT_PORT__ {
     encode zstd br gzip
 __ORBIT_SITE__}
+
+:__ORBIT_METRICS_PORT__ {
+    @scraper {
+        path /metrics
+        remote_ip __ORBIT_PROXY__/32
+    }
+    handle @scraper {
+        metrics
+    }
+    respond 404
+}

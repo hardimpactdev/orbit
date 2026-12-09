@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::db::Connection;
+pub use orbit_proto::rpc::WebMetrics;
 use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
@@ -47,6 +48,8 @@ pub struct NodeFacts {
     pub private_address: Option<Ipv4Addr>,
     /// Whether this node has a registered `WireGuard` identity.
     pub wireguard_peer: bool,
+    /// The IPv4 address assigned to this node on the `WireGuard` network.
+    pub wireguard_address: Option<Ipv4Addr>,
     /// Whether the node has an active role that can serve a Route.
     pub serves_routes: bool,
     /// Its active core roles.
@@ -571,6 +574,19 @@ pub trait Host: Send + Sync + 'static {
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// The runtime state of a node-owned Docker Process, read directly from the node.
+    fn docker_process_state<'a>(
+        &'a self,
+        process: &'a ProcessFacts,
+    ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Awake, active web Instances whose metrics can be scraped on a node.
+    fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
+    /// Reads the Prometheus exposition of a managed web server on the node.
+    fn web_metrics<'a>(
+        &'a self,
+        node: &'a str,
+        source: WebMetrics,
+    ) -> BoxFuture<'a, HostResult<String>>;
     /// A Route by domain.
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;
     /// Creates a Route using the core Route family and returns its ID and Operation.

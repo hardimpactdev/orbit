@@ -120,7 +120,7 @@ pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> 
     store::remove_stack(db).await
 }
 
-async fn settled(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
+pub(super) async fn settled(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
     let outcome = host.wait_operation(operation.id, CHILD_TIMEOUT).await?;
     if outcome.status == OperationStatus::Succeeded {
         Ok(())

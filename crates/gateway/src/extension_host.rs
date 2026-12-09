@@ -11,7 +11,8 @@ use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
     DatabaseCredentialTarget, DockerProcess, GitHubQueueAccess, Host, HostLock, HostResult,
     InstanceFacts, NodeFacts, OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts,
-    ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, live::PendingEvent,
+    ProjectFacts, Refusal, RestrictedClone, RouteCreate, RouteFacts, Secret, WebMetrics,
+    live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -255,6 +256,7 @@ impl Host for GatewayHost {
                     online: self.state.presence.is_online(&node.name),
                     private_address: api::private_address(&node).ok(),
                     wireguard_peer: node.wireguard_ip.is_some(),
+                    wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
                     serves_routes: api::routes::serves_routes(&node),
                     name: node.name,
                     platform: node.platform,
@@ -623,6 +625,58 @@ impl Host for GatewayHost {
             Ok(operation_facts(
                 api::processes::destroy_operation(&self.state, &id.to_string(), None).await?,
             ))
+        })
+    }
+
+    fn docker_process_state<'a>(
+        &'a self,
+        process: &'a ProcessFacts,
+    ) -> BoxFuture<'a, HostResult<Option<String>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let call = orbit_proto::rpc::DockerProcessState {
+                id: process.id.unsigned_abs(),
+                name: process.name.clone(),
+            };
+            crate::operations::call(&self.state, &process.node, &call)
+                .await
+                .map_err(|_| {
+                    Refusal::new(
+                        503,
+                        "process.runtime_unavailable",
+                        "Docker state is unavailable.",
+                    )
+                })
+        })
+    }
+
+    fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
+        Box::pin(async move {
+            let rows = db::sql("SELECT id FROM instances WHERE node = ?1 AND status = 'active'
+                AND power = 'awake' AND (address IS NOT NULL OR release_live IS NOT NULL) ORDER BY id")
+                .map_err(db_error)?.bind(node).select().await.map_err(db_error)?;
+            rows.iter()
+                .map(|row| row.try_get(0).map_err(db_error))
+                .collect()
+        })
+    }
+
+    fn web_metrics<'a>(
+        &'a self,
+        node: &'a str,
+        source: WebMetrics,
+    ) -> BoxFuture<'a, HostResult<String>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::operations::call(&self.state, node, &source)
+                .await
+                .map_err(|_| {
+                    Refusal::new(
+                        503,
+                        "metrics.scrape_unavailable",
+                        "The web server metrics are unavailable.",
+                    )
+                })
         })
     }
 

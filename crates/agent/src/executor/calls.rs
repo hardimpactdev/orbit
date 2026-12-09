@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, FirewallList,
-    Handler, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply,
-    SchemaTables, TableNames, TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan,
-    ToolScanReply, WebsocketHealth,
+    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables,
+    DockerProcessState, FirewallList, Handler, ProcessLogs, ProcessLogsReply, QueryRows,
+    ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics, TaskMetricsReply,
+    TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -31,6 +31,15 @@ impl Handler for Calls {
 
     async fn task_metrics(&self, call: TaskMetrics) -> Result<TaskMetricsReply, String> {
         self.3.task_metrics(call).await
+    }
+
+    fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {
+        processes::docker::runtime_state(&self.0.roles.prefix, call.id, &call.name)
+            .map_err(|error| error.to_string())
+    }
+
+    async fn web_metrics(&self, call: WebMetrics) -> Result<String, String> {
+        super::web_metrics::read(&self.0, call).await
     }
 
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {

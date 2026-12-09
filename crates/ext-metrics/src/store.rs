@@ -1,4 +1,10 @@
-use laravel::{crypt::Encrypted, db::Connection, model::FillValue};
+use std::net::Ipv4Addr;
+
+use laravel::{
+    crypt::Encrypted,
+    db::{Connection, Row},
+    model::FillValue,
+};
 use orbit_extension::{HostResult, Refusal, Secret};
 use uuid::Uuid;
 
@@ -8,6 +14,79 @@ pub(super) struct Stack {
     pub deployment: String,
     pub route_id: Option<i64>,
     pub readiness: Readiness,
+}
+
+pub(super) struct Exporters {
+    pub node: String,
+    pub deployment: String,
+    pub address: Ipv4Addr,
+    pub enabled: bool,
+}
+
+fn exporter_row(row: &Row) -> HostResult<Exporters> {
+    Ok(Exporters {
+        node: row.try_get(0).map_err(|_| storage_error())?,
+        deployment: row.try_get(1).map_err(|_| storage_error())?,
+        address: row
+            .try_get::<String>(2)
+            .map_err(|_| storage_error())?
+            .parse()
+            .map_err(|_| storage_error())?,
+        enabled: row.try_get(3).map_err(|_| storage_error())?,
+    })
+}
+
+pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
+    db.query("SELECT node, deployment, address, enabled FROM metrics_exporters ORDER BY node")
+        .select()
+        .await
+        .map_err(|_| storage_error())?
+        .iter()
+        .map(exporter_row)
+        .collect()
+}
+
+pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
+    db.query("SELECT node, deployment, address, enabled FROM metrics_exporters WHERE node = ?1")
+        .bind(node)
+        .select_one()
+        .await
+        .map_err(|_| storage_error())?
+        .as_ref()
+        .map(exporter_row)
+        .transpose()
+}
+
+pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> HostResult<()> {
+    db.query(
+        "INSERT INTO metrics_exporters (node, deployment, address, enabled) VALUES (?1, ?2, ?3, 1)
+              ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = 1",
+    )
+    .bind(&selected.node)
+    .bind(&selected.deployment)
+    .bind(selected.address.to_string())
+    .statement()
+    .await
+    .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<()> {
+    db.query("UPDATE metrics_exporters SET enabled = 0 WHERE node = ?1")
+        .bind(node)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
+}
+
+pub(super) async fn remove_exporters(db: &Connection, node: &str) -> HostResult<()> {
+    db.query("DELETE FROM metrics_exporters WHERE node = ?1")
+        .bind(node)
+        .statement()
+        .await
+        .map_err(|_| storage_error())?;
+    Ok(())
 }
 
 pub(super) struct Credentials {

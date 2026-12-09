@@ -88,6 +88,10 @@ pub fn web_config(web: &Web, proxy: &str, mode: Mode) -> Result<String, String> 
     Ok(CADDYFILE
         .replace("__ORBIT_PROXY__", proxy)
         .replace("__ORBIT_PORT__", &WEB_PORT.to_string())
+        .replace(
+            "__ORBIT_METRICS_PORT__",
+            &orbit_proto::rpc::FRANKENPHP_METRICS_PORT.to_string(),
+        )
         .replace("__ORBIT_SITE__", &site))
 }
 

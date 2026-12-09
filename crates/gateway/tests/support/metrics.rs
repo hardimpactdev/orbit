@@ -1,6 +1,9 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,7 +17,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use laravel::{Application, crypt::Encrypted};
 use orbit_extension::{Host, OperationStatus};
-use orbit_proto::action;
+use orbit_proto::{action, rpc};
 use serde_json::{Value, json};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -41,6 +44,11 @@ const DISCOVERY: &str = "/api/v1/metrics/discovery";
 const CREDENTIALS: &str = "/api/v1/metrics/credentials";
 const RESET: &str = "/api/v1/metrics/credentials/reset";
 const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
+const METRICS_STATUS: &str = "/api/v1/metrics/status";
+const EXPORTER: &str = "app-dev";
+const EXPORTER_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 11);
+const EXPORTERS: &str = "/api/v1/metrics/exporters/app-dev";
+const METRICS_TEXT: &str = "# TYPE web_requests_total counter\nweb_requests_total 2\n";
 const PEER_HEADER: &str = orbit_extension::FORWARDED_PEER_HEADER;
 
 struct TlsListener(TcpListener, TlsAcceptor);
@@ -189,31 +197,42 @@ async fn outcome(app: &Application, body: &Value, kind: &str) -> OperationStatus
 }
 
 async fn settled(app: &Application, body: &Value, kind: &str) {
+    let status = outcome(app, body, kind).await;
+    let operation = db::get_operation(body["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        outcome(app, body, kind).await,
+        status,
         OperationStatus::Succeeded,
-        "{body}"
+        "{} {:?}: {:?}",
+        operation.kind,
+        operation.error_code,
+        operation.error,
     );
 }
 
 async fn seed_metrics_node(app: &Application) {
+    seed_node(app, NODE, NODE_IP).await;
+    app.post("/api/v1/extensions/metrics/enable")
+        .await
+        .assert_ok();
+}
+
+async fn seed_node(app: &Application, node: &str, ip: Ipv4Addr) {
     let now = Utc::now();
-    db::insert_node(NODE, "10.1.2.3", &["app-prod".into()], now)
+    db::insert_node(node, "10.1.2.3", &["app-prod".into()], now)
         .await
         .unwrap();
-    db::set_role(NODE, "app-prod", "active", now).await.unwrap();
-    db::access::set_address(NODE, Some(&NODE_IP.to_string()))
+    db::set_role(node, "app-prod", "active", now).await.unwrap();
+    db::access::set_address(node, Some(&ip.to_string()))
         .await
         .unwrap();
     let state = state(app).await;
     let agent = state.bus.agent().unwrap();
-    let seal_key = agent.seal_key(NODE);
-    db::record_seal_key(NODE, &seal_key).await.unwrap();
-    crate::presence::test_heartbeat(NODE, now).await.unwrap();
-
-    app.post("/api/v1/extensions/metrics/enable")
-        .await
-        .assert_ok();
+    let seal_key = agent.seal_key(node);
+    db::record_seal_key(node, &seal_key).await.unwrap();
+    crate::presence::test_heartbeat(node, now).await.unwrap();
 }
 
 #[laravel::test(app = testing)]
@@ -226,6 +245,9 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         (Method::GET, CREDENTIALS),
         (Method::POST, RESET),
         (Method::GET, AUTHORIZE),
+        (Method::GET, METRICS_STATUS),
+        (Method::PUT, EXPORTERS),
+        (Method::DELETE, EXPORTERS),
     ] {
         app.request(method, path)
             .await
@@ -403,6 +425,170 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .header("Idempotency-Key", "teardown")
         .await;
     assert_eq!(replay.json()["data"]["id"], response.json()["data"]["id"]);
+}
+
+fn testing_exporters() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        state.node_http_address = Some((SERVING_IP, 8080).into());
+        let cadvisor_starts = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            let cadvisor = params["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("metrics-cadvisor-"));
+            match kind {
+                action::PROCESS_CREATE => {
+                    if cadvisor {
+                        cadvisor_starts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(json!({"state": "running"}))
+                }
+                rpc::kind::DOCKER_PROCESS_STATE
+                    if cadvisor && cadvisor_starts.load(Ordering::Relaxed) == 1 =>
+                {
+                    // The initial container stops on the node without a Gateway Process action.
+                    Ok(json!("exited"))
+                }
+                rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
+                rpc::kind::WEB_METRICS => Ok(json!(METRICS_TEXT)),
+                _ => Ok(json!({})),
+            }
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = testing_exporters)]
+async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app: Application) {
+    let _grafana = Grafana::start(&app).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    app.get(METRICS_STATUS).await.assert_exact_json(json!({
+        "data": {"enabled": false, "node": null, "url": null, "prometheus": "missing", "grafana": "missing", "exporters": []}
+    }));
+
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (42, 'Site', 'site', 'site', 'laravel', 'public', ?1, ?1)",
+    )
+    .unwrap()
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    db::sql("INSERT INTO instances (id, project_id, node, name, status, address, created_at, updated_at)
+             VALUES (57, 42, ?1, 'default', 'active', '10.253.0.8', ?2, ?2)")
+        .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
+    let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
+    let before = discover().await.json();
+    assert_eq!(before.as_array().unwrap().len(), 2);
+
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .header("Idempotency-Key", "select-node")
+    };
+    let first = put().await;
+    first.assert_status(202);
+    let enable = first.json();
+    settled(&app, &enable["data"], "metrics.exporter_enable").await;
+    assert_eq!(put().await.json()["data"]["id"], enable["data"]["id"]);
+    app.request(Method::PUT, "/api/v1/metrics/exporters/services")
+        .header("Idempotency-Key", "select-node")
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "operation.idempotency_conflict");
+
+    let creates: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .filter(|run| run.node == EXPORTER && run.kind == action::PROCESS_CREATE)
+        .collect();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[0].params["startup"]["host_inspection"],
+        "filesystem"
+    );
+    assert_eq!(
+        creates[0].params["startup"]["command"][1],
+        "--web.listen-address=10.44.0.11:19100"
+    );
+    assert_eq!(creates[1].params["startup"]["host_inspection"], "cgroups");
+    assert_eq!(
+        creates[1].params["startup"]["command"][0],
+        "--listen_ip=10.44.0.11"
+    );
+    let process = creates[0].params["process_id"].as_i64().unwrap();
+    app.request(Method::PATCH, format!("/api/v1/processes/{process}"))
+        .json(json!({"image": format!("repo/image@sha256:{}", "a".repeat(64))}))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "process.extension_managed");
+
+    let first_status = tool(&app, "metrics-status", json!({})).await;
+    assert_eq!(
+        first_status["data"]["exporters"],
+        json!([
+            {"node": EXPORTER, "enabled": true, "online": true, "node_exporter": "running", "cadvisor": "stopped"}
+        ])
+    );
+    let repair = tool(&app, "metrics-exporter-enable", json!({"node": EXPORTER})).await;
+    settled(&app, &repair["operation"], "metrics.exporter_enable").await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.prometheus", "running")
+        .assert_json_path("data.grafana", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "running");
+
+    let caddy = "/api/v1/metrics/scrape/app-dev/caddy";
+    let guest = "/api/v1/metrics/scrape/app-dev/57";
+    let mut groups = before.as_array().unwrap().clone();
+    groups.extend([
+        json!({"targets": ["10.44.0.11:19100"], "labels": {"job": "node_exporter", "node": EXPORTER}}),
+        json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["10.44.0.7:8080"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": caddy}}),
+        json!({"targets": ["10.44.0.7:8080"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": guest, "orbit_instance": "57"}}),
+    ]);
+    discover().await.assert_exact_json(json!(groups));
+    for path in [caddy, guest] {
+        app.get(path).await.assert_forbidden();
+        let response = app.get(path).with_ip(NODE_IP).await;
+        response
+            .assert_ok()
+            .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+        assert_eq!(response.text(), METRICS_TEXT);
+    }
+    db::instances::set_power(57, "asleep", Utc::now())
+        .await
+        .unwrap();
+    app.get(guest).with_ip(NODE_IP).await.assert_status(404);
+    groups.pop();
+    discover().await.assert_exact_json(json!(groups));
+
+    let delete = || {
+        app.request(Method::DELETE, EXPORTERS)
+            .header("Idempotency-Key", "deselect-node")
+    };
+    let first = delete().await;
+    first.assert_status(202);
+    let disable = first.json();
+    settled(&app, &disable["data"], "metrics.exporter_disable").await;
+    assert_eq!(delete().await.json()["data"]["id"], disable["data"]["id"]);
+    app.get(caddy).with_ip(NODE_IP).await.assert_status(404);
+    discover().await.assert_exact_json(before);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters", json!([]));
+    let repeat = tool(&app, "metrics-exporter-disable", json!({"node": EXPORTER})).await;
+    settled(&app, &repeat["operation"], "metrics.exporter_disable").await;
+    assert!(
+        db::processes::list_processes(&db::processes::Owner::Node(EXPORTER.into()), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[laravel::test(app = testing)]

@@ -13046,6 +13046,97 @@
         }
       }
     },
+    "/api/v1/metrics/exporters/{node}": {
+      "put": {
+        "operationId": "metrics-exporter-enable",
+        "summary": "Enable Metrics exporters on a node",
+        "tags": ["Extensions"],
+        "description": "Starts node_exporter and cAdvisor as Docker Processes on an online Linux node with Docker and a WireGuard address. Discovery also includes the node's managed Caddy and awake FrankenPHP Instances where available.",
+        "parameters": [
+          { "$ref": "#/components/parameters/NodeName" },
+          { "$ref": "#/components/parameters/IdempotencyKey" }
+        ],
+        "responses": {
+          "202": {
+            "description": "The metrics.exporter_enable Operation was started or replayed.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "The selected node does not exist." },
+          "409": { "description": "The extension is disabled, the node is unavailable, an exporter Operation is in progress on the node, or the idempotency key conflicts." },
+          "422": { "description": "The Idempotency-Key is invalid." }
+        }
+      },
+      "delete": {
+        "operationId": "metrics-exporter-disable",
+        "summary": "Disable Metrics exporters on a node",
+        "tags": ["Extensions"],
+        "description": "Removes the node's scrape targets from discovery and destroys its exporter Docker Processes.",
+        "parameters": [
+          { "$ref": "#/components/parameters/NodeName" },
+          { "$ref": "#/components/parameters/IdempotencyKey" }
+        ],
+        "responses": {
+          "202": {
+            "description": "The metrics.exporter_disable Operation was started or replayed.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OperationEnvelope" } } }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "The selected node does not exist." },
+          "409": { "description": "The extension is disabled, an exporter Operation is in progress on the node, or the idempotency key conflicts." },
+          "422": { "description": "The Idempotency-Key is invalid." }
+        }
+      }
+    },
+    "/api/v1/metrics/status": {
+      "get": {
+        "operationId": "metrics-status",
+        "summary": "Show the Metrics stack and per-node exporter status",
+        "tags": ["Extensions"],
+        "responses": {
+          "200": {
+            "description": "The stack placement and live Docker state for configured exporters. Offline nodes and unreachable Docker daemons report unknown runtime state for active Processes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": ["enabled", "node", "url", "prometheus", "grafana", "exporters"],
+                      "properties": {
+                        "enabled": { "type": "boolean", "description": "Whether the Metrics stack has a placement." },
+                        "node": { "type": ["string", "null"] },
+                        "url": { "type": ["string", "null"], "format": "uri" },
+                        "prometheus": { "$ref": "#/components/schemas/MetricsProcessStatus" },
+                        "grafana": { "$ref": "#/components/schemas/MetricsProcessStatus" },
+                        "exporters": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": ["node", "enabled", "online", "node_exporter", "cadvisor"],
+                            "properties": {
+                              "node": { "type": "string" },
+                              "enabled": { "type": "boolean" },
+                              "online": { "type": "boolean" },
+                              "node_exporter": { "$ref": "#/components/schemas/MetricsProcessStatus" },
+                              "cadvisor": { "$ref": "#/components/schemas/MetricsProcessStatus" }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The extension is disabled." }
+        }
+      }
+    },
     "/api/v1/metrics/credentials": {
       "get": {
         "operationId": "metrics-credentials",
@@ -13121,7 +13212,7 @@
         "operationId": "metrics-discovery",
         "summary": "Discover the current Prometheus scrape targets",
         "tags": ["Extensions"],
-        "description": "A Prometheus HTTP Service Discovery feed. The WireGuard peer identity must match the node running Metrics.",
+        "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, and FrankenPHP. The WireGuard peer identity must match the node running Metrics. Relayed targets supply a __metrics_path__ label.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
@@ -13143,6 +13234,25 @@
           },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "409": { "description": "The extension is disabled." }
+        }
+      }
+    },
+    "/api/v1/metrics/scrape/{node}/{source}": {
+      "get": {
+        "operationId": "metrics-scrape",
+        "summary": "Scrape a managed web server through the Gateway",
+        "tags": ["Extensions"],
+        "description": "Returns Prometheus text from the local Caddy admin socket or a FrankenPHP Instance. Only the Metrics node's WireGuard peer can scrape a selected node. HTTP only.",
+        "parameters": [
+          { "$ref": "#/components/parameters/NodeName" },
+          { "name": "source", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^(caddy|[1-9][0-9]*)$" }, "description": "caddy or the ID of an awake Instance on the selected node." }
+        ],
+        "responses": {
+          "200": { "description": "Prometheus metrics.", "content": { "text/plain": { "schema": { "type": "string" } } } },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "The scrape target is not registered." },
+          "409": { "description": "The extension is disabled." },
+          "503": { "description": "The web server metrics are unavailable." }
         }
       }
     },
@@ -19796,6 +19906,10 @@
             "description": "Seconds to wait before polling again while running (starts at 2 seconds, grows by 1 every 10 seconds after the first 10 seconds, capped at 15 seconds), or null once finished."
           }
         }
+      },
+      "MetricsProcessStatus": {
+        "type": "string",
+        "enum": ["running", "stopped", "failed", "pending", "missing", "unknown"]
       },
       "OperationEnvelope": {
         "type": "object",

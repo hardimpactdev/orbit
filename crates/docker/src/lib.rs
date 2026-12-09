@@ -10,7 +10,8 @@ use bollard::container::{LogOutput, StartContainerResult, StopContainerResult};
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{
-    ContainerCreateBody, HostConfig, HostConfigLogConfig, Mount as EngineMount, MountType,
+    ContainerCreateBody, HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig,
+    Mount as EngineMount, MountBindOptions, MountBindOptionsPropagationEnum, MountType,
     PortBinding, RestartPolicy as EngineRestart, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
@@ -21,6 +22,7 @@ use bollard::query_parameters::{
 };
 use bytes::Bytes;
 use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
+use orbit_proto::docker::{HOST_ROOT, HostInspection};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 
@@ -142,6 +144,8 @@ pub struct Spec {
     pub files: BTreeMap<String, String>,
     /// Use the host's network namespace instead of the Docker bridge.
     pub host_network: bool,
+    /// Read-only host filesystem and namespace access for trusted workloads.
+    pub host_inspection: Option<HostInspection>,
     /// An entrypoint override.
     pub entrypoint: Option<Vec<String>>,
     /// A working-directory override.
@@ -739,7 +743,7 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
             });
     }
     let mut targets = BTreeSet::new();
-    let mounts = spec
+    let mut mounts = spec
         .mounts
         .into_iter()
         .map(|mount| {
@@ -769,6 +773,22 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    if spec.host_inspection.is_some() {
+        if !targets.insert(HOST_ROOT.into()) {
+            return Err(Failure::new("docker.mount_invalid"));
+        }
+        mounts.push(EngineMount {
+            typ: Some(MountType::BIND),
+            source: Some("/".into()),
+            target: Some(HOST_ROOT.into()),
+            read_only: Some(true),
+            bind_options: Some(MountBindOptions {
+                propagation: Some(MountBindOptionsPropagationEnum::RSLAVE),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
     let restart = match spec.restart {
         Restart::No => RestartPolicyNameEnum::NO,
         Restart::Always => RestartPolicyNameEnum::ALWAYS,
@@ -786,6 +806,10 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
             mounts: Some(mounts),
             port_bindings: Some(ports),
             network_mode: spec.host_network.then(|| "host".into()),
+            pid_mode: (spec.host_inspection == Some(HostInspection::Filesystem))
+                .then(|| "host".into()),
+            cgroupns_mode: (spec.host_inspection == Some(HostInspection::Cgroups))
+                .then_some(HostConfigCgroupnsModeEnum::HOST),
             restart_policy: Some(EngineRestart {
                 name: Some(restart),
                 maximum_retry_count: None,

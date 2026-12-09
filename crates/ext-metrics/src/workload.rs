@@ -123,6 +123,7 @@ impl Workload {
                 command,
                 files,
                 host_network: true,
+                host_inspection: None,
             }),
         }
     }

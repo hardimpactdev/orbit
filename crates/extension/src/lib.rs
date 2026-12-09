@@ -10,7 +10,7 @@
 //! the switch, and turning an extension off keeps its data.
 
 mod host;
-pub use orbit_proto::docker::DockerStartup;
+pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::FORWARDED_PEER_HEADER;
 pub use orbit_proto::instance::AgentHomeFile;
@@ -38,7 +38,7 @@ pub use host::{
     DockerVolume, GitHubQueueAccess, Host, HostLock, HostResult, InstanceFacts, NodeFacts,
     OperationFacts, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
     ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
-    StartProcess, TaskPullRequest,
+    StartProcess, TaskPullRequest, WebMetrics,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

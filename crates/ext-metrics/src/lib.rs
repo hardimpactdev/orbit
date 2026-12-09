@@ -1,6 +1,7 @@
 //! Orbit's Prometheus and Grafana stack.
 
 mod api;
+mod exporters;
 mod grafana;
 mod stack;
 mod store;
@@ -11,6 +12,7 @@ use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry}
 
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
+const SCRAPE_PATH: &str = "/metrics/scrape";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
@@ -23,13 +25,29 @@ impl Extension for Metrics {
     }
 
     fn description(&self) -> &'static str {
-        "Metrics runs Prometheus and Grafana on a selected node."
+        "Metrics runs Prometheus and Grafana and monitors selected nodes."
     }
 
     fn routes(&self, route: &mut Api<'_>) {
         route.post("metrics:enable", "/metrics", api::enable);
         route.delete("metrics:disable", "/metrics", api::disable);
+        route.put(
+            "metrics:exporter:enable",
+            "/metrics/exporters/{node}",
+            exporters::enable,
+        );
+        route.delete(
+            "metrics:exporter:disable",
+            "/metrics/exporters/{node}",
+            exporters::disable,
+        );
+        route.get("metrics:status", "/metrics/status", api::status);
         route.peer_get("metrics:discovery", DISCOVERY_PATH, api::discovery);
+        route.peer_get(
+            "metrics:scrape",
+            "/metrics/scrape/{node}/{source}",
+            api::scrape,
+        );
         route.get(
             "metrics:credentials",
             "/metrics/credentials",

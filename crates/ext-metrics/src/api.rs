@@ -1,19 +1,20 @@
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::rejection::JsonRejection,
+    extract::{Path, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use laravel::container::Inject;
-use orbit_extension::{Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal};
+use orbit_extension::{Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal, WebMetrics};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SLUG,
+    SCRAPE_PATH, SLUG,
+    exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
     stack, store,
     workload::Workload,
@@ -212,13 +213,36 @@ pub(super) async fn authorize(
 #[derive(Serialize)]
 pub(super) struct TargetGroup {
     targets: [String; 1],
-    labels: Labels,
+    labels: BTreeMap<&'static str, String>,
 }
 
-#[derive(Serialize)]
-struct Labels {
-    job: &'static str,
-    node: String,
+impl TargetGroup {
+    fn new(job: &'static str, node: &str, address: String) -> Self {
+        Self {
+            targets: [address],
+            labels: BTreeMap::from([("job", job.into()), ("node", node.into())]),
+        }
+    }
+
+    fn relayed(job: &'static str, node: &str, gateway: std::net::SocketAddr, source: &str) -> Self {
+        let mut group = Self::new(job, node, gateway.to_string());
+        group.labels.insert(
+            "__metrics_path__",
+            format!("/api/v1{SCRAPE_PATH}/{node}/{source}"),
+        );
+        group
+    }
+}
+
+fn require_scraper(caller: Option<&Extension<Caller>>, node: &str) -> HostResult<()> {
+    if caller.and_then(|caller| caller.node()) != Some(node) {
+        return Err(Refusal::new(
+            403,
+            "metrics.scraper_required",
+            "The Metrics node is the only peer that can read scrape targets.",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn discovery(
@@ -228,29 +252,196 @@ pub(super) async fn discovery(
     [(header::HeaderName, &'static str); 1],
     Json<Vec<TargetGroup>>,
 )> {
+    let db = host.database()?;
     let mut groups = Vec::new();
-    if let Some(placement) = store::stack(&host.database()?).await? {
-        if caller.as_ref().and_then(|caller| caller.node()) != Some(placement.node.as_str()) {
-            return Err(Refusal::new(
-                403,
-                "metrics.scraper_required",
-                "The Metrics node is the only peer that can read scrape targets.",
-            ));
-        }
+    if let Some(placement) = store::stack(&db).await? {
+        require_scraper(caller.as_ref(), &placement.node)?;
         for workload in Workload::ALL {
             let process = host
                 .process(&placement.node, &workload.name(&placement))
                 .await?;
             if process.as_ref().is_some_and(Workload::running) {
-                groups.push(TargetGroup {
-                    targets: [workload.address()],
-                    labels: Labels {
-                        job: workload.slug(),
-                        node: placement.node.clone(),
-                    },
-                });
+                groups.push(TargetGroup::new(
+                    workload.slug(),
+                    &placement.node,
+                    workload.address(),
+                ));
+            }
+        }
+        for selected in store::exporters(&db)
+            .await?
+            .into_iter()
+            .filter(|row| row.enabled)
+        {
+            let Some(facts) = host.node(&selected.node).await?.filter(|node| node.online) else {
+                continue;
+            };
+            if facts.wireguard_address == Some(selected.address) {
+                for exporter in Exporter::ALL {
+                    if exporters::is_registered(&*host, &selected, exporter).await? {
+                        groups.push(TargetGroup::new(
+                            exporter.job(),
+                            &selected.node,
+                            exporter.address(selected.address).to_string(),
+                        ));
+                    }
+                }
+            }
+            if let Some(gateway) = host.node_http_address() {
+                if facts.serves_routes {
+                    groups.push(TargetGroup::relayed(
+                        "caddy",
+                        &selected.node,
+                        gateway,
+                        "caddy",
+                    ));
+                }
+                for instance in host.web_instances(&selected.node).await? {
+                    let id = instance.to_string();
+                    let mut group =
+                        TargetGroup::relayed("frankenphp", &selected.node, gateway, &id);
+                    group.labels.insert("orbit_instance", id);
+                    groups.push(group);
+                }
             }
         }
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(groups)))
+}
+
+pub(super) async fn scrape(
+    host: Inject<dyn Host>,
+    caller: Option<Extension<Caller>>,
+    Path((node, source)): Path<(String, String)>,
+) -> HostResult<([(header::HeaderName, &'static str); 2], String)> {
+    let db = host.database()?;
+    let missing = || Refusal::new(404, "not_found", "The scrape target is not registered.");
+    let placement = store::stack(&db).await?.ok_or_else(missing)?;
+    require_scraper(caller.as_ref(), &placement.node)?;
+    if store::node_exporters(&db, &node)
+        .await?
+        .is_none_or(|selected| !selected.enabled)
+    {
+        return Err(missing());
+    }
+    let facts = host
+        .node(&node)
+        .await?
+        .filter(|facts| facts.online)
+        .ok_or_else(missing)?;
+    let source = if source == "caddy" && facts.serves_routes {
+        WebMetrics::Caddy
+    } else {
+        let id = source
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(missing)?;
+        let instance = host
+            .instance(id)
+            .await?
+            .filter(|instance| {
+                instance.node == node && instance.status == "active" && instance.power == "awake"
+            })
+            .ok_or_else(missing)?;
+        WebMetrics::FrankenPhp {
+            instance: id.unsigned_abs(),
+            production: instance.production,
+        }
+    };
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+        ],
+        host.web_metrics(&node, source).await?,
+    ))
+}
+
+#[derive(Serialize)]
+pub(super) struct StatusResponse {
+    data: Status,
+}
+
+#[derive(Serialize)]
+struct Status {
+    enabled: bool,
+    node: Option<String>,
+    url: Option<String>,
+    prometheus: Runtime,
+    grafana: Runtime,
+    exporters: Vec<NodeStatus>,
+}
+
+#[derive(Serialize)]
+struct NodeStatus {
+    node: String,
+    enabled: bool,
+    online: bool,
+    node_exporter: Runtime,
+    cadvisor: Runtime,
+}
+
+pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<StatusResponse>> {
+    let db = host.database()?;
+    let placement = store::stack(&db).await?;
+    let (prometheus, grafana) = if let Some(stack) = &placement {
+        let facts = host.node(&stack.node).await?;
+        (
+            exporters::runtime(
+                &*host,
+                &stack.node,
+                &Workload::Prometheus.name(stack),
+                facts.as_ref(),
+            )
+            .await?,
+            exporters::runtime(
+                &*host,
+                &stack.node,
+                &Workload::Grafana.name(stack),
+                facts.as_ref(),
+            )
+            .await?,
+        )
+    } else {
+        (Runtime::Missing, Runtime::Missing)
+    };
+    let mut exporters = Vec::new();
+    for selected in store::exporters(&db).await? {
+        let facts = host.node(&selected.node).await?;
+        exporters.push(NodeStatus {
+            node_exporter: exporters::runtime(
+                &*host,
+                &selected.node,
+                &Exporter::Node.name(&selected),
+                facts.as_ref(),
+            )
+            .await?,
+            cadvisor: exporters::runtime(
+                &*host,
+                &selected.node,
+                &Exporter::Cadvisor.name(&selected),
+                facts.as_ref(),
+            )
+            .await?,
+            node: selected.node,
+            enabled: selected.enabled,
+            online: facts.is_some_and(|node| node.online),
+        });
+    }
+    Ok(Json(StatusResponse {
+        data: Status {
+            enabled: placement.is_some(),
+            url: placement
+                .as_ref()
+                .map(|stack| format!("https://{}", stack.domain)),
+            node: placement.map(|stack| stack.node),
+            prometheus,
+            grafana,
+            exporters,
+        },
+    }))
 }

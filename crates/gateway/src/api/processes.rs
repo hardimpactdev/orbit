@@ -805,6 +805,17 @@ fn systemd_update(
 
 /// The checked update of a docker Process: the stored spec with the given members replaced, checked whole.
 fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String, Value>> {
+    // The extension's pinned image is part of the trust boundary for host mounts and namespaces.
+    if p.spec
+        .get("startup")
+        .and_then(|startup| startup.get("host_inspection"))
+        .is_some_and(|inspection| !inspection.is_null())
+    {
+        return Err(ApiError::conflict(
+            "process.extension_managed",
+            "The owning extension manages this Process configuration.",
+        ));
+    }
     let mut spec = p.spec.clone();
     for (k, v) in body.iter().filter(|(k, _)| *k != "runtime" && *k != "tool") {
         if v.is_null() {

@@ -11,8 +11,24 @@ pub struct DockerStartup {
     pub command: Option<Vec<String>>,
     /// Non-secret configuration files, copied to absolute container paths before startup.
     pub files: BTreeMap<String, String>,
-    /// Use the host network, for workloads that listen exclusively on host loopback.
+    /// Use the host network, for workloads that bind directly to a private host address.
     pub host_network: bool,
+    /// Allow a trusted image to inspect host resources through a read-only mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_inspection: Option<HostInspection>,
+}
+
+/// Where Docker mounts a monitored host's filesystem inside a trusted container.
+pub const HOST_ROOT: &str = "/rootfs";
+
+/// The host namespace a trusted image needs alongside the read-only root mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostInspection {
+    /// Host PID namespace for filesystem and OS statistics.
+    Filesystem,
+    /// Host cgroup namespace for workload statistics.
+    Cgroups,
 }
 
 impl DockerStartup {
