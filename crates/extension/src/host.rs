@@ -147,6 +147,8 @@ pub struct ProjectFacts {
     pub name: String,
     /// Its repository URL, if it has one.
     pub repository_url: Option<String>,
+    /// Its GitHub App repository in owner/name form, if it uses the App.
+    pub github_repository: Option<String>,
     /// Its configured source branch, if any.
     pub default_branch: Option<String>,
 }

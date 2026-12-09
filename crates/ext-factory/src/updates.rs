@@ -40,11 +40,11 @@ impl Registries {
     }
 }
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Update<'a> {
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Update {
     #[serde(flatten)]
-    package: &'a Package,
-    latest: String,
+    pub(super) package: Package,
+    pub(super) latest: String,
 }
 
 #[derive(Deserialize)]
@@ -91,10 +91,7 @@ impl Catalog {
         })
     }
 
-    pub(super) async fn updates<'a>(
-        &mut self,
-        packages: &'a [Package],
-    ) -> HostResult<BTreeSet<Update<'a>>> {
+    pub(super) async fn updates(&mut self, packages: &[Package]) -> HostResult<BTreeSet<Update>> {
         let locked: Vec<_> = packages
             .iter()
             .filter_map(|package| {
@@ -123,7 +120,7 @@ impl Catalog {
             .filter_map(|(package, identity, version)| {
                 let latest = self.latest.get(&identity)?.as_ref()?;
                 (latest > &version).then(|| Update {
-                    package,
+                    package: package.clone(),
                     latest: latest.to_string(),
                 })
             })

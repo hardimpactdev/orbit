@@ -14,6 +14,7 @@ mod brief;
 mod check;
 mod deliverable;
 mod feedback;
+mod groups;
 mod lifecycle;
 mod merge;
 mod metrics;
@@ -116,6 +117,9 @@ impl Extension for Tasks {
     }
 
     fn services(&self, services: &mut Registrar) {
+        services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
+            groups::Groups,
+        ));
         services.instance_as::<dyn orbit_extension::task_merge::TaskReviews>(std::sync::Arc::new(
             merge::Reviews,
         ));

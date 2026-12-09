@@ -31,6 +31,7 @@ use laravel::{
 
 mod api;
 pub use api::{Api, Operation, ToolInput};
+pub mod task_groups;
 pub mod task_merge;
 use serde_json::{Map, Value, json};
 
@@ -199,9 +200,9 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The extension's periodic Gateway-local work, if any.
-    fn scheduled_work(&self) -> Option<ScheduledWork> {
-        None
+    /// The extension's periodic Gateway-local jobs.
+    fn scheduled_work(&self) -> &'static [ScheduledWork] {
+        &[]
     }
 
     /// Notifies an enabled extension after changes affecting database credentials.

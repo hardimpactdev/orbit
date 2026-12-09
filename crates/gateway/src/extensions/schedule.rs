@@ -7,11 +7,12 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 pub(crate) fn start() -> laravel::Result<()> {
     let context = Context::expect("extension scheduled work starts at Gateway boot");
-    for extension in super::registry().iter() {
-        let Some(work) = extension.scheduled_work() else {
-            continue;
-        };
-        let slug = extension.slug();
+    for (slug, work) in super::registry().iter().flat_map(|extension| {
+        extension
+            .scheduled_work()
+            .iter()
+            .map(|work| (extension.slug(), work))
+    }) {
         let shutdown = context.shutdown();
         let mut ticks = tokio::time::interval_at(Instant::now() + work.period, work.period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -23,7 +24,7 @@ pub(crate) fn start() -> laravel::Result<()> {
                 () = async {
                     loop {
                         ticks.tick().await;
-                        if let Err(error) = tick(slug, &work).await {
+                        if let Err(error) = tick(slug, work).await {
                             tracing::warn!(extension = slug, code = error.code, "extension scheduled work failed");
                         }
                     }

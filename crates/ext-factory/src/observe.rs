@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use laravel::db::default_connection;
 use orbit_extension::{Host, HostResult, ProjectFacts, Refusal};
 use orbit_proto::dependencies::{Inventory, Package};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     SLUG,
@@ -16,11 +16,11 @@ use crate::{
 
 const KIND: &str = "project.observe";
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-struct Advisory<'a> {
+#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Advisory {
     #[serde(flatten)]
-    package: &'a Package,
-    id: String,
+    pub(super) package: Package,
+    pub(super) id: String,
 }
 
 pub(super) async fn tick() -> HostResult<()> {
@@ -66,9 +66,10 @@ async fn observe(host: &dyn Host, id: i64, catalog: &mut Catalog) -> HostResult<
         .iter()
         .zip(matches)
         .flat_map(|(package, ids)| {
-            ids.into_iter()
-                .flatten()
-                .map(move |id| Advisory { package, id })
+            ids.into_iter().flatten().map(move |id| Advisory {
+                package: package.clone(),
+                id,
+            })
         })
         .collect();
     let observation = Observation::new(&source, &inventory, &updates, &advisories)?;
@@ -87,8 +88,8 @@ impl<'a> Observation<'a> {
     fn new(
         source: &'a ProjectSource,
         inventory: &Inventory,
-        updates: &BTreeSet<Update<'_>>,
-        advisories: &BTreeSet<Advisory<'_>>,
+        updates: &BTreeSet<Update>,
+        advisories: &BTreeSet<Advisory>,
     ) -> HostResult<Self> {
         Ok(Self {
             source,

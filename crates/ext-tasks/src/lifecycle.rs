@@ -240,6 +240,18 @@ pub(crate) async fn end(
             })
             .await?;
             crate::relay::changed(&*worker).await;
+            if let Ok(listener) =
+                laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
+                && let Err(error) = listener
+                    .task_group_finished(&*worker, task.project_id)
+                    .await
+            {
+                tracing::warn!(
+                    project = task.project_id,
+                    code = error.code,
+                    "Task group end notification failed"
+                );
+            }
             Ok(())
         }),
     )

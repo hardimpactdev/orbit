@@ -494,70 +494,135 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
     else {
         unreachable!("every missing field added an error");
     };
-    let subtasks = subtasks.unwrap_or_default();
-
     transaction(async || {
-        let project = store::project(project_id)
-            .await?
-            .ok_or_else(|| crate::validation(format!("project_id: Project {project_id} not found")))?;
-        // Tasks publish through the GitHub App.
-        if project.source_access == "gh_cli" {
-            return Err(Refusal::new(
-                422,
-                "tasks.github_app_required",
-                "Tasks publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
-            ));
+        let id = create_group(NewTaskGroup {
+            project_id,
+            title,
+            brief,
+            status,
+            issue,
+            pr_mode,
+            deliverables: own,
+            subtasks: subtasks.unwrap_or_default(),
+        })
+        .await?;
+        show(id).await
+    })
+    .await
+}
+
+struct NewTaskGroup {
+    project_id: i64,
+    title: String,
+    brief: String,
+    status: TaskStatus,
+    issue: Option<i64>,
+    pr_mode: Option<Mode>,
+    deliverables: Option<Vec<Deliverable>>,
+    subtasks: Vec<NewSubtask>,
+}
+
+pub(crate) async fn create_ready(
+    project_id: i64,
+    draft: orbit_extension::task_groups::ReadyTaskGroup,
+) -> Result<i64, Refusal> {
+    for (field, text, max) in [
+        ("title", &draft.title, TITLE_MAX),
+        ("brief", &draft.brief, BRIEF_MAX),
+    ] {
+        if trim_text(text).is_empty() || text.chars().count() > max {
+            return Err(crate::validation(format!(
+                "{field}: must hold 1 to {max} characters"
+            )));
         }
-        if status == TaskStatus::Todo {
-            let contract: Vec<SubtaskBrief<'_>> = subtasks
-                .iter()
-                .enumerate()
-                .map(|(i, s)| SubtaskBrief {
-                    label: format!("position {} \"{}\"", i + 1, s.title),
-                    brief: &s.brief,
-                    deliverables: &s.deliverables,
-                    open: true,
-                })
-                .collect();
-            brief::assert_leaves_backlog(&brief, own.as_deref(), &contract)?;
-        }
-        let now = Utc::now();
-        let id = store::insert(
+    }
+    create_group(NewTaskGroup {
+        project_id,
+        title: draft.title,
+        brief: draft.brief,
+        status: TaskStatus::Todo,
+        issue: None,
+        pr_mode: None,
+        deliverables: Some(vec![Deliverable::Review {
+            id: "review".into(),
+            description: draft.review.into(),
+        }]),
+        subtasks: Vec::new(),
+    })
+    .await
+}
+
+// The caller owns the transaction that admits the task, its subtasks and the live event.
+async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
+    let NewTaskGroup {
+        project_id,
+        title,
+        brief,
+        status,
+        issue,
+        pr_mode,
+        deliverables,
+        subtasks,
+    } = group;
+    let project = store::project(project_id)
+        .await?
+        .ok_or_else(|| crate::validation(format!("project_id: Project {project_id} not found")))?;
+    // Tasks publish through the GitHub App.
+    if project.source_access == "gh_cli" {
+        return Err(Refusal::new(
+            422,
+            "tasks.github_app_required",
+            "Tasks publish through the GitHub App, and this Project reads its repository through the GitHub CLI.",
+        ));
+    }
+    if status == TaskStatus::Todo {
+        let contract: Vec<SubtaskBrief<'_>> = subtasks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SubtaskBrief {
+                label: format!("position {} \"{}\"", i + 1, s.title),
+                brief: &s.brief,
+                deliverables: &s.deliverables,
+                open: true,
+            })
+            .collect();
+        brief::assert_leaves_backlog(&brief, deliverables.as_deref(), &contract)?;
+    }
+    let now = Utc::now();
+    let id = store::insert(
+        &New {
+            project_id,
+            parent: None,
+            title: &title,
+            brief: &brief,
+            status: status.as_str(),
+            deliverables: deliverables.as_deref(),
+            issue,
+            pr_mode,
+            ready_at: (status == TaskStatus::Todo).then_some(now),
+        },
+        now,
+    )
+    .await?;
+    for (position, s) in (1_i64..).zip(&subtasks) {
+        store::insert(
             &New {
                 project_id,
-                parent: None,
-                title: &title,
-                brief: &brief,
-                status: status.as_str(),
-                deliverables: own.as_deref(),
-                issue,
-                pr_mode,
-                ready_at: (status == TaskStatus::Todo).then_some(now),
+                parent: Some((id, position)),
+                title: &s.title,
+                brief: &s.brief,
+                status: SubtaskStatus::Todo.as_str(),
+                deliverables: Some(&s.deliverables),
+                issue: None,
+                pr_mode: None,
+                ready_at: None,
             },
             now,
         )
         .await?;
-        for (position, s) in (1_i64..).zip(&subtasks) {
-            store::insert(
-                &New {
-                    project_id,
-                    parent: Some((id, position)),
-                    title: &s.title,
-                    brief: &s.brief,
-                    status: SubtaskStatus::Todo.as_str(),
-                    deliverables: Some(&s.deliverables),
-                    issue: None,
-                    pr_mode: None,
-                    ready_at: None,
-                },
-                now,
-            )
-            .await?;
-        }
-        publish(CREATED, id).await?;
-        show(id).await
-    })
-    .await
+    }
+    publish(CREATED, id).await?;
+    Ok(id)
 }
 
 fn parse_subtasks(e: &mut Errors, value: Option<&Value>) -> Option<Vec<NewSubtask>> {

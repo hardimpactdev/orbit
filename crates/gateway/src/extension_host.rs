@@ -74,7 +74,10 @@ fn operation_facts(op: db::Operation) -> OperationFacts {
 }
 
 fn project_facts(project: projects::Project) -> ProjectFacts {
+    let github_repository = crate::github::token::project_repository(&project)
+        .map(|repository| format!("{}/{}", repository.owner, repository.name));
     ProjectFacts {
+        github_repository,
         id: project.id,
         slug: project.slug,
         name: project.name,

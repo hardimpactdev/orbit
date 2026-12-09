@@ -7,6 +7,7 @@ mod feedback;
 pub mod github;
 mod merge;
 mod observe;
+mod routine;
 mod settings;
 mod updates;
 
@@ -15,7 +16,8 @@ use std::{sync::Arc, time::Duration};
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, Extension, HostResult, Registry, ScheduledWork, task_merge::TaskMergeQueue,
+    Api, Extension, HostResult, Registry, ScheduledWork, task_groups::TaskGroupFinished,
+    task_merge::TaskMergeQueue,
 };
 use serde_json::{Map, Value};
 
@@ -60,15 +62,28 @@ impl Extension for Factory {
         config.set(updates::Registries::from_env(env));
     }
 
-    fn scheduled_work(&self) -> Option<ScheduledWork> {
-        Some(ScheduledWork {
-            period: Duration::from_hours(1),
-            tick: || Box::pin(observe::tick()),
-        })
+    fn scheduled_work(&self) -> &'static [ScheduledWork] {
+        static WORK: [ScheduledWork; 2] = [
+            ScheduledWork {
+                period: Duration::from_hours(1),
+                tick: || Box::pin(observe::tick()),
+            },
+            ScheduledWork {
+                // Check the durable week slot on the same cadence as observation.
+                period: Duration::from_hours(1),
+                tick: || Box::pin(routine::tick()),
+            },
+        ];
+        &WORK
+    }
+
+    fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(routine::reconcile())
     }
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
+        services.instance_as::<dyn TaskGroupFinished>(Arc::new(routine::Rounds));
     }
 
     fn project_settings(&self) -> &'static [&'static str] {

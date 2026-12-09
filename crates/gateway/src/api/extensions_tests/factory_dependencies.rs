@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
@@ -11,6 +14,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{TimeDelta, Utc};
+use orbit_extension::{Host, OperationStatus};
 use orbit_proto::{
     dependencies::{Inventory, Lockfile},
     rpc,
@@ -66,6 +70,7 @@ fn require_installation(headers: &HeaderMap) {
 #[derive(Default)]
 struct Sources {
     mixed_lockfiles: bool,
+    extra_npm_packages: usize,
     new_commit: AtomicBool,
     provider_revision: AtomicUsize,
     scans: AtomicUsize,
@@ -116,7 +121,14 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
                 match file.as_str() {
                     "composer.lock" => COMPOSER.into_response(),
                     "Cargo.lock" if fixtures.mixed_lockfiles => CARGO.into_response(),
-                    "package-lock.json" if fixtures.mixed_lockfiles => NPM.into_response(),
+                    "package-lock.json" if fixtures.mixed_lockfiles => {
+                        let mut lockfile: Value = serde_json::from_str(NPM).unwrap();
+                        for i in 0..fixtures.extra_npm_packages {
+                            lockfile["packages"][format!("node_modules/maintenance-fixture-{i}")] =
+                                json!({"version":"1.0.0"});
+                        }
+                        Json(lockfile).into_response()
+                    }
                     _ => StatusCode::NOT_FOUND.into_response(),
                 }
             },
@@ -136,6 +148,7 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
                     (Some("crates.io"), Some("itoa"), Some("1.0.15")) => json!({"vulns":[{"id":"RUSTSEC-2000-0001"}]}),
                     (Some("crates.io"), Some("ryu"), Some("1.0.20")) => json!({}),
                     (Some("npm"), Some("@acme/tool"), Some("1.3.0")) => json!({}),
+                    (Some("npm"), Some(name), Some("1.0.0")) if name.starts_with("maintenance-fixture-") => json!({}),
                     _ => panic!("unexpected advisory query: {query}"),
                 }
             }).collect::<Vec<_>>();
@@ -149,7 +162,7 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
         .route("/p2/psr/container.json", get(|| async { StatusCode::NOT_FOUND }))
         .route("/{package}/latest", get(|headers: HeaderMap, Path(package): Path<String>| async move {
             assert!(!headers.contains_key(header::AUTHORIZATION));
-            assert_eq!(package, "@acme/tool");
+            assert!(package == "@acme/tool" || package.starts_with("maintenance-fixture-"));
             Json(json!({"version":"1.4.0"}))
         }))
         .route("/it/oa/itoa", get(|| async {
@@ -251,10 +264,10 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
     );
     app.scope(async || {
         let s = state(&app).await;
-        let work = crate::extensions::registry().find("factory").unwrap().scheduled_work().unwrap();
+        let work = &crate::extensions::registry().find("factory").unwrap().scheduled_work()[0];
         assert_eq!(work.period, std::time::Duration::from_hours(1));
         let tick = || async {
-            crate::extensions::schedule::tick("factory", &work).await.unwrap();
+            crate::extensions::schedule::tick("factory", work).await.unwrap();
         };
         let project_id = create_project(&s).await;
         store_app(TEST_KEY).await;
@@ -337,6 +350,133 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
         tick().await;
         assert_eq!(findings(project_id).await, (json!([]), json!([])));
         assert_eq!(operation_count().await, 3);
+    }).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task() {
+    let (api, server) = mock_sources(Arc::new(Sources {
+        mixed_lockfiles: true,
+        extra_npm_packages: 10,
+        provider_revision: AtomicUsize::new(1),
+        ..Default::default()
+    }))
+    .await;
+    let origin = api.clone();
+    let app = crate::app::testing_mcp_from(
+        crate::app::testing_builder(move |state| state.github_api = origin.clone().into())
+            .with_envs([
+                ("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch")),
+                ("ORBIT_FACTORY_COMPOSER_REGISTRY", api.clone()),
+                ("ORBIT_FACTORY_NPM_REGISTRY", api.clone()),
+                ("ORBIT_FACTORY_CARGO_INDEX", api),
+            ]),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let host = app.resolve::<dyn Host>().await;
+        let [observe, routine] = crate::extensions::registry().find("factory").unwrap().scheduled_work() else {
+            panic!("Factory must schedule observation and the maintenance routine");
+        };
+        let tick = |work| async move {
+            crate::extensions::schedule::tick("factory", work).await.unwrap();
+        };
+        let project_id = create_project(&s).await;
+        store_app(TEST_KEY).await;
+        enable_factory(&s).await;
+        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+        tick(routine).await;
+        assert_eq!(operation_count().await, 0, "a Project needs an observation");
+
+        tick(observe).await;
+        assert_eq!(patch_project(&s, json!({"maintenance":"off"})).await.0, StatusCode::OK);
+        tick(routine).await;
+        assert_eq!(operation_count().await, 1, "maintenance is off");
+        assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
+
+        tokio::join!(tick(routine), tick(routine));
+        let (status, list) = call(&s, Method::GET, "/api/v1/tasks", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let groups = list["data"].as_array().unwrap();
+        assert_eq!(groups.len(), 4, "{list}");
+        let mut javascript_sizes = Vec::new();
+        for group in groups {
+            assert_eq!(group["project"]["id"], project_id);
+            assert_eq!(group["status"], "todo");
+            assert_eq!(group["deliverables"][0]["type"], "review");
+            let brief = group["brief"].as_str().unwrap();
+            assert!(brief.contains(COMMIT));
+            match group["title"].as_str().unwrap() {
+                "Maintain Composer dependencies" => {
+                    assert!(brief.contains("psr/log") && brief.contains("5.0.0"));
+                    assert!(brief.contains("GHSA-composer-fixture"));
+                    assert!(brief.contains("psr/container") && brief.contains("GHSA-new-fixture"));
+                }
+                "Maintain Cargo dependencies" => {
+                    assert!(brief.contains("itoa") && brief.contains("1.0.16"));
+                    assert!(brief.contains("RUSTSEC-2000-0001"));
+                }
+                "Maintain JavaScript dependencies" => {
+                    javascript_sizes.push(brief.matches("update to").count());
+                }
+                title => panic!("unexpected task group {title}"),
+            }
+        }
+        javascript_sizes.sort_unstable();
+        assert_eq!(javascript_sizes, [1, 10]);
+
+        let update_round_week = |week: &'static str| async move {
+            db::sql("UPDATE factory_maintenance_rounds SET week = date('now', 'weekday 0', ?2) WHERE project_id = ?1")
+                .unwrap().bind(project_id).bind(week).statement().await.unwrap();
+        };
+        update_round_week("-13 days").await;
+        tick(routine).await;
+        let (_, after) = call(&s, Method::GET, "/api/v1/tasks", None).await;
+        assert_eq!(after, list, "last week's round is still active");
+
+        for (index, group) in groups.iter().enumerate() {
+            let id = group["id"].as_i64().unwrap();
+            let action = if index == 0 {
+                // Set up the task state just before its normal completion endpoint.
+                db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1")
+                    .unwrap().bind(id).statement().await.unwrap();
+                "complete"
+            } else {
+                "cancel"
+            };
+            let (status, operation) = call(&s, Method::POST, &format!("/api/v1/tasks/{id}/{action}"), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{operation}");
+            let id = operation["data"]["id"].as_str().unwrap().parse().unwrap();
+            let ended = host.wait_operation(id, Duration::from_secs(5)).await.unwrap();
+            assert_eq!(ended.status, OperationStatus::Succeeded, "{ended:?}");
+
+            let finished_at = db::sql("SELECT COALESCE(finished_at, '') FROM factory_maintenance_rounds WHERE project_id = ?1")
+                .unwrap().bind(project_id).scalar::<String>().await.unwrap().unwrap();
+            assert_eq!(!finished_at.is_empty(), index == groups.len() - 1);
+        }
+
+        update_round_week("-6 days").await;
+        tick(routine).await;
+        for kind in ["project.routine", "tasks.maintenance_finish"] {
+            let (listing, is_error) = tool(&s, "operation-list", json!({"kind":kind})).await;
+            assert!(!is_error, "{listing}");
+            assert_eq!(listing["data"].as_array().unwrap().len(), 1, "{listing}");
+            assert_eq!(listing["data"][0]["kind"], kind);
+            assert_eq!(listing["data"][0]["status"], "succeeded");
+            let id = listing["data"][0]["id"].as_str().unwrap();
+            let (status, detail) = call(&s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(detail["data"]["input"]["project_id"], project_id);
+        }
+        let names = tool_names(&s).await;
+        for name in ["project-routine", "project-maintenance-routine", "tasks-maintenance-finish"] {
+            assert!(!names.iter().any(|entry| entry == name));
+        }
+        assert_eq!(
+            call(&s, Method::POST, "/api/v1/projects/probe-project/maintenance/routine", None).await.0,
+            StatusCode::NOT_FOUND
+        );
     }).await;
     server.abort();
 }
