@@ -131,6 +131,7 @@ mod tests {
                 "roles": [],
                 "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51821},
             }),
+            || Ok(()),
             |roles, ports| kernel.configure(roles, ports),
         )
         .unwrap();

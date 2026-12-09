@@ -28,6 +28,7 @@ pub fn routes(route: &mut super::Api<'_>) {
         .post("node:add", "/nodes", add)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
     route.get("node:show", "/nodes/{node}", show);
+    route.get("doctor", "/nodes/{node}/doctor", show);
     route
         .delete("node:remove", "/nodes/{node}", remove)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
@@ -69,6 +70,7 @@ pub(super) fn view(
         "roles": n.roles,
         "online": liveness.is_online(),
         "health": converge::health(liveness, &items),
+        "reboot_required": newest.as_ref().map(|(report, _)| report.reboot_required),
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,

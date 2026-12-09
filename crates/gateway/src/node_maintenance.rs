@@ -1,0 +1,626 @@
+//! Nightly and on-demand node maintenance share one Operation and the node write lock.
+
+use axum::{extract::Path, response::Response};
+use chrono::{DateTime, Days, NaiveTime, Utc};
+use laravel::container::Inject;
+use orbit_gateway_tools::operations::tools::write_held;
+use orbit_proto::{action, maintenance::AptUpgrade, rpc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    api::{Api, ApiError, ApiResult, accepted, data},
+    converge,
+    db::{self, tools::Tool},
+    locks::{Key, ResourceKind},
+    operations::{self, JobResult, db_err},
+};
+
+pub(crate) const KIND: &str = "node.maintenance";
+const WINDOW: &str = "ORBIT_NODE_MAINTENANCE_UTC";
+
+#[derive(Debug, Serialize)]
+struct Receipt {
+    id: Uuid,
+    node_id: String,
+    started_at: DateTime<Utc>,
+    completed_at: Option<DateTime<Utc>>,
+    status: Status,
+    os_status: Status,
+    items: Vec<Item>,
+    doctor_status: Status,
+    reboot_required: Option<bool>,
+    errors: Vec<Failure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Running,
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Serialize)]
+struct Failure {
+    phase: &'static str,
+    code: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Item {
+    manager: String,
+    package: String,
+    old_version: Option<String>,
+    new_version: Option<String>,
+    status: String,
+    error_code: Option<String>,
+}
+
+pub(crate) fn routes(api: &mut Api<'_>) {
+    api.post("node:maintenance:run", "/nodes/{node}/maintenance/run", run);
+    api.get(
+        "node:maintenance:receipts",
+        "/nodes/{node}/maintenance/receipts",
+        receipts,
+    );
+}
+
+async fn find_node(name: &str) -> ApiResult<db::Node> {
+    db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
+}
+
+fn managed(node: &db::Node) -> bool {
+    node.agent && matches!(node.platform.as_str(), "linux" | "macos")
+}
+
+async fn run(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
+    if !managed(&find_node(&node).await?) {
+        return Err(ApiError::conflict(
+            "node.maintenance_unmanaged",
+            "Node maintenance requires a managed Linux or macOS node",
+        ));
+    }
+    Ok(accepted(start(&state, &node, "manual").await?))
+}
+
+async fn receipts(Path(node): Path<String>) -> ApiResult {
+    find_node(&node).await?;
+    let rows = db::sql("SELECT receipt FROM node_maintenance_receipts WHERE node = ?1 AND completed_at IS NOT NULL ORDER BY completed_at DESC, id DESC LIMIT 100")?
+        .bind(&node)
+        .select()
+        .await?;
+    let results = rows
+        .iter()
+        .map(|row| db::json::<Value>(row, 0))
+        .collect::<db::Result<Vec<_>>>()?;
+    Ok(data(results))
+}
+
+async fn start(state: &AppState, node: &str, trigger: &str) -> db::Result<db::Operation> {
+    let op = operations::record(node, KIND, json!({"trigger": trigger})).await?;
+    let (id, name) = (op.id, node.to_owned());
+    operations::run(state, op.clone(), move |state| execute(state, name, id));
+    Ok(op)
+}
+
+async fn execute(state: AppState, name: String, id: Uuid) -> JobResult {
+    let key = Key::new(ResourceKind::Node, &name);
+    let claim = state
+        .locks
+        .claim([key], None)
+        .await
+        .map_err(|_| "could not claim the node")?;
+    let now = Utc::now();
+    let mut receipt = Receipt {
+        id,
+        node_id: name,
+        started_at: now,
+        completed_at: None,
+        status: Status::Running,
+        os_status: Status::Skipped,
+        items: Vec::new(),
+        doctor_status: Status::Skipped,
+        reboot_required: None,
+        errors: Vec::new(),
+    };
+    store(&receipt).await?;
+    if let Err(error) = pass(&state, &claim, &mut receipt).await {
+        receipt.errors.push(Failure {
+            phase: "prepare",
+            code: error.code().into(),
+        });
+    }
+    receipt.status = if receipt.errors.is_empty()
+        && receipt.items.iter().all(|item| item.error_code.is_none())
+    {
+        Status::Succeeded
+    } else {
+        Status::Failed
+    };
+    receipt.completed_at = Some(Utc::now());
+    let document = store(&receipt).await?;
+    drop(claim);
+    if receipt.status == Status::Failed {
+        return Err(operations::JobError::coded(
+            "node.maintenance_failed",
+            format!("Node maintenance failed. See receipt {id}."),
+        ));
+    }
+    Ok(document)
+}
+
+async fn store(receipt: &Receipt) -> JobResult {
+    let document = serde_json::to_value(receipt).map_err(|error| error.to_string())?;
+    db::sql(
+        "INSERT INTO node_maintenance_receipts (id, node, completed_at, receipt)
+        VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET
+        completed_at = excluded.completed_at, receipt = excluded.receipt",
+    )
+    .map_err(db_err)?
+    .bind(receipt.id.to_string())
+    .bind(&receipt.node_id)
+    .bind(receipt.completed_at.map(db::ts))
+    .bind(document.to_string())
+    .statement()
+    .await
+    .map_err(db_err)?;
+    Ok(document)
+}
+
+/// Closes receipts whose Operations ended when the Gateway stopped.
+pub(crate) async fn recover_receipts() -> db::Result<()> {
+    let now = Utc::now();
+    db::sql(
+        "UPDATE node_maintenance_receipts SET completed_at = ?1, receipt = json_insert(
+        json_set(receipt, '$.completed_at', ?2, '$.status', 'failed'),
+        '$.errors[#]', json_object('phase', 'interrupted', 'code', 'operation.interrupted'))
+        WHERE completed_at IS NULL",
+    )?
+    .bind(db::ts(now))
+    .bind(now.to_rfc3339())
+    .statement()
+    .await?;
+    Ok(())
+}
+
+async fn pass(
+    state: &AppState,
+    claim: &crate::locks::Claim,
+    receipt: &mut Receipt,
+) -> Result<(), operations::JobError> {
+    let name = &receipt.node_id;
+    let node = db::get_node(name)
+        .await
+        .map_err(db_err)?
+        .ok_or("node was removed")?;
+    if !managed(&node) {
+        return Err(operations::JobError::coded(
+            "node.maintenance_unmanaged",
+            "node is no longer managed",
+        ));
+    }
+    operations::require_online(state, name).await?;
+    let tools = db::tools::list(name).await.map_err(db_err)?;
+    if node.platform == "linux" {
+        let input = AptUpgrade {
+            managed_packages: tools
+                .iter()
+                .filter(|tool| tool.manager == "apt")
+                .map(|tool| tool.package.clone())
+                .collect(),
+        };
+        let result =
+            operations::send_action(state, name, action::NODE_APT_UPGRADE, json!(input)).await;
+        receipt.os_status = stage("os", result, &mut receipt.errors);
+    }
+    for tool in &tools {
+        receipt.items.push(update(state, tool, claim).await);
+    }
+    let verified = verify(state, &node, &mut receipt.reboot_required).await;
+    receipt.doctor_status = stage("doctor", verified, &mut receipt.errors);
+    Ok(())
+}
+
+fn stage(phase: &'static str, result: JobResult, errors: &mut Vec<Failure>) -> Status {
+    match result {
+        Ok(_) => Status::Succeeded,
+        Err(error) => {
+            errors.push(Failure {
+                phase,
+                code: error.code().into(),
+            });
+            Status::Failed
+        }
+    }
+}
+
+async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> Item {
+    let mut item = Item {
+        manager: tool.manager.clone(),
+        package: tool.package.clone(),
+        old_version: tool.installed_version.clone(),
+        new_version: tool.installed_version.clone(),
+        status: "skipped_pinned".into(),
+        error_code: None,
+    };
+    if tool.pinned {
+        return item;
+    }
+    if tool.is_core() || tool.is_removing() {
+        item.status = if tool.is_core() {
+            "skipped_core"
+        } else {
+            "skipped_removing"
+        }
+        .into();
+        return item;
+    }
+    if !tool.owned || !matches!(tool.status.as_str(), "installed" | "failed") {
+        item.status = "failed".into();
+        item.error_code = Some("tool.state_invalid".into());
+        return item;
+    }
+    match write_held(state, tool, "update", claim).await {
+        Ok(result) => {
+            item.new_version = result["installed_version"].as_str().map(str::to_owned);
+            item.status = match result["outcome"].as_str() {
+                Some("blocked_by_constraint") => "blocked_by_constraint",
+                _ if item.new_version == item.old_version => "unchanged",
+                _ => "updated",
+            }
+            .into();
+        }
+        Err(error) => {
+            item.new_version = None;
+            item.status = "failed".into();
+            item.error_code = Some(error.code().into());
+        }
+    }
+    item
+}
+
+async fn verify(
+    state: &AppState,
+    node: &db::Node,
+    reboot_required: &mut Option<bool>,
+) -> JobResult {
+    let report = operations::call(state, &node.name, &rpc::NodeDoctor {}).await?;
+    if report.node != node.name {
+        return Err("agent returned another node's report".into());
+    }
+    *reboot_required = Some(report.reboot_required);
+    state.node_states.record_receipt(report, Utc::now());
+    if let Err(error) = crate::realtime::updated(crate::realtime::Record::Node(&node.name)).await {
+        tracing::error!(%error, node = node.name, "queue node status after maintenance");
+    }
+
+    let tools = db::tools::list(&node.name).await.map_err(db_err)?;
+    let newest = state.node_states.newest(&node.name);
+    let fresh = newest
+        .as_ref()
+        .filter(|(_, at)| converge::is_fresh(*at, Utc::now()));
+    let heartbeat = state.presence.online_heartbeat(&node.name);
+    let items = converge::items(
+        &converge::desired(node, &tools),
+        fresh.map(|(report, _)| report),
+        heartbeat.as_ref(),
+    );
+    let health = converge::health(state.presence.of(node), &items);
+    if health != "healthy" || fresh.is_none() {
+        return Err(operations::JobError::coded(
+            "node.doctor_unhealthy",
+            format!("node health is {health}"),
+        ));
+    }
+    Ok(Value::Null)
+}
+
+fn next_window(now: DateTime<Utc>, time: NaiveTime) -> DateTime<Utc> {
+    let date = now.date_naive();
+    let today = date.and_time(time).and_utc();
+    if today > now {
+        today
+    } else {
+        (date + Days::new(1)).and_time(time).and_utc()
+    }
+}
+
+/// Starts the schedule once a UTC window has been configured for the cutover.
+pub(crate) async fn schedule(state: AppState) {
+    let Ok(value) = std::env::var(WINDOW) else {
+        return;
+    };
+    let Ok(time) = NaiveTime::parse_from_str(&value, "%H:%M") else {
+        tracing::error!("{WINDOW} must be a UTC time in HH:MM format");
+        return;
+    };
+    loop {
+        let now = Utc::now();
+        let wait = (next_window(now, time) - now).to_std().unwrap_or_default();
+        tokio::time::sleep(wait).await;
+        if let Err(error) = start_fleet(&state).await {
+            tracing::error!(%error, "could not read the node maintenance fleet");
+        }
+    }
+}
+
+async fn start_fleet(state: &AppState) -> db::Result<()> {
+    let mut cursor = None;
+    const BATCH: usize = 100;
+    loop {
+        let nodes = db::list_nodes(cursor.as_deref(), BATCH).await?;
+        for node in nodes
+            .iter()
+            .filter(|node| managed(node) && state.presence.is_online(&node.name))
+        {
+            if let Err(error) = start(state, &node.name, "nightly").await {
+                tracing::error!(%error, node = %node.name, "could not start node maintenance");
+            }
+        }
+        if nodes.len() < BATCH {
+            return Ok(());
+        }
+        cursor = nodes.last().map(|node| node.name.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{Method, StatusCode};
+    use laravel::crypt::{Cipher, Encrypter};
+    use std::sync::Arc;
+
+    use crate::{
+        api::tests::{TestState, call, finished, state},
+        bus::fake::Agent,
+    };
+    use db::tools::NewTool;
+
+    async fn node(agent: &Agent, name: &str, platform: &str) {
+        db::insert_node(name, "host", &[], Utc::now())
+            .await
+            .unwrap();
+        db::sql("UPDATE nodes SET platform = ?2 WHERE name = ?1")
+            .unwrap()
+            .bind(name)
+            .bind(platform)
+            .statement()
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "test", Utc::now())
+            .await
+            .unwrap();
+    }
+
+    async fn start_manual(s: &TestState, name: &str) -> String {
+        let path = format!("/api/v1/nodes/{name}/maintenance/run");
+        let (status, response) = call(s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        response["data"]["id"].as_str().unwrap().into()
+    }
+
+    async fn query(s: &TestState, name: &str) -> Value {
+        let path = format!("/api/v1/nodes/{name}/maintenance/receipts");
+        let (status, response) = call(s, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        response["data"].clone()
+    }
+
+    fn report(name: &str, reboot_required: bool, tools: Value) -> Value {
+        json!({
+            "node": name,
+            "observed_at": Utc::now(),
+            "roles": {},
+            "tools": tools,
+            "settings": "",
+            "reboot_required": reboot_required,
+            "apt_auto_upgrades_disabled": (name == "linux").then_some(true)
+        })
+    }
+
+    #[test]
+    fn maintenance_serializes_each_node_and_keeps_pinned_tools_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, params| match kind {
+            action::NODE_APT_UPGRADE => {
+                assert_eq!(params["managed_packages"], json!(["jq", "ripgrep"]));
+                Ok(Value::Null)
+            }
+            action::TOOL_UPDATE => {
+                assert_eq!(params["package"], "ripgrep");
+                Ok(json!({"installed_version":"2.0", "outcome": "applied"}))
+            }
+            rpc::kind::NODE_DOCTOR => Ok(report(
+                "linux",
+                true,
+                json!({"apt": {"jq": "1.0", "ripgrep": "2.0"}}),
+            )),
+            other => panic!("unexpected action {other}"),
+        });
+        let app = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            node(&agent, "linux", "linux").await;
+            for name in ["jq", "ripgrep"] {
+                let t = db::tools::insert(
+                    &NewTool {
+                        node: "linux",
+                        manager: "apt",
+                        package: name,
+                        desired_version: None,
+                        version_constraint: None,
+                        apt_repository_id: None,
+                        release: None,
+                        status: "installed",
+                        installed_version: Some("1.0"),
+                        owned: true,
+                    },
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+                assert!(!t.pinned);
+                if name == "jq" {
+                    let (status, reply) = call(
+                        &s,
+                        Method::PATCH,
+                        &format!("/api/v1/tools/{}", t.id),
+                        Some(json!({"pinned": true})),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{reply}");
+                    assert_eq!(reply["data"]["pinned"], true);
+                }
+            }
+
+            agent.hold_nth_kind(action::NODE_APT_UPGRADE, 1);
+            let first = start_manual(&s, "linux").await;
+            agent.wait_for_held_receipt().await;
+            let second = start_manual(&s, "linux").await;
+            assert!(s.locks.held(&Key::new(ResourceKind::Node, "linux")));
+            assert_eq!(agent.runs().len(), 1);
+            agent.hold(false);
+            s.bus.release_held();
+            assert_eq!(finished(&s, &first).await["status"], "succeeded");
+            assert_eq!(finished(&s, &second).await["status"], "succeeded");
+
+            let kinds: Vec<_> = agent
+                .wire_orders()
+                .into_iter()
+                .map(|run| run.order.kind)
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    action::NODE_APT_UPGRADE,
+                    action::TOOL_UPDATE,
+                    rpc::kind::NODE_DOCTOR
+                ]
+                .repeat(2)
+            );
+            let receipts = query(&s, "linux").await;
+            assert_eq!(receipts[0]["id"], second);
+            assert_eq!(receipts[1]["id"], first);
+            assert_eq!(receipts[1]["doctor_status"], "succeeded");
+            assert_eq!(receipts[1]["reboot_required"], true);
+            assert_eq!(receipts[1]["items"][1]["status"], "skipped_pinned");
+            assert_eq!(receipts[1]["items"][1]["new_version"], "1.0");
+            assert_eq!(receipts[1]["items"][2]["old_version"], "1.0");
+            assert_eq!(receipts[1]["items"][2]["new_version"], "2.0");
+            assert_eq!(receipts[0]["items"][2]["old_version"], "2.0");
+            let (_, doctor) = call(&s, Method::GET, "/api/v1/nodes/linux/doctor", None).await;
+            assert_eq!(doctor["data"]["reboot_required"], true);
+        }));
+    }
+
+    #[test]
+    fn nightly_fleet_completes_macos_while_linux_is_blocked_then_records_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(|kind, _| match kind {
+            action::NODE_APT_UPGRADE => Err(operations::JobError::coded(
+                "apt.test_failed",
+                "test failure",
+            )),
+            rpc::kind::NODE_DOCTOR => Ok(report("mac", false, json!({}))),
+            other => panic!("unexpected action {other}"),
+        });
+        let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            node(&agent, "bad-linux", "linux").await;
+            node(&agent, "mac", "macos").await;
+            agent.hold_kind(action::NODE_APT_UPGRADE);
+            start_fleet(&s).await.unwrap();
+            agent.wait_for_held_receipt().await;
+            let op_id = |name| async move {
+                db::sql("SELECT id FROM operations WHERE node = ?1 AND kind = 'node.maintenance'")
+                    .unwrap()
+                    .bind(name)
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(
+                finished(&s, &op_id("mac").await).await["status"],
+                "succeeded"
+            );
+            assert_eq!(query(&s, "mac").await[0]["os_status"], "skipped");
+            assert_eq!(query(&s, "mac").await[0]["reboot_required"], false);
+            assert_eq!(query(&s, "bad-linux").await, json!([]));
+            agent.hold(false);
+            s.bus.release_held();
+            assert_eq!(
+                finished(&s, &op_id("bad-linux").await).await["status"],
+                "failed"
+            );
+            assert_eq!(
+                query(&s, "bad-linux").await[0]["errors"][0]["code"],
+                "apt.test_failed"
+            );
+            assert!(
+                agent
+                    .wire_orders()
+                    .iter()
+                    .filter(|run| run.node == "mac")
+                    .all(|run| run.order.kind == rpc::kind::NODE_DOCTOR)
+            );
+        }));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn an_interrupted_maintenance_keeps_a_failed_receipt(app: laravel::Application) {
+        let s = state(&app).await;
+        db::insert_node("interrupted", "host", &[], Utc::now())
+            .await
+            .unwrap();
+        let receipt = Receipt {
+            id: Uuid::new_v4(),
+            node_id: "interrupted".into(),
+            started_at: Utc::now(),
+            completed_at: None,
+            status: Status::Running,
+            os_status: Status::Skipped,
+            items: Vec::new(),
+            doctor_status: Status::Skipped,
+            reboot_required: None,
+            errors: Vec::new(),
+        };
+        store(&receipt).await.unwrap();
+        assert_eq!(query(&s, "interrupted").await, json!([]));
+        recover_receipts().await.unwrap();
+
+        let saved = query(&s, "interrupted").await;
+        assert_eq!(saved[0]["id"], receipt.id.to_string());
+        assert_eq!(saved[0]["status"], "failed");
+        assert_eq!(saved[0]["errors"][0]["code"], "operation.interrupted");
+        assert!(saved[0]["completed_at"].is_string());
+    }
+
+    #[test]
+    fn window_advances_to_the_next_utc_day_after_the_tick() {
+        let window = NaiveTime::from_hms_opt(3, 0, 0).unwrap();
+        let now = |hour| {
+            DateTime::parse_from_rfc3339(&format!("2026-12-09T{hour:02}:00:00Z"))
+                .unwrap()
+                .to_utc()
+        };
+        assert_eq!(next_window(now(2), window), now(3));
+        assert_eq!(next_window(now(3), window), now(3) + Days::new(1));
+    }
+}

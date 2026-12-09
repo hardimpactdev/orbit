@@ -100,6 +100,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
               <Field label="Platform">{node.platform}</Field>
               <Field label="Health">
                 <Badge tone={toneForStatus(node.health)}>{node.health}</Badge>
+                {node.reboot_required && <Badge tone="warning" className="ml-1">Reboot required</Badge>}
               </Field>
               <Field label="Last seen">
                 {(() => {

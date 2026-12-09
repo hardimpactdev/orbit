@@ -132,24 +132,41 @@ async fn load(id: i64) -> Result<Tool, String> {
 /// When a Process check rolls the Tool back, restore its confirmed intent.
 pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -> JobResult {
     let tool = load(id).await?;
+    let result = write_held(&state, &tool, verb, &claim).await;
+    drop(claim);
+    result
+}
+
+/// Runs the normal Tool write while the calling Operation holds the node across multiple phases.
+pub async fn write_held(
+    state: &AppState,
+    tool: &Tool,
+    verb: &'static str,
+    claim: &Claim,
+) -> JobResult {
+    if !claim.keys().contains(&crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        &tool.node,
+    )) {
+        return Err("tool write requires its node lock".into());
+    }
     let kind = if verb == "install" {
         action::TOOL_INSTALL
     } else {
         action::TOOL_UPDATE
     };
-    let res = match require_online(&state, &tool.node).await {
-        Ok(()) => match write_input(&tool).await {
-            Ok(params) => send_action(&state, &tool.node, kind, params).await,
+    let res = match require_online(state, &tool.node).await {
+        Ok(()) => match write_input(tool).await {
+            Ok(params) => send_action(state, &tool.node, kind, params).await,
             Err(e) => Err(e.into()),
         },
         Err(e) => Err(e),
     };
     let res = match res {
-        Ok(out) => settle_write(&state, &tool, out).await,
+        Ok(out) => settle_write(state, tool, out).await,
         Err(e) => Err(e),
     };
-    record_write(&tool, verb, tool.rollback_intent().as_ref(), &res).await?;
-    drop(claim);
+    record_write(tool, verb, tool.rollback_intent().as_ref(), &res).await?;
     res
 }
 

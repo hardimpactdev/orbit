@@ -41,6 +41,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.post("tool:install", "/tools", install);
     route.post("tool:adopt", "/tools/adopt", adopt);
     route.get("tool:show", "/tools/{tool}", show);
+    route.patch("tool:pin", "/tools/{tool}", pin);
     route.post("tool:update", "/tools/{tool}/update", update);
     route.delete("tool:remove", "/tools/{tool}", remove);
     route.post("tool:converge", "/nodes/{node}/tools/converge", converge);
@@ -86,6 +87,7 @@ fn view(t: &Tool) -> Value {
         "release": t.release,
         "owned": t.owned,
         "core": t.is_core(),
+        "pinned": t.pinned,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
     })
@@ -530,7 +532,24 @@ async fn show(Path(raw): Path<String>) -> ApiResult {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PinBody {
+    pinned: bool,
+}
+
+async fn pin(state: Inject<AppState>, Path(raw): Path<String>, bytes: Bytes) -> ApiResult {
+    let PinBody { pinned } = body(&bytes)?;
+    let tool = find_tool(&raw).await?;
+    let _claim = hold(&state, &tool.node)?;
+    let mut tool = find_tool(&raw).await?;
+    tdb::set_pinned(tool.id, pinned).await?;
+    tool.pinned = pinned;
+    Ok(data(view(&tool)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InstallBody {
+    pinned: Option<bool>,
     node: String,
     manager: String,
     package: String,
@@ -632,6 +651,9 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 .id
             }
         };
+        if let Some(pinned) = b.pinned {
+            tdb::set_pinned(id, pinned).await?;
+        }
         let input = json!({"tool_id": id, "manager": b.manager, "package": b.package,
             "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
             "previous": previous});
@@ -647,6 +669,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct UpdateBody {
+    pinned: Option<bool>,
     #[serde(default, deserialize_with = "double")]
     desired_version: Option<Option<String>>,
     #[serde(default, deserialize_with = "double")]
@@ -699,6 +722,9 @@ async fn update(
             Utc::now(),
         )
         .await?;
+        if let Some(pinned) = b.pinned {
+            tdb::set_pinned(id, pinned).await?;
+        }
         let input = json!({"tool_id": id, "manager": tool.manager, "package": tool.package,
             "desired_version": desired, "repository": repository_name, "previous": previous});
         Ok(operations::record(&tool.node, jobs::UPDATE, input).await?)
@@ -825,6 +851,7 @@ async fn converge(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdoptBody {
+    pinned: Option<bool>,
     node: String,
     manager: String,
     package: String,
@@ -941,7 +968,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let now = Utc::now();
     let (tool, outcome) = super::transaction(async || {
         let repo = repository.as_ref().map(|r| r.id);
-        match existing.as_ref() {
+        let (id, outcome) = match existing.as_ref() {
             Some(t) => {
                 let outcome = if t.status == "installed" && t.owned {
                     "unchanged"
@@ -950,7 +977,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                 };
                 tdb::adopt(t.id, b.desired_version.as_deref(), repo, &version, now).await?;
                 tdb::set_constraint(t.id, constraint).await?;
-                Ok((t.id, outcome))
+                (t.id, outcome)
             }
             None => {
                 let t = tdb::insert(
@@ -969,9 +996,13 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                     now,
                 )
                 .await?;
-                Ok((t.id, "applied"))
+                (t.id, "applied")
             }
+        };
+        if let Some(pinned) = b.pinned {
+            tdb::set_pinned(id, pinned).await?;
         }
+        Ok((id, outcome))
     })
     .await?;
     let tool = tdb::get(tool).await?.expect("adopted tool");

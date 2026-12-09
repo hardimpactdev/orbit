@@ -20,6 +20,12 @@ pub const STATE_FRESH_SECS: i64 = 75;
 /// What the agent observed on its node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeState {
+    /// Whether Linux unattended upgrade units are disabled and inactive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apt_auto_upgrades_disabled: Option<bool>,
+    /// Whether installed updates require a manual reboot.
+    #[serde(default)]
+    pub reboot_required: bool,
     pub node: String,
     pub observed_at: DateTime<Utc>,
     /// Each role the agent installed (it holds a role mark), by role name.
@@ -150,6 +156,8 @@ mod tests {
 
     fn state() -> NodeState {
         NodeState {
+            apt_auto_upgrades_disabled: None,
+            reboot_required: false,
             wireguard_peer: None,
             node: "n1".into(),
             observed_at: Utc::now(),

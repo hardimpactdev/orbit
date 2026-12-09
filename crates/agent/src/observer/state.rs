@@ -86,6 +86,11 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         })
         .collect();
     NodeState {
+        apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
+        reboot_required: crate::host_maintenance::reboot_required(
+            std::env::consts::OS,
+            Path::new("/var/run/reboot-required"),
+        ),
         node: node.into(),
         observed_at,
         roles,

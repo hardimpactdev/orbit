@@ -351,6 +351,17 @@ fn compare_items(
     if let Some(firewall) = observed.and_then(|state| state.firewall) {
         out.push(firewall_item(firewall, ports));
     }
+    if let Some(disabled) = observed.and_then(|state| state.apt_auto_upgrades_disabled) {
+        out.push(Item {
+            family: "host",
+            resource: "apt_auto_upgrades".into(),
+            expected: "disabled".into(),
+            observed: Some(if disabled { "disabled" } else { "drifted" }.into()),
+            matches: disabled,
+            unverifiable: false,
+            drift: Vec::new(),
+        });
+    }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
         let actual = wanted.observe(observed, heartbeat);
@@ -441,6 +452,9 @@ pub struct Plan {
     /// Whether host firewall configuration or the live table needs converge.
     #[serde(default)]
     pub firewall: bool,
+    /// Whether the unattended apt units need to be disabled.
+    #[serde(default)]
+    pub unattended_apt: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
     /// Owned Tools already at an accepted version, to settle from the observation.
@@ -464,7 +478,7 @@ pub struct MetTool {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.roles.is_empty() && self.tools.is_empty() && !self.firewall
+        self.roles.is_empty() && self.tools.is_empty() && !self.firewall && !self.unattended_apt
     }
 }
 
@@ -488,6 +502,7 @@ pub fn plan(
             })
     });
     let mut out = Plan {
+        unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         firewall,
         ..Plan::default()
     };
@@ -548,6 +563,8 @@ mod tests {
 
     fn observed() -> NodeState {
         NodeState {
+            apt_auto_upgrades_disabled: None,
+            reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
             metrics: None,

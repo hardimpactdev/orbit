@@ -34,6 +34,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     map.entry("apt".into()).or_default();
     state.node_states.record(
         NodeState {
+            apt_auto_upgrades_disabled: None,
+            reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
             metrics: None,

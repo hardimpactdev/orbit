@@ -61,12 +61,18 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
-    converge_with(ctx, params, super::firewall::reconcile)
+    converge_with(
+        ctx,
+        params,
+        crate::host_maintenance::converge_unattended_upgrades,
+        super::firewall::reconcile,
+    )
 }
 
 pub(super) fn converge_with(
     ctx: &Context,
     params: &Value,
+    configure_apt: impl FnOnce() -> Result<(), String>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
@@ -78,6 +84,7 @@ pub(super) fn converge_with(
             .map_err(|e| format!("invalid settings: {e}"))?;
     }
     let _lock = role::lock(&ctx.roles)?;
+    configure_apt()?;
     let s = role::resolve_settings(&ctx.roles, p.settings)?.with_pki(p.pki)?;
     if let Some(servers) = &p.database_servers {
         let recorded: Vec<(&str, database_server::Recorded)> = servers
@@ -212,7 +219,7 @@ mod tests {
                 "transport_ports": {
                     "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
                 },
-            }), |roles, ports| kernel.configure(roles, ports)).unwrap()
+            }), || Ok(()), |roles, ports| kernel.configure(roles, ports)).unwrap()
         };
         run(4252, 4253, 4254, 51821);
         let before = kernel.ruleset();

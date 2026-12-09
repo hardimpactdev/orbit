@@ -176,6 +176,15 @@ impl Call for ScheduleLogs {
     type Reply = ScheduleLogsReply;
 }
 
+/// Reads fresh node health for the maintenance verification pass.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct NodeDoctor {}
+
+impl Call for NodeDoctor {
+    const KIND: &'static str = kind::NODE_DOCTOR;
+    type Reply = crate::state::NodeState;
+}
+
 /// `tool.scan`: each Tool Manager's installed packages on the node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolScan {}
@@ -444,6 +453,7 @@ pub mod kind {
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const PROCESS_LOGS: &str = "process.logs";
     pub const SCHEDULE_LOGS: &str = "schedule.logs";
+    pub const NODE_DOCTOR: &str = "node.doctor";
     pub const TOOL_SCAN: &str = "tool.scan";
     pub const DATABASE_TABLES: &str = "database.tables";
     pub const DATABASE_SCHEMA: &str = "database.schema";
@@ -460,6 +470,7 @@ pub mod kind {
         FIREWALL_LIST,
         PROCESS_LOGS,
         SCHEDULE_LOGS,
+        NODE_DOCTOR,
         TOOL_SCAN,
         DATABASE_TABLES,
         DATABASE_SCHEMA,
@@ -511,6 +522,10 @@ pub trait Handler: Send + Sync + 'static {
     fn schedule_logs(&self, call: ScheduleLogs) -> Result<ScheduleLogsReply, String>;
     fn dependency_scan(&self, _: DependencyScan) -> Result<crate::dependencies::Inventory, String> {
         Err("rpc.unknown: no instance.dependencies.scan handler".into())
+    }
+
+    fn node_doctor(&self, _: NodeDoctor) -> Result<crate::state::NodeState, String> {
+        Err("rpc.unknown: no node.doctor handler".into())
     }
 
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
@@ -622,6 +637,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::FIREWALL_LIST => run!(FirewallList, firewall_list),
         kind::PROCESS_LOGS => run!(ProcessLogs, process_logs),
         kind::SCHEDULE_LOGS => run!(ScheduleLogs, schedule_logs),
+        kind::NODE_DOCTOR => run!(NodeDoctor, node_doctor),
         kind::TOOL_SCAN => run!(ToolScan, tool_scan),
         DependencyScan::KIND => run!(DependencyScan, dependency_scan),
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),

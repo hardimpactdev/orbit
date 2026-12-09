@@ -45,6 +45,7 @@ export interface OrbitNode {
   version: string | null;
   created_at: string;
   health: "healthy" | "drifted" | "unverified" | "offline" | string;
+  reboot_required?: boolean | null;
   platform: string;
 }
 

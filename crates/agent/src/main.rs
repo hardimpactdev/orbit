@@ -19,6 +19,8 @@ mod credentials;
 mod executor;
 #[cfg(target_os = "linux")]
 mod github_credentials;
+#[cfg(any(test, target_os = "linux"))]
+mod host_maintenance;
 #[cfg(target_os = "linux")]
 mod observer;
 #[cfg(target_os = "linux")]

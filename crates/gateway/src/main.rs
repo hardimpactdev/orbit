@@ -28,6 +28,7 @@ mod import;
 use orbit_gateway_core::lan;
 use orbit_gateway_core::locks;
 mod mcp;
+mod node_maintenance;
 mod vpn_cli;
 use orbit_gateway_core::{AppState, Config};
 mod model_forwarder;

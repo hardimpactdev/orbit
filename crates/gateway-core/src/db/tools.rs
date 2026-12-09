@@ -26,6 +26,8 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub id: i64,
+    /// Whether nightly maintenance skips this Tool.
+    pub pinned: bool,
     pub node: String,
     pub manager: String,
     pub package: String,
@@ -124,7 +126,7 @@ macro_rules! tool_select {
         concat!(
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint, t.confirmed_intent
+                t.version_constraint, t.confirmed_intent, t.pinned
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -136,6 +138,7 @@ fn tool_row(r: &Row) -> Result<Tool> {
     let confirmed_intent: Option<String> = r.try_get(16)?;
     Ok(Tool {
         id: r.try_get(0)?,
+        pinned: r.try_get::<i64>(17)? != 0,
         node: r.try_get(1)?,
         manager: r.try_get(2)?,
         package: r.try_get(3)?,
@@ -249,6 +252,16 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
     Ok(get(id).await?.expect("inserted tool"))
+}
+
+/// Sets the nightly maintenance policy without changing the installed package.
+pub async fn set_pinned(id: i64, pinned: bool) -> Result<()> {
+    sql("UPDATE tools SET pinned = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(i64::from(pinned))
+        .statement()
+        .await?;
+    Ok(())
 }
 
 /// Records the intent of an install or update: what the Tool should be, and that work starts.
