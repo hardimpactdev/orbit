@@ -42,6 +42,16 @@ enum State {
     All,
 }
 
+impl State {
+    fn archived(&self) -> Option<bool> {
+        match self {
+            Self::Active => Some(false),
+            Self::Archived => Some(true),
+            Self::All => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct List {
     parent_id: Option<i64>,
@@ -167,6 +177,9 @@ macro_rules! entry_columns {
          v.id, v.number, v.media_type, v.size_bytes, v.sha256, v.created_at, v.created_by_node, v.storage_key"
     };
 }
+
+mod search;
+pub(super) use search::{Search, index_body, search, unindexed_versions};
 
 #[derive(Clone, Copy, Default)]
 struct ParentView<'a> {
@@ -403,11 +416,7 @@ pub(super) async fn list(
         .bind(project)
         .bind(scope.parent)
         .bind(scope.kind.map(Kind::as_str))
-        .bind(match scope.state {
-            State::Active => Some(false),
-            State::Archived => Some(true),
-            State::All => None,
-        })
+        .bind(scope.state.archived())
         .bind(parent_view.archived)
         .bind(marker.as_ref().map(|m| m.kind.rank()))
         .bind(marker.as_ref().map(|m| m.name.as_str()))
@@ -617,6 +626,111 @@ pub(super) async fn update(
     .await
     .map_err(database_error)?;
     show(db, project, id).await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ArchiveChange {
+    Archive,
+    Restore,
+}
+
+pub(super) async fn set_archive(
+    db: &Connection,
+    project: i64,
+    id: i64,
+    expected_revision: i64,
+    change: ArchiveChange,
+) -> HostResult<Entry> {
+    let entry = show(db, project, id).await?;
+    entry.check_revision(expected_revision)?;
+    let now = timestamp();
+    let archived_at = match change {
+        ArchiveChange::Archive if entry.archived_at.is_some() => return Ok(entry),
+        ArchiveChange::Archive => Some(now.as_str()),
+        ArchiveChange::Restore => {
+            if let Some(parent) = entry.parent_id {
+                active(&show(db, project, parent).await?)?;
+            }
+            if entry.archived_at.is_none() {
+                return Ok(entry);
+            }
+            None
+        }
+    };
+    db.query(
+        "UPDATE project_document_entries SET archived_at = ?1, revision = revision + 1,
+                    updated_at = ?2 WHERE id = ?3",
+    )
+    .bind(archived_at)
+    .bind(now)
+    .bind(id)
+    .update()
+    .await
+    .map_err(database_error)?;
+    show(db, project, id).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct Destroy {
+    pub expected_revision: i64,
+    #[serde(default)]
+    recursive: bool,
+}
+
+// Used by both statements so the queued keys and deleted subtree have identical scope.
+macro_rules! subtree {
+    () => {
+        "WITH RECURSIVE subtree(id) AS (
+            SELECT ?2 UNION ALL SELECT e.id FROM subtree s JOIN project_document_entries e
+              ON e.project_id = ?1 AND coalesce(e.parent_id, 0) = s.id
+        ) "
+    };
+}
+
+pub(super) async fn destroy(
+    db: &Connection,
+    project: i64,
+    id: i64,
+    input: Destroy,
+) -> HostResult<Vec<String>> {
+    let entry = show(db, project, id).await?;
+    entry.check_revision(input.expected_revision)?;
+    if entry.kind == Kind::Folder
+        && !input.recursive
+        && db.query("SELECT id FROM project_document_entries WHERE project_id = ?1 AND coalesce(parent_id, 0) = ?2 LIMIT 1")
+            .bind(project).bind(id).scalar::<i64>().await.map_err(database_error)?.is_some()
+    {
+        return Err(Refusal::conflict(
+            "project_documents.folder_not_empty",
+            "Folder is not empty. Supply recursive to remove its descendants.",
+        ));
+    }
+    let keys = db
+        .query(concat!(
+            subtree!(),
+            "INSERT INTO project_document_cleanup (storage_key, created_at)
+         SELECT storage_key, ?3 FROM project_document_versions WHERE entry_id IN subtree
+         RETURNING storage_key"
+        ))
+        .bind(project)
+        .bind(id)
+        .bind(timestamp())
+        .update_returning_all()
+        .await
+        .map_err(database_error)?
+        .iter()
+        .map(|row| row.try_get(0).map_err(database_error))
+        .collect::<HostResult<_>>()?;
+    db.query(concat!(
+        subtree!(),
+        "DELETE FROM project_document_entries WHERE project_id = ?1 AND id IN subtree"
+    ))
+    .bind(project)
+    .bind(id)
+    .delete()
+    .await
+    .map_err(database_error)?;
+    Ok(keys)
 }
 
 async fn folder(db: &Connection, project: i64, parent: Option<i64>) -> HostResult<Option<Located>> {

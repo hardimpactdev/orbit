@@ -259,6 +259,126 @@ async fn project_documents_routes_tools_and_destroy_share_the_tree(app: Applicat
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]
+async fn project_documents_search_archive_restore_and_destroy_share_http_and_mcp(app: Application) {
+    const PATH: &str = "/api/v1/projects/library/documents";
+    let s = state(&app).await;
+    let (status, project) = call(
+        &s,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"slug":"library", "type":"generic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{project}");
+    assert_eq!(switch(&s, "documents", "enable").await.0, StatusCode::OK);
+    let (status, parent) = call(
+        &s,
+        Method::POST,
+        PATH,
+        Some(json!({"kind":"folder", "name":"atlas"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{parent}");
+    let parent = parent["data"]["id"].as_i64().unwrap();
+    let (status, child) = call(
+        &s,
+        Method::POST,
+        PATH,
+        Some(json!({"kind":"folder", "name":"maps", "parent_id": parent})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let child = child["data"]["id"].as_i64().unwrap();
+
+    let root = format!("{PATH}/{parent}");
+    let (status, archived) = call(
+        &s,
+        Method::POST,
+        &format!("{root}/archive"),
+        Some(json!({"expected_revision":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["data"]["revision"], 2);
+    assert_eq!(archived["data"]["is_archived"], true);
+    for path in [
+        PATH.to_owned(),
+        format!("{PATH}?parent_id={parent}"),
+        format!("{PATH}/search?q=maps"),
+    ] {
+        let (status, reply) = call(&s, Method::GET, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["data"], json!([]));
+    }
+    let (found, error) = tool(
+        &s,
+        "project-document-search",
+        json!({"project":"library", "q":"maps", "state":"archived"}),
+    )
+    .await;
+    assert!(!error, "{found}");
+    assert_eq!(found["data"][0]["id"], child);
+    assert!(found["data"][0]["archived_at"].is_null());
+    assert_eq!(found["data"][0]["is_archived"], true);
+
+    for (entry, revision, expected) in [
+        (parent, 1, "project_documents.revision_conflict"),
+        (child, 1, "project_documents.archived"),
+    ] {
+        let (reply, error) = tool(
+            &s,
+            "project-document-restore",
+            json!({"project":"library", "entry":entry, "expected_revision":revision}),
+        )
+        .await;
+        assert!(error, "{reply}");
+        assert_eq!(code(&reply), expected);
+    }
+    let (restored, error) = tool(
+        &s,
+        "project-document-restore",
+        json!({"project":"library", "entry":parent, "expected_revision":2}),
+    )
+    .await;
+    assert!(!error, "{restored}");
+    assert_eq!(restored["data"]["revision"], 3);
+    let (status, found) = call(&s, Method::GET, &format!("{PATH}/search?q=maps"), None).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["data"][0]["id"], child);
+    assert_eq!(found["data"][0]["is_archived"], false);
+
+    let (status, reply) = call(
+        &s,
+        Method::DELETE,
+        &root,
+        Some(json!({"expected_revision":3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(code(&reply), "project_documents.folder_not_empty");
+    let (removed, error) = tool(
+        &s,
+        "project-document-destroy",
+        json!({"project":"library", "entry":parent, "expected_revision":3, "recursive":true}),
+    )
+    .await;
+    assert!(!error, "{removed}");
+    assert_eq!(
+        removed["data"],
+        json!({"id":parent, "removed":true, "cleanup_pending":false})
+    );
+    let (status, found) = call(
+        &s,
+        Method::GET,
+        &format!("{PATH}/search?q=maps&state=all"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["data"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
 async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: Application) {
     const ENTRY: &str = "/api/v1/projects/library/documents/1";
     let s = state(&app).await;

@@ -287,7 +287,7 @@ pub(super) async fn update(
     let _lock = host.try_lock(super::SLUG, LOCK_KEY)?;
     let db = host.database()?;
     let status = configure(&db, input, &http.0).await?;
-    let _ = crate::cleanup::drain(&db, &http.0).await;
+    let _ = crate::cleanup::reconcile_locked(&db, &http.0).await;
     let (count, oldest) = cleanup_status(&db).await?;
     Ok(status.response(count, oldest))
 }

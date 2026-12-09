@@ -278,6 +278,285 @@ fn text(value: &str) -> Content {
     Content::new(value.as_bytes().to_vec(), None, "text/plain").unwrap()
 }
 
+async fn search_entries(
+    db: &Connection,
+    project: i64,
+    input: Value,
+) -> (Vec<Entry>, Option<String>) {
+    entries::search(db, project, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fts_ranks_names_and_scopes_paths_and_current_text_to_one_project() {
+    fixture(async |db, mock| {
+        let parent = folder(&db, 1, "handbook", None).await;
+        let named = folder(&db, 1, "comet", None).await;
+        let file = create_file(
+            &db,
+            &mock.client,
+            1,
+            NewEntry {
+                kind: Kind::File,
+                name: "log.txt".into(),
+                parent_id: Some(parent.id),
+            },
+            text("comet"),
+            None,
+            async || Ok(()),
+        )
+        .await
+        .unwrap();
+        let other = folder(&db, 2, "comet", None).await;
+        let (first, cursor) = search_entries(&db, 1, json!({"q":"COMET", "limit":1})).await;
+        assert_eq!(first[0].id, named.id);
+        let cursor = cursor.unwrap();
+        let (next, end) = search_entries(&db, 1, json!({"q":"COMET", "cursor":cursor})).await;
+        assert_eq!(
+            next.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [file.id]
+        );
+        assert!(end.is_none());
+        assert_eq!(
+            search_entries(&db, 2, json!({"q":"comet"})).await.0[0].id,
+            other.id
+        );
+        let foreign = serde_json::from_value(json!({"q":"COMET", "cursor":cursor})).unwrap();
+        assert_eq!(
+            entries::search(&db, 2, foreign).await.err().unwrap().status,
+            422
+        );
+
+        let changes =
+            serde_json::from_value(json!({"expected_revision":1,"name":"almanac"})).unwrap();
+        transaction(&db, async || {
+            entries::update(&db, 1, parent.id, changes).await
+        })
+        .await
+        .unwrap();
+        let by_path = search_entries(&db, 1, json!({"q":"almanac/log", "kind":"file"}))
+            .await
+            .0;
+        assert_eq!(by_path[0].id, file.id);
+        assert_eq!(
+            serde_json::to_value(&by_path[0]).unwrap()["path"],
+            "almanac/log.txt"
+        );
+        assert!(
+            search_entries(&db, 1, json!({"q":"handbook"}))
+                .await
+                .0
+                .is_empty()
+        );
+
+        let original = file.version().unwrap().id;
+        let next = write_file(
+            &db,
+            &mock.client,
+            &file,
+            Precondition::Version(original),
+            text("meteor"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            search_entries(&db, 1, json!({"q":"comet", "kind":"file"}))
+                .await
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            search_entries(&db, 1, json!({"q":"meteor"})).await.0[0].id,
+            file.id
+        );
+        let source = entries::version(
+            &db,
+            &mut entries::show(&db, 1, file.id).await.unwrap(),
+            Some(original),
+        )
+        .await
+        .unwrap();
+        restore_file(
+            &db,
+            &mock.client,
+            &next,
+            Precondition::Revision(next.revision),
+            source,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            search_entries(&db, 1, json!({"q":"comet", "kind":"file"}))
+                .await
+                .0[0]
+                .id,
+            file.id
+        );
+        assert!(
+            search_entries(&db, 1, json!({"q":"meteor"}))
+                .await
+                .0
+                .is_empty()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reindex_verifies_and_indexes_text_from_before_the_search_migration() {
+    fixture(async |db, mock| {
+        let parent = folder(&db, 1, "handbook", None).await;
+        let body = text("previously stored content");
+        let key = "previous-text-version";
+        let config = Config::load(&db).await.unwrap();
+        config
+            .s3(&mock.client)
+            .put(key, body.bytes.clone())
+            .await
+            .unwrap();
+        let entry = transaction(&db, async || {
+            entries::insert(
+                &db,
+                1,
+                NewEntry {
+                    kind: Kind::File,
+                    name: "old.txt".into(),
+                    parent_id: Some(parent.id),
+                },
+                Some(NewVersion {
+                    media_type: &body.media_type,
+                    size_bytes: body.bytes.len(),
+                    sha256: &body.sha256,
+                    storage_key: key,
+                    author: None,
+                }),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            search_entries(&db, 1, json!({"q":"handbook/old.txt"}))
+                .await
+                .0[0]
+                .id,
+            entry.id
+        );
+        assert!(
+            search_entries(&db, 1, json!({"q":"previously"}))
+                .await
+                .0
+                .is_empty()
+        );
+        let path = format!("/documents/{key}");
+        let original = mock
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .insert(path.clone(), Bytes::from_static(b"wrong contents"))
+            .unwrap();
+        assert_eq!(
+            reindex(&db, &mock.client).await.unwrap_err().code,
+            "project_documents.body_unavailable"
+        );
+        mock.state.lock().unwrap().objects.insert(path, original);
+        reindex(&db, &mock.client).await.unwrap();
+        assert_eq!(
+            search_entries(&db, 1, json!({"q":"previously"})).await.0[0].id,
+            entry.id
+        );
+        assert!(entries::unindexed_versions(&db).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn destroy_queues_each_version_of_an_archived_descendant_and_retries_s3() {
+    fixture(async |db, mock| {
+        let root = folder(&db, 1, "plans", None).await;
+        let file = create_file(
+            &db,
+            &mock.client,
+            1,
+            NewEntry {
+                kind: Kind::File,
+                name: "notes.txt".into(),
+                parent_id: Some(root.id),
+            },
+            text("first"),
+            None,
+            async || Ok(()),
+        )
+        .await
+        .unwrap();
+        let second = write_file(
+            &db,
+            &mock.client,
+            &file,
+            Precondition::Version(file.version().unwrap().id),
+            text("second"),
+            None,
+        )
+        .await
+        .unwrap();
+        transaction(&db, async || {
+            entries::set_archive(
+                &db,
+                1,
+                file.id,
+                second.revision,
+                entries::ArchiveChange::Archive,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let retained = folder(&db, 2, "plans", None).await;
+        let keys = transaction(&db, async || {
+            let input =
+                serde_json::from_value(json!({"expected_revision":1,"recursive":true})).unwrap();
+            entries::destroy(&db, 1, root.id, input).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(entries::show(&db, 1, root.id).await.is_err());
+        assert!(entries::show(&db, 1, file.id).await.is_err());
+        assert!(entries::show(&db, 2, retained.id).await.is_ok());
+        assert!(
+            search_entries(&db, 1, json!({"q":"plans", "state":"all"}))
+                .await
+                .0
+                .is_empty()
+        );
+        for (sql, count) in [
+            ("SELECT count(*) FROM project_document_versions", 0),
+            ("SELECT count(*) FROM project_document_cleanup", 2),
+            ("SELECT count(*) FROM project_document_search", 1),
+        ] {
+            assert_eq!(db.query(sql).scalar::<i64>().await.unwrap(), Some(count));
+        }
+        assert_eq!(mock.state.lock().unwrap().objects.len(), 2);
+        mock.state.lock().unwrap().refuse_delete = true;
+        assert!(cleanup::drain_keys(&db, &mock.client, keys).await.is_err());
+        mock.state.lock().unwrap().refuse_delete = false;
+        cleanup::drain(&db, &mock.client).await.unwrap();
+        assert!(mock.state.lock().unwrap().objects.is_empty());
+        assert_eq!(
+            db.query("SELECT count(*) FROM project_document_cleanup")
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn nested_file_round_trip_and_project_cleanup() {
     fixture(async |db, mock| {

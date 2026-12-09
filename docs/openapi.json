@@ -12968,6 +12968,130 @@
         }
       }
     },
+    "/api/v1/projects/{project}/documents/search": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        }
+      ],
+      "get": {
+        "operationId": "project-document-search",
+        "summary": "Search Project Documents",
+        "description": "Search names, paths, and current UTF-8 text file content in one Project. All space-separated terms must match. Results are ordered by relevance, with the entry ID breaking ties.",
+        "tags": [
+          "Extensions"
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "description": "Literal search terms. Orbit trims surrounding whitespace."
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "archived",
+                "all"
+              ],
+              "default": "active"
+            },
+            "description": "Filter by effective archive state, including archived ancestors."
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "folder",
+                "file"
+              ]
+            },
+            "description": "Filter by entry kind."
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "description": "Continue a search with the same Project, query and filters."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            },
+            "description": "Maximum number of entries to return."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching entries in relevance order and the next cursor.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ProjectDocumentEntry"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/projects/{project}/documents/{entry}": {
       "parameters": [
         {
@@ -13067,6 +13191,244 @@
         "responses": {
           "200": {
             "description": "The updated entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "project-document-destroy",
+        "summary": "Permanently remove a Project Document",
+        "description": "Permanently remove an entry at its current revision and delete every stored version. A nonempty folder requires recursive removal. Pending object deletions remain queued for cleanup.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expected_revision"
+                ],
+                "properties": {
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "recursive": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also remove the folder\u2019s descendants, including archived entries."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The entry and its version records have been permanently removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "removed",
+                        "cleanup_pending"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "removed": {
+                          "type": "boolean",
+                          "const": true
+                        },
+                        "cleanup_pending": {
+                          "type": "boolean",
+                          "description": "Whether any stored versions still await deletion."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/archive": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "post": {
+        "operationId": "project-document-archive",
+        "summary": "Archive a Project Document",
+        "description": "Archive an entry at its current revision. Archiving a folder also hides its descendants from default lists and search.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expected_revision"
+                ],
+                "properties": {
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Project Document entry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDocumentEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Access to a node hosting a Project Instance is required. Gateway authority also admits the request."
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Documents extension is disabled or the request conflicts with document state."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/documents/{entry}/restore": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/ProjectSlug"
+        },
+        {
+          "name": "entry",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Entry ID within the Project."
+        }
+      ],
+      "post": {
+        "operationId": "project-document-restore",
+        "summary": "Restore a Project Document",
+        "description": "Restore an entry at its current revision. Its parent must be active. Descendants with their own archive flag stay archived.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expected_revision"
+                ],
+                "properties": {
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Project Document entry.",
             "content": {
               "application/json": {
                 "schema": {

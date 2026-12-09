@@ -70,7 +70,12 @@ pub(super) async fn reconcile() -> HostResult<()> {
     let http = container::resolve::<ClientService>()
         .await
         .map_err(database_error)?;
-    drain(&host.database()?, &http.0).await
+    reconcile_locked(&host.database()?, &http.0).await
+}
+
+pub(super) async fn reconcile_locked(db: &Connection, http: &reqwest::Client) -> HostResult<()> {
+    let cleanup = drain(db, http).await;
+    cleanup.and(crate::documents::reindex(db, http).await)
 }
 
 // The caller holds the storage lock, so no upload is using a queued key and the bucket stays fixed.
@@ -80,16 +85,29 @@ pub(super) async fn drain(db: &Connection, http: &reqwest::Client) -> HostResult
         .select()
         .await
         .map_err(database_error)?;
-    if rows.is_empty() {
+    let keys = rows
+        .iter()
+        .map(|row| row.try_get(0).map_err(database_error))
+        .collect::<HostResult<Vec<_>>>()?;
+    drain_keys(db, http, keys).await
+}
+
+// The caller holds the lock and has committed these exact keys to the cleanup queue.
+pub(super) async fn drain_keys(
+    db: &Connection,
+    http: &reqwest::Client,
+    keys: Vec<String>,
+) -> HostResult<()> {
+    if keys.is_empty() {
         return Ok(());
     }
     let config = Config::load(db).await?;
     let s3 = config.s3(http);
     let s3 = &s3;
-    let mut deletions = stream::iter(rows.into_iter().map(|row| async move {
-        let key: String = row.try_get(0).map_err(database_error)?;
-        remove(db, s3, &key).await
-    }))
+    let mut deletions = stream::iter(
+        keys.into_iter()
+            .map(|key| async move { remove(db, s3, &key).await }),
+    )
     .buffer_unordered(8);
     let mut result = Ok(());
     while let Some(deletion) = deletions.next().await {

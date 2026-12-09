@@ -11,7 +11,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures::stream;
+use futures::{StreamExt as _, stream};
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{Api, Caller, Host, HostResult, Refusal};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -28,6 +28,8 @@ use crate::{
     s3::{ClientService, S3, Unavailable},
     storage::{Config, LOCK_KEY},
 };
+
+mod lifecycle;
 
 const MAX_BYTES: usize = 10 * 1024 * 1024;
 const INLINE_BYTES: usize = 1024 * 1024;
@@ -73,6 +75,22 @@ pub(super) fn routes(api: &mut Api<'_>) {
         "/projects/{project}/documents/{entry}/restore-version",
         restore_version,
     );
+    api.get(
+        "project:document:search",
+        "/projects/{project}/documents/search",
+        lifecycle::search,
+    );
+    api.post(
+        "project:document:archive",
+        "/projects/{project}/documents/{entry}/archive",
+        lifecycle::archive,
+    );
+    api.post(
+        "project:document:restore",
+        "/projects/{project}/documents/{entry}/restore",
+        lifecycle::restore,
+    );
+    api.delete("project:document:destroy", ENTRY, lifecycle::destroy);
 }
 
 #[derive(Deserialize)]
@@ -349,7 +367,7 @@ async fn upload(
     // Reserve cleanup before uploading. The publish transaction removes this reservation.
     cleanup::reserve(db, &storage_key).await?;
     let published = async {
-        s3.put(&storage_key, content.bytes)
+        s3.put(&storage_key, content.bytes.clone())
             .await
             .map_err(body_error)?;
         transaction(db, async || {
@@ -361,6 +379,13 @@ async fn upload(
                 author,
             };
             let inserted = publish(version).await?;
+            entries::index_body(
+                db,
+                inserted.id,
+                inserted.version()?.id,
+                searchable_text(&content.bytes, &content.media_type),
+            )
+            .await?;
             cleanup::forget(db, &storage_key).await?;
             Ok(inserted)
         })
@@ -704,6 +729,48 @@ async fn verified_body(s3: &S3<'_>, version: &Version) -> HostResult<Vec<u8>> {
         return Err(body_unavailable());
     }
     Ok(body)
+}
+
+fn searchable_type(media_type: &str) -> bool {
+    media_type.starts_with("text/") || EDITABLE_TYPES.contains(&media_type)
+}
+
+fn searchable_text<'body>(bytes: &'body [u8], media_type: &str) -> Option<&'body str> {
+    if searchable_type(media_type) && !bytes.contains(&0) {
+        return std::str::from_utf8(bytes).ok();
+    }
+    None
+}
+
+// The storage lock pins the destination and current versions during migration backfill.
+pub(super) async fn reindex(db: &Connection, http: &reqwest::Client) -> HostResult<()> {
+    let versions = entries::unindexed_versions(db).await?;
+    if versions.is_empty() {
+        return Ok(());
+    }
+    let config = Config::load(db).await?;
+    let s3 = config.s3(http);
+    let s3 = &s3;
+    let mut backfill = stream::iter(versions.into_iter().map(|(entry, version)| async move {
+        let body = if version.size_bytes <= MAX_BYTES && searchable_type(&version.media_type) {
+            verified_body(s3, &version).await?
+        } else {
+            Vec::new()
+        };
+        entries::index_body(
+            db,
+            entry,
+            version.id,
+            searchable_text(&body, &version.media_type),
+        )
+        .await
+    }))
+    .buffer_unordered(4);
+    let mut result = Ok(());
+    while let Some(indexed) = backfill.next().await {
+        result = result.and(indexed);
+    }
+    result
 }
 
 fn verified_stream(response: reqwest::Response, version: Version) -> Body {
