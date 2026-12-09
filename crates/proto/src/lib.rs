@@ -338,7 +338,6 @@ pub mod action {
     /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
     /// Params `{"slug", "address", "port", "password"}`. Closes a Valkey server's default user to require its password.
-    pub const DATABASE_SERVER_CLOSE: &str = "database_server.close";
     /// Params `{"import", "driver", "address", "port", "database", "username", "password", "dump": {"bucket", "name",
     /// "size", "sha256"}}`. Loads a PostgreSQL or MySQL dump from the node's in-bucket into an empty database, as its
     /// owner, within [`database_limits::IMPORT_LOAD`](super::database_limits::IMPORT_LOAD). One long order: the agent
@@ -525,7 +524,6 @@ pub mod action {
         DATABASE_DESTROY,
         DATABASE_USER_CREATE,
         DATABASE_SERVER_DESTROY,
-        DATABASE_SERVER_CLOSE,
         DATABASE_IMPORT,
         DATABASE_WRITE,
         WEBSOCKET_LISTENER,

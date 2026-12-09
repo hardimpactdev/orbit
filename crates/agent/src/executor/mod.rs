@@ -94,9 +94,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }
-        action::DATABASE_SERVER_CLOSE => {
-            database::server_close(ctx, &req.params).map_err(ActionError::from)
-        }
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_REGISTER => {
             database::register(ctx, &req.params).map_err(ActionError::from)
@@ -407,7 +404,6 @@ pub(crate) mod tests {
                 "database_server.destroy",
                 "params.driver must be pgsql, mysql or redis",
             ),
-            ("database_server.close", "params.slug is required"),
             (
                 "database.import",
                 "params must hold import, address, database, username, password and dump",

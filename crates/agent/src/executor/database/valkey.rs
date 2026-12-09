@@ -378,6 +378,11 @@ pub fn server_create(
         },
         |at| {
             let mut client = Client::authenticate(at, "default", password)?;
+            if Client::connect(at)?.command(&["PING"])? != Resp::NoAuth {
+                return Err(
+                    "database.server_login_failed: Valkey accepted an unauthenticated PING".into(),
+                );
+            }
             let info = client.command(&["INFO", "server"])?;
             version = info
                 .as_str()
@@ -388,28 +393,6 @@ pub fn server_create(
         },
     )?;
     Ok((changed, version))
-}
-
-pub fn server_close(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let slug = super::str_param(params, "slug")?;
-    if !valid_slug(slug) {
-        return Err("params.slug is not a valid server slug".into());
-    }
-    let at = SocketAddr::from((
-        session::address(params)?,
-        session::port(ctx, Driver::Redis, params)?,
-    ));
-    let password = super::str_param(params, "password")?;
-    let _lock = lock_acl(&ctx.roles.state, slug)?;
-    let mut client = Client::authenticate(at, "default", password)?;
-    let hash = format!("#{}", password_hash(password)?);
-    save(&mut client, |client| {
-        acl_ok(client, &["ACL", "SETUSER", "default", "resetpass", &hash])
-    })?;
-    if Client::connect(at)?.command(&["PING"])? != Resp::NoAuth {
-        return Err("database.server_login_failed: admin PING failed".into());
-    }
-    Ok(json!({"slug": slug, "default_open": false, "requires_password": true}))
 }
 
 fn action_server(

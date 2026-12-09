@@ -87,9 +87,8 @@ pub const DATABASE_IMPORT_ACTION_TIMEOUT: Duration =
 /// check statements, each at its 30 s limit.
 pub const DATABASE_USER_ACTION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// How long the Gateway waits for `database_server.destroy` and `database_server.close`: Docker
-/// removals or Valkey ACL socket commands.
-pub const DATABASE_SERVER_CHANGE_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long the Gateway waits for `database_server.destroy` to remove its Docker containers.
+pub const DATABASE_SERVER_DESTROY_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The part of a `database.create`, `database.register`, `database.test_clean` or
 /// `database.destroy` budget that does not grow with the databases and logins it touches.
@@ -153,9 +152,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
-        action::DATABASE_SERVER_DESTROY | action::DATABASE_SERVER_CLOSE => {
-            DATABASE_SERVER_CHANGE_ACTION_TIMEOUT
-        }
+        action::DATABASE_SERVER_DESTROY => DATABASE_SERVER_DESTROY_ACTION_TIMEOUT,
         action::DATABASE_CREATE
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
@@ -1490,7 +1487,6 @@ mod tests {
             action::DATABASE_USER_CREATE => sql(3, 16, l::ADMIN_STATEMENT),
             // One Docker deadline covers both the server and its init container.
             action::DATABASE_SERVER_DESTROY => l::CONTAINER_REMOVE,
-            action::DATABASE_SERVER_CLOSE => valkey_change,
             // Owner phase (logins, lock, role, verifier, commit, probe, owner login), then per
             // database its ownership check, create or drop, grants, its own login and checks.
             action::DATABASE_CREATE
@@ -1517,7 +1513,6 @@ mod tests {
             action::DATABASE_IMPORT,
             action::DATABASE_USER_CREATE,
             action::DATABASE_SERVER_DESTROY,
-            action::DATABASE_SERVER_CLOSE,
         ] {
             let budget = order_timeout(kind, &serde_json::json!({}));
             assert!(budget > database_worst_case(kind, 1), "{kind}");

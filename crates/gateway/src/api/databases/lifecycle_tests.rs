@@ -422,6 +422,34 @@ async fn charter_destroy_can_retry_after_the_gateway_delete_fails(app: Applicati
 }
 
 #[laravel::test(app = scripted_app)]
+async fn server_destroy_can_retry_after_the_gateway_delete_fails(app: Application) {
+    let s = state(&app).await;
+    super::tests::active_agent_pg_server(s.bus.agent().unwrap()).await;
+    let destroy_server = || async {
+        let (status, res) = call(&s, Method::DELETE, "/api/v1/database-servers/pg", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        finished(&s, res["data"]["id"].as_str().unwrap()).await
+    };
+    let exec = |sql| async move {
+        crate::db::sql(sql).unwrap().statement().await.unwrap();
+    };
+    exec(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON database_servers
+          BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+    )
+    .await;
+    assert_eq!(destroy_server().await["status"], "failed");
+    assert_eq!(
+        ddb::get_server("pg").await.unwrap().unwrap().status,
+        "failed"
+    );
+
+    exec("DROP TRIGGER refuse_delete").await;
+    assert_eq!(destroy_server().await["status"], "succeeded");
+    assert!(ddb::get_server("pg").await.unwrap().is_none());
+}
+
+#[laravel::test(app = scripted_app)]
 async fn charter_interrupted_destroy_leaves_the_database_retryable(app: Application) {
     let s = state(&app).await;
     pg_with_instance(&s).await;

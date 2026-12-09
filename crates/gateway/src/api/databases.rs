@@ -3,7 +3,7 @@
 //!
 //! Fields, rules and refusal codes follow Orbit's StoreDatabaseServerRequest,
 //! StoreDatabaseConnectionRequest, StoreDatabaseUserRequest, CreateServerDatabaseAction,
-//! CloseDatabaseServerAction, MysqlNames, ValkeyAcl and DatabaseUserPrivileges, across
+//! MysqlNames, ValkeyAcl and DatabaseUserPrivileges, across
 //! PostgreSQL 18 (`pgsql`), MySQL 8.4 (`mysql`) and Valkey 8.1 (`redis`). As in Orbit, the
 //! Gateway generates each server's admin password and keeps it encrypted; servers publish on the
 //! node's private address and on the Instance bridge. Reads, writes and imports live in `sql` and
@@ -52,7 +52,6 @@ use crate::{
 /// Operation kinds.
 pub mod kind {
     pub const SERVER_CREATE: &str = "database_server.create";
-    pub const SERVER_CLOSE: &str = "database_server.close";
     pub const CREATE: &str = "database.create";
     pub const REGISTER: &str = "database.register";
     pub const DESTROY: &str = "database.destroy";
@@ -68,7 +67,6 @@ pub mod kind {
     /// Operation: it holds no server fence and never holds up a server Operation.
     pub const SERVER_FENCED: &[&str] = &[
         SERVER_CREATE,
-        SERVER_CLOSE,
         SERVER_DESTROY,
         CREATE,
         REGISTER,
@@ -812,14 +810,12 @@ async fn server_list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResu
     Ok(page(items, next))
 }
 
-/// Orbit's `database:server:update`: `{"require_password": true}` closes a Valkey (`redis`)
-/// server's passwordless `default` user (`CloseDatabaseServerAction`). Non-Valkey servers answer
-/// `422 database.driver_unsupported`.
+/// Managed Valkey servers require passwords from creation. Confirm the setting without an order.
 async fn server_update(
     state: Inject<AppState>,
     Path(slug): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
-) -> ApiResult<Response> {
+) -> ApiResult {
     let Json(body) = body?;
     let fields = body
         .as_object()
@@ -827,7 +823,6 @@ async fn server_update(
     if let Some(key) = fields.keys().find(|k| *k != "require_password") {
         return Err(ApiError::validation("body", format!("unknown field {key}")));
     }
-    // Orbit's `server_close` rules, answered as a field error.
     let refused = match fields.get("require_password") {
         None | Some(Value::Null) => Some("The require password field is required."),
         Some(Value::Bool(true)) => None,
@@ -842,7 +837,7 @@ async fn server_update(
             StatusCode::UNPROCESSABLE_ENTITY,
             "database.driver_unsupported",
             format!(
-                "Only a redis server can close its default user; {} is {}.",
+                "Only a redis server supports require_password; {} is {}.",
                 server.slug, server.driver
             ),
         ));
@@ -854,53 +849,8 @@ async fn server_update(
         ));
     }
     database_node(&state, &server.node).await?;
-    let (op, claim) = super::transaction(async || {
-        let server = find_server(&slug).await?;
-        if server.status != "active" {
-            return Err(ApiError::conflict(
-                "database.server_inactive",
-                format!("database server {} is {}", server.slug, server.status),
-            ));
-        }
-        let claim = claim_server(&state, server.id)?;
-        ensure_no_running_server_op(server.id).await?;
-        let input = json!({"server_id": server.id, "slug": server.slug, "node": server.node, "driver": server.driver});
-        let op = operations::record(&server.node, kind::SERVER_CLOSE, input).await?;
-        Ok((op, claim))
-    })
-    .await?;
-    operations::run(&state, op.clone(), {
-        let node = server.node.clone();
-        move |s| async move {
-            let res = server_close_job(s, node, server.slug).await;
-            drop(claim);
-            res
-        }
-    });
-    Ok(accepted(op))
-}
-
-async fn server_close_job(state: AppState, node: String, slug: String) -> JobResult {
-    let server = ddb::get_server(&slug)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("database server {slug} was removed"))?;
-    let address = server
-        .address
-        .clone()
-        .ok_or_else(|| format!("database server {} has no address yet", server.slug))?;
-    let password = ddb::admin_password(server.id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    let params = json!({
-        "slug": server.slug,
-        "address": address,
-        "port": server.port,
-        "password": password.as_str(),
-    });
-    let out = operations::send_action(&state, &node, action::DATABASE_SERVER_CLOSE, params).await?;
-    Ok(out)
+    ensure_server_free(&state, server.id).await?;
+    Ok(data(server_view(server).await?))
 }
 
 /// Orbit's `database:server:destroy`: removes an unused server's container; its data volume stays on the node.
@@ -930,36 +880,36 @@ async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
         Ok((previous, op, claim))
     })
     .await?;
-    operations::run(&state, op.clone(), {
-        let node = server.node.clone();
-        move |s| async move {
-            let res = server_destroy_job(s, node, server.slug, previous).await;
-            drop(claim);
-            res
-        }
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = server_destroy_job(&s, &server, &previous).await;
+        drop(claim);
+        res
     });
     Ok(accepted(op))
 }
 
-/// On failure the server gets back the status it had before.
-async fn server_destroy_job(
-    state: AppState,
-    node: String,
-    slug: String,
-    previous: String,
-) -> JobResult {
-    let server = ddb::get_server(&slug)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("database server {slug} was removed"))?;
+async fn server_destroy_job(state: &AppState, server: &Server, previous: &str) -> JobResult {
     let params = json!({"driver": server.driver, "slug": server.slug});
-    let res = operations::send_action(&state, &node, action::DATABASE_SERVER_DESTROY, params).await;
-    match &res {
-        Ok(_) => ddb::delete_server(server.id).await,
-        Err(_) => ddb::set_server_status(server.id, &previous, None, Utc::now()).await,
+    let result =
+        operations::send_action(state, &server.node, action::DATABASE_SERVER_DESTROY, params).await;
+    match result {
+        Ok(receipt) => {
+            if let Err(error) = ddb::delete_server(server.id).await {
+                // The container is gone. Keep the record unavailable and allow a destroy retry.
+                ddb::set_server_status(server.id, "failed", None, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+                return Err(db_err(error).into());
+            }
+            Ok(receipt)
+        }
+        Err(error) => {
+            ddb::set_server_status(server.id, previous, None, Utc::now())
+                .await
+                .map_err(db_err)?;
+            Err(error)
+        }
     }
-    .map_err(db_err)?;
-    res
 }
 
 async fn server_show(Path(slug): Path<String>) -> ApiResult {
@@ -2194,7 +2144,6 @@ mod tests {
     fn every_server_operation_kind_is_fenced() {
         let every = [
             kind::SERVER_CREATE,
-            kind::SERVER_CLOSE,
             kind::CREATE,
             kind::REGISTER,
             kind::DESTROY,
@@ -2945,7 +2894,8 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(res["error"]["code"], "database.driver_unsupported");
 
-        // PATCH /database-servers/vk starts database_server.close Operation.
+        // Confirming password authentication needs neither a Gateway Operation nor an agent order.
+        let operations_before = crate::api::tests::operation_count().await;
         let (status, res) = call(
             &s,
             Method::PATCH,
@@ -2953,27 +2903,13 @@ mod tests {
             Some(json!({"require_password": true})),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        assert_eq!(res["data"]["kind"], "database_server.close");
-        crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
-
-        // Closing the default user uses the server's credentials without reading connection credentials.
-        db::sql("UPDATE database_connections SET password = 'invalid ciphertext' WHERE id = ?1")
-            .unwrap()
-            .bind(vk_db.id)
-            .update()
-            .await
-            .unwrap();
-        let (status, res) = call(
-            &s,
-            Method::PATCH,
-            "/api/v1/database-servers/vk",
-            Some(json!({"require_password": true})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
-        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["slug"], "vk");
+        assert_eq!(res["data"]["default_open"], false);
+        assert_eq!(
+            crate::api::tests::operation_count().await,
+            operations_before
+        );
     }
 
     fn ok_db_agent_app() -> Application {
@@ -3914,7 +3850,7 @@ mod tests {
             "succeeded"
         );
 
-        // Now PATCH require_password=true succeeds cleanly without clobbering vk-one.
+        // The confirmation succeeds after the server fence is released.
         let (status, close_res) = call(
             &s,
             Method::PATCH,
@@ -3922,8 +3858,7 @@ mod tests {
             Some(json!({"require_password": true})),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{close_res}");
-        let done = crate::api::tests::finished(&s, close_res["data"]["id"].as_str().unwrap()).await;
-        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(status, StatusCode::OK, "{close_res}");
+        assert_eq!(close_res["data"]["databases_count"], 1);
     }
 }

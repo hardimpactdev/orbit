@@ -68,6 +68,16 @@ fn verify_no_password_environment(server: &database::Server) {
     );
 }
 
+fn destroy_server(ctx: &Context, server: &database::Server) {
+    let params = json!({"driver": server.driver.as_str(), "slug": server.slug});
+    for removed in [true, false] {
+        let result = server_destroy(ctx, &params).expect("destroy managed server");
+        assert_eq!(result["removed"], removed);
+        assert_eq!(result["backend"], "absent");
+        assert_eq!(result["volume"], server.volume);
+    }
+}
+
 fn sql_lifecycle(ctx: &Context, address: Ipv4Addr, driver: Driver) {
     let server = server(ctx, driver, address);
     let server = &server.0;
@@ -181,10 +191,22 @@ fn sql_lifecycle(ctx: &Context, address: Ipv4Addr, driver: Driver) {
         1
     );
 
-    database::remove(server).expect("remove original container with volume retained");
+    destroy_server(ctx, server);
     assert!(init_server(server, address, &new_password).0);
     assert_ne!(inspect(server).id, permanent);
     verify_no_password_environment(server);
+    let old_login_refused = session::block_on(async {
+        match driver {
+            Driver::Pgsql => admin
+                .pg_connect("postgres", Some(ADMIN_TIMEOUT))
+                .await
+                .is_err(),
+            Driver::Mysql => admin.my_connect("mysql").await.is_err(),
+            Driver::Redis => unreachable!(),
+        }
+    })
+    .expect("check original admin credentials");
+    assert!(old_login_refused);
     assert_eq!(
         read::read_json(&extra).expect("read previously written data on kept volume")["row_count"],
         1
@@ -289,8 +311,25 @@ fn valkey_lifecycle(ctx: &Context, address: Ipv4Addr) {
     restart(server, address);
     assert!(valkey::Client::authenticate(at, "wavecache", &user).is_err());
     verify_no_password_environment(server);
+
+    destroy_server(ctx, server);
+    let new_admin = uuid::Uuid::new_v4().simple().to_string();
+    assert!(
+        valkey::server_create(&ctx.roles.state, server, &[address], &new_admin, &[])
+            .expect("reset Valkey admin on kept volume")
+            .0
+    );
+    assert!(valkey::Client::authenticate(at, "default", &admin).is_err());
+    let mut client =
+        valkey::Client::authenticate(at, "default", &new_admin).expect("Valkey login after reset");
+    assert_eq!(
+        client.command(&["GET", "proof:key"]).expect("retained key"),
+        valkey::Resp::Text("value".into())
+    );
+    assert!(valkey::Client::authenticate(at, "wavecache", &user).is_err());
+    verify_no_password_environment(server);
     println!(
-        "Valkey {version}: scoped ACL and key survived two restarts; removal persisted after a third"
+        "Valkey {version}: scoped ACL survived restarts, user removal persisted, and admin reset retained the key"
     );
 }
 

@@ -30,7 +30,6 @@ use super::{
 };
 
 pub use register::{register, test_clean};
-pub use valkey::server_close;
 
 /// Statement and idle-in-transaction timeout for admin sqlx sessions, in milliseconds.
 const ADMIN_TIMEOUT: &str = "30000";

@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:server:update`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-update.cases.yaml.
 # Adapted to Orbit Omega: PATCH /api/v1/database-servers/{slug} validates require_password=true, refuses
-# non-redis servers with 422 database.driver_unsupported, and closes Valkey default users over NATS -> agent.
+# non-redis servers with 422 database.driver_unsupported, and confirms password authentication on managed Valkey.
 command: database:server:update
 chart: database/server-update
 target: app-dev
@@ -62,7 +62,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, driver]
-    summary: Closing the default user on a PostgreSQL server returns 422 database.driver_unsupported with no Operation.
+    summary: Requiring a password on a PostgreSQL server returns 422 database.driver_unsupported with no Operation.
     act:
       - api:
           method: PATCH
@@ -72,12 +72,12 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: valkey-close-default-user
+  - id: valkey-confirms-password-authentication
     batch: service-fleet
     exclusive: true
-    covers: [valkey, close-open, succeeded]
+    covers: [valkey, require-password, succeeded]
     timeout: 600
-    summary: Closing a Valkey server default user via PATCH /api/v1/database-servers/{slug} runs database_server.close and keeps default_open=false.
+    summary: PATCH confirms that a managed Valkey server requires authentication and creates no Operation.
     setup:
       - api:
           method: POST
@@ -92,14 +92,14 @@ cases:
           method: PATCH
           path: database-servers/proof-valkey
           body: {require_password: true}
-          operation_seconds: 180
           expect:
-            status: 202
+            status: 200
+            request: none
             json:
-              - {path: data.kind, equals: database_server.close}
-            operation:
-              - {path: status, equals: succeeded}
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.default_open, equals: false}
     expect:
+      - unchanged: {since: act, what: [operations]}
       - api:
           method: GET
           path: database-servers/proof-valkey

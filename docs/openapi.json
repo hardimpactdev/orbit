@@ -6330,17 +6330,14 @@
       },
       "patch": {
         "operationId": "database-server-update",
-        "summary": "Require a password on a database server",
+        "summary": "Confirm password authentication on a Valkey server",
         "tags": [
           "Databases"
         ],
-        "description": "Requires `{\"require_password\": true}`. Starts a `database_server.close` Operation (`202`) on an active Valkey (`redis`) server to require authentication for its default user. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422 database.driver_unsupported`.",
+        "description": "Requires `{\"require_password\": true}`. Returns the active Valkey (`redis`) server with `default_open: false`. Managed Valkey servers require passwords from creation. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422 database.driver_unsupported`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"
-          },
-          {
-            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -6364,12 +6361,20 @@
           }
         },
         "responses": {
-          "202": {
-            "description": "Accepted. Returns the `database_server.close` Operation.",
+          "200": {
+            "description": "The database server record.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OperationEnvelope"
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseServer"
+                    }
+                  }
                 }
               }
             }
@@ -6381,7 +6386,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, or `operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
