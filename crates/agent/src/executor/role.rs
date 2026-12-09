@@ -13,7 +13,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use orbit_proto::is_role;
+use orbit_proto::{ActionError, is_role};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
@@ -167,7 +167,7 @@ pub fn seed_role_settings_if_missing(
 
 /// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}}`. Installs and starts what the role needs. The PKI replaces
 /// the node's as the settings do: a node the Gateway sends none serves no sites and keeps none.
-pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
+pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
     let ports = super::firewall::parse_ports(params)?;
@@ -193,7 +193,7 @@ pub fn apply(
     role: &str,
     steps: &[Step],
     run: &mut roles::Run,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, ActionError> {
     let marks = s.role_marks();
     let mark = format!("{marks}/{role}");
     if Path::new(&mark).exists() {

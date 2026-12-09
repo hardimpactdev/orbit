@@ -80,9 +80,8 @@ Original 2026-12-07 scope notes (operations & user-facing features to include pe
   handover are not built).
 - Built: per-node X25519 order sealing (`Order::sealed`) and NATS auth callout (per-node nkeys, 1-hour scoped JWTs), so
   no credentials travel in plain text on NATS.
-- Built: `node.converge` with plan-digest skip of unchanged roles and Tools, parallel per-node dispatch, and startup
-  resume (`operation_plans`). There is no separate `node.role_converge` kind (`node.converge` with a `roles` scope covers
-  single-role convergence).
+- Built: `node.converge` with digest comparison against JetStream KV node state, parallel per-node dispatch, and startup
+  resume from the Operation's plan step. The agent converges each selected role within the node action.
 - Built: JetStream orders, per-send message IDs, receipts, the agent's results journal, phase progress on
-  `<prefix>.agent.<node>.progress`, and startup resume across 53 Operation kinds.
+  `<prefix>.agent.<node>.progress`, and startup resume for five durable Operation kinds.
 - Built: the Gateway publishes sealed websocket app changes to JetStream KV. The agent fetches a snapshot on startup and reconnect and writes live updates to Reverb's mounted registry file.

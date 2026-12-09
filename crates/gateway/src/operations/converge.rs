@@ -36,7 +36,7 @@ use super::{
 };
 use crate::{
     AppState,
-    converge::{Desired, Plan, desired_tool, plan},
+    converge::{Desired, MetTool, Plan, desired_tool, desired_tools, plan},
     db::{self, Operation},
     locks::Claim,
 };
@@ -72,7 +72,7 @@ impl Target {
 fn changes_agent(work: &Plan) -> bool {
     work.tools
         .iter()
-        .any(|t| t["manager"] == db::tools::AGENT_MANAGER)
+        .any(|t| t.manager == db::tools::AGENT_MANAGER)
 }
 
 /// Converges `targets`. `claim` holds the nodes until the job ends.
@@ -114,39 +114,42 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             Err(e) => results[i] = Some(Err(e)),
         }
     }
-    // An agent change goes to one node first; the rest wait for it.
-    let agent_nodes = ready.iter().filter(|(_, p)| changes_agent(&p.work)).count();
-    if agent_nodes > 1 {
-        let at = ready
-            .iter()
-            .position(|(_, p)| changes_agent(&p.work))
-            .expect("counted above");
-        let (i, first) = ready.remove(at);
-        let out = apply(&state, &targets[i], first, full, orders[i].clone()).await;
-        let canary_failed = out.is_err();
-        results[i] = Some(out);
-        if canary_failed {
-            ready.retain(|(j, p)| {
-                let held = changes_agent(&p.work);
-                if held {
-                    results[*j] = Some(Err(JobError::from(format!(
-                        "not converged: the agent change failed on node {} first",
-                        targets[i].node
-                    ))
-                    .with_code("node.converge_held")));
-                }
-                !held
-            });
-        }
-    }
-    let rest = join_all(ready.into_iter().map(|(i, p)| {
+    let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
+        ready.into_iter().partition(|(_, p)| changes_agent(&p.work));
+    let apply_node = |(i, p): (usize, Prepared)| {
         let target = &targets[i];
         let state = &state;
         let orders = orders[i].clone();
         async move { (i, apply(state, target, p, full, orders).await) }
-    }))
-    .await;
-    for (i, out) in rest {
+    };
+    // Only the other agent changes wait for the first one.
+    let agent_rollout = async {
+        let mut changes = agent_changes.into_iter();
+        let Some(first) = changes.next() else {
+            return Vec::new();
+        };
+        let (i, first) = apply_node(first).await;
+        let rest = if first.is_ok() {
+            join_all(changes.map(&apply_node)).await
+        } else {
+            changes
+                .map(|(j, _)| {
+                    let error = JobError::from(format!(
+                        "not converged: the agent change failed on node {} first",
+                        targets[i].node
+                    ))
+                    .with_code("node.converge_held");
+                    (j, Err(error))
+                })
+                .collect()
+        };
+        std::iter::once((i, first)).chain(rest).collect()
+    };
+    let (ordinary, agent) = futures::join!(
+        join_all(other_nodes.into_iter().map(&apply_node)),
+        agent_rollout
+    );
+    for (i, out) in ordinary.into_iter().chain(agent) {
         results[i] = Some(out);
     }
     drop(claim);
@@ -272,10 +275,7 @@ async fn prepare(
     };
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
-        tools: tools
-            .iter()
-            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
-            .collect(),
+        tools: desired_tools(&tools),
         role_settings: node.settings.digest(),
         transport_ports: Some(state.firewall_ports.transport()),
         pki: node_pki(&node, &state.domain_suffix)
@@ -329,12 +329,11 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     let rebind = Rebind::of(state, target).await?;
-    if work.is_empty() {
-        record_roles(target, &work.unchanged, None, ws_activation).await?;
-        if !websocket && rebind.is_empty() {
-            out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-            return Ok(out);
-        }
+    record_roles(target, &work.unchanged, None, ws_activation).await?;
+    settle_tools(&target.node, &work.met_tools).await?;
+    if work.is_empty() && !websocket && rebind.is_empty() {
+        out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+        return Ok(out);
     }
     match online(state, &target.node).await? {
         None => return Err("node was removed".into()),
@@ -342,9 +341,7 @@ async fn apply(
         Some(true) => {}
     }
     let mut rebind = rebind;
-    if !work.is_empty() || websocket || !rebind.is_empty() {
-        out["status"] = json!("converged");
-    }
+    out["status"] = json!("converged");
     let mut role_outcomes = None;
     if !work.roles.is_empty() || work.firewall {
         let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
@@ -359,10 +356,9 @@ async fn apply(
         if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
             && fresh.node == target.node
         {
-            state.node_states.record(fresh, Utc::now());
+            state.node_states.record_receipt(fresh, Utc::now());
         }
-        let failed =
-            record_roles(target, &work.unchanged, Some(&res["roles"]), ws_activation).await?;
+        let failed = record_roles(target, &[], Some(&res["roles"]), ws_activation).await?;
         out["roles"] = res["roles"].clone();
         if let Some((role, error)) = failed {
             return Err(error.map_message(|text| format!("role {role}: {text}")));
@@ -370,11 +366,6 @@ async fn apply(
         role_outcomes = Some(res["roles"].clone());
         // The roles may have made or removed the bridge: compare with the state the agent answered.
         rebind = Rebind::of(state, target).await?;
-    }
-    if !work.tools.is_empty() {
-        let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
-        let tools = tools::tools_by_id(&target.node, &ids).await?;
-        out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
     if websocket || rebind.websocket {
         out["registry"] = crate::api::websockets::apply_on_order(
@@ -393,8 +384,38 @@ async fn apply(
         }
         out["database_servers"] = json!(rebound);
     }
+    if !work.tools.is_empty() {
+        let ids: Vec<i64> = work.tools.iter().map(|t| t.id).collect();
+        let tools = tools::tools_by_id(&target.node, &ids).await?;
+        out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
+    }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// Projects matching observations onto owned Tool records, including after a Gateway restart.
+async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), JobError> {
+    if met.is_empty() {
+        return Ok(());
+    }
+    let current = db::tools::list(node).await.map_err(db_err)?;
+    for item in met {
+        let Some(tool) = current.iter().find(|tool| tool.id == item.id && tool.owned) else {
+            continue;
+        };
+        if !desired_tool(tool).is_some_and(|desired| desired.accepts_version(&item.version)) {
+            continue;
+        }
+        if tool.status != "installed"
+            || tool.installed_version.as_deref() != Some(item.version.as_str())
+            || tool.failed_operation.is_some()
+        {
+            db::tools::set_installed(tool.id, Some(&item.version), Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
 }
 
 /// The agent's `node.converge` params for `roles`, the roles of `target` that converge now. Carries the node's database

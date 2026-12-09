@@ -143,6 +143,18 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
         "no grant reaches no collection"
     );
     grant(&app, "sabre", "mini").await;
+    let (_, list) = from(&app, mini, Method::GET, "/api/v1/nodes").await;
+    let listed = list["data"].as_array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|node| node["name"] == "sabre" && node["drift"].is_object())
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|node| node["name"] == "shark" && node.get("drift").is_none())
+    );
     for (uri, expected) in [
         ("/api/v1/nodes", StatusCode::OK),
         ("/api/v1/nodes/sabre", StatusCode::OK),

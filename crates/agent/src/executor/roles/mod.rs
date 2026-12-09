@@ -16,6 +16,7 @@ pub mod egress;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;
+mod prerequisites;
 pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;

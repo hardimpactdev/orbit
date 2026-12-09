@@ -22,7 +22,6 @@ use orbit_proto::{
     state::{DesiredTool, NodeState, STATE_FRESH_SECS},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::{db, presence::Liveness};
 
@@ -67,6 +66,21 @@ impl NodeStates {
             .insert(state.node.clone(), (Arc::new(state), received_at));
     }
 
+    /// Projects a converge receipt without making a journal replay look like a new observation.
+    pub fn record_receipt(&self, state: NodeState, now: DateTime<Utc>) {
+        let seen_at = state.observed_at.min(now);
+        if !is_fresh(seen_at, now) {
+            return;
+        }
+        let mut reports = self.reports.write().unwrap();
+        if reports
+            .get(&state.node)
+            .is_none_or(|(current, _)| state.observed_at > current.observed_at)
+        {
+            reports.insert(state.node.clone(), (Arc::new(state), seen_at));
+        }
+    }
+
     pub fn forget(&self, node: &str) {
         self.reports.write().unwrap().remove(node);
     }
@@ -99,13 +113,27 @@ pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - at < TimeDelta::seconds(STATE_FRESH_SECS)
 }
 
+/// A recorded Tool and whether Orbit can use observed state to settle it.
+#[derive(Debug, Clone)]
+pub struct WantedTool {
+    id: i64,
+    spec: DesiredTool,
+    owned: bool,
+}
+
+impl WantedTool {
+    fn matches(&self, version: Option<&String>) -> bool {
+        self.owned && version.is_some_and(|version| self.spec.accepts_version(version))
+    }
+}
+
 /// What a node should have.
 #[derive(Debug, Clone)]
 pub struct Desired {
     /// Roles to converge, in any order.
     pub roles: Vec<String>,
-    /// Tools with the input the Tool family's `tool.converge` takes for each.
-    pub tools: Vec<(DesiredTool, Value)>,
+    /// Tools to check or converge.
+    pub tools: Vec<WantedTool>,
     /// Canonical SHA-256 digest of the node's [`orbit_proto::RoleSettings`] (including the empty
     /// default set). A node whose reported `role_settings` digest differs needs its roles
     /// converged.
@@ -138,9 +166,7 @@ impl Desired {
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
-/// it records ([`desired_tool`]). Each Tool's input is `{"id", "manager"}`; the converge job
-/// replaces it with the whole `tool.converge` input of the Tools it sends. The PKI is compared
-/// only by a converge, which issues it ([`crate::pki::for_node`]).
+/// it records. The PKI is compared only by a converge, which can issue it.
 pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
     Desired {
         roles: node
@@ -149,14 +175,25 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
             .filter(|r| r.status != "removing")
             .map(|r| r.role.clone())
             .collect(),
-        tools: tools
-            .iter()
-            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
-            .collect(),
+        tools: desired_tools(tools),
         role_settings: node.settings.digest(),
         pki: None,
         transport_ports: None,
     }
+}
+
+/// Builds the Tools to compare from the node's Tool records.
+pub fn desired_tools(tools: &[db::tools::Tool]) -> Vec<WantedTool> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            desired_tool(tool).map(|spec| WantedTool {
+                id: tool.id,
+                spec,
+                owned: tool.owned,
+            })
+        })
+        .collect()
 }
 
 /// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
@@ -243,15 +280,21 @@ fn compare_items(
     if let Some(firewall) = observed.and_then(|state| state.firewall) {
         out.push(firewall_item(firewall, ports));
     }
-    for (tool, _) in &desired.tools {
+    for wanted in &desired.tools {
+        let tool = &wanted.spec;
         let packages = observed.and_then(|s| s.tools.get(&tool.manager));
         let installed = packages.and_then(|p| p.get(&tool.package));
         out.push(Item {
             family: "tool",
             resource: format!("{}/{}", tool.manager, tool.package),
-            expected: tool.desired_version.clone().unwrap_or_else(|| "any".into()),
+            expected: tool
+                .desired_version
+                .as_ref()
+                .or(tool.version_constraint.as_ref())
+                .cloned()
+                .unwrap_or_else(|| "any".into()),
             observed: packages.map(|_| installed.cloned().unwrap_or_else(|| "absent".into())),
-            matches: observed.is_some_and(|s| tool.met_by(s)),
+            matches: wanted.matches(installed),
             unverifiable: packages.is_none(),
             drift: Vec::new(),
         });
@@ -320,12 +363,29 @@ pub struct Plan {
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
-    pub tools: Vec<Value>,
+    pub tools: Vec<PlannedTool>,
     /// Whether host firewall configuration or the live table needs converge.
     #[serde(default)]
     pub firewall: bool,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
+    /// Owned Tools already at an accepted version, to settle from the observation.
+    #[serde(default)]
+    pub met_tools: Vec<MetTool>,
+}
+
+/// A Tool to load and send in the node's converge order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedTool {
+    pub id: i64,
+    pub manager: String,
+}
+
+/// A matching Tool and the version that the agent observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetTool {
+    pub id: i64,
+    pub version: String,
 }
 
 impl Plan {
@@ -366,12 +426,23 @@ pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan
             out.roles.push((*role).to_string());
         }
     }
-    for (tool, input) in &desired.tools {
-        if observed.is_some_and(|s| tool.met_by(s)) {
+    for wanted in &desired.tools {
+        let tool = &wanted.spec;
+        let installed = observed
+            .and_then(|s| s.tools.get(&tool.manager))
+            .and_then(|packages| packages.get(&tool.package));
+        if let Some(version) = installed.filter(|version| wanted.matches(Some(version))) {
             out.unchanged
                 .push(format!("tool:{}/{}", tool.manager, tool.package));
+            out.met_tools.push(MetTool {
+                id: wanted.id,
+                version: version.clone(),
+            });
         } else {
-            out.tools.push(input.clone());
+            out.tools.push(PlannedTool {
+                id: wanted.id,
+                manager: tool.manager.clone(),
+            });
         }
     }
     out
@@ -381,7 +452,6 @@ pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan
 mod tests {
     use super::*;
     use orbit_proto::state::RoleState;
-    use serde_json::json;
     use std::collections::BTreeMap;
 
     fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
@@ -414,16 +484,17 @@ mod tests {
         }
     }
 
-    fn tool(package: &str, version: Option<&str>) -> (DesiredTool, Value) {
-        (
-            DesiredTool {
+    fn tool(package: &str, version: Option<&str>) -> WantedTool {
+        WantedTool {
+            id: if package == "jq" { 1 } else { 2 },
+            spec: DesiredTool {
                 manager: "apt".into(),
                 package: package.into(),
                 desired_version: version.map(Into::into),
                 version_constraint: None,
             },
-            json!({"manager": "apt", "package": package}),
-        )
+            owned: true,
+        }
     }
 
     fn desired() -> Desired {
@@ -481,7 +552,20 @@ mod tests {
         let p = plan(&desired(), Some(&observed()), false);
         // database drifted, app-dev is not installed; both in ROLES order.
         assert_eq!(p.roles, ["app-dev", "database"]);
-        assert_eq!(p.tools, [json!({"manager": "apt", "package": "ripgrep"})]);
+        assert_eq!(
+            p.tools,
+            [PlannedTool {
+                id: 2,
+                manager: "apt".into()
+            }]
+        );
+        assert_eq!(
+            p.met_tools,
+            [MetTool {
+                id: 1,
+                version: "1.7".into()
+            }]
+        );
         assert_eq!(p.unchanged, ["role:websocket", "tool:apt/jq"]);
     }
 
@@ -641,5 +725,22 @@ mod tests {
         states.record(observed(), now - TimeDelta::seconds(5));
         assert!(states.fresh("n1", now).is_some());
         assert!(states.fresh("n2", now).is_none());
+    }
+
+    #[test]
+    fn a_replayed_receipt_cannot_replace_a_new_report_or_make_old_state_fresh() {
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let mut receipt = observed();
+        receipt.observed_at = now - TimeDelta::seconds(STATE_FRESH_SECS);
+        states.record_receipt(receipt.clone(), now);
+        assert!(states.newest("n1").is_none());
+
+        receipt.observed_at = now - TimeDelta::seconds(2);
+        let mut newest = observed();
+        newest.observed_at = now - TimeDelta::seconds(1);
+        states.record(newest.clone(), now);
+        states.record_receipt(receipt, now);
+        assert_eq!(states.fresh("n1", now), Some(newest));
     }
 }

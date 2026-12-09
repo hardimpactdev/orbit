@@ -4,7 +4,7 @@
 //! Both admit from recorded state only (no live preflight), hold the target nodes and start one
 //! `node.converge` Operation that converges every target at once ([`crate::operations::converge`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
@@ -114,7 +114,6 @@ async fn admit(
 async fn start(
     state: &AppState,
     op_node: &str,
-    op_kind: &str,
     input: serde_json::Value,
     names: Vec<String>,
     scope: Option<Vec<String>>,
@@ -132,7 +131,7 @@ async fn start(
             validate_scope(&n, scope.as_deref())?;
             targets.push(admit(&n, scope.as_deref(), &mut batch_singletons).await?);
         }
-        let op = operations::record(op_node, op_kind, input.clone()).await?;
+        let op = operations::record(op_node, kind::NODE_CONVERGE, input.clone()).await?;
         Ok((op, targets))
     })
     .await?;
@@ -153,56 +152,42 @@ async fn node_converge(
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     validate_scope(&n, b.roles.as_deref())?;
     let input = json!({"roles": b.roles, "full": b.full});
-    start(
-        &state,
-        &node,
-        kind::NODE_CONVERGE,
-        input,
-        vec![node.clone()],
-        b.roles,
-        b.full,
-    )
-    .await
+    start(&state, &node, input, vec![node.clone()], b.roles, b.full).await
 }
 
 async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let b: ManyBody = optional_json(&bytes)?;
-    let all = db::list_nodes(None, i64::MAX as usize).await?;
-    let chosen: Vec<&db::Node> = match &b.nodes {
-        None => all.iter().filter(|n| n.agent).collect(),
+    let names = match b.nodes {
+        None => db::list_nodes(None, i64::MAX as usize)
+            .await?
+            .into_iter()
+            .filter(|n| n.agent && n.platform == "linux")
+            .map(|n| n.name)
+            .collect(),
         Some(names) => {
-            let mut chosen = Vec::new();
-            for name in names {
-                chosen.push(
-                    all.iter()
-                        .find(|n| &n.name == name)
-                        .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?,
-                );
+            let mut seen = HashSet::new();
+            for name in &names {
+                if !seen.insert(name) {
+                    return Err(ApiError::validation(
+                        "nodes",
+                        format!("node {name} is listed more than once"),
+                    ));
+                }
             }
-            chosen
+            names
         }
     };
-    if chosen.is_empty() {
+    if names.is_empty() {
         return Err(ApiError::validation(
             "nodes",
             "there is no node to converge",
         ));
     }
-    let names: Vec<String> = chosen.into_iter().map(|n| n.name.clone()).collect();
     let input = json!({
         "nodes": names,
         "full": b.full,
     });
-    start(
-        &state,
-        MANY,
-        kind::NODE_CONVERGE,
-        input,
-        names,
-        None,
-        b.full,
-    )
-    .await
+    start(&state, MANY, input, names, None, b.full).await
 }
 
 #[cfg(test)]
@@ -369,6 +354,11 @@ mod tests {
         let state = state(&app).await;
         node("n1", &[("websocket", "active"), ("database", "failed")]).await;
         report(&state, "n1", &[("websocket", true), ("database", true)]).await;
+        let tool = apt_tool("jq", true).await;
+        db::tools::set_failed(tool.id, "update", "tool.manager_failed", Utc::now())
+            .await
+            .unwrap();
+        report_apt(&state, &[("jq", "1.7")]);
         // The node is offline: any request to it would fail, so success proves none was sent.
         let (status, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -377,9 +367,142 @@ mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
         let n1 = &done["result"]["nodes"]["n1"];
         assert_eq!(n1["status"], "unchanged");
-        assert_eq!(n1["unchanged"], json!(["role:database", "role:websocket"]));
+        assert_eq!(
+            n1["unchanged"],
+            json!(["role:database", "role:websocket", "tool:apt/jq"])
+        );
         let roles = db::list_roles("n1").await.unwrap();
         assert!(roles.iter().all(|r| r.status == "active"), "{roles:?}");
+        let tool = db::tools::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(tool.status, "installed");
+        assert_eq!(tool.installed_version.as_deref(), Some("1.7"));
+        assert!(tool.failed_operation.is_none());
+        assert!(tool.error_code.is_none());
+    }
+
+    async fn apt_tool(package: &str, owned: bool) -> db::tools::Tool {
+        db::tools::insert(
+            &db::tools::NewTool {
+                node: "n1",
+                manager: "apt",
+                package,
+                desired_version: None,
+                version_constraint: None,
+                apt_repository_id: None,
+                release: None,
+                status: "installing",
+                installed_version: None,
+                owned,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn report_apt(state: &TestState, packages: &[(&str, &str)]) {
+        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
+        observed.tools.insert(
+            "apt".into(),
+            packages
+                .iter()
+                .map(|(p, v)| (p.to_string(), v.to_string()))
+                .collect(),
+        );
+        state.node_states.record(observed, Utc::now());
+    }
+
+    fn with_refusing_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                orbit_proto::action::TOOL_CONVERGE => {
+                    let tools = params["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0]["package"], "ripgrep");
+                    assert_eq!(tools[0]["package_owned"], false);
+                    Ok(json!({"tools": [{
+                        "id": tools[0]["id"],
+                        "status": "failed",
+                        "error_code": "tool.package_already_installed",
+                        "error": "ripgrep is already installed",
+                    }]}))
+                }
+                orbit_proto::action::NODE_CONVERGE => Ok(json!({
+                    "roles": {"database": {
+                        "status": "failed",
+                        "error_code": "role.prerequisite_conflict",
+                        "error": "a prerequisite is held",
+                    }}
+                })),
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_refusing_agent)]
+    async fn matched_records_settle_even_when_unowned_tool_work_fails(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("database", "failed")]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        let owned = apt_tool("jq", true).await;
+        let unowned = apt_tool("ripgrep", false).await;
+        report(&state, "n1", &[("database", true)]).await;
+        report_apt(&state, &[("jq", "1.7"), ("ripgrep", "14.1")]);
+
+        let (_, reply) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["error_code"], "tool.converge_failed", "{done}");
+        assert_eq!(
+            db::get_role("n1", "database")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(
+            db::tools::get(owned.id).await.unwrap().unwrap().status,
+            "installed"
+        );
+        let refused = db::tools::get(unowned.id).await.unwrap().unwrap();
+        assert!(!refused.owned);
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("tool.package_already_installed")
+        );
+    }
+
+    #[laravel::test(app = with_refusing_agent)]
+    async fn a_role_prerequisite_conflict_sets_the_operation_error_code(app: Application) {
+        let state = state(&app).await;
+        node("n1", &[("database", "active")]).await;
+        let agent = state.bus.agent().unwrap();
+        db::record_seal_key("n1", &agent.seal_key("n1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("n1", Utc::now())
+            .await
+            .unwrap();
+        let (_, reply) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["error_code"], "role.prerequisite_conflict", "{done}");
+        assert_eq!(
+            db::get_role("n1", "database")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
     }
 
     fn with_converge_agent() -> Application {
@@ -564,7 +687,7 @@ mod tests {
         crate::presence::test_seen("n1", "0.1.0", Utc::now())
             .await
             .unwrap();
-        let health = |state: &TestState| {
+        let listed = |state: &TestState| {
             let state = state.clone();
             async move {
                 let (_, list) = call(&state, Method::GET, "/api/v1/nodes", None).await;
@@ -573,20 +696,22 @@ mod tests {
                     .unwrap()
                     .iter()
                     .find(|node| node["name"] == "n1")
-                    .unwrap()["health"]
+                    .unwrap()
                     .clone()
             }
         };
         // No report yet: nothing can be checked.
-        assert_eq!(health(&state).await, "unverified");
+        assert_eq!(listed(&state).await["health"], "unverified");
         let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
         assert_eq!(show["data"]["drift"]["reported_at"], Value::Null);
         assert_eq!(show["data"]["drift"]["items"][0]["unverifiable"], true);
 
         // A report where database drifted; the record follows it without any converge.
         report(&state, "n1", &[("websocket", true), ("database", false)]).await;
-        assert_eq!(health(&state).await, "drifted");
+        let entry = listed(&state).await;
+        assert_eq!(entry["health"], "drifted");
         let (_, show) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+        assert_eq!(entry["drift"], show["data"]["drift"]);
         assert_eq!(
             show["data"]["drift"]["items"],
             json!([
@@ -599,7 +724,39 @@ mod tests {
             ])
         );
         report(&state, "n1", &[("websocket", true), ("database", true)]).await;
-        assert_eq!(health(&state).await, "healthy");
+        assert_eq!(listed(&state).await["health"], "healthy");
+    }
+
+    #[laravel::test(app = with_converge_agent)]
+    async fn converge_dispatches_all_independent_nodes_before_any_receipt(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        for name in ["n1", "n2"] {
+            node(name, &[("database", "active")]).await;
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            crate::presence::test_heartbeat(name, Utc::now())
+                .await
+                .unwrap();
+        }
+        agent.hold(true);
+        let (status, reply) = post(
+            &state,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": ["n1", "n2"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        while agent.pending_count() < 2 {
+            agent.wait_for_held_receipt().await;
+        }
+        let mut nodes: Vec<_> = agent.runs().into_iter().map(|run| run.node).collect();
+        nodes.sort();
+        assert_eq!(nodes, ["n1", "n2"]);
+        state.bus.release_held();
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -639,6 +796,15 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, reply) = post(
+            &state,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": ["n1", "n1"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(reply["error"]["code"], "validation.failed");
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role

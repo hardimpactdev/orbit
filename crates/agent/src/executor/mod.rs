@@ -77,7 +77,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
     let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
     let result = match req.kind.as_str() {
         action::PING => ping::ping(ctx, &req.params).map_err(ActionError::from),
-        action::ROLE_ADD => role::add(ctx, &req.params).map_err(ActionError::from),
+        action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params).map_err(ActionError::from),
         action::NODE_REMOVE => {
             node_remove::node_remove(ctx, &req.params).map_err(ActionError::from)

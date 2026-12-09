@@ -8,17 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use orbit_host::{FileEnsure, ManagerEnsure, NodeSystem, Owner, UnitEnsure, UnitState};
+use orbit_proto::ActionError;
 use serde_json::{Value, json};
 
-use super::{Owned, Step};
+use super::{Owned, Step, prerequisites};
 
 /// Runs `steps` in order in a run of their own. Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
-    Run::default().steps(steps)
+    Run::default()
+        .steps(steps)
+        .map_err(|error| error.to_string())
 }
 
 /// A short, secret-free description of a step.
@@ -111,24 +114,26 @@ impl Run {
     }
 
     /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
-    pub fn steps(&mut self, steps: &[Step]) -> Result<Vec<Value>, String> {
+    pub fn steps(&mut self, steps: &[Step]) -> Result<Vec<Value>, ActionError> {
+        prerequisites::check_paths(steps)?;
         let mut report = Vec::with_capacity(steps.len());
         for step in steps {
             let what = describe(step);
-            let changed = self.step(step).map_err(|err| format!("{what}: {err}"))?;
+            let changed = self.step(step).map_err(|err| err.in_phase(&what))?;
             tracing::info!(step = %what, changed, "role step");
             report.push(json!({"step": what, "changed": changed}));
         }
         Ok(report)
     }
 
-    fn step(&mut self, step: &Step) -> Result<bool, String> {
-        match step {
+    fn step(&mut self, step: &Step) -> Result<bool, ActionError> {
+        let result = match step {
             Step::OsRelease { releases } => {
-                check_os_release(Path::new("/etc/os-release"), releases)?;
+                check_os_release(Path::new("/etc/os-release"), releases)
+                    .map_err(|error| ActionError::from(error).with_code("role.os_unsupported"))?;
                 Ok(false)
             }
-            Step::Packages(names) => self.packages(names),
+            Step::Packages(names) => return self.packages(names),
             Step::User { name, home } => user(name, home),
             Step::Dir(o) => ensure(FileEnsure::Directory {
                 path: o.path.clone(),
@@ -245,7 +250,7 @@ impl Run {
             } => {
                 let (link, changed) = release(prefix, package, version, artifact, source)?;
                 self.mark(&link, changed);
-                Ok(changed)
+                return Ok(changed);
             }
             Step::ReverbContainer(container) => super::websocket::converge(container),
             Step::RemoveReverb(name) => super::websocket::remove(name),
@@ -282,7 +287,8 @@ impl Run {
                 command(&["userdel", name])?;
                 Ok(true)
             }
-        }
+        };
+        result.map_err(ActionError::from)
     }
 
     fn mark(&mut self, path: &str, changed: bool) {
@@ -294,7 +300,7 @@ impl Run {
         }
     }
 
-    fn packages(&mut self, names: &[String]) -> Result<bool, String> {
+    fn packages(&mut self, names: &[String]) -> Result<bool, ActionError> {
         // One read of dpkg's status per run (a held package counts as installed), not one
         // dpkg-query per package; read again after an install.
         let installed = self
@@ -312,27 +318,20 @@ impl Run {
         let apt = |args: &[&str]| {
             let mut argv = vec!["apt-get", "-o", "DPkg::Lock::Timeout=300"];
             argv.extend_from_slice(args);
-            command_env(
+            command_output(
                 &argv,
                 &[
+                    ("LC_ALL", "C"),
                     ("DEBIAN_FRONTEND", "noninteractive"),
                     ("NEEDRESTART_MODE", "l"),
                 ],
             )
         };
         if !self.apt_updated {
-            apt(&["update", "-q"])?;
+            command_result("apt-get update", apt(&["update", "-q"])?)?;
             self.apt_updated = true;
         }
-        let mut args = vec![
-            "install",
-            "-y",
-            "-q",
-            "--no-upgrade",
-            "--no-install-recommends",
-        ];
-        args.extend(missing);
-        apt(&args)?;
+        install_prerequisites(&missing, apt)?;
         Ok(true)
     }
 
@@ -421,6 +420,58 @@ impl Run {
     }
 }
 
+fn install_prerequisites(
+    missing: &[&str],
+    mut apt: impl FnMut(&[&str]) -> Result<Output, String>,
+) -> Result<(), ActionError> {
+    let mut args = vec![
+        "install",
+        "--no-upgrade",
+        "--no-install-recommends",
+        "--no-remove",
+        "--",
+    ];
+    args.extend_from_slice(missing);
+    let mut simulate = vec!["--simulate"];
+    simulate.extend_from_slice(&args);
+    check_prerequisite_install(apt(&simulate)?)?;
+    let mut install = vec!["-y", "-q"];
+    install.extend_from_slice(&args);
+    check_prerequisite_install(apt(&install)?)
+}
+
+fn check_prerequisite_install(output: Output) -> Result<(), ActionError> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(package) = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Remv ")?.split_whitespace().next())
+    {
+        return Err(prerequisites::conflict(format_args!(
+            "install would remove {package}"
+        )));
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = format!("{stdout}\n{stderr}");
+        if [
+            "remove is disabled",
+            "would be removed",
+            "Conflicts:",
+            "Breaks:",
+            "held broken packages",
+        ]
+        .iter()
+        .any(|reason| detail.contains(reason))
+        {
+            return Err(prerequisites::conflict(orbit_redact::redact_tail(
+                &detail, 5,
+            )));
+        }
+    }
+    command_result("apt-get install", output)?;
+    Ok(())
+}
+
 /// Installs or keeps the pinned release Tool, as `tool.install` does for the `release` manager. Answers its link and
 /// whether it changed.
 fn release(
@@ -429,7 +480,7 @@ fn release(
     version: &str,
     artifact: &super::pins::Artifact,
     source: &str,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), ActionError> {
     use crate::executor::processes::check::Clock;
     use crate::executor::tools::{
         ToolInput,
@@ -464,7 +515,8 @@ fn release(
         // A release write checks no apt reservation; the role installs its own Tool.
         reserved: Default::default(),
     };
-    let answer = release::write(&apt, Kind::Converge, &input).map_err(|e| e.to_string())?;
+    let answer =
+        release::write(&apt, Kind::Converge, &input).map_err(prerequisites::release_error)?;
     let link = answer["path"].as_str().unwrap_or_default().to_owned();
     Ok((link, answer["outcome"] == "applied"))
 }
@@ -738,22 +790,50 @@ pub(super) fn command(argv: &[&str]) -> Result<String, String> {
 /// Runs a command and returns its stdout. On failure the error carries the program name and
 /// the tail of its stderr; arguments stay out of it.
 pub(super) fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
-    let out = Command::new(argv[0])
+    command_result(argv[0], command_output(argv, env)?)
+}
+
+fn command_output(argv: &[&str], env: &[(&str, &str)]) -> Result<Output, String> {
+    Command::new(argv[0])
         .args(&argv[1..])
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("{}: {e}", argv[0]))?;
+        .map_err(|e| format!("{}: {e}", argv[0]))
+}
+
+fn command_result(program: &str, out: Output) -> Result<String, String> {
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let tail = orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5);
-    Err(format!("{} exited with {}: {tail}", argv[0], out.status))
+    Err(format!("{program} exited with {}: {tail}", out.status))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prerequisite_install_refuses_removals_in_the_apt_plan() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let error = install_prerequisites(&["required"], |args| {
+            assert!(
+                args.contains(&"--simulate"),
+                "must refuse before installing"
+            );
+            assert!(args.contains(&"--no-remove"), "{args:?}");
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"Remv external [1.0]\n".to_vec(),
+                stderr: vec![],
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), "role.prerequisite_conflict");
+        assert!(error.message().contains("external"), "{error}");
+    }
 
     #[test]
     fn a_drop_in_is_a_file_in_a_units_dot_d_folder() {
@@ -891,7 +971,7 @@ exit 1
         assert!(run.changed.contains(&format!("{dir}/site.conf")));
         // A failed check leaves the file and no staged copy.
         let err = run.step(&file("bad\n", check)).unwrap_err();
-        assert!(err.contains("check failed"), "{err}");
+        assert!(err.message().contains("check failed"), "{err}");
         assert_eq!(
             fs::read_to_string(format!("{dir}/site.conf")).unwrap(),
             "ok 1\n"

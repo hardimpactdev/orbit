@@ -30,6 +30,61 @@ async fn patch(state: &TestState, node: &str, body: Value) -> (StatusCode, Value
     .await
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn both_settings_entry_points_share_patches_and_the_node_operation_lock(app: Application) {
+    let state = state(&app).await;
+    node("web", &["app-dev"]).await;
+    let update = "/api/v1/nodes/web";
+    let settings = "/api/v1/nodes/web/settings";
+    let request = |path, value| call(&state, Method::PATCH, path, Some(value));
+    let (status, reply) = request(settings, json!({"caddy_http_port": 8480})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["caddy_http_port"], 8480);
+    let (status, reply) = request(update, json!({"settings": {"caddy_http_port": 8480}})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+    let (status, reply) = request(settings, json!({"instance_pool": "different"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.role_active");
+
+    let claim = crate::api::nodes::claim_node_operation(&state, &["web".into()]).unwrap();
+    let (status, reply) = request(update, json!({"settings": {"caddy_http_port": null}})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "operation.target_busy");
+    drop(claim);
+
+    let mut op = crate::operations::record(
+        "*",
+        crate::operations::kind::NODE_CONVERGE,
+        json!({"nodes": ["web"], "full": false}),
+    )
+    .await
+    .unwrap();
+    let (status, reply) = request(settings, json!({"caddy_http_port": null})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "operation.target_busy");
+    let current = db::get_node("web").await.unwrap().unwrap();
+    assert_eq!(current.settings.caddy_http_port, Some(8480));
+
+    op.status = db::Status::Succeeded;
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+    let (status, reply) = call(
+        &state,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "node-settings", "arguments": {"node": "web", "caddy_http_port": null}},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let updated: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(updated["data"]["settings"], json!({}), "{updated}");
+}
+
 fn key(byte: u8) -> String {
     STANDARD.encode([byte; 32])
 }

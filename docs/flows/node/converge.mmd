@@ -58,7 +58,8 @@ sequenceDiagram
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     Note over GW: Compare each node's state<br/>roles · Tools
     %%> What it does:
-    %%> - a role matches when its last apply used its current steps and nothing drifted; a Tool matches when its package is installed at its desired version
+    %%> - a role matches when its last apply used its current steps and nothing has drifted
+    %%> - an owned Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool
     %%> - the agent Tool counts only once its version is pinned
     %%> - with no state from the last 75 s, or with `full`, nothing matches
     %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
@@ -86,14 +87,6 @@ sequenceDiagram
       end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
-      opt Tools differ
-        GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
-        B->>N: Pull tool.converge order
-        N-->>B: Publish receipt<br/>Tool outcomes
-        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
-        %%> What it does:
-        %%> - records each Tool's result; for an agent swap, waits for the presence put that reports it
-      end
       opt websocket listener needs configuration
         GW->>B: Publish websocket.listener order<br/>&lt;op&gt;.websocket.listener.node-&lt;i&gt; on orbit.agent.{node}.orders
         B->>N: Pull websocket.listener order
@@ -101,6 +94,14 @@ sequenceDiagram
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         %%> What it does:
         %%> - configures the private websocket listener and includes `registry` in `result.nodes.<node>`
+      end
+      opt Tools differ
+        GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
+        B->>N: Pull tool.converge order
+        N-->>B: Publish receipt<br/>Tool outcomes
+        B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+        %%> What it does:
+        %%> - records each Tool's result. For an agent swap, waits for the presence put that reports it
       end
       %% not built yet: WireGuard hub and peer network phase during node:converge
       opt recorded network in scope
@@ -120,6 +121,7 @@ sequenceDiagram
       %%> Result:
       %%> - the error names each failed node; the other nodes still converge
       %%> - the first failing role stops the run; an `active` role stays `active`, a `failed` role stays `failed`
+      %%> - conflicting host paths or packages report `role.prerequisite_conflict`
       %%> - the role's mark holds no digest, so the next converge runs it again
     end
     loop until terminal

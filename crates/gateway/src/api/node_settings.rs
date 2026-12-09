@@ -1,4 +1,4 @@
-//! `node:update` (with what Orbit's `node:settings` held) and `node:role:relocate`.
+//! `node:update`, `node:settings`, and `node:role:relocate`.
 //!
 //! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
@@ -19,8 +19,8 @@ use super::{
     ApiError, ApiResult, accepted,
     nodes::{
         assigned_role_conflict, check_address_available, check_managed_node_eligible, check_role,
-        check_role_mutable, claim, claim_node_operation, ensure_no_running_node_operation,
-        find_node, valid_name, view,
+        check_role_mutable, claim_node_operation, ensure_no_running_node_operation, find_node,
+        valid_name, view,
     },
 };
 use crate::{
@@ -33,6 +33,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route
         .patch("node:update", "/nodes/{node}", update)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
+    route.patch("node:settings", "/nodes/{node}/settings", settings);
     route.post(
         "node:role:relocate",
         "/nodes/{node}/roles/{role}/relocate",
@@ -46,6 +47,17 @@ pub const PLATFORMS: &[&str] = &["linux", "macos", "ipados"];
 /// A JSON object body with only `allowed` keys, as Orbit's `TopLevelJsonObjectInspector` reads it. An empty body is
 /// an empty object.
 fn object(body: &[u8], allowed: &[&str]) -> ApiResult<Map<String, Value>> {
+    let map = json_object(body)?;
+    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(ApiError::validation(
+            "body",
+            format!("unknown field {key}; fields are {}", allowed.join(", ")),
+        ));
+    }
+    Ok(map)
+}
+
+fn json_object(body: &[u8]) -> ApiResult<Map<String, Value>> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
@@ -54,12 +66,6 @@ fn object(body: &[u8], allowed: &[&str]) -> ApiResult<Map<String, Value>> {
     else {
         return Err(ApiError::validation("body", "must be a JSON object"));
     };
-    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(ApiError::validation(
-            "body",
-            format!("unknown field {key}; fields are {}", allowed.join(", ")),
-        ));
-    }
     Ok(map)
 }
 
@@ -228,6 +234,31 @@ async fn update(
             "settings",
         ],
     )?;
+    update_node(&state, &caller, &node, body).await
+}
+
+async fn settings(
+    state: Inject<AppState>,
+    Extension(caller): Extension<access::Caller>,
+    Path(node): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let settings = json_object(&body)?;
+    update_node(
+        &state,
+        &caller,
+        &node,
+        Map::from_iter([("settings".into(), Value::Object(settings))]),
+    )
+    .await
+}
+
+async fn update_node(
+    state: &AppState,
+    caller: &access::Caller,
+    node: &str,
+    body: Map<String, Value>,
+) -> ApiResult<Json<Value>> {
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
@@ -235,17 +266,23 @@ async fn update(
         ));
     }
     let requested_name = string(&body, "name")?;
+    let mut names = vec![node.to_owned()];
+    if let Some(new) = requested_name.filter(|name| *name != node) {
+        names.push(new.to_owned());
+    }
+    let _claim = claim_node_operation(state, &names)?;
     let _access_claim = if requested_name.is_some() || body.contains_key("wireguard_ip") {
         Some(
             state
                 .locks
-                .claim_revoking([node.as_str(), requested_name.unwrap_or(&node)])
+                .claim_revoking(names.iter().map(String::as_str))
                 .await?,
         )
     } else {
         None
     };
-    let current = find_node(&node).await?;
+    let current = find_node(node).await?;
+    ensure_no_running_node_operation(node).await?;
     // A value equal to the stored one is no change.
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
@@ -253,7 +290,7 @@ async fn update(
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
     let address = match string(&body, "wireguard_ip")? {
         Some(raw) => {
-            super::require_access(&state, &caller, &access::Scope::Gateway).await?;
+            super::require_access(state, caller, &access::Scope::Gateway).await?;
             let address = access::WireGuardNetwork::configured()
                 .address(raw)
                 .ok_or_else(|| {
@@ -267,7 +304,7 @@ async fn update(
         }
         None => None,
     };
-    if address.is_some() && state.serving_node.as_deref() == Some(&node) {
+    if address.is_some() && state.serving_node.as_deref() == Some(node) {
         return Err(ApiError::conflict(
             "node.serving_host",
             "The serving host's address is configured by the Gateway.",
@@ -343,33 +380,28 @@ async fn update(
             });
         }
     }
-    // A rename changes every record keyed by the name; nothing may run on the node meanwhile.
-    let _claim = match name {
-        Some(new) => {
-            if state.serving_node.as_deref() == Some(&node) {
-                return Err(ApiError::conflict(
-                    "node.serving_host",
-                    "The Gateway's serving host cannot be renamed.",
-                ));
-            }
-            check_rename(&current)?;
-            if db::get_node(new).await?.is_some() {
-                return Err(ApiError::validation(
-                    "name",
-                    format!("The name [{new}] is already registered."),
-                ));
-            }
-            let held = claim(&state, &node)?;
-            if sdb::has_running_operation(&node).await? {
-                return Err(ApiError::conflict(
-                    "node.busy",
-                    format!("an Operation still runs on node {node}"),
-                ));
-            }
-            Some(held)
+    if let Some(new) = name {
+        if state.serving_node.as_deref() == Some(node) {
+            return Err(ApiError::conflict(
+                "node.serving_host",
+                "The Gateway's serving host cannot be renamed.",
+            ));
         }
-        None => None,
-    };
+        check_rename(&current)?;
+        if db::get_node(new).await?.is_some() {
+            return Err(ApiError::validation(
+                "name",
+                format!("The name [{new}] is already registered."),
+            ));
+        }
+        // Renaming moves even Operations that do not take a Node lock.
+        if sdb::has_running_operation(node).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "Another Operation owns this target.",
+            ));
+        }
+    }
     if name.is_some() || address.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -380,14 +412,13 @@ async fn update(
         if let Some(address) = &address {
             check_address_available(&current.name, address).await?;
         }
-        access::revoke_identity(&state, &current.name, access::Revocation::Identity).await?;
+        access::revoke_identity(state, &current.name, access::Revocation::Identity).await?;
     }
     let unchanged = name.is_none()
         && platform.is_none()
         && key.is_none()
         && settings.is_none()
         && address.is_none();
-    let settings_changed = settings.is_some();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if name.is_some() || platform.is_some() {
@@ -406,12 +437,8 @@ async fn update(
         if let Some(k) = key {
             sdb::set_wireguard_key(&current.name, k).await?;
         }
-        if let Some(raw) = body.get("settings")
-            && settings.is_some()
-        {
-            let fresh = find_node(&current.name).await?;
-            let next = apply_settings_patch(&fresh, raw)?;
-            sdb::set_settings(&current.name, &next).await?;
+        if let Some(next) = &settings {
+            sdb::set_settings(&current.name, next).await?;
         }
         if let Some(address) = &address {
             check_address_available(&current.name, address).await?;
@@ -423,12 +450,9 @@ async fn update(
         Ok(())
     })
     .await?;
-    if settings_changed {
-        state.node_states.forget(&renamed);
-    }
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
-    let mut reply = json!({"data": view(&state, n, &tools, false)});
+    let mut reply = json!({"data": view(state, n, &tools, false)});
     if unchanged {
         // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
         reply["meta"] = json!({"skipped": "node.unchanged"});

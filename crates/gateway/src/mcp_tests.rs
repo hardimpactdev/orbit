@@ -246,7 +246,8 @@ async fn each_route_tool_matches_its_openapi_operation(_app: Application) {
             })
             .unwrap_or_else(|| panic!("{} {} has no OpenAPI operation", op.method, op.path));
         let mut path = path.clone();
-        let body = &doc["requestBody"]["content"]["application/json"]["schema"];
+        let request = resolve(&doc["requestBody"]);
+        let body = resolve(&request["content"]["application/json"]["schema"]);
         let mut properties = body["properties"].as_object().cloned().unwrap_or_default();
         let mut required: BTreeSet<_> = body["required"]
             .as_array()

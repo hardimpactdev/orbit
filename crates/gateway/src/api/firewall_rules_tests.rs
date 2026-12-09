@@ -466,13 +466,16 @@ async fn protected_caddy_ports_follow_updated_and_cleared_node_settings(app: App
     db::set_role("web-fw", "app-dev", "active", now)
         .await
         .unwrap();
-    operations::record(
+    let mut enrollment = operations::record(
         "web-fw",
         "node.add",
         json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
     )
     .await
     .unwrap();
+    enrollment.status = db::Status::Succeeded;
+    enrollment.finished_at = Some(now);
+    db::finish_operation(&enrollment).await.unwrap();
 
     // Update Caddy ports via node:update; protected ports must immediately switch to 8888/8844.
     let (status, res) = call(

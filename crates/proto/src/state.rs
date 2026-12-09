@@ -84,18 +84,22 @@ pub struct DesiredTool {
 impl DesiredTool {
     /// Whether `state` shows this Tool installed at a version it accepts.
     pub fn met_by(&self, state: &NodeState) -> bool {
-        let installed = state
+        state
             .tools
             .get(&self.manager)
-            .and_then(|packages| packages.get(&self.package));
-        match (installed, &self.desired_version) {
-            (None, _) => false,
-            (Some(have), None) => self.version_constraint.as_deref().is_none_or(|raw| {
+            .and_then(|packages| packages.get(&self.package))
+            .is_some_and(|version| self.accepts_version(version))
+    }
+
+    /// Whether this Tool accepts the observed installed version.
+    pub fn accepts_version(&self, have: &str) -> bool {
+        match &self.desired_version {
+            None => self.version_constraint.as_deref().is_none_or(|raw| {
                 let constraint = crate::version::Constraint::parse(raw);
                 let version = crate::version::normalize_debian(have);
                 matches!((constraint, version), (Ok(c), Some(v)) if c.allows(&v))
             }),
-            (Some(have), Some(want)) => have == want,
+            Some(want) => have == want,
         }
     }
 }

@@ -11,6 +11,7 @@ description: "List registered nodes ordered by name with cursor pagination."
 - **Execution**: Reads registered nodes and their role assignments from SQLite, ordered by `name`. Makes no node contact and starts no Operation.
 - **Liveness.** Each node returns an `agent` object with `state` and `since`. Operator nodes return `{"state": "agentless", "since": null}` and `online: false`. Agent nodes report `online` if they checked in within 15 seconds, `offline` if their presence expired, or `not_seen` before their first check-in. While offline, `since` is the latest check-in this Gateway saw, or `null` if it saw none. In every other state, `since` is `null`. `last_seen` reports the latest check-in this Gateway saw, and `version` is `null` until the first check-in.
 - **Health.** Operator nodes report `agentless`. Agent nodes report `offline` when they have no live check-in. Online nodes report `drifted` when an item differs from its desired state, `unverified` when an item cannot be checked and no drift is known, or `healthy` when all items match.
+- **Drift.** Nodes you can read with [`node:show`](/api/node/show) include the same `drift` report in the list.
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow

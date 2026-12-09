@@ -12,7 +12,7 @@ curl -X POST -H "Content-Type: application/json" \
   -d '{}' https://gateway.example/api/v1/nodes/web-1/converge
 ```
 
-To converge several nodes, or every node, in one Operation, use `POST /api/v1/nodes/converge`, described in [Converge several nodes](#converge-several-nodes).
+To converge several nodes in one Operation, use `POST /api/v1/nodes/converge`. The MCP tools are `node-converge` and `node-converge-many`.
 
 - **Idempotency**: Both `POST /api/v1/nodes/{node}/converge` and `POST /api/v1/nodes/converge` accept an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `node.converge` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
@@ -28,7 +28,7 @@ The body is optional. An empty body converges every assigned role and Tool.
 
 ## Converge several nodes
 
-`POST /api/v1/nodes/converge` converges a list of nodes, or every node, at the same time. Each node follows the same rules as a single node, with all its assigned roles and Tools. The Operation has kind `node.converge` and node `*`, and takes about as long as the slowest node that needs work.
+`POST /api/v1/nodes/converge` converges a list of nodes, or all managed Linux nodes, in parallel. Each node follows the same rules as a single node, with all its assigned roles and Tools. The Operation has kind `node.converge` and node `*`.
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \
@@ -37,7 +37,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `nodes` | array of node names | every node | The nodes to converge. |
+| `nodes` | array of node names | all managed Linux nodes | The nodes to converge. List each node once. |
 | `full` | boolean | `false` | Run every role and Tool on every node, even one the node reports as matching. |
 
 The Gateway holds every node or none: when another node lifecycle, role or converge Operation holds one of them, no node is converged (`409 operation.target_busy` ("Another Operation owns this target.")). The claim survives a Gateway stop and start. A node that fails does not stop the others. The Operation then fails, and its error lists each failed node, such as `web-2: role websocket: ...; web-3: node is offline`.
@@ -47,7 +47,7 @@ The Gateway holds every node or none: when another node lifecycle, role or conve
 Every node's agent reports its state at least every 30 seconds and right after each change. For each installed role, the report says whether the role was last applied with the steps the agent would run now and whether any of those steps drifted: a changed file, a stopped service, a service that runs from before its unit file or binary changed, a missing package, an Instance bridge missing `raw.dnsmasq=port=0`, a stale default profile `NO_PROXY`, a development container `app-dev` could not pin (`container address: <problem>`), or the container of an `active` database server that is down (`database server <slug> container running`; `database server containers` when Docker cannot be read). A converge of the `database` role starts each such container, on the binds it has. The converge sends the agent every database server on the node with its status, and the agent watches and starts only the `active` ones: never a server whose create failed. After converging roles, the agent re-syncs its netlink firewall table so any changed role ports or settings take effect immediately. It also lists the installed packages per Tool Manager: the apt packages, the release Tools in place, and the agent's own version.
 
 - A role **matches** when it was applied with its current steps (including the embedded Instance image build and prepare scripts), the node's reported role settings digest matches the Gateway's desired `settings` (including `{}` when all overrides are cleared), and nothing drifted. A new agent version, updated Instance image definition, or changed node settings changes the role's step digest, so the role runs again.
-- A Tool **matches** when the report lists its package under its manager at its desired version, or at any version when it has none. The agent Tool counts only once [`tool:update`](/api/tool/update) has pinned its version. A Tool being removed, or whose removal failed, is left out.
+- An owned Tool **matches** when the report lists its package under its manager at a version that satisfies its pin or constraint. Orbit records the observed version and settles failed installs or updates on matching Tools. An unowned Tool goes through the agent's ownership check. The agent Tool counts once [`tool:update`](/api/tool/update) pins its version.
 - A node with no report from the last 75 seconds matches nothing, so every item runs.
 If the websocket role is inactive or its listener record is missing, Orbit sends `websocket.listener` to configure the listener before activating it.
 - Each node reports the address of its Instance bridge (`bridge_address`), when it has one. When that differs from the bridge address its `websocket` record or an `active` database server on it holds (the bridge came or went after they started), the node takes `websocket.listener` or `database_server.create` again after its roles converge, so Reverb and the server bind the bridge as it is now. This holds for a converge scoped to other `roles` too: a database server is always compared, and Reverb whenever the node's `websocket` role is `active`. Each server goes as the step `<operation>.database-server.create.rebind-<server id>`, so a resumed converge sends the same order again. A server that another database Operation holds (its `database_server:{id}` fence) is skipped and keeps its record (`{"slug", "skipped": "operation.target_busy"}`), so the rebind never changes a server, its Valkey ACL included, while that Operation runs; the next [`node:converge`](/api/node/converge) binds it. A rebind that fails leaves the server `active` in the Gateway and on the node, so its container stays watched. The result lists the servers under `database_servers`. Orbit plans from the node state it already holds, which it reads from the node state bucket when the Gateway starts. When it holds no state for the node from the last 75 seconds, it cannot compare bridge addresses, so it binds Reverb's listener and every `active` database server on the node again rather than skip them.
@@ -93,10 +93,11 @@ A role that matches or converges becomes `active`, including one that was `faile
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `node.converge` request. |
 | `409` | `node.busy` | A target node has a role left `pending` or `removing` with no Operation running for it. No node is converged. |
 | `422` | `node.role_conflict` | Converging would activate a singleton role (`gateway`, `vpn` or `websocket`) that another node already holds (`"Role [<role>] is already assigned to node [<holder>]."`). No node is converged. |
+| `422` | `operation.kind_unavailable` | A requested node is an operator device. Converge requires a managed Linux node. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, has an unknown field, names a role the node does not have, there is no node to converge, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
-A node that needs work but is offline fails with `node is offline`. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge).
+A node that needs work but is offline fails with `node is offline`. A role fails with `role.prerequisite_conflict` when a required path has an unexpected type or owner, or a required package conflicts with installed software. Read the Operation's `error_code` and `error` for the cause. A Tool that fails records its own code on the Tool, as in [`tool:converge`](/api/tool/converge).
 
 ## Flow
 

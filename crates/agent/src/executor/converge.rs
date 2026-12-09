@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use orbit_proto::{firewall::TransportPorts, is_role};
+use orbit_proto::{ActionError, firewall::TransportPorts, is_role};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -129,11 +129,7 @@ pub(super) fn converge_with(
             }
             Err(error) => {
                 run.take_problems();
-                json!({
-                    "status": "failed",
-                    "error": orbit_redact::redact_credentials(&error),
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                })
+                failed_role(&error, started)
             }
         };
         let failed = outcome["status"] == "failed";
@@ -147,10 +143,42 @@ pub(super) fn converge_with(
     Ok(json!({"roles": outcomes, "state": state}))
 }
 
+fn failed_role(error: &ActionError, started: Instant) -> Value {
+    json!({
+        "status": "failed",
+        "error": orbit_redact::redact_credentials(error.message()),
+        "error_code": error.code(),
+        "duration_ms": started.elapsed().as_millis() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executor::tests::ctx;
+
+    #[test]
+    fn prerequisite_conflict_stops_a_role_before_it_writes_and_reports_the_code() {
+        let mut ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        ctx.roles.state = dir.path().to_str().unwrap().into();
+        let first = dir.path().join("would-have-been-written");
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        let steps = [&first, &occupied].map(|path| roles::Step::File {
+            owned: roles::Owned::root(path.to_str().unwrap(), 0o644),
+            content: "config".into(),
+            check: None,
+        });
+        let error =
+            role::apply(&ctx.roles, "gateway", &steps, &mut roles::Run::default()).unwrap_err();
+        let out = failed_role(&error, Instant::now());
+        assert_eq!(out["status"], "failed");
+        assert_eq!(out["error_code"], "role.prerequisite_conflict");
+        assert!(occupied.is_dir());
+        assert!(!first.exists());
+        assert!(role::applied(&ctx.roles, "gateway").is_none());
+    }
 
     #[test]
     fn transport_changes_replace_the_floor_on_an_empty_role_converge() {

@@ -550,7 +550,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Lists registered nodes ordered by name with cursor pagination.",
+        "description": "Lists registered nodes with health, ordered by name with cursor pagination. Includes item-by-item drift for nodes the caller can show.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Limit"
@@ -848,7 +848,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Returns one node record with its roles and online status.",
+        "description": "Returns one node with its roles, online status, health, and item-by-item drift.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -1057,7 +1057,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node's agent has connected or it holds a role, so it keeps its platform (`node.platform_managed`); its agent has connected, so its name stays (`node.rename_managed`); the node runs Linux (`node.wireguard_key_managed`); the key is the hub's or the node is the vpn node (`node.wireguard_key_hub`); another node has the key (`node.wireguard_key_taken`); an Operation runs on the node (`node.busy`); or `instance_project`, `instance_pool`, or `zfs_parent_dataset` changed while `app-dev` is `active`, `pending`, or `removing` (`node.role_active`).",
+            "description": "Another Operation holds the node (`operation.target_busy`), its identity is changing (`node.busy`), or the serving node is being renamed or assigned an address (`node.serving_host`). Platform and name changes can be refused with `node.platform_managed` or `node.rename_managed`. WireGuard key changes can be refused with `node.wireguard_key_managed`, `node.wireguard_key_hub`, or `node.wireguard_key_taken`. Changing an app-dev storage setting on a node where that role is active, pending, or removing returns `node.role_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1078,6 +1078,76 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/settings": {
+      "patch": {
+        "operationId": "node-settings",
+        "summary": "Update node role settings",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeRoleSettings"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated node. When nothing changed, `meta.skipped` is `node.unchanged`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Node"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "const": "node.unchanged"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds the node (`operation.target_busy`), or an app-dev storage setting would change while the role is active, pending, or removing (`node.role_active`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -1144,7 +1214,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. Orbit compares the node's last reported state with its assigned roles and Tools and sends work only for the items that differ; a node that matches gets no work. To converge several nodes, use `POST /api/v1/nodes/converge`.",
+        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -8682,7 +8752,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts one `node.converge` Operation with node `*` that converges the named nodes, or every node, at the same time. Each node gets work only for the roles and Tools that differ. A change of the agent Tool goes to one node first; the others follow only when it succeeds.",
+        "description": "Starts one `node.converge` Operation with node `*` that converges the named nodes, or all managed Linux nodes, in parallel. Orbit skips matching roles and owned Tools unless `full` is true. A change of the agent Tool goes to one node first. Other agent changes wait for it to succeed.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -8698,10 +8768,11 @@
                   "nodes": {
                     "type": "array",
                     "minItems": 1,
+                    "uniqueItems": true,
                     "items": {
                       "type": "string"
                     },
-                    "description": "The nodes to converge; every node when absent."
+                    "description": "The nodes to converge. Defaults to all managed Linux nodes."
                   },
                   "full": {
                     "type": "boolean",
@@ -14819,7 +14890,7 @@
           },
           "drift": {
             "type": "object",
-            "description": "node:show only. The node's newest state report compared with what it should have, item by item.",
+            "description": "Compares the node's newest state report with its desired state, item by item. Included by node:show and by node:list for nodes the caller can show.",
             "properties": {
               "reported_at": {
                 "type": [
@@ -14844,7 +14915,8 @@
                       "type": "string",
                       "enum": [
                         "role",
-                        "tool"
+                        "tool",
+                        "firewall"
                       ]
                     },
                     "resource": {
@@ -18973,7 +19045,7 @@
       "NodeRoleSettings": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Per-node role settings. Omitted fields keep the node's defaults; on patch endpoints (`PATCH /api/v1/nodes/{node}` and `POST /api/v1/nodes/{node}/roles`), pass `null` to clear a stored override back to its default.",
+        "description": "Per-node role settings. On node update, node settings, and role add, omitted fields keep their stored values. Pass null to clear a stored override back to its default.",
         "properties": {
           "caddy_http_port": {
             "type": [

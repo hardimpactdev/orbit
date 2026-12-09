@@ -1,7 +1,7 @@
 //! Node routes: nodes, their roles, and a debug route to send an agent an action.
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
@@ -663,6 +663,7 @@ struct ListQuery {
 
 async fn list(
     state: Inject<AppState>,
+    Extension(caller): Extension<access::Caller>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -676,9 +677,17 @@ async fn list(
         None
     };
     let mut views = Vec::with_capacity(nodes.len());
+    let access = if access::has_gateway_authority(&state, &caller.node).await? {
+        None
+    } else {
+        Some(db::access::grants_of(&caller.node).await?.0)
+    };
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
-        views.push(view(&state, n, &tools, false));
+        let detail = access
+            .as_ref()
+            .is_none_or(|nodes| nodes.binary_search(&n.name).is_ok());
+        views.push(view(&state, n, &tools, detail));
     }
     Ok(page(views, next))
 }
@@ -971,16 +980,6 @@ async fn role_remove(
         res
     });
     Ok(accepted(op))
-}
-
-/// Holds `node` for a rename, so no converge or role change runs beside it.
-pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::locks::Claim> {
-    state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &[node.to_string()])
-        .map_err(|_| {
-            ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
-        })
 }
 
 /// Holds every node in `nodes` for a node lifecycle, role, converge, or credential re-key

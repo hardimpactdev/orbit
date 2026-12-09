@@ -515,8 +515,16 @@ pub mod fake {
             self.resent.lock().unwrap().clone()
         }
 
+        /// Restores an order the agent journaled before a test Gateway process stopped.
+        pub(crate) fn restore_receipt(&self, receipt: super::Receipt, kind: &str) {
+            self.journal
+                .lock()
+                .unwrap()
+                .insert(receipt.order, (kind.into(), receipt.result));
+        }
+
         /// Drains receipts held while [`hold`] was set.
-        pub(super) fn drain_pending(&self) -> Vec<(String, super::Receipt)> {
+        pub(crate) fn drain_pending(&self) -> Vec<(String, super::Receipt)> {
             std::mem::take(&mut *self.pending.lock().unwrap())
         }
 

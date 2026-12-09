@@ -139,6 +139,11 @@ fn read_marker(folder: &Path, name: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// Checks that a release destination is empty or holds an Orbit-managed link.
+pub(crate) fn check_destination(layout: &Layout, source: &str) -> Result<(), ToolError> {
+    linked(layout, source).map(|_| ())
+}
+
 /// The version the link points at, when the link is Orbit's: it points at the pinned binary, or the one its install
 /// recorded, inside a version folder right beneath the Tool's folder that holds Orbit's marker.
 fn linked(layout: &Layout, source: &str) -> Result<Option<Linked>, ToolError> {
@@ -357,7 +362,7 @@ pub fn write<S: System>(
     let current = linked(&layout, &release.source)?;
     let unit = release.unit.as_deref();
     if let Some(current) = &current {
-        if kind == Kind::Install && !input.package_owned {
+        if matches!(kind, Kind::Install | Kind::Converge) && !input.package_owned {
             return Err(ToolError::new(
                 "tool.package_already_installed",
                 format!(

@@ -42,7 +42,7 @@ The Gateway keeps the newest state per known node in memory (`converge::NodeStat
 | Item | Matches when | Item id |
 | --- | --- | --- |
 | Role | the fresh state lists it and it is in sync, and the state's `role_settings` and, for a node with a serving role (`app-dev`, `app-prod`, `ingress`, `websocket`), its `pki` equal the desired ones | `role:<name>` |
-| Tool | `tools[manager][package]` exists, and equals `desired_version` when one is set (`DesiredTool::met_by`) | `tool:<manager>/<package>` |
+| Tool | Orbit owns it and `tools[manager][package]` satisfies its pin or constraint (`DesiredTool::accepts_version`) | `tool:<manager>/<package>` |
 
 No fresh state, or `full: true`: nothing matches. A Tool that is `removing`, whose removal failed, or the agent Tool without a release pin is not compared (`converge::desired_tool`). A node with no differing item gets no request. Roles are sent in `orbit_proto::ROLES` order.
 
@@ -88,7 +88,7 @@ Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads:
 
 ## 6. Locks
 
-`converge::NodeLocks` holds a node for a converge, `node:role:add` and `node:role:remove`; a second one gets `409 node.busy`. A claim over several nodes is all or nothing. Every Tool write (`tool:install`, `tool:update`, `tool:remove`, `tool:converge`, `tool:adopt`, apt repository add and remove) holds its node the same way. Converge admission also refuses a node with a `pending` or `removing` role (a `node.add` or role change in progress). There is no fleet family: an agent rollout is a converge of the agent Tool.
+`locks::Locks` holds a node for converge, node updates, role changes, and Tool writes. A competing claim returns `409 operation.target_busy`. A claim over several nodes holds them all at once. Converge also refuses a node with a `pending` or `removing` role.
 
 ## 7. Measured on Beast (2026-12-07)
 

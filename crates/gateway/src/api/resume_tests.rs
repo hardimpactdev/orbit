@@ -437,6 +437,105 @@ fn node_converge_resumes_with_the_plan_it_stored() {
 }
 
 #[test]
+#[ignore = "starts a Gateway test process and interrupts it with SIGKILL"]
+fn node_converge_resumes_after_sigkill() {
+    use std::{io::Write as _, os::unix::process::ExitStatusExt as _, process::Stdio};
+
+    use tokio::io::AsyncBufReadExt as _;
+
+    const DB: &str = "ORBIT_TEST_NODE_CONVERGE_KILL_DB";
+    const HELD: &str = "ORBIT_CONVERGE_RECEIPT ";
+    const TEST: &str = "api::resume_tests::node_converge_resumes_after_sigkill";
+    // Both processes open the same test database with the same fixture key.
+    const KEY: &str = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let agent = Agent::new(answer);
+    if let Some(path) = std::env::var_os(DB) {
+        let app = crate::app::testing_on(std::path::Path::new(&path), KEY, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app).await;
+            db::insert_node("n", "n", &[], Utc::now()).await.unwrap();
+            db::set_role("n", "database", "failed", Utc::now())
+                .await
+                .unwrap();
+            db::record_seal_key("n", &agent.seal_key("n"))
+                .await
+                .unwrap();
+            crate::presence::test_heartbeat("n", Utc::now())
+                .await
+                .unwrap();
+            agent.hold(true);
+            let (status, reply) =
+                call(&state, Method::POST, "/api/v1/nodes/n/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            agent.wait_for_held_receipt().await;
+            let (_, receipt) = agent.drain_pending().pop().unwrap();
+            let data = (&reply["data"]["id"], receipt);
+            println!("\n{HELD}{}", serde_json::to_string(&data).unwrap());
+            std::io::stdout().flush().unwrap();
+            std::future::pending::<()>().await;
+        }));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.db");
+    let (id, receipt): (String, orbit_proto::Receipt) = laravel::testing::__run(async {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST, "--nocapture"])
+            .env(DB, &path)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let data = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(line) = output.next_line().await.unwrap() {
+                if let Some(data) = line.strip_prefix(HELD) {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+            panic!("Gateway exited before the agent held a receipt");
+        })
+        .await
+        .expect("Gateway should issue the converge order");
+        child.start_kill().unwrap();
+        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+        data
+    });
+
+    let order = receipt.order.clone();
+    agent.restore_receipt(receipt, action::NODE_CONVERGE);
+    let app = crate::app::testing_on(&path, KEY, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        let state = state(&app).await;
+        let operation = db::get_operation(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(operation.status, db::Status::Running);
+        crate::presence::test_heartbeat("n", Utc::now())
+            .await
+            .unwrap();
+        // A new plan would skip the role because the agent already did the work.
+        report(&state, &[]).await;
+        operations::resume(&state).await.unwrap();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(agent.resent(), [order]);
+        assert!(
+            agent.runs().is_empty(),
+            "the agent executed the order again"
+        );
+        assert_eq!(
+            db::get_role("n", "database").await.unwrap().unwrap().status,
+            "active"
+        );
+    }));
+}
+
+#[test]
 fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
     restart_with(
         async |agent, _| {
