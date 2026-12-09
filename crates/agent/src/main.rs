@@ -488,12 +488,13 @@ mod tests {
         kernel.save_deny(&config.roles);
         kernel.reboot();
 
+        let (connection, _connected) = tokio::sync::watch::channel((0, false));
         let result = boot_connect(
             &config.roles,
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                connect_nats(&config)
+                connect_nats(&config, connection)
             },
         )
         .await;

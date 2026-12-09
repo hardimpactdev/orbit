@@ -84,7 +84,7 @@ pub(crate) fn reconcile(ctx: &super::super::Context, activation: Activation) -> 
             return Ok(());
         }
         firewall::sync(s, None)?;
-        super::Run::default().steps(&steps(s))?;
+        super::run(&steps(s))?;
         let Some(gateway) = access::bridge_gateway(s)? else {
             return Ok(());
         };

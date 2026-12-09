@@ -1687,7 +1687,8 @@ pub(crate) mod tests {
             &vec![
                 json!("_INBOX.a.>"),
                 json!("omega.agent.a.rpc"),
-                json!("$KV.omega_ai_router_guards.>")
+                json!("$KV.omega_ai_router_guards.>"),
+                json!("omega.model_forwarding.changed")
             ]
         );
         // One answer per received request, with room for the longest supported call. No inbox publish.
