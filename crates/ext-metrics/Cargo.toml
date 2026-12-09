@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
 reqwest.workspace = true

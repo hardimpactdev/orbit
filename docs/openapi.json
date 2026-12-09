@@ -13670,7 +13670,7 @@
         "operationId": "metrics-discovery",
         "summary": "Discover the current Prometheus scrape targets",
         "tags": ["Extensions"],
-        "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, and FrankenPHP. The WireGuard peer identity must match the node running Metrics. Relayed targets supply a __metrics_path__ label.",
+        "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, FrankenPHP, and Gateway task insights. The WireGuard peer identity must match the node running Metrics. Gateway targets supply a __metrics_path__ label.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
@@ -13711,6 +13711,27 @@
           "404": { "description": "The scrape target is not registered." },
           "409": { "description": "The extension is disabled." },
           "503": { "description": "The web server metrics are unavailable." }
+        }
+      }
+    },
+    "/api/v1/metrics/task-insights": {
+      "get": {
+        "operationId": "metrics-task-insights",
+        "summary": "Scrape task delivery metrics",
+        "tags": ["Extensions"],
+        "description": "Returns per-Project gauges for task throughput, cycle time in seconds, review rounds, and failures by cause over the last 30 days. Available over HTTP to WireGuard peers with Gateway access and to the node running Metrics.",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition for Projects with task outcomes in the window. An empty scrape is returned when Tasks or Factory is disabled or there are no outcomes.",
+            "headers": {
+              "Cache-Control": { "schema": { "type": "string", "const": "no-store" } }
+            },
+            "content": {
+              "text/plain; version=0.0.4; charset=utf-8": { "schema": { "type": "string" } }
+            }
+          },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "description": "The Metrics switch is off (extension.disabled)." }
         }
       }
     },

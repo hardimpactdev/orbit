@@ -13,15 +13,16 @@ use axum::{
 use laravel::container::Inject;
 use orbit_extension::{
     Caller, FORWARDED_PEER_HEADER, Host, HostResult, MetricsRead, NodeMetrics, Refusal, WebMetrics,
+    task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SCRAPE_PATH, SLUG,
+    SCRAPE_PATH, SLUG, TASK_INSIGHTS_PATH,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
-    stack, store,
+    stack, store, task_insights,
     workload::Workload,
 };
 
@@ -274,25 +275,36 @@ impl TargetGroup {
         }
     }
 
+    fn gateway(job: &'static str, gateway: std::net::SocketAddr, path: &str) -> Self {
+        Self {
+            targets: [gateway.to_string()],
+            labels: BTreeMap::from([
+                ("job", job.into()),
+                ("__metrics_path__", format!("/api/v1{path}")),
+            ]),
+        }
+    }
+
     fn relayed(job: &'static str, node: &str, gateway: std::net::SocketAddr, source: &str) -> Self {
-        let mut group = Self::new(job, node, gateway.to_string());
-        group.labels.insert(
-            "__metrics_path__",
-            format!("/api/v1{SCRAPE_PATH}/{node}/{source}"),
-        );
+        let mut group = Self::gateway(job, gateway, &format!("{SCRAPE_PATH}/{node}/{source}"));
+        group.labels.insert("node", node.into());
         group
     }
 }
 
 fn require_scraper(caller: Option<&Extension<Caller>>, node: &str) -> HostResult<()> {
     if caller.and_then(|caller| caller.node()) != Some(node) {
-        return Err(Refusal::new(
-            403,
-            "metrics.scraper_required",
-            "The Metrics node is the only peer that can read scrape targets.",
-        ));
+        return Err(scraper_required());
     }
     Ok(())
+}
+
+fn scraper_required() -> Refusal {
+    Refusal::new(
+        403,
+        "metrics.scraper_required",
+        "The Metrics node is the only peer that can read scrape targets.",
+    )
 }
 
 pub(super) async fn discovery(
@@ -306,6 +318,7 @@ pub(super) async fn discovery(
     let mut groups = Vec::new();
     if let Some(placement) = store::stack(&db).await? {
         require_scraper(caller.as_ref(), &placement.node)?;
+        let gateway = host.node_http_address();
         for workload in Workload::ALL {
             let process = host
                 .process(&placement.node, &workload.name(&placement))
@@ -317,6 +330,13 @@ pub(super) async fn discovery(
                     workload.address(),
                 ));
             }
+        }
+        if let Some(gateway) = gateway {
+            groups.push(TargetGroup::gateway(
+                "task-insights",
+                gateway,
+                TASK_INSIGHTS_PATH,
+            ));
         }
         for selected in store::exporters(&db)
             .await?
@@ -337,7 +357,7 @@ pub(super) async fn discovery(
                     }
                 }
             }
-            if let Some(gateway) = host.node_http_address() {
+            if let Some(gateway) = gateway {
                 if facts.serves_routes {
                     groups.push(TargetGroup::relayed(
                         "caddy",
@@ -363,7 +383,7 @@ pub(super) async fn scrape(
     host: Inject<dyn Host>,
     caller: Option<Extension<Caller>>,
     Path((node, source)): Path<(String, String)>,
-) -> HostResult<([(header::HeaderName, &'static str); 2], String)> {
+) -> HostResult<PrometheusText> {
     let db = host.database()?;
     let missing = || Refusal::new(404, "not_found", "The scrape target is not registered.");
     let placement = store::stack(&db).await?.ok_or_else(missing)?;
@@ -399,7 +419,33 @@ pub(super) async fn scrape(
             production: instance.production,
         }
     };
-    Ok((
+    Ok(prometheus_text(host.web_metrics(&node, source).await?))
+}
+
+pub(super) async fn task_insights(
+    host: Inject<dyn Host>,
+    insights: Inject<dyn TaskInsights>,
+    Extension(caller): Extension<Caller>,
+) -> HostResult<PrometheusText> {
+    if !host.gateway_access(&caller).await? {
+        let db = host.database()?;
+        let placement = store::stack(&db).await?;
+        if placement
+            .as_ref()
+            .is_none_or(|stack| caller.node() != Some(stack.node.as_str()))
+        {
+            return Err(scraper_required());
+        }
+    }
+    Ok(prometheus_text(
+        task_insights::scrape(&*host, &*insights).await?,
+    ))
+}
+
+type PrometheusText = ([(header::HeaderName, &'static str); 2], String);
+
+fn prometheus_text(body: String) -> PrometheusText {
+    (
         [
             (header::CACHE_CONTROL, "no-store"),
             (
@@ -407,8 +453,8 @@ pub(super) async fn scrape(
                 "text/plain; version=0.0.4; charset=utf-8",
             ),
         ],
-        host.web_metrics(&node, source).await?,
-    ))
+        body,
+    )
 }
 
 #[derive(Serialize)]

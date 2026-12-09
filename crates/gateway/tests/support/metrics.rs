@@ -38,6 +38,7 @@ const NODE: &str = "services";
 const NODE_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 9);
 const METRICS: &str = "/api/v1/metrics";
 const DISCOVERY: &str = "/api/v1/metrics/discovery";
+const TASK_INSIGHTS: &str = "/api/v1/metrics/task-insights";
 const CREDENTIALS: &str = "/api/v1/metrics/credentials";
 const RESET: &str = "/api/v1/metrics/credentials/reset";
 const AUTHORIZE: &str = "/api/v1/metrics/grafana/authorize";
@@ -322,7 +323,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .assert_header("cache-control", "no-store")
         .assert_exact_json(json!([
             {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
-            {"targets": ["127.0.0.1:13000"], "labels": {"job": "grafana", "node": NODE}}
+            {"targets": ["127.0.0.1:13000"], "labels": {"job": "grafana", "node": NODE}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
         ]));
 
     let id = runs[1].params["process_id"].as_i64().unwrap();
@@ -333,7 +335,8 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         .with_ip(NODE_IP)
         .await
         .assert_exact_json(json!([
-            {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}}
+            {"targets": ["127.0.0.1:19090"], "labels": {"job": "prometheus", "node": NODE}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "task-insights", "__metrics_path__": TASK_INSIGHTS}}
         ]));
 
     let started = tool(&app, "metrics-disable", json!({})).await;
@@ -460,7 +463,16 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         .unwrap().bind(EXPORTER).bind(db::ts(Utc::now())).statement().await.unwrap();
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let before = discover().await.json();
-    assert_eq!(before.as_array().unwrap().len(), 2);
+    assert_eq!(before.as_array().unwrap().len(), 3);
+    app.get(TASK_INSIGHTS)
+        .with_ip(EXPORTER_IP)
+        .await
+        .assert_forbidden();
+    let response = app.get(TASK_INSIGHTS).with_ip(NODE_IP).await;
+    response
+        .assert_ok()
+        .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+    assert_eq!(response.text(), "");
 
     let put = || {
         app.request(Method::PUT, EXPORTERS)

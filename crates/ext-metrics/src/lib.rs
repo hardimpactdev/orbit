@@ -5,6 +5,7 @@ mod exporters;
 mod grafana;
 mod stack;
 mod store;
+mod task_insights;
 mod workload;
 
 use laravel::db::Migrations;
@@ -13,6 +14,7 @@ use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry}
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
 const SCRAPE_PATH: &str = "/metrics/scrape";
+const TASK_INSIGHTS_PATH: &str = "/metrics/task-insights";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
 laravel::db::migrations!(fn metrics_migrations = "database/migrations");
@@ -48,6 +50,11 @@ impl Extension for Metrics {
             "metrics:scrape",
             "/metrics/scrape/{node}/{source}",
             api::scrape,
+        );
+        route.peer_get(
+            "metrics:task-insights",
+            TASK_INSIGHTS_PATH,
+            api::task_insights,
         );
         route.get(
             "metrics:credentials",

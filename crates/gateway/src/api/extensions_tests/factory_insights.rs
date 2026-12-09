@@ -6,6 +6,7 @@ use crate::db;
 
 const PATH: &str = "/api/v1/task-insights";
 const TOOL: &str = "task-insights";
+const SCRAPE: &str = "/api/v1/metrics/task-insights";
 
 async fn project(s: &TestState, slug: &str) -> i64 {
     let (status, body) = call(
@@ -235,4 +236,113 @@ async fn factory_insights_summarizes_task_history_over_http_mcp_and_the_typed_re
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(code(&body), "validation_failed");
     }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_switches(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let scrape = || app.get(SCRAPE);
+    let content_type = "text/plain; version=0.0.4; charset=utf-8";
+    scrape()
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "extension.disabled");
+
+    assert_eq!(switch(&s, "metrics", "enable").await.0, StatusCode::OK);
+    assert!(
+        !tool_names(&s)
+            .await
+            .iter()
+            .any(|name| name == "metrics-task-insights")
+    );
+    let disabled = scrape().await;
+    disabled
+        .assert_ok()
+        .assert_header("content-type", content_type);
+    assert_eq!(disabled.text(), "");
+
+    enable_factory(&s).await;
+    assert_eq!(scrape().await.assert_ok().text(), "");
+    let project = project(&s, "metrics-history").await;
+    let end = Utc::now() - TimeDelta::days(2);
+    let done = task(
+        project,
+        None,
+        "completed",
+        Some(end - TimeDelta::seconds(30)),
+        Some(end),
+        Some(end),
+        None,
+    )
+    .await;
+    receipts(done, &[(done, "review", end)]).await;
+    task(
+        project,
+        None,
+        "failed",
+        None,
+        Some(end),
+        None,
+        Some("check_failed"),
+    )
+    .await;
+    task(
+        project,
+        None,
+        "failed",
+        None,
+        Some(end - TimeDelta::days(30)),
+        None,
+        None,
+    )
+    .await;
+
+    let response = scrape().await;
+    response
+        .assert_ok()
+        .assert_header("content-type", content_type)
+        .assert_header("cache-control", "no-store");
+    let text = response.text();
+    for metric in [
+        "orbit_task_throughput",
+        "orbit_task_cycle_time_seconds",
+        "orbit_task_cycle_time_samples",
+        "orbit_task_review_rounds",
+        "orbit_task_failures_by_cause",
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line == format!("# TYPE {metric} gauge")),
+            "{text}"
+        );
+    }
+    let samples: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
+    assert_eq!(
+        samples,
+        [
+            format!(r#"orbit_task_throughput{{project_id="{project}",outcome="completed"}} 1"#),
+            format!(r#"orbit_task_throughput{{project_id="{project}",outcome="failed"}} 1"#),
+            format!(r#"orbit_task_throughput{{project_id="{project}",outcome="merged"}} 1"#),
+            format!(r#"orbit_task_cycle_time_seconds{{project_id="{project}",quantile="0.5"}} 30"#),
+            format!(r#"orbit_task_cycle_time_seconds{{project_id="{project}",quantile="0.9"}} 30"#),
+            format!(
+                r#"orbit_task_cycle_time_seconds{{project_id="{project}",quantile="0.95"}} 30"#
+            ),
+            format!(r#"orbit_task_cycle_time_samples{{project_id="{project}"}} 1"#),
+            format!(r#"orbit_task_review_rounds{{project_id="{project}"}} 1"#),
+            format!(
+                r#"orbit_task_failures_by_cause{{project_id="{project}",cause="check_failed"}} 1"#
+            ),
+        ]
+    );
+    assert!(text.ends_with('\n'));
+
+    assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+    let disabled = scrape().await;
+    disabled
+        .assert_ok()
+        .assert_header("content-type", content_type);
+    assert_eq!(disabled.text(), "");
 }
