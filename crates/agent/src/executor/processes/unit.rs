@@ -313,6 +313,18 @@ pub trait Programs {
         status(node, process_id, unit)
     }
 
+    /// Optional fast path to create multiple brand-new stopped units with a single `systemd-analyze verify` and a
+    /// single `systemctl daemon-reload`. Returns `None` to fall back to per-unit [`Programs::converge`].
+    fn create_stopped_batch<F: Files>(
+        _node: &mut Node<Self, F>,
+        _batch: &[(&super::render::Spec, &super::render::Files)],
+    ) -> Option<Result<Vec<Converged>, ProcessError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Reads the unit journal at this placement within the entry, byte and time limits.
     fn read_journal(&self, unit: &str, lines: usize, max_bytes: usize) -> std::io::Result<Vec<u8>>;
 }

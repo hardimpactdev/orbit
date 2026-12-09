@@ -52,6 +52,8 @@ struct Fake {
     releases: BTreeMap<String, Box_>,
     prep: Option<bool>,
     prep_tree: String,
+    step_inputs: BTreeMap<String, String>,
+    step_records: BTreeMap<String, String>,
     /// The `built-<operation>` snapshots preparation holds.
     seals: BTreeSet<String>,
     operation: String,
@@ -130,6 +132,33 @@ impl Releases for Fake {
         self.call("prepare_checkout")?;
         self.prep_tree = self.sha.clone();
         Ok(installed())
+    }
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
+        Ok(paths
+            .iter()
+            .map(|p| self.step_inputs.get(p).cloned())
+            .collect())
+    }
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError> {
+        Ok(self.step_records.get(name).cloned())
+    }
+    fn set_step_record(
+        &mut self,
+        name: &str,
+        digest: Option<&str>,
+        keep: &[String],
+    ) -> Result<(), ActionError> {
+        self.step_records
+            .retain(|k, _| keep.iter().any(|allowed| allowed == k));
+        match digest {
+            Some(d) => {
+                self.step_records.insert(name.to_owned(), d.to_owned());
+            }
+            None => {
+                self.step_records.remove(name);
+            }
+        }
+        Ok(())
     }
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
         match release {
@@ -383,13 +412,13 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
             "clone_candidate",
             "seal_deleted",
             "candidate_access:c1",
-            "park_preparation",
             "ready:c1:true",
             "route_switch:c1",
             "enable:c1",
             "public_probe",
             "units_stable:c1",
             "save_inventory",
+            "park_preparation",
         ]
     );
     assert_eq!(
@@ -986,4 +1015,87 @@ fn rollback_switch_back_drains_retained_release_only_after_route_switch() {
     assert!(at("disable_web:c1") < at("route_switch:c2"));
     assert!(at("route_switch:c2") < at("stop_web:c1"));
     assert!(at("stop_web:c1") < at("retire:c1"));
+}
+
+/// Parking preparation runs after `after_activation` and is best-effort: a park failure never fails an
+/// already-verified deploy, never skips `after_activation`, and never blocks journal retirement.
+#[test]
+fn park_runs_after_after_activation_and_failure_never_fails_a_verified_release() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    m.fail_at = Some("park_preparation".into());
+    let mut p = plan(&mut m, "op2", "c2", Action::Deploy);
+    p.after_steps = vec![Step {
+        name: "warm".into(),
+        command: "php artisan optimize".into(),
+        required: true,
+        timeout_seconds: 60,
+        inputs: Vec::new(),
+    }];
+    let out = run(&mut m, &p).unwrap();
+    assert_eq!(out["artifact"], artifact("c2"));
+    assert!(journal(&m).retired);
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+    assert_eq!(m.link.as_deref(), Some("c2"));
+    assert!(m.calls.iter().any(|c| c == "step:warm@c2"));
+    let at = |s: &str| m.calls.iter().position(|c| c == s).unwrap();
+    assert!(at("step:warm@c2") < at("park_preparation"));
+    assert!(!m.releases["c1"].running, "previous live still retired");
+}
+
+/// A `before_activation` step with `inputs` skips on later deploys when its input OIDs and command are unchanged,
+/// reruns when an input OID or command changes, and never caches a failed step.
+#[test]
+fn before_activation_steps_skip_when_declared_inputs_are_unchanged() {
+    let mut m = node();
+    m.step_inputs
+        .insert("package-lock.json".into(), "oid-lock-1".into());
+    let make_plan = |m: &mut Fake, op: &str, sha: &str, install_cmd: &str| {
+        let mut p = plan(m, op, sha, Action::Deploy);
+        p.steps = vec![
+            Step {
+                name: "install-js".into(),
+                command: install_cmd.into(),
+                timeout_seconds: 300,
+                inputs: vec!["package-lock.json".into()],
+                required: true,
+            },
+            Step {
+                name: "build-assets".into(),
+                command: "vp build".into(),
+                timeout_seconds: 300,
+                inputs: vec![],
+                required: true,
+            },
+        ];
+        p
+    };
+
+    // Deploy 1: cache miss — both install-js and build-assets run.
+    let p1 = make_plan(&mut m, "op1", "c1", "vp install --frozen-lockfile");
+    run(&mut m, &p1).unwrap();
+    assert!(m.did("step:install-js"));
+    assert!(m.did("step:build-assets"));
+
+    // Deploy 2: package-lock.json OID unchanged — install-js skips, build-assets (no inputs) runs.
+    m.calls.clear();
+    let p2 = make_plan(&mut m, "op2", "c2", "vp install --frozen-lockfile");
+    run(&mut m, &p2).unwrap();
+    assert!(!m.did("step:install-js"), "unchanged lockfile should skip");
+    assert!(m.did("step:build-assets"));
+
+    // Deploy 3: package-lock.json OID changes — install-js runs again.
+    m.calls.clear();
+    m.step_inputs
+        .insert("package-lock.json".into(), "oid-lock-2".into());
+    let p3 = make_plan(&mut m, "op3", "c3", "vp install --frozen-lockfile");
+    run(&mut m, &p3).unwrap();
+    assert!(m.did("step:install-js"), "changed lockfile must rerun");
+
+    // Deploy 4: command changes with same lockfile — install-js runs again.
+    m.calls.clear();
+    let p4 = make_plan(&mut m, "op4", "c4", "vp install --frozen-lockfile --prod");
+    run(&mut m, &p4).unwrap();
+    assert!(m.did("step:install-js"), "changed command must rerun");
 }

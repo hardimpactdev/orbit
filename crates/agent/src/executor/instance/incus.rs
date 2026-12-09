@@ -63,6 +63,11 @@ pub fn exists(project: &str, name: &str) -> Result<bool, String> {
     instance(project, name).map(|found| found.is_some())
 }
 
+/// Root disk usage in bytes reported by Incus instance state (`disk.root.usage`), or `None` when absent or unsupported.
+pub fn root_disk_usage(project: &str, name: &str) -> Result<Option<u64>, String> {
+    orbit_incus::root_disk_usage(None, project, name, 30).map_err(incus_error)
+}
+
 /// The status and configuration used to locate an Instance's mounted files.
 #[derive(Debug)]
 #[cfg_attr(test, derive(serde::Deserialize))]

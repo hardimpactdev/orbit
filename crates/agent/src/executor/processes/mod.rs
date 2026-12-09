@@ -787,6 +787,78 @@ fn install_definitions<P: Programs, F: Files>(
         }
     }
     let mut installed = Vec::new();
+    // Fast path: when installing multiple stopped units (e.g. `instance.create` or `install_release_definitions`),
+    // render and stage all environment files, then verify/install/daemon-reload them in one container exec.
+    if placed.len() >= 2 && placed.iter().all(|p| !p.start) {
+        let mut rendered = Vec::with_capacity(placed.len());
+        for p in &placed {
+            let files = render::render(&p.spec, &node.prefix, environment_dir)?;
+            node.programs.check_account(&p.spec.user)?;
+            rendered.push(files);
+        }
+        let mut written_envs = Vec::with_capacity(placed.len());
+        for (p, files) in placed.iter().zip(&rendered) {
+            let wrote = match &files.environment {
+                Some((path, content)) => write_environment_file(
+                    &mut node.files,
+                    environment_dir,
+                    p.spec.id,
+                    path,
+                    content,
+                )?,
+                None => false,
+            };
+            written_envs.push(wrote);
+        }
+        let pairs: Vec<(&Spec, &render::Files)> = placed
+            .iter()
+            .zip(&rendered)
+            .map(|(p, f)| (&p.spec, f))
+            .collect();
+        if let Some(batch_res) = P::create_stopped_batch(node, &pairs) {
+            match batch_res {
+                Ok(outcomes) => {
+                    for ((p, files), out) in placed.iter().zip(&rendered).zip(outcomes) {
+                        let keep = files.environment.as_ref().map(|(path, _)| path.as_str());
+                        if let Err(error) = prune_environment_files(
+                            &mut node.files,
+                            environment_dir,
+                            p.spec.id,
+                            keep,
+                            converge_failed,
+                        ) {
+                            tracing::warn!(
+                                process_id = p.spec.id,
+                                unit = %files.unit,
+                                %error,
+                                "prune stale process environment files failed"
+                            );
+                        }
+                        installed.push(json!({
+                            "process_id": p.spec.id,
+                            "unit": files.unit,
+                            "state": out.state,
+                        }));
+                    }
+                    return Ok(json!({"installed": installed, "removed": removed}));
+                }
+                Err(error) => {
+                    for ((wrote, files), _) in written_envs.iter().zip(&rendered).zip(&placed) {
+                        if *wrote && let Some((path, _)) = &files.environment {
+                            drop_unreferenced(node, &files.unit, path);
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            for ((wrote, files), _) in written_envs.iter().zip(&rendered).zip(&placed) {
+                if *wrote && let Some((path, _)) = &files.environment {
+                    drop_unreferenced(node, &files.unit, path);
+                }
+            }
+        }
+    }
     for p in placed {
         let id = p.spec.id;
         let out = create(node, environment_dir, p.spec, p.start)?;

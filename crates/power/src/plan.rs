@@ -20,10 +20,40 @@ pub(crate) struct Range {
     pub start: u64,
     pub length: u64,
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Processes on the first HTTP response critical path that should be prefaulted before unfreeze:
+/// the container's web server (`frankenphp`/`caddy`/`nginx`) and any SSR runtime (`.../ssr/...`), while
+/// dev bundlers (Vite), queues, Conn Server, and system daemons prefault asynchronously after unfreeze.
+fn is_web_priority(comm: &str, cmdline: &str) -> bool {
+    matches!(comm, "frankenphp" | "caddy" | "nginx") || cmdline.contains("/ssr/")
+}
+
+/// Whether `pid`'s unified cgroup v2 path lies at or beneath `cgroup` (for example `lxc.payload.orbit-releases_...`).
+pub(crate) fn in_cgroup(proc: &Path, pid: u32, cgroup: &str) -> bool {
+    let Ok(text) = read(&proc.join(pid.to_string()).join("cgroup")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.rsplit_once(':')
+            .map(|(_, path)| path.trim_start_matches('/'))
+            .is_some_and(|path| {
+                path == cgroup
+                    || path
+                        .strip_prefix(cgroup)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Process {
     pub pid: u32,
     pub start_ticks: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub priority: bool,
     pub ranges: Vec<Range>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,6 +129,11 @@ fn runs(file: &File, start: u64, end: u64, page: u64, deadline: Instant) -> io::
 fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::Result<Process> {
     let start_ticks = ticks(proc, pid)?;
     let base = proc.join(pid.to_string());
+    let comm = read(&base.join("comm")).unwrap_or_default();
+    let cmdline = fs::read(base.join("cmdline"))
+        .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+        .unwrap_or_default();
+    let priority = is_web_priority(&comm, &cmdline);
     let maps = read(&base.join("maps"))?;
     let pagemap = File::open(base.join("pagemap"))?;
     let mut ranges = Vec::new();
@@ -131,6 +166,7 @@ fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::R
     Ok(Process {
         pid,
         start_ticks,
+        priority,
         ranges,
     })
 }

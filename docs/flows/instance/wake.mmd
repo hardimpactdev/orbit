@@ -32,7 +32,7 @@ sequenceDiagram
     GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · dev_env
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · wait for systemd · Routes on wake.sock
     %%> What it does:
-    %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
+    %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores web-priority process pages through the restore pool, unfreezes, streams remaining background process pages back asynchronously on one worker, and closes swap limits
     %%> - if sleep stopped the container (`instance.container_stopped`), boots it first and finishes the wake; a boot first reserves the recorded `address` on `eth0`
     %%> - a resumed or booted container that holds another address than `address` is stopped again, keeps its Routes on the agent's `wake.sock`, and fails with `instance.address_changed`; a running container at `address` whose `eth0` reserves none gets it reserved
     %%> - with `dev_env` (or the newer file the node kept while the Instance slept), waits for systemd and writes the container's `instance.env` before visitors reach it; when the file changed (the domain changed while the Instance slept), cycles the running `vite` or `vp-dev` unit

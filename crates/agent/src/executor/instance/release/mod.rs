@@ -104,7 +104,8 @@ fn valid_shared(p: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
 }
 
-fn check(p: &ReleaseParams) -> Result<(), String> {
+fn check(p: &mut ReleaseParams) -> Result<(), String> {
+    use orbit_proto::step_limits::{MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
     if p.flavor != "production" {
         return Err("params.flavor must be production".into());
     }
@@ -146,6 +147,39 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     {
         return Err("params.steps or params.operation is not valid".into());
     }
+    for step in &mut p.steps {
+        if !super::machine::valid_step_name(&step.name) {
+            return Err(format!("step {}: step name is not valid", step.name));
+        }
+        if step.inputs.len() > MAX_SETUP_INPUTS {
+            return Err(format!(
+                "step {}: inputs must be at most {MAX_SETUP_INPUTS} distinct workspace paths",
+                step.name
+            ));
+        }
+        for i in 0..step.inputs.len() {
+            let path =
+                normalize_input(&step.inputs[i], MAX_SETUP_INPUT_BYTES).ok_or_else(|| {
+                    format!(
+                        "step {}: inputs must be workspace paths without . or ..",
+                        step.name
+                    )
+                })?;
+            if step.inputs[..i].iter().any(|prior| prior == path) {
+                return Err(format!("step {}: duplicate input {path}", step.name));
+            }
+            let len = path.len();
+            step.inputs[i].truncate(len);
+        }
+    }
+    for step in &p.after_steps {
+        if !super::machine::valid_step_name(&step.name) {
+            return Err(format!("step {}: step name is not valid", step.name));
+        }
+    }
+    if p.after_steps.iter().any(|s| !s.inputs.is_empty()) {
+        return Err("params.after_steps cannot declare inputs".into());
+    }
     Ok(())
 }
 
@@ -161,8 +195,8 @@ fn digest(params: &Value) -> String {
 }
 
 fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value, ActionError> {
-    let p: ReleaseParams = parse(params)?;
-    check(&p)?;
+    let mut p: ReleaseParams = parse(params)?;
+    check(&mut p)?;
     let plan = flow::Plan {
         operation: p.operation.clone(),
         action,
@@ -342,8 +376,8 @@ mod tests {
 
     #[test]
     fn params_are_checked_before_anything_runs() {
-        let ok: ReleaseParams = parse(&params()).unwrap();
-        check(&ok).unwrap();
+        let mut ok: ReleaseParams = parse(&params()).unwrap();
+        check(&mut ok).unwrap();
         // Every release container gets the attachments' access, so the plan always names it.
         let mut without = params();
         without.as_object_mut().unwrap().remove("access");
@@ -363,11 +397,27 @@ mod tests {
             ("shared_paths", json!([".env"])),
             ("operation", json!("a b")),
             ("flavor", json!("development")),
+            (
+                "steps",
+                json!([{"name": "s", "command": "true", "timeout_seconds": 30, "inputs": ["../x"]}]),
+            ),
+            (
+                "steps",
+                json!([{"name": "../escape", "command": "true", "timeout_seconds": 30}]),
+            ),
+            (
+                "after_steps",
+                json!([{"name": "../escape", "command": "true", "timeout_seconds": 30}]),
+            ),
+            (
+                "after_steps",
+                json!([{"name": "s", "command": "true", "timeout_seconds": 30, "inputs": ["composer.lock"]}]),
+            ),
         ] {
             let mut p = params();
             p[key] = bad;
-            let parsed: ReleaseParams = parse(&p).unwrap();
-            assert!(check(&parsed).is_err(), "{key}");
+            let mut parsed: ReleaseParams = parse(&p).unwrap();
+            assert!(check(&mut parsed).is_err(), "{key}");
         }
         let mut p = params();
         p["extra"] = json!(1);

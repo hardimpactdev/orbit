@@ -1,7 +1,10 @@
 use super::*;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::net::UnixListener;
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// An Instance project other than the fixture's, so a request that drops the project is seen.
 const OTHER_PROJECT: &str = "orbit-instances-dev";
@@ -94,6 +97,7 @@ fn fixture() -> (tempfile::TempDir, Power, Fake) {
             incarnation: "uuid-1".to_owned(),
             pid: 1,
             address: None,
+            pinned_address: None,
         }),
         root,
         actions: Mutex::new(Vec::new()),
@@ -488,6 +492,7 @@ fn incus_requests(action: &str) -> Vec<String> {
         incarnation: "u".to_owned(),
         pid: 1,
         address: None,
+        pinned_address: None,
     };
     incus::Incus {
         socket,
@@ -1333,4 +1338,417 @@ fn a_missing_address_is_read_again_until_the_bound() {
             .wake_checked(&api, "2", WebProbe::Required, Some(Duration::from_secs(5)))
             .expect("the address appears within the bound");
     });
+}
+
+#[test]
+fn preparation_targets_freeze_wake_and_fall_back_to_stopped_when_swap_is_full() {
+    assert_eq!(container_name("prepare-58"), "prepare-instance-58");
+    assert_eq!(container_name("58"), "instance-58");
+    assert_eq!(
+        container_name("58-012345abcdef"),
+        "instance-58-012345abcdef"
+    );
+    assert!(valid_id("prepare-58"));
+    assert!(!valid_id("prepare-0"));
+    assert!(!valid_id("prepare-abc"));
+    assert!(!valid_id("prepare-58-012345abcdef"));
+
+    let (_dir, power, api) = fixture();
+    let prep_root = power
+        .cgroups
+        .join("lxc.payload.orbit-instances_prepare-instance-2");
+    fs::rename(&api.root, &prep_root).expect("rename cgroup for preparation");
+    let api = Fake {
+        instance: Mutex::new(Instance {
+            project: "orbit-instances".to_owned(),
+            name: "prepare-instance-2".to_owned(),
+            status: "running".to_owned(),
+            incarnation: "uuid-prep".to_owned(),
+            pid: 1,
+            address: None,
+            pinned_address: None,
+        }),
+        root: prep_root,
+        actions: Mutex::new(Vec::new()),
+    };
+
+    let slept = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("freeze preparation");
+    assert_eq!(slept.sleep, "frozen");
+    assert_eq!(api.instance.lock().expect("instance").status, "frozen");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap opened"),
+        "max"
+    );
+
+    let woke = power
+        .wake_checked(&api, "prepare-2", WebProbe::NotConfigured, None)
+        .expect("wake preparation");
+    assert_eq!(woke.restore, "complete");
+    assert_eq!(api.instance.lock().expect("instance").status, "running");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("swap restored"),
+        "0"
+    );
+
+    // Without enough swap, preparation stops cleanly rather than failing like a live release.
+    fs::write(
+        api.root.join("memory.stat"),
+        format!("anon {}\nfile 0\n", RESIDUAL_ANON + 1),
+    )
+    .expect("anon");
+    let stopped = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("swap-full preparation stops");
+    assert_eq!(stopped.sleep, "stopped");
+    assert_eq!(api.instance.lock().expect("instance").status, "stopped");
+    assert!(!power.state.join("prepare-2/plan.json").exists());
+}
+
+#[test]
+fn tcp_ready_probe_accepts_listening_port_without_http_request_and_rejects_closed_port() {
+    let (_dir, mut power, api) = asleep(200);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let saw_bytes = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let saw_bg = Arc::clone(&saw_bytes);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        accepted_bg.fetch_add(1, Ordering::SeqCst);
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let mut buf = [0_u8; 16];
+        if let Ok(n) = std::io::Read::read(&mut stream, &mut buf) {
+            saw_bg.fetch_add(n, Ordering::SeqCst);
+        }
+    });
+    power.web_port = port;
+    let outcome = power
+        .wake_checked_outcome(&api, "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .expect("tcp ready wakes");
+    server.join().expect("server");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(saw_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(outcome.address, Some([127, 0, 0, 1].into()));
+
+    // A closed port fails with instance.web_unready at the bound.
+    let (_dir, mut power, api) = asleep(200);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    power.web_port = closed.local_addr().expect("addr").port();
+    drop(closed);
+    assert_eq!(
+        power
+            .wake_checked(
+                &api,
+                "2",
+                WebProbe::TcpReady,
+                Some(Duration::from_millis(120))
+            )
+            .expect_err("closed port")
+            .to_string(),
+        "instance.web_unready"
+    );
+}
+
+#[test]
+fn frozen_unfreeze_issues_only_one_incus_instance_read_when_change_succeeds() {
+    struct Counting<'a> {
+        api: &'a Fake,
+        reads: AtomicUsize,
+    }
+    impl Api for Counting<'_> {
+        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.api.instance(id)
+        }
+        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
+            self.api.change(instance, action)
+        }
+    }
+    let (_dir, power, api) = asleep(200);
+    let counting = Counting {
+        api: &api,
+        reads: AtomicUsize::new(0),
+    };
+    power
+        .wake_checked(
+            &counting,
+            "2",
+            WebProbe::TcpReady,
+            Some(Duration::from_secs(2)),
+        )
+        .expect("wake");
+    assert_eq!(counting.reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn production_targets_query_release_project_before_dev_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("incus.socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).expect("header");
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        let body = serde_json::json!({
+            "metadata": {
+                "status": "Frozen",
+                "config": { "volatile.uuid": "uuid-rel" },
+                "expanded_devices": { "eth0": { "ipv4.address": "10.0.4.5" } },
+                "state": {
+                    "pid": 42,
+                    "network": {
+                        "eth0": {
+                            "addresses": [{ "family": "inet", "scope": "global", "address": "10.0.4.5" }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        line
+    });
+    let incus = incus::Incus {
+        socket,
+        projects: vec!["orbit-instances".to_owned(), "orbit-releases".to_owned()],
+    };
+    let inst = incus
+        .instance("58-dc00d24fb10f")
+        .expect("read")
+        .expect("present");
+    let request_line = server.join().expect("server");
+    assert!(
+        request_line.contains("/1.0/instances/instance-58-dc00d24fb10f?project=orbit-releases"),
+        "{request_line}"
+    );
+    assert_eq!(inst.project, "orbit-releases");
+    assert_eq!(inst.pinned_address.as_deref(), Some("10.0.4.5"));
+}
+
+#[test]
+fn two_phase_wake_restores_priority_before_unfreeze_and_background_after() {
+    let (_dir, mut power, api) = fixture();
+    power.web_port = web(200);
+    api.instance.lock().expect("instance").address = Some([127, 0, 0, 1].into());
+
+    // Capture a plan with our own pid (as a web-priority `frankenphp` process), then append a second
+    // non-priority entry pointing to the same live pid (distinct range) so both validate cleanly and
+    // we can verify two-phase restore ordering.
+    let buffer = vec![1_u8; 4096 * 9];
+    plant_self(&power, &api, &buffer, 8);
+    let pid = std::process::id();
+    fs::write(
+        power.proc.join(pid.to_string()).join("comm"),
+        "frankenphp\n",
+    )
+    .expect("comm");
+    let slept = power.sleep_with(&api, "2", "op1").expect("sleep");
+    assert_eq!(slept.plan, "ready");
+
+    // Verify capture marked `frankenphp` as priority, and add a non-priority process entry to the saved plan.
+    let plan_path = power.state.join("2/plan.json");
+    let mut plan: plan::Plan = load(&plan_path).expect("plan");
+    assert_eq!(plan.processes.len(), 1);
+    assert!(plan.processes[0].priority);
+    let bg_proc = plan::Process {
+        pid: plan.processes[0].pid,
+        start_ticks: plan.processes[0].start_ticks,
+        priority: false,
+        ranges: vec![plan::Range {
+            start: plan.processes[0].ranges[0].start,
+            length: 4096,
+        }],
+    };
+    plan.processes.push(bg_proc);
+    publish(&plan_path, &plan).expect("plan");
+
+    let woke = power
+        .wake_checked(&api, "2", WebProbe::TcpReady, Some(Duration::from_secs(2)))
+        .expect("two-phase wake");
+    assert_eq!(woke.restore, "complete");
+    assert_eq!(woke.processes, 2);
+    // Background prefault finishes cleanly and lets a subsequent sleep proceed without error.
+    assert!(power.readers("2").wait_idle(Duration::from_secs(2)));
+    let slept_again = power.sleep_with(&api, "2", "op2").expect("second sleep");
+    assert_eq!(slept_again.sleep, "frozen");
+}
+
+#[test]
+fn reboot_after_frozen_preparation_clears_stale_limits_and_allows_re_sleep() {
+    let (_dir, power, api) = fixture();
+    let prep_root = power
+        .cgroups
+        .join("lxc.payload.orbit-instances_prepare-instance-2");
+    fs::rename(&api.root, &prep_root).expect("rename cgroup for preparation");
+    let api = Fake {
+        instance: Mutex::new(Instance {
+            project: "orbit-instances".to_owned(),
+            name: "prepare-instance-2".to_owned(),
+            status: "running".to_owned(),
+            incarnation: "uuid-prep".to_owned(),
+            pid: 1,
+            address: None,
+            pinned_address: None,
+        }),
+        root: prep_root,
+        actions: Mutex::new(Vec::new()),
+    };
+    let slept = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("freeze preparation");
+    assert_eq!(slept.sleep, "frozen");
+    assert!(power.state.join("prepare-2/limits.json").exists());
+
+    // Simulate host reboot: new boot_id and preparation container is now Stopped.
+    fs::write(power.proc.join("sys/kernel/random/boot_id"), "boot-2").expect("boot");
+    "stopped".clone_into(&mut api.instance.lock().expect("instance").status);
+
+    // Calling wake on the stopped preparation target discards stale limits/plan and signals boot needed.
+    assert_eq!(
+        power
+            .wake_checked(&api, "prepare-2", WebProbe::NotConfigured, None)
+            .expect_err("stopped after reboot")
+            .to_string(),
+        "instance.container_stopped"
+    );
+    assert!(!power.state.join("prepare-2/limits.json").exists());
+    assert!(!power.state.join("prepare-2/plan.json").exists());
+
+    // After booting the preparation container, a subsequent park/sleep succeeds cleanly without `stale_limits`.
+    "running".clone_into(&mut api.instance.lock().expect("instance").status);
+    fs::write(api.root.join("cgroup.freeze"), "0").expect("unfrozen");
+    fs::write(api.root.join("cgroup.events"), "frozen 0").expect("unfrozen");
+    fs::write(api.root.join("memory.swap.max"), "0").expect("swap");
+    let slept_after_reboot = power
+        .sleep_with(&api, "prepare-2", "instance.deploy")
+        .expect("re-freeze after reboot");
+    assert_eq!(slept_after_reboot.sleep, "frozen");
+}
+
+#[test]
+fn tcp_ready_upgrades_to_http_required_when_container_already_running() {
+    // Container is already Running (e.g. after an interrupted boot wake) and its web port answers 503.
+    let (_dir, power, api) = asleep(503);
+    "running".clone_into(&mut api.instance.lock().expect("instance").status);
+    fs::write(api.root.join("cgroup.freeze"), "0").expect("unfrozen");
+    fs::write(api.root.join("cgroup.events"), "frozen 0").expect("unfrozen");
+    assert_eq!(
+        power
+            .wake_checked(
+                &api,
+                "2",
+                WebProbe::TcpReady,
+                Some(Duration::from_millis(120))
+            )
+            .expect_err("already running container must pass full HTTP readiness")
+            .to_string(),
+        "instance.web_unready"
+    );
+}
+
+#[test]
+fn instance_light_omits_recursion_and_verifies_init_pid_via_cgroup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("incus.socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).expect("header");
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        let body = serde_json::json!({
+            "metadata": {
+                "status": "Frozen",
+                "config": { "volatile.uuid": "uuid-light" },
+                "expanded_devices": { "eth0": { "ipv4.address": "10.253.0.5" } }
+            }
+        })
+        .to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        line
+    });
+    let incus = incus::Incus {
+        socket,
+        projects: vec!["orbit-instances".to_owned(), "orbit-releases".to_owned()],
+    };
+    let inst = incus
+        .instance_light("58-dc00d24fb10f")
+        .expect("light read")
+        .expect("present");
+    let request_line = server.join().expect("server");
+    assert!(
+        request_line.contains("/1.0/instances/instance-58-dc00d24fb10f?project=orbit-releases "),
+        "{request_line}"
+    );
+    assert!(!request_line.contains("recursion="), "{request_line}");
+    assert_eq!(inst.pid, 0);
+    assert_eq!(inst.address, Some("10.253.0.5".parse().unwrap()));
+    assert_eq!(inst.pinned_address.as_deref(), Some("10.253.0.5"));
+
+    // Verify light-read wake validates `plan.init_pid` against `identity.cgroup` in `/proc/<pid>/cgroup`.
+    struct LightApi<'a>(&'a Fake);
+    impl Api for LightApi<'_> {
+        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+            self.0.instance(id)
+        }
+        fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
+            Ok(self.0.instance(id)?.map(|mut i| {
+                i.pid = 0;
+                i
+            }))
+        }
+        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
+            self.0.change(instance, action)
+        }
+    }
+    let (_dir, mut power, api) = fixture();
+    power.web_port = web(200);
+    let pid = std::process::id();
+    api.instance.lock().expect("instance").pid = pid;
+    api.instance.lock().expect("instance").address = Some([127, 0, 0, 1].into());
+    let buffer = vec![1_u8; 4096 * 9];
+    plant_self(&power, &api, &buffer, 8);
+    fs::write(
+        power.proc.join(pid.to_string()).join("cgroup"),
+        "0::/lxc.payload.orbit-instances_instance-2/init.scope\n",
+    )
+    .expect("cgroup");
+    power.sleep_with(&api, "2", "op1").expect("sleep");
+    let woke = power
+        .wake_checked(
+            &LightApi(&api),
+            "2",
+            WebProbe::TcpReady,
+            Some(Duration::from_secs(2)),
+        )
+        .expect("light wake");
+    assert_eq!(woke.restore, "complete");
 }

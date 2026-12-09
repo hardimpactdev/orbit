@@ -209,7 +209,7 @@ async fn plan(
         .partition(|s| s.phase == crate::db::steps::phase::BEFORE);
     let step = |s: crate::db::steps::DeployStep| {
         json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
-            "required": s.required})
+            "required": s.required, "inputs": s.inputs})
     };
     Ok(json!({
         "flavor": "production",
@@ -567,7 +567,7 @@ fn held(memory: Option<Memory>) -> Result<(u64, u64), JobError> {
     let resident = memory
         .current
         .saturating_sub(memory.active_file.saturating_add(memory.inactive_file));
-    if resident == 0 {
+    if resident == 0 && memory.swap == 0 {
         return Err(JobError::coded(
             "deployment.node_capacity",
             "a running release's memory could not be measured",
@@ -708,6 +708,9 @@ mod tests {
         f.preparation = Some(memory(3 * GIB, 0, 0, 0));
         // 2 × 3 GiB + 1 GiB − 3 GiB already resident.
         assert_eq!(need(&f).unwrap().ram, 4 * GIB);
+        // A frozen preparation whose non-file resident RAM reclaimed to 0 still counts its swapped memory.
+        f.preparation = Some(memory(0, 0, 0, 2 * GIB));
+        assert_eq!(need(&f).unwrap().ram, 5 * GIB);
     }
 
     #[test]

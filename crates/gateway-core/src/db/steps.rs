@@ -37,6 +37,8 @@ pub struct DeployStep {
     pub timeout_seconds: i64,
     /// A step that is not required may fail; the release records its name and goes on.
     pub required: bool,
+    /// Workspace paths whose Git object IDs decide whether a `before_activation` step runs again in preparation.
+    pub inputs: Vec<String>,
 }
 
 pub mod phase {
@@ -98,7 +100,7 @@ pub async fn save_dev_deploy_steps(project_id: i64, steps: &[DevDeployStep]) -> 
 /// The Instance's deploy steps: `before_activation` first, each phase in run order.
 pub async fn deploy_steps(instance_id: i64) -> Result<Vec<DeployStep>> {
     sql(
-        "SELECT name, phase, command, timeout_seconds, required FROM instance_deploy_steps
+        "SELECT name, phase, command, timeout_seconds, required, inputs FROM instance_deploy_steps
          WHERE instance_id = ?1 ORDER BY phase = 'after_activation', position",
     )?
     .bind(instance_id)
@@ -112,6 +114,7 @@ pub async fn deploy_steps(instance_id: i64) -> Result<Vec<DeployStep>> {
             command: command(r, 2)?,
             timeout_seconds: r.try_get(3)?,
             required: r.try_get::<i64>(4)? != 0,
+            inputs: json(r, 5)?,
         })
     })
     .collect()
@@ -125,8 +128,8 @@ pub async fn save_deploy_steps(instance_id: i64, steps: &[DeployStep]) -> Result
             .delete()
             .await?;
         for (position, s) in steps.iter().enumerate() {
-            sql("INSERT INTO instance_deploy_steps (instance_id, position, name, phase, command, timeout_seconds, required)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+            sql("INSERT INTO instance_deploy_steps (instance_id, position, name, phase, command, timeout_seconds, required, inputs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
             .bind(instance_id)
             .bind(position as i64)
             .bind(&s.name)
@@ -134,6 +137,7 @@ pub async fn save_deploy_steps(instance_id: i64, steps: &[DeployStep]) -> Result
             .bind(&encrypt(s.command.clone()).await?)
             .bind(s.timeout_seconds)
             .bind(i64::from(s.required))
+            .bind(serde_json::to_string(&s.inputs).expect("list of strings"))
             .insert()
             .await?;
         }
@@ -190,26 +194,28 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn deploy_steps_list_before_activation_first_and_store_commands_encrypted() {
         let i = instance("shop").await;
-        let step = |name: &str, phase: &str| DeployStep {
+        let step = |name: &str, phase: &str, inputs: Vec<String>| DeployStep {
             name: name.into(),
             phase: phase.into(),
             command: format!("php artisan {name} --token=s3cret"),
             timeout_seconds: 60,
             required: true,
+            inputs,
         };
         save_deploy_steps(
             i,
-            &[step("warm", phase::AFTER), step("migrate", phase::BEFORE)],
+            &[
+                step("warm", phase::AFTER, Vec::new()),
+                step("migrate", phase::BEFORE, vec!["composer.lock".into()]),
+            ],
         )
         .await
         .unwrap();
-        let names: Vec<String> = deploy_steps(i)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+        let loaded = deploy_steps(i).await.unwrap();
+        let names: Vec<&str> = loaded.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["migrate", "warm"]);
+        assert_eq!(loaded[0].inputs, vec!["composer.lock"]);
+        assert!(loaded[1].inputs.is_empty());
         for r in sql("SELECT command FROM instance_deploy_steps")
             .unwrap()
             .select()

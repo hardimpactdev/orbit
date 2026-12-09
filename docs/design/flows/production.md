@@ -259,8 +259,8 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
 - **Differs:**
   - The phases run inside one whole action (`instance.deploy` / `instance.rollback` with `"flavor": "production"`), not
     one order per phase (as decided).
-  - Preparation still stops between deploys (`park_preparation` in `release/node.rs`, Orbit's swapless path) rather than
-    freezing into swap, so the capacity check demands no swap.
+  - Preparation freezes into swap between deploys (`park_preparation` in `release/node.rs`, via `orbit-power`), falling
+    back to stopping when swap is absent or full; `wake_preparation` thaws a frozen preparation container instead of cold-booting it.
   - The shared volume uses `orbit-incus`'s `volume_ensure` with an empty-volume branch, and release containers share the
     default unprivileged ID map (`<prefix>-releases` admits `unprivileged` containers) so every release mounts the one
     shared volume.

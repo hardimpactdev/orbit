@@ -11,7 +11,8 @@ pub(crate) mod calendar;
 pub mod idle;
 pub mod server;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -19,7 +20,7 @@ use futures::future::BoxFuture;
 use orbit_proto::{PowerNotice, PowerNoticeReply, PowerState, subject};
 
 use crate::executor::Context;
-use orbit_caddy::{self as caddy, Dial};
+use orbit_caddy as caddy;
 use server::{Backend, Flavor, Target};
 
 /// How long the Gateway may take to answer one notice.
@@ -33,14 +34,60 @@ const NOTICE_RETRIES: [Duration; 4] = [
     Duration::from_secs(60),
 ];
 
+/// Tracks Instances that are already awake and web-ready while their wake task still holds `instance_lock` to swap
+/// Caddy back and run post-wake reconciliation, so follow-up visits on `wake.sock` proxy immediately without queuing on
+/// `instance_lock`.
+#[derive(Default)]
+struct ReadyUpstreams(Mutex<HashMap<u64, String>>);
+
+impl ReadyUpstreams {
+    fn get(&self, instance_id: u64) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&instance_id)
+            .cloned()
+    }
+
+    fn insert(self: &Arc<Self>, instance_id: u64, address: String) -> ReadyGuard {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(instance_id, address);
+        ReadyGuard {
+            upstreams: Arc::clone(self),
+            instance_id,
+        }
+    }
+}
+
+struct ReadyGuard {
+    upstreams: Arc<ReadyUpstreams>,
+    instance_id: u64,
+}
+
+impl Drop for ReadyGuard {
+    fn drop(&mut self) {
+        self.upstreams
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.instance_id);
+    }
+}
+
 /// The node: its Caddy state names the sites, its power path wakes the Instances.
 pub struct Node {
     ctx: Arc<Context>,
+    ready: Arc<ReadyUpstreams>,
 }
 
 impl Node {
     pub fn new(ctx: Arc<Context>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            ready: Arc::default(),
+        }
     }
 }
 
@@ -72,40 +119,55 @@ impl Backend for Node {
     }
 
     fn wake(&self, instance_id: u64) -> BoxFuture<'static, Result<String, String>> {
+        if let Some(address) = self.ready.get(instance_id) {
+            return futures::future::ready(Ok(address)).boxed();
+        }
         let ctx = Arc::clone(&self.ctx);
+        let ready = Arc::clone(&self.ready);
         async move {
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+            let mut tx = Some(tx);
             let local = Arc::clone(&ctx);
-            let woke = tokio::task::spawn_blocking(move || {
-                crate::executor::instance::wake_on_visit(&local, instance_id)
-            })
-            .await
-            .map_err(|e| format!("instance.wake_failed: {e}"))??;
-            if let Some(at) = woke {
-                notify(&ctx, instance_id, PowerState::Awake, at);
-            }
-            upstream(&ctx, instance_id).await?.ok_or_else(|| {
-                format!("instance.not_routed: Instance {instance_id} has no site on this node")
-            })
+            // Run the full wake + Caddy upstream swap + post-wake reconciliation under `instance_lock`, releasing
+            // held visits as soon as the container is awake and web-ready.
+            tokio::spawn(async move {
+                let notify_ctx = Arc::clone(&local);
+                let finished = tokio::task::spawn_blocking(move || {
+                    let outcome =
+                        crate::executor::instance::wake_on_visit(&local, instance_id, |address| {
+                            let guard = ready.insert(instance_id, address.clone());
+                            if let Some(sender) = tx.take() {
+                                let _ = sender.send(Ok(address));
+                            }
+                            guard
+                        });
+                    if let Err(error) = &outcome {
+                        if let Some(sender) = tx.take() {
+                            let _ = sender.send(Err(error.clone()));
+                        } else {
+                            tracing::warn!(
+                                instance = instance_id,
+                                %error,
+                                "post-ready wake completion failed"
+                            );
+                        }
+                    } else if let Some(sender) = tx.take() {
+                        let _ = sender.send(Err(
+                            "instance.wake_failed: wake finished without an upstream".into(),
+                        ));
+                    }
+                    outcome
+                })
+                .await;
+                if let Ok(Ok(Some(at))) = finished {
+                    notify(&notify_ctx, instance_id, PowerState::Awake, at);
+                }
+            });
+            rx.await
+                .unwrap_or_else(|_| Err("instance.wake_failed: wake task stopped".into()))
         }
         .boxed()
     }
-}
-
-/// Where Instance `instance_id`'s visits go once it is awake: its development site's container, or its live release.
-async fn upstream(ctx: &Context, instance_id: u64) -> Result<Option<String>, String> {
-    let held = crate::executor::roles::caddy::node(&ctx.roles)
-        .hold()
-        .await?;
-    let state = held.state();
-    if let Some(live) = state.releases.get(&instance_id) {
-        return Ok(Some(live.address.clone()));
-    }
-    Ok(state
-        .sites
-        .values()
-        .filter(|s| s.instance() == Some(instance_id))
-        .find_map(|s| s.upstream.as_deref().and_then(|u| Dial::from_url(u).ok()))
-        .map(|dial| dial.address))
 }
 
 /// Reports a local power transition. The node-state snapshot also carries the current power.
@@ -181,4 +243,34 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
         () = idle::run(Arc::clone(&ctx), settings) => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_upstreams_serves_address_until_guard_drops() {
+        let upstreams = Arc::new(ReadyUpstreams::default());
+        assert_eq!(upstreams.get(42), None);
+        {
+            let _guard = upstreams.insert(42, "10.0.4.2:8080".into());
+            assert_eq!(upstreams.get(42).as_deref(), Some("10.0.4.2:8080"));
+            assert_eq!(upstreams.get(7), None);
+        }
+        assert_eq!(upstreams.get(42), None);
+    }
+
+    #[test]
+    fn ready_guard_clears_even_when_post_ready_work_unwinds() {
+        let upstreams = Arc::new(ReadyUpstreams::default());
+        let cloned = Arc::clone(&upstreams);
+        let outcome = std::panic::catch_unwind(move || {
+            let _guard = cloned.insert(99, "10.0.4.9:8080".into());
+            assert_eq!(cloned.get(99).as_deref(), Some("10.0.4.9:8080"));
+            panic!("post-ready unwind");
+        });
+        assert!(outcome.is_err());
+        assert_eq!(upstreams.get(99), None);
+    }
 }

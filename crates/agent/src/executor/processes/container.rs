@@ -204,9 +204,11 @@ impl Programs for Container {
         let script = r#"
 fail() { printf '%s\n' "$1"; exit 99; }
 case "$1" in
-    start) systemctl enable --now -- "$2" >/dev/null || fail start ;;
-    stop) systemctl disable --now -- "$2" >/dev/null || fail stop ;;
-    restart) systemctl enable -- "$2" >/dev/null || fail restart-enable
+    start) systemctl enable --no-reload --quiet -- "$2" >/dev/null || fail start
+           systemctl start -- "$2" >/dev/null || fail start ;;
+    stop) systemctl disable --no-reload --quiet -- "$2" >/dev/null || fail stop
+          systemctl stop -- "$2" >/dev/null || fail stop ;;
+    restart) systemctl enable --no-reload --quiet -- "$2" >/dev/null || fail restart-enable
              systemctl restart -- "$2" >/dev/null || fail restart ;;
 esac
 exec systemctl is-active -- "$2"
@@ -220,6 +222,95 @@ exec systemctl is-active -- "$2"
             ));
         }
         unit::process_state(output)
+    }
+
+    fn create_stopped_batch<F: Files>(
+        node: &mut Node<Self, F>,
+        batch: &[(&super::render::Spec, &super::render::Files)],
+    ) -> Option<Result<Vec<Converged>, ProcessError>> {
+        if batch.len() < 2 {
+            return None;
+        }
+        // Only take the fast path when every unit is brand-new (absent on disk) and shares one account.
+        let user = &batch[0].0.user;
+        if batch.iter().any(|(spec, _)| &spec.user != user) {
+            return None;
+        }
+        for (spec, files) in batch {
+            match node.owned_unit(spec.id, &files.unit, "inspect-unit", unit::converge_failed) {
+                Ok(None) => {}
+                Ok(Some(_)) => return None,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        let file_failure =
+            |step: &str, error: io::Error| unit::converge_failed(step.into(), Output::io(&error));
+        if let Err(error) = node
+            .files
+            .make_dir(&node.candidates, 0o755)
+            .map_err(|error| file_failure("prepare-unit-candidate", error))
+        {
+            return Some(Err(error));
+        }
+        let mut staged_paths: Vec<std::path::PathBuf> = Vec::with_capacity(batch.len());
+        let mut args: Vec<String> = vec![
+            "-c".into(),
+            INSTALL_STOPPED_BATCH.into(),
+            "sh".into(),
+            user.clone(),
+        ];
+        for (_, files) in batch {
+            let candidate = unit::candidate_path(node, &files.unit);
+            let installed = node.units.join(&files.unit);
+            if let Err(error) = node
+                .files
+                .write_root(&candidate, &files.content, 0o644)
+                .map_err(|error| file_failure("stage-unit", error))
+            {
+                for p in &staged_paths {
+                    let _ = node.files.remove(p);
+                }
+                return Some(Err(error));
+            }
+            staged_paths.push(candidate.clone());
+            let Ok(cand_str) = path_text(&candidate).map(str::to_owned) else {
+                for p in &staged_paths {
+                    let _ = node.files.remove(p);
+                }
+                return Some(Err(file_failure(
+                    "stage-unit",
+                    io::Error::other("non-UTF-8 path"),
+                )));
+            };
+            let Ok(inst_str) = path_text(&installed).map(str::to_owned) else {
+                for p in &staged_paths {
+                    let _ = node.files.remove(p);
+                }
+                return Some(Err(file_failure(
+                    "stage-unit",
+                    io::Error::other("non-UTF-8 path"),
+                )));
+            };
+            args.push(cand_str);
+            args.push(inst_str);
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = node.programs.run("sh", &argv);
+        if output.exit_code != 0 {
+            for p in &staged_paths {
+                let _ = node.files.remove(p);
+            }
+            // Fall back to the per-unit path so the caller surfaces exact per-unit attribution.
+            return None;
+        }
+        Some(Ok(batch
+            .iter()
+            .map(|_| Converged {
+                changed: true,
+                state: "inactive".into(),
+                backup_left: false,
+            })
+            .collect()))
     }
 
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output {
@@ -375,8 +466,13 @@ if ! reload; then
     fail daemon-reload
 fi
 activate() {
-    if [ "$desired" = stopped ]; then systemctl disable --now -- "$unit" >/dev/null
-    else systemctl enable -- "$unit" >/dev/null && systemctl restart -- "$unit" >/dev/null; fi
+    if [ "$desired" = stopped ]; then
+        if [ "$change" != create ]; then
+            systemctl disable --no-reload --quiet -- "$unit" >/dev/null && systemctl stop -- "$unit" >/dev/null
+        fi
+    else
+        systemctl enable --no-reload --quiet -- "$unit" >/dev/null && systemctl restart -- "$unit" >/dev/null
+    fi
 }
 if ! activate; then
     if [ "$change" != reload ]; then
@@ -392,6 +488,41 @@ fi
 current=$(state) || fail status
 printf '%s\n' "$current"
 if [ "$change" = replace ] && ! rm -f -- "$backup"; then printf '%s\n' backup-left; fi
+"#;
+
+// Verifies and installs multiple brand-new stopped units in one guest exec with a single `systemd-analyze verify`
+// and a single `systemctl daemon-reload`. On reload failure every moved unit is removed before reloading again.
+const INSTALL_STOPPED_BATCH: &str = r#"
+user=$1; shift
+fail() { printf '%s\n' "$1"; exit 1; }
+getent passwd -- "$user" >/dev/null
+case $? in 0) ;; 2) fail no-account ;; *) fail check-account ;; esac
+# Collect candidate paths ($1, $3, ...) for a single systemd-analyze verify pass.
+cands=""
+i=1
+for arg in "$@"; do
+    if [ $((i % 2)) -eq 1 ]; then
+        cands="$cands $arg"
+    fi
+    i=$((i + 1))
+done
+# Unit candidate paths are validated Orbit unit tokens without spaces.
+# shellcheck disable=SC2086
+systemd-analyze verify $cands >/dev/null || fail verify-unit
+moved=""
+while [ $# -ge 2 ]; do
+    cand=$1; inst=$2; shift 2
+    mv -f -T -- "$cand" "$inst" || {
+        for p in $moved; do rm -f -- "$p"; done
+        fail activate-unit
+    }
+    moved="$moved $inst"
+done
+if ! systemctl daemon-reload >/dev/null; then
+    for p in $moved; do rm -f -- "$p" || fail restore-unit; done
+    systemctl daemon-reload >/dev/null || fail rollback-daemon-reload
+    fail daemon-reload
+fi
 "#;
 
 fn activation_error(
@@ -529,7 +660,7 @@ fn changing_a_container_process_uses_one_exec() {
     super::create(&mut node, env, spec.clone(), true).expect("create a Process");
     let before = calls.load(Ordering::Relaxed);
     spec.command = vec!["/usr/bin/false".into()];
-    let updated = super::create(&mut node, env, spec, true).expect("update the Process");
+    let updated = super::create(&mut node, env, spec.clone(), true).expect("update the Process");
     assert_eq!(
         calls.load(Ordering::Relaxed) - before,
         1,
@@ -556,4 +687,31 @@ fn changing_a_container_process_uses_one_exec() {
             .expect("the live unit")
             .contains("/usr/bin/false")
     );
+
+    // Batch creating two brand-new stopped units uses one single exec.
+    let spec_a = Spec {
+        id: 21,
+        name: "queue".into(),
+        ..spec.clone()
+    };
+    let spec_b = Spec {
+        id: 22,
+        name: "vp-dev".into(),
+        ..spec
+    };
+    let files_a = super::render::render(&spec_a, "orbit", env).unwrap();
+    let files_b = super::render::render(&spec_b, "orbit", env).unwrap();
+    let before = calls.load(Ordering::Relaxed);
+    let batch =
+        Container::create_stopped_batch(&mut node, &[(&spec_a, &files_a), (&spec_b, &files_b)])
+            .expect("batch path used")
+            .expect("batch succeeded");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(
+        calls.load(Ordering::Relaxed) - before,
+        1,
+        "batch install of two stopped units uses one container exec"
+    );
+    assert!(node.units.join("orbit-process-21-queue.service").exists());
+    assert!(node.units.join("orbit-process-22-vp-dev.service").exists());
 }

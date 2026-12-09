@@ -1913,6 +1913,41 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         )),
         "git.nested_repository"
     );
+
+    // A guest checkout with reset reuses one `find -mindepth 1` listing for both nested_repositories and guard_tree.
+    let head = "1111111111111111111111111111111111111111";
+    let once = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("-mindepth 1", Some(0), "f a.txt\0", ""),
+        ("--no-recurse HEAD", Some(0), "refs/heads/main\n", ""),
+        ("symbolic-ref", Some(1), "", ""),
+        ("show-ref", Some(0), &format!("{head}\n"), ""),
+        ("ls-tree", Some(0), "100644 blob 1111\ta.txt\0", ""),
+        ("ls-files -z --stage", Some(0), "100644 1111 0\ta.txt\0", ""),
+        ("ls-files -z -v", Some(0), "H a.txt\0", ""),
+        ("HEAD^{commit}", Some(0), &format!("{head}\n"), ""),
+        ("status --porcelain=v2", Some(0), "", ""),
+    ]);
+    let done = git_fixture!(
+        checkout,
+        &once,
+        &json!({
+            "worktree": "/srv/workspace",
+            "branch": "main",
+            "reset": head,
+            "destructive": true,
+            "at": at()
+        })
+    )
+    .expect("guest reset checkout");
+    assert_eq!(done.branch.as_deref(), Some("main"));
+    assert_eq!(done.head.as_deref(), Some(head));
+    let find_calls = self::calls(&once)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|arg| arg == "-mindepth"))
+        .count();
+    assert_eq!(find_calls, 1, "guest checkout must walk the disk once");
 }
 
 #[test]

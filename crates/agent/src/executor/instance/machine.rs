@@ -18,7 +18,7 @@ use super::{
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
     in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, own_machine_id, parse, project,
     project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
-    step_command::StepCommand, valid_branch, valid_seed, wait_active, wait_port, write_env,
+    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -114,6 +114,9 @@ struct DeployParams {
     php_index: super::phpactor::Policy,
     #[serde(default)]
     steps: Vec<Step>,
+    /// Setup step names whose records are preserved in `.git/orbit-deploy-steps/done` during a deploy.
+    #[serde(default)]
+    preserve_step_records: Vec<String>,
     #[serde(default)]
     web: Option<Web>,
     #[serde(default)]
@@ -131,16 +134,18 @@ fn check_url(url: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
+pub(super) fn valid_step_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 fn check_steps(steps: &mut [Step]) -> Result<(), ActionError> {
     use orbit_proto::step_limits::{MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
 
     for step in steps.iter_mut() {
-        let name_ok = (1..=63).contains(&step.name.len())
-            && step
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-        if !name_ok {
+        if !valid_step_name(&step.name) {
             return Err(ActionError::coded(
                 "params.steps",
                 "a step name is not a token",
@@ -246,8 +251,10 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
+    let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
+        source_instance_id,
         steps: &p.steps,
         seed: p.seed,
         php_index: p.php_index,
@@ -273,6 +280,15 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     }
     check_url(&p.repository_url)?;
     check_steps(&mut p.steps)?;
+    if p.preserve_step_records
+        .iter()
+        .any(|name| !valid_step_name(name))
+    {
+        return Err(ActionError::coded(
+            "params.preserve_step_records",
+            "a step name is not a token",
+        ));
+    }
     check_web(p.web.as_ref())?;
     if let Some(a) = &p.attachments {
         a.check()?;
@@ -292,6 +308,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         commit: p.commit.as_deref(),
         php_index: p.php_index,
         steps: &p.steps,
+        preserve_step_records: &p.preserve_step_records,
         attachments: p.attachments.is_some(),
     };
     m.attachments = p.attachments;
@@ -386,6 +403,18 @@ struct Container<'a> {
     /// Laravel's cached configuration while [`Machine::detach`] holds it out of the container: it holds the
     /// attachments' values.
     config_cache: Option<(Vec<u8>, incus::Owner)>,
+    /// Whether stale step records in [`STEP_RECORDS`] have already been pruned during this action.
+    step_records_pruned: bool,
+    /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
+    prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+}
+
+impl Drop for Container<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.prefetched.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl<'a> Container<'a> {
@@ -413,6 +442,8 @@ impl<'a> Container<'a> {
             conn: None,
             attachments: None,
             config_cache: None,
+            step_records_pruned: false,
+            prefetched: None,
         }
     }
 
@@ -696,6 +727,18 @@ impl Machine for Container<'_> {
     }
 
     fn make_container(&mut self) -> Result<String, ActionError> {
+        // Overlap the host-side remote fetch with container cloning and systemd boot when the target branch is known.
+        if self.prefetched.is_none()
+            && let Some(branch) = self.branch.clone()
+        {
+            let mirror = self.mirror.clone();
+            let url = self.url.clone();
+            let required = self.source.is_none();
+            let token = self.token.clone();
+            self.prefetched = Some(std::thread::spawn(move || {
+                fetch(&mirror, &url, &branch, required, token.as_deref())
+            }));
+        }
         let from = match (&self.source, &self.seed_archive) {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
@@ -830,13 +873,18 @@ impl Machine for Container<'_> {
         };
         // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
         let fresh = self.source.is_none() && self.seed_archive.is_none();
-        let fetched = fetch(
-            &self.mirror,
-            &self.url,
-            &branch,
-            self.source.is_none(),
-            self.token.as_deref(),
-        )?;
+        let fetched = match self.prefetched.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| ActionError::from("mirror fetch thread panicked"))??,
+            None => fetch(
+                &self.mirror,
+                &self.url,
+                &branch,
+                self.source.is_none(),
+                self.token.as_deref(),
+            )?,
+        };
         let commit = checkout(
             &self.project,
             &self.name,
@@ -1093,29 +1141,32 @@ impl Machine for Container<'_> {
         digest: Option<&str>,
         keep: &[String],
     ) -> Result<(), ActionError> {
-        let listed = exec(
-            &self.project,
-            &self.name,
-            30,
-            &[
-                "find",
-                STEP_RECORDS,
-                "-maxdepth",
-                "1",
-                "-type",
-                "f",
-                "-printf",
-                "%f\\n",
-            ],
-        )
-        .unwrap_or_default();
-        // A record of a step that is gone could match again later by chance.
-        for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
-            incus::remove_file(
+        if !self.step_records_pruned {
+            let listed = exec(
                 &self.project,
                 &self.name,
-                &format!("{STEP_RECORDS}/{stale}"),
-            )?;
+                30,
+                &[
+                    "find",
+                    STEP_RECORDS,
+                    "-maxdepth",
+                    "1",
+                    "-type",
+                    "f",
+                    "-printf",
+                    "%f\\n",
+                ],
+            )
+            .unwrap_or_default();
+            // A record of a step that is gone could match again later by chance.
+            for stale in listed.lines().filter(|n| !keep.iter().any(|k| k == n)) {
+                incus::remove_file(
+                    &self.project,
+                    &self.name,
+                    &format!("{STEP_RECORDS}/{stale}"),
+                )?;
+            }
+            self.step_records_pruned = true;
         }
         let path = format!("{STEP_RECORDS}/{name}");
         match digest {
@@ -1165,9 +1216,9 @@ impl Machine for Container<'_> {
             php_bin: &php_bin,
         };
         let mut units = Vec::new();
-        if let Some(web) = &self.web {
+        let (web_unit, web_unit_changed, web_port) = if let Some(web) = &self.web {
             let proxy = bridge_gateway(s)?;
-            push_file(
+            incus::push_file_changed(
                 project,
                 name,
                 &n.web_config(),
@@ -1176,47 +1227,134 @@ impl Machine for Container<'_> {
                 "0644",
                 render::web_config(web, &proxy, render::Mode::Development)?.as_bytes(),
             )?;
-            push_file(
+            let unit = n.web_unit();
+            let changed = incus::push_file_changed(
                 project,
                 name,
-                &format!("/etc/systemd/system/{}", n.web_unit()),
+                &format!("/etc/systemd/system/{unit}"),
                 0,
                 0,
                 "0644",
                 render::web_unit(&n, web).as_bytes(),
             )?;
-            let unit = n.web_unit();
-            exec(project, name, 60, &["systemctl", "daemon-reload"])?;
-            exec(
-                project,
-                name,
-                60,
-                &["systemctl", "enable", "--quiet", "--", &unit],
-            )?;
-            exec(project, name, 120, &["systemctl", "restart", "--", &unit])?;
-            units.push(unit);
-        }
+            units.push(unit.clone());
+            (unit, changed, render::WEB_PORT)
+        } else {
+            (String::new(), false, 0)
+        };
+
         let mut processes = Vec::new();
+        let mut process_units = Vec::new();
         for p in self
             .processes
             .iter()
             .filter(|p| p["start"].as_bool() == Some(true))
         {
-            let out = crate::executor::processes::start_action(
-                self.ctx,
-                &json!({"instance_id": self.id, "process_id": p["process_id"], "name": p["name"]}),
-            )?;
-            let unit = out["unit"].as_str().unwrap_or_default().to_owned();
+            let process_id = p["process_id"]
+                .as_u64()
+                .ok_or_else(|| ActionError::from("process.invalid: process_id is missing"))?;
+            let pname = p["name"]
+                .as_str()
+                .ok_or_else(|| ActionError::from("process.invalid: name is missing"))?;
+            let unit = crate::executor::processes::unit::unit_name(&s.prefix, process_id, pname)?;
+            let unit_path = format!("/etc/systemd/system/{unit}");
+            match pull_file(project, name, &unit_path)? {
+                None => {
+                    return Err(ActionError::coded(
+                        "process.not_found",
+                        format_args!("the Process {unit} has no unit"),
+                    ));
+                }
+                Some(text) if !crate::executor::processes::unit::marked(&text, process_id) => {
+                    return Err(ActionError::coded(
+                        "process.name_collision",
+                        format_args!("unit {unit_path} is not the Process's own"),
+                    ));
+                }
+                Some(_) => {}
+            }
             units.push(unit.clone());
-            processes.push(json!({"process_id": p["process_id"], "unit": unit}));
+            process_units.push(unit.clone());
+            processes.push(json!({"process_id": process_id, "unit": unit, "state": "active"}));
         }
-        wait_active(project, name, &units)?;
-        for p in &mut processes {
-            p["state"] = json!("active");
+
+        if !units.is_empty() {
+            let script = r#"
+set -eu
+web_unit=$1 web_changed=$2 web_port=$3
+shift 3
+if [ $# -gt 0 ]; then
+    systemctl enable --no-reload --quiet -- "$@"
+    systemctl start --no-block -- "$@"
+fi
+if [ -n "$web_unit" ]; then
+    if [ "$web_changed" = 1 ]; then
+        systemctl daemon-reload
+    else
+        load_state=$(systemctl show --property=LoadState --value -- "$web_unit" 2>/dev/null || true)
+        if [ "$load_state" != loaded ]; then
+            systemctl daemon-reload
+        fi
+    fi
+    systemctl enable --no-reload --quiet -- "$web_unit"
+    # Blocking restart ensures a redeploy never passes readiness against the old web process.
+    systemctl restart -- "$web_unit"
+    set -- "$web_unit" "$@"
+fi
+ok=0
+for i in $(seq 1 600); do
+    all=1
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            all=0
+            break
+        fi
+    done
+    if [ "$all" -eq 1 ]; then
+        ok=1
+        break
+    fi
+    sleep 0.05
+done
+if [ "$ok" -ne 1 ]; then
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            printf '%s did not become active within 30s\n' "$u" >&2
+            exit 1
+        fi
+    done
+    exit 1
+fi
+if [ "$web_port" -gt 0 ]; then
+    port_ok=0
+    for i in $(seq 1 600); do
+        if (exec 3<>"/dev/tcp/127.0.0.1/$web_port") 2>/dev/null; then
+            port_ok=1
+            break
+        fi
+        sleep 0.05
+    done
+    if [ "$port_ok" -ne 1 ]; then
+        printf 'nothing answers on port %s within 30s\n' "$web_port" >&2
+        exit 1
+    fi
+fi
+"#;
+            let changed_flag = if web_unit_changed { "1" } else { "0" };
+            let port_str = web_port.to_string();
+            let mut argv = vec![
+                "bash",
+                "-c",
+                script,
+                "bash",
+                web_unit.as_str(),
+                changed_flag,
+                port_str.as_str(),
+            ];
+            argv.extend(process_units.iter().map(String::as_str));
+            exec(project, name, 120, &argv)?;
         }
-        if self.web.is_some() {
-            wait_port(project, name, render::WEB_PORT)?;
-        }
+
         self.units.clone_from(&units);
         Ok(json!({"units": units, "processes": processes}))
     }
@@ -1734,6 +1872,7 @@ mod tests {
             commit: Some(&fx.c2),
             php_index: Default::default(),
             steps: &[],
+            preserve_step_records: &[],
             attachments: false,
         };
         let err = phases::deploy(&mut m, &plan).expect_err("dirty unstaged");
@@ -1831,6 +1970,7 @@ mod tests {
                     commit: Some(&commit),
                     php_index: Default::default(),
                     steps: &[],
+                    preserve_step_records: &[],
                     attachments: false,
                 };
                 let out = phases::deploy(&mut m, &plan).expect("deploy");
@@ -1930,6 +2070,7 @@ mod tests {
                 commit: Some(&fx.side),
                 php_index: Default::default(),
                 steps: &[],
+                preserve_step_records: &[],
                 attachments: false,
             },
         )

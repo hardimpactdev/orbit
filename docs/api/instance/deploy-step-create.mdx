@@ -24,6 +24,7 @@ Unknown fields are rejected with `422`.
 | `phase` | No | `before_activation` (default, runs in preparation before the switch) or `after_activation` (runs in the new live release after the public check passes; a failed required step fails the Operation while the new live keeps serving, and an interrupted step never runs twice). Empty string is treated as omitted. |
 | `timeout_seconds` | No | Integer from `1` to `900` (default `300`). An Instance holds at most 32 deploy steps whose timeouts total at most 3,600 seconds. |
 | `required` | No | Boolean (default `true`). When `false` (best-effort), a failing step is recorded in `best_effort_steps` without failing the deploy. |
+| `inputs` | No | Array of up to 32 distinct workspace-relative paths (`before_activation` only; rejected on `after_activation`). When non-empty, Orbit hashes the command and each input's Git object ID at `HEAD` and skips the step in `prepare-instance-<id>` if unchanged since the last passing run (intended for steps whose outputs persist across `git clean`, such as `/vendor/` and `/node_modules/`). |
 | `before` / `after` | No | Name of an existing step in the same `phase` to place this step before or after (mutually exclusive). Appended to the end of its phase when both are omitted. |
 
 ## Behavior

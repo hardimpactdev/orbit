@@ -175,6 +175,9 @@ pub(crate) fn restore(
         if Instant::now() >= deadline {
             return (pages_read, Some("deadline"));
         }
+        if !alive(&target.pidfd) {
+            return (pages_read, Some("read_failed"));
+        }
         let remaining = &remote[next..];
         let local = libc::iovec {
             iov_base: scratch.as_mut_ptr().cast(),
@@ -297,13 +300,41 @@ fn ask(socket: SocketAddr, deadline: Instant) -> Option<u16> {
     std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
 }
 
+/// Connect to the container's web port until accepted or the deadline. Used on frozen visit resumes where the
+/// waiting visitor's own HTTP request follows immediately, avoiding a double application render.
+fn tcp_ready_until(address: IpAddr, port: u16, deadline: Instant) -> bool {
+    let socket = SocketAddr::new(address, port);
+    loop {
+        let Some(left) = left(deadline) else {
+            return false;
+        };
+        if TcpStream::connect_timeout(&socket, left.min(CONNECT_BOUND)).is_ok()
+            && Instant::now() < deadline
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20).min(left));
+    }
+}
+
 /// Whether the resumed container has an app port to check before visitors reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebProbe {
-    /// Require the app to answer.
+    /// Require the app to answer an HTTP request with status below 500.
     Required,
+    /// Require the app's web port to accept a TCP connection without running an HTTP request.
+    TcpReady,
     /// The container has no web unit, or the caller owns readiness.
     NotConfigured,
+}
+
+/// Wake result plus the container's observed `eth0` network details, kept separate from [`WakeReceipt`] so receipts
+/// never serialize addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeOutcome {
+    pub receipt: WakeReceipt,
+    pub address: Option<IpAddr>,
+    pub pinned_address: Option<String>,
 }
 
 impl Power {
@@ -318,7 +349,22 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
-        self.wake_checked(&self.incus, id, probe_web, ready)
+        self.wake_checked_outcome(&self.incus, id, probe_web, ready)
+            .map(|outcome| outcome.receipt)
+    }
+
+    /// Like [`Power::wake`], also returning the container's observed `eth0` address and NIC pin from the wake's Incus
+    /// read so callers can verify the address without issuing extra Incus requests.
+    ///
+    /// # Errors
+    /// Returns a stable power error.
+    pub fn wake_network(
+        &self,
+        id: &str,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeOutcome> {
+        self.wake_checked_outcome(&self.incus, id, probe_web, ready)
     }
 
     #[cfg(test)]
@@ -326,6 +372,7 @@ impl Power {
         self.wake_checked(api, id, WebProbe::Required, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_checked(
         &self,
         api: &dyn Api,
@@ -333,11 +380,24 @@ impl Power {
         probe_web: WebProbe,
         ready: Option<Duration>,
     ) -> io::Result<WakeReceipt> {
+        self.wake_checked_outcome(api, id, probe_web, ready)
+            .map(|outcome| outcome.receipt)
+    }
+
+    pub(crate) fn wake_checked_outcome(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        probe_web: WebProbe,
+        ready: Option<Duration>,
+    ) -> io::Result<WakeOutcome> {
         if !valid_id(id) {
             return Err(invalid("unknown_target"));
         }
         let started = Instant::now();
-        let instance = api.instance(id)?.ok_or_else(|| invalid("unknown_target"))?;
+        let instance = api
+            .instance_light(id)?
+            .ok_or_else(|| invalid("unknown_target"))?;
         let base = self.state.join(id);
         if instance.status == "stopped" {
             // A boot is the run's work. The plan of a container that stopped is useless.
@@ -365,23 +425,58 @@ impl Power {
             }
         } else {
             let restoring = Instant::now();
+            let restore_deadline = restoring + self.restore_bound;
+            let mut deferred_bg = Vec::new();
             match self.targets(&base, &identity, &instance) {
                 Ok((plan, targets)) => {
                     receipt.processes = plan.processes.len();
-                    let work = items(
-                        targets
-                            .iter()
-                            .map(Arc::clone)
-                            .zip(&plan.processes)
-                            .map(|(t, p)| (t, p.ranges.as_slice()))
-                            .collect(),
-                        self.reader,
-                    );
+                    let pairs: Vec<(Arc<Target>, &plan::Process)> = targets
+                        .iter()
+                        .map(Arc::clone)
+                        .zip(&plan.processes)
+                        .collect();
+                    let split = probe_web != WebProbe::NotConfigured
+                        && pairs.iter().any(|(_, p)| p.priority)
+                        && pairs.iter().any(|(_, p)| !p.priority);
+                    let fg_work = if split {
+                        let (fg, mut bg): (Vec<_>, Vec<_>) =
+                            pairs.into_iter().partition(|(_, p)| p.priority);
+                        // Prefault the largest background processes (such as SSR / Vite Node runtimes) first once
+                        // unfrozen so app-adjacent helpers warm up before idle system daemons.
+                        bg.sort_by_key(|(_, p)| {
+                            std::cmp::Reverse(
+                                p.ranges
+                                    .iter()
+                                    .map(|r| r.length)
+                                    .fold(0_u64, u64::saturating_add),
+                            )
+                        });
+                        deferred_bg = items(
+                            bg.into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
+                            self.reader,
+                        );
+                        items(
+                            fg.into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
+                            self.reader,
+                        )
+                    } else {
+                        items(
+                            pairs
+                                .into_iter()
+                                .map(|(t, p)| (t, p.ranges.as_slice()))
+                                .collect(),
+                            self.reader,
+                        )
+                    };
                     // A stalled reader outlives this call, harmlessly (see Pool::restore); the target's readers keep a later
                     // sleep or discard of it waiting until the reader returns.
-                    let restored =
-                        self.pool
-                            .restore(work, restoring + self.restore_bound, &self.readers(id));
+                    let restored = self
+                        .pool
+                        .restore(fg_work, restore_deadline, &self.readers(id));
                     receipt.pages_read = restored.pages;
                     receipt.pages_failed = targets
                         .iter()
@@ -402,32 +497,73 @@ impl Power {
             }
             receipt.restore_us = micros(restoring);
             remove(&base.join("plan.json"))?;
-            Self::unfreeze(api, id, &instance, &root)?;
+            Self::unfreeze(api, id, &instance, &identity, &root)?;
+            if !deferred_bg.is_empty() {
+                self.pool.restore_background(
+                    deferred_bg,
+                    Instant::now() + self.restore_bound,
+                    &self.readers(id),
+                );
+            }
         }
         self.close_wake_limits(&base, &identity)?;
-        if probe_web == WebProbe::Required
-            && !self.web_ready(api, id, &instance, ready.unwrap_or(self.ready_bound))
-        {
-            return Err(invalid("instance.web_unready"));
-        }
+        // `TcpReady` is valid only when resuming a container that was frozen (its web server was already initialized).
+        // If the container was already `running` when wake started (for example after a timed-out boot wake), upgrade
+        // to a full HTTP readiness check so visitors never reach an uninitialized app.
+        let effective_probe = if probe_web == WebProbe::TcpReady && instance.status != "frozen" {
+            WebProbe::Required
+        } else {
+            probe_web
+        };
+        let observed_address = if effective_probe == WebProbe::NotConfigured {
+            instance.address
+        } else {
+            self.web_ready(
+                api,
+                id,
+                &instance,
+                effective_probe,
+                ready.unwrap_or(self.ready_bound),
+            )
+            .ok_or_else(|| invalid("instance.web_unready"))?
+        };
         receipt.total_us = micros(started);
-        Ok(receipt)
+        Ok(WakeOutcome {
+            receipt,
+            address: observed_address,
+            pinned_address: instance.pinned_address,
+        })
     }
 
     /// Whether the app answers within `bound`. A container without its address yet is read again until the deadline.
-    fn web_ready(&self, api: &dyn Api, id: &str, slept: &Instance, bound: Duration) -> bool {
+    /// Returns the address that answered on success.
+    fn web_ready(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        slept: &Instance,
+        probe_web: WebProbe,
+        bound: Duration,
+    ) -> Option<Option<IpAddr>> {
         let deadline = Instant::now() + bound;
         let mut address = slept.address;
+        let mut first_poll = true;
         loop {
             if let Some(address) = address {
-                return ready_until(address, self.web_port, deadline);
+                let ok = match probe_web {
+                    WebProbe::Required => ready_until(address, self.web_port, deadline),
+                    WebProbe::TcpReady => tcp_ready_until(address, self.web_port, deadline),
+                    WebProbe::NotConfigured => true,
+                };
+                return ok.then_some(Some(address));
             }
-            let Some(left) = left(deadline) else {
-                return false;
-            };
-            std::thread::sleep(Duration::from_millis(100).min(left));
+            let left = left(deadline)?;
+            if !first_poll {
+                std::thread::sleep(Duration::from_millis(100).min(left));
+            }
+            first_poll = false;
             address = api
-                .instance(id)
+                .instance_in(&slept.project, &slept.name, id)
                 .ok()
                 .flatten()
                 .filter(|live| live.incarnation == slept.incarnation)
@@ -451,8 +587,22 @@ impl Power {
         if !plan::valid(&plan) {
             return Err("plan_invalid");
         }
-        if plan.version != 1 || plan.identity != *identity || plan.init_pid != instance.pid {
+        if plan.version != 1 || plan.identity != *identity {
             return Err("plan_stale");
+        }
+        if instance.pid != 0 {
+            if plan.init_pid != instance.pid {
+                return Err("plan_stale");
+            }
+        } else {
+            // Light Incus read omitted `state.pid`; prove `plan.init_pid` is still the live init inside `identity.cgroup`.
+            let init_pidfd = pidfd_open(plan.init_pid).map_err(|_| "plan_stale")?;
+            if plan::ticks(&self.proc, plan.init_pid).ok() != Some(plan.init_start_ticks)
+                || !alive(&init_pidfd)
+                || !plan::in_cgroup(&self.proc, plan.init_pid, &identity.cgroup)
+            {
+                return Err("plan_stale");
+            }
         }
         let mut targets = Vec::with_capacity(plan.processes.len());
         for process in &plan.processes {
@@ -477,19 +627,24 @@ impl Power {
     }
 
     /// Unfreeze through Incus with its short bounds, then wait for the kernel to thaw. A replacement container is never unfrozen.
-    fn unfreeze(api: &dyn Api, id: &str, slept: &Instance, root: &Path) -> io::Result<()> {
-        let live = api.instance(id)?;
-        let Some(live) = live.filter(|l| l.incarnation == slept.incarnation) else {
+    fn unfreeze(
+        api: &dyn Api,
+        id: &str,
+        slept: &Instance,
+        identity: &Identity,
+        root: &Path,
+    ) -> io::Result<()> {
+        if plan::cgroup_identity(root).ok() != Some((identity.device, identity.inode)) {
             return Err(invalid("instance.container_start_failed"));
-        };
-        if live.status == "frozen" {
-            // A lost response is judged by the state read below.
-            let _ = api.change(&live, "unfreeze");
         }
-        let resumed = api.instance(id)?;
-        if !matches!(&resumed, Some(l) if l.incarnation == slept.incarnation && l.status == "running")
-        {
-            return Err(invalid("instance.container_start_failed"));
+        // When Incus confirms the unfreeze operation, check kernel thaw directly without an extra Incus GET; only a
+        // failed or lost change falls back to reading instance state back from Incus.
+        if api.change(slept, "unfreeze").is_err() {
+            let resumed = api.instance_in(&slept.project, &slept.name, id)?;
+            if !matches!(&resumed, Some(l) if l.incarnation == slept.incarnation && l.status == "running")
+            {
+                return Err(invalid("instance.container_start_failed"));
+            }
         }
         // liblxc can report running before the kernel thaw lands; one that never lands is the lost-freeze case.
         let thaw = Instant::now();

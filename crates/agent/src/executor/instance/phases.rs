@@ -242,6 +242,8 @@ fn seconds(since: Instant) -> f64 {
 #[derive(Debug)]
 pub struct CreatePlan<'a> {
     pub instance_id: u64,
+    /// The default Instance this copy's seed came from; `None` for a default.
+    pub source_instance_id: Option<u64>,
     pub steps: &'a [Step],
     /// A Project's default takes its seed.
     pub seed: bool,
@@ -291,7 +293,20 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     } else {
         None
     };
-    let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    let inherit_from = (!plan.attachments)
+        .then_some(plan.source_instance_id)
+        .flatten();
+    let steps = phases.run("steps", || {
+        steps(
+            m,
+            plan.instance_id,
+            inherit_from,
+            plan.attachments,
+            plan.steps,
+            &[],
+            &commit,
+        )
+    })?;
     cancellation::checkpoint()?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
@@ -360,6 +375,9 @@ pub struct DeployPlan<'a> {
     /// The commit to deploy; none deploys the branch head.
     pub commit: Option<&'a str>,
     pub steps: &'a [Step],
+    /// Setup step names whose records stay in `.git/orbit-deploy-steps/done` so copies from the retaken seed can
+    /// inherit them when their inputs did not change.
+    pub preserve_step_records: &'a [String],
     pub php_index: IndexPolicy,
     /// The Instance's database or WebSocket attachments leave for the seed retake and come back before units restart.
     pub attachments: bool,
@@ -445,7 +463,17 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
             "phases": phases.into_value(),
         }));
     };
-    let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    let steps = phases.run("steps", || {
+        steps(
+            m,
+            plan.instance_id,
+            None,
+            plan.attachments,
+            plan.steps,
+            plan.preserve_step_records,
+            &commit,
+        )
+    })?;
     cancellation::checkpoint()?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
@@ -487,17 +515,36 @@ fn php_index(
     })
 }
 
-/// The record a setup step leaves when it passes: the SHA-256 of the Instance, the command, and its inputs' object IDs
-/// at `HEAD`, or the commit when it names no inputs (Orbit's `command_digest` and input IDs). None when an input is
+/// The record a setup step leaves when it passes: the SHA-256 of the Instance, whether attachments were present, the
+/// command, and its inputs' object IDs at `HEAD` (or the commit when it names no inputs). None when an input is
 /// missing at the commit: the step then always runs.
+#[cfg(test)]
 pub fn step_digest(
     instance_id: u64,
     step: &Step,
     commit: &str,
     ids: &[Option<String>],
 ) -> Option<String> {
+    step_digest_for(instance_id, false, step, commit, ids)
+}
+
+/// [`step_digest`] parameterized by whether database/WebSocket attachments were active when the step ran.
+///
+/// Leaving `attached == false` preserves the exact historical digest format; setting `attached == true` separates
+/// records written against an attached external database so a seed copy without attachments never falsely inherits
+/// them.
+pub fn step_digest_for(
+    instance_id: u64,
+    attached: bool,
+    step: &Step,
+    commit: &str,
+    ids: &[Option<String>],
+) -> Option<String> {
     let mut h = Sha256::new();
     h.update(format!("instance {instance_id}\n"));
+    if attached {
+        h.update("attachments 1\n");
+    }
     h.update(format!("command {}\n", hex(&Sha256::digest(&step.command))));
     if step.inputs.is_empty() {
         h.update(format!("commit {commit}\n"));
@@ -514,31 +561,58 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Runs each step whose record does not match, in order. A step's old record goes before it runs and its new one is
-/// written after it passed, so a step that failed or was cut off runs again. Answers each step's outcome.
+/// written after it passed, so a step that failed or was cut off runs again. When `inherit_from` names the seed's
+/// default Instance (a copy with no attached databases), a step with explicit `inputs` whose seed record matches is
+/// skipped without writing to disk. Answers each step's outcome.
 fn steps(
     m: &mut impl Machine,
     instance_id: u64,
+    inherit_from: Option<u64>,
+    attached: bool,
     steps: &[Step],
+    preserve: &[String],
     commit: &str,
 ) -> Result<Outcome<Value>, ActionError> {
-    let names: Vec<String> = steps.iter().map(|s| s.name.clone()).collect();
+    let mut keep: Vec<String> = steps.iter().map(|s| s.name.clone()).collect();
+    for name in preserve {
+        if !keep.contains(name) {
+            keep.push(name.clone());
+        }
+    }
+    let mut unique_paths: Vec<String> = Vec::new();
+    for step in steps {
+        for path in &step.inputs {
+            if !unique_paths.contains(path) {
+                unique_paths.push(path.clone());
+            }
+        }
+    }
+    let input_map: std::collections::BTreeMap<String, Option<String>> = if unique_paths.is_empty() {
+        std::collections::BTreeMap::new()
+    } else {
+        let resolved = m.input_ids(&unique_paths)?;
+        unique_paths.into_iter().zip(resolved).collect()
+    };
     let mut report = Vec::new();
     let mut ran = false;
     for step in steps {
         cancellation::checkpoint()?;
-        let ids = if step.inputs.is_empty() {
-            Vec::new()
-        } else {
-            m.input_ids(&step.inputs)?
-        };
-        let digest = step_digest(instance_id, step, commit, &ids);
+        let ids: Vec<Option<String>> = step
+            .inputs
+            .iter()
+            .map(|path| input_map.get(path).cloned().flatten())
+            .collect();
+        let digest = step_digest_for(instance_id, attached, step, commit, &ids);
+        let inherited = inherit_from
+            .filter(|_| !step.inputs.is_empty())
+            .and_then(|src| step_digest_for(src, false, step, commit, &ids));
         let held = m.step_record(&step.name)?;
-        if digest.is_some() && held == digest {
+        if (digest.is_some() && held == digest) || (inherited.is_some() && held == inherited) {
             progress::report(&format!("step:{}", step.name), "skipped", None, None);
             report.push(json!({"name": step.name, "state": "skipped"}));
             continue;
         }
-        m.set_step_record(&step.name, None, &names)?;
+        m.set_step_record(&step.name, None, &keep)?;
         progress::report(&format!("step:{}", step.name), "running", None, None);
         let t = Instant::now();
         let outcome = m.run_step(step);
@@ -557,7 +631,7 @@ fn steps(
             continue;
         }
         progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
-        m.set_step_record(&step.name, digest.as_deref(), &names)?;
+        m.set_step_record(&step.name, digest.as_deref(), &keep)?;
         let mut entry = json!({"name": step.name, "state": "done", "seconds": secs});
         if !step.required {
             entry["exit_code"] = json!(0);
@@ -701,6 +775,7 @@ mod tests {
         /// Whether the attachments were in the container when each setup step ran.
         steps_attached: Vec<bool>,
         github_configurations: usize,
+        input_id_calls: usize,
         index_pending: bool,
         step_exits: BTreeMap<String, i64>,
         /// Whether the attachments were in the container when each snapshot was taken.
@@ -821,6 +896,7 @@ mod tests {
             Ok(json!({"removed": 0}))
         }
         fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
+            self.input_id_calls += 1;
             Ok(paths.iter().map(|p| self.inputs.get(p).cloned()).collect())
         }
         fn step_record(&mut self, name: &str) -> Result<Option<String>, ActionError> {
@@ -950,6 +1026,7 @@ mod tests {
     fn plan(steps: &[Step]) -> CreatePlan<'_> {
         CreatePlan {
             instance_id: 3,
+            source_instance_id: None,
             steps,
             seed: true,
             php_index: IndexPolicy::Skip,
@@ -1296,6 +1373,7 @@ mod tests {
             branch: "main",
             commit: None,
             steps,
+            preserve_step_records: &[],
             php_index: IndexPolicy::Skip,
             attachments: false,
         }
@@ -1574,10 +1652,157 @@ mod tests {
         assert_eq!(a, step_digest(3, &s[0], "c2", &[Some("lock1".into())]));
         assert_ne!(a, step_digest(3, &s[0], "c1", &[Some("lock2".into())]));
         assert_ne!(a, step_digest(4, &s[0], "c1", &[Some("lock1".into())]));
+        assert_ne!(
+            a,
+            step_digest_for(3, true, &s[0], "c1", &[Some("lock1".into())])
+        );
         assert_eq!(step_digest(3, &s[0], "c1", &[None]), None);
         assert_ne!(
             step_digest(3, &s[2], "c1", &[]),
             step_digest(3, &s[2], "c2", &[])
+        );
+    }
+
+    #[test]
+    fn a_seed_copy_inherits_matching_input_gated_step_records_and_runs_unscoped_steps() {
+        let steps = steps();
+        let mut default = fresh();
+        create(&mut default, &plan(&steps)).unwrap();
+
+        // Simulate cloning the seed snapshot into copy instance 9: inherits files and step records.
+        let mut copy = fresh();
+        copy.records = default.records.clone();
+        let copy_plan = CreatePlan {
+            instance_id: 9,
+            source_instance_id: Some(3),
+            steps: &steps,
+            seed: false,
+            php_index: IndexPolicy::Skip,
+            attachments: false,
+        };
+        let out = create(&mut copy, &copy_plan).unwrap();
+        let states: Vec<_> = out["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("composer", "skipped"),
+                ("npm", "skipped"),
+                ("migrate", "done"),
+            ]
+        );
+        // Batched input resolution: one `input_ids` call across both composer and npm.
+        assert_eq!(copy.input_id_calls, 1);
+        assert!(!copy.calls.contains(&"step:composer".to_owned()));
+        assert!(!copy.calls.contains(&"step:npm".to_owned()));
+        assert!(copy.calls.contains(&"step:migrate".to_owned()));
+
+        // If an input changed on the copy's branch, that step runs while unchanged ones still skip.
+        let mut branch_copy = fresh();
+        branch_copy.records = default.records.clone();
+        branch_copy
+            .inputs
+            .insert("package.json".into(), "pkg2".into());
+        let out = create(&mut branch_copy, &copy_plan).unwrap();
+        let states: Vec<_> = out["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("composer", "skipped"),
+                ("npm", "done"),
+                ("migrate", "done"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_seed_copy_with_attachments_or_from_attached_seed_does_not_inherit_step_records() {
+        let steps = steps();
+        let mut unattached_default = fresh();
+        create(&mut unattached_default, &plan(&steps)).unwrap();
+
+        // Copy attaches its own DB: never skips inherited records.
+        let mut attached_copy = fresh();
+        attached_copy.records = unattached_default.records.clone();
+        let out = create(
+            &mut attached_copy,
+            &CreatePlan {
+                instance_id: 9,
+                source_instance_id: Some(3),
+                steps: &steps,
+                seed: false,
+                php_index: IndexPolicy::Skip,
+                attachments: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            out["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["state"] == "done")
+        );
+
+        // Default ran steps while attached to an external DB: unattached copy must not inherit them.
+        let mut attached_default = fresh();
+        create(&mut attached_default, &attaching(&steps)).unwrap();
+        let mut unattached_copy = fresh();
+        unattached_copy.records = attached_default.records.clone();
+        let out = create(
+            &mut unattached_copy,
+            &CreatePlan {
+                instance_id: 10,
+                source_instance_id: Some(3),
+                steps: &steps,
+                seed: false,
+                php_index: IndexPolicy::Skip,
+                attachments: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            out["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["state"] == "done")
+        );
+    }
+
+    #[test]
+    fn a_deploy_preserves_setup_step_records_not_in_dev_deploy_steps() {
+        let setup_steps = steps();
+        let mut m = fresh();
+        create(&mut m, &plan(&setup_steps)).unwrap();
+        assert!(m.records.contains_key("npm"));
+
+        // Dev deploy only runs composer + migrate, but preserves setup step `npm`.
+        let dev_steps = vec![setup_steps[0].clone(), setup_steps[2].clone()];
+        let preserve = vec!["composer".into(), "npm".into(), "migrate".into()];
+        m.origin = "c2".into();
+        let deploy_plan = DeployPlan {
+            instance_id: 3,
+            branch: "main",
+            commit: None,
+            steps: &dev_steps,
+            preserve_step_records: &preserve,
+            php_index: IndexPolicy::Skip,
+            attachments: false,
+        };
+        deploy(&mut m, &deploy_plan).unwrap();
+        assert!(
+            m.records.contains_key("npm"),
+            "dev deploy must not prune active setup-step records"
         );
     }
 

@@ -53,7 +53,7 @@ sequenceDiagram
     %%> - `checkout`: fetches the branch into the node's mirror, pushes a bundle to `/srv/workspace` as `agent`, checks out the branch, and writes the checkout mark
     %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
     %%> - `attach` (with `databases`): opens the container's network ACL to the attached servers and writes their `<PREFIX>_*` keys into `.env`, so setup steps (such as `php artisan db:seed`) run against the attached databases
-    %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches
+    %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches (unattached copies inherit matching input-gated step records from an unattached `default` seed)
     %%> - `processes` and `start`: installs systemd Process units, removes other units, starts FrankenPHP on port `8080` (CLI uses static PHP) and desired Processes, and waits until active
     %%> - `seed` (`default` only): stops active units, takes the attachments out (their `.env` lines, Laravel's cached configuration, and the ACL), writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, attaches again, renames to `seed-{commit}`, starts units again, and removes older seeds; the seed holds no live database credential
     %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
@@ -72,19 +72,19 @@ sequenceDiagram
       G->>D: Save container, Processes, seed, attachments, and checkpoint<br/>address · branch · starting_commit · database_connection_targets · create.container
       %%> What it does:
       %%> - saves container metadata, Processes, Conn environment ID, seed, each attachment and its encrypted keys, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup; a Gateway stop mid-attach resends the same order, which continues on the node
+      opt Instance has a reserved Route
+        G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
+        N->>A: Converge web server sites
+        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        N-->>G: Deliver receipt
+        G->>D: Mark Route active and checkpoint<br/>create.route
+      end
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
       %%> - records one Schedule per Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
-      opt Instance has a reserved Route
-        G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
-        N->>A: Converge web server sites
-        A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
-        N-->>G: Deliver receipt
-        G->>D: Mark Route active
-      end
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
       %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)

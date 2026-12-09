@@ -20,6 +20,22 @@ const WALK_LIMIT: usize = 1_000_000;
 /// Maximum lock wait in milliseconds (5 minutes).
 const MAX_LOCK_WAIT_MS: u64 = 300_000;
 
+/// Reads the commit ID `HEAD` points to in `worktree`, or `None` when `HEAD` is unborn.
+///
+/// # Errors
+///
+/// Returns `git.input_invalid` for an invalid work tree path or `git.checkout_failed` if Git fails.
+pub fn head_commit(
+    system: &NodeSystem,
+    worktree: &str,
+    guest: Option<&crate::At>,
+) -> Result<Option<String>, Failure> {
+    let tree = path(worktree, "worktree")?;
+    crate::trustable(guest, &tree)?;
+    let system = &system.targeted(guest, None)?;
+    head(system, &tree)
+}
+
 /// Initializes a development Instance's work tree before its first bundle arrives.
 ///
 /// # Errors
@@ -392,7 +408,9 @@ pub fn checkout(system: &NodeSystem, input: &CheckoutInput) -> Result<CheckedOut
         ));
     }
     // No step runs while another repository sits anywhere below the work tree's root.
-    nested_repositories(system, &tree)?;
+    // Capture the guest disk listing once and reuse it for every pre-switch tree guard.
+    let disk = system.listing(&tree, WALK_LIMIT)?;
+    nested_repositories_with(system, &tree, disk.as_ref())?;
     // `recreate` reads its destination and its start before anything changes.
     let recreated = recreate_plan(system, &tree, input, wanted, start, reset)?;
     if let Some(revision) = &input.from_checkout {
@@ -406,12 +424,20 @@ pub fn checkout(system: &NodeSystem, input: &CheckoutInput) -> Result<CheckedOut
     }
     if let Some(reset) = reset {
         // The reset's target is checked before the switch moves anything.
-        guard_tree(system, &tree, reset)?;
+        guard_tree(system, &tree, reset, disk.as_ref())?;
     }
     let expected = reset.or_else(|| recreated.as_ref().map(|plan| plan.commit.as_str()));
     let changes = match &recreated {
-        Some(plan) => recreate(system, &tree, wanted, plan)?,
-        None => switch(system, &tree, wanted, start, rename_from)?,
+        Some(plan) => recreate(system, &tree, wanted, plan, disk.as_ref(), reset)?,
+        None => switch(
+            system,
+            &tree,
+            wanted,
+            start,
+            rename_from,
+            disk.as_ref(),
+            reset,
+        )?,
     };
     after_switch(system, &tree, wanted, reset, expected, input, changes)
 }
@@ -455,7 +481,7 @@ fn after_switch(
 ) -> Result<CheckedOut, Failure> {
     if let Some(reset) = reset {
         if head(system, tree)?.as_deref() != Some(reset) || dirty(system, tree)? {
-            guard_tree(system, tree, reset)?;
+            guard_tree(system, tree, reset, None)?;
             system.text(
                 CODE,
                 tree,
@@ -508,6 +534,8 @@ fn switch(
     wanted: &str,
     start: Option<&str>,
     rename_from: Option<&str>,
+    disk: Option<&Disk>,
+    guarded_commit: Option<&str>,
 ) -> Result<u32, Failure> {
     let current = head_branch(system, CODE, tree)?;
     let exists = resolve(system, CODE, tree, &format!("refs/heads/{wanted}"))?.is_some();
@@ -536,11 +564,19 @@ fn switch(
             .ok_or_else(|| Failure::new(CODE, "the branch is missing and no start is given"))?
             .to_owned()
     };
-    if start.is_some_and(|start| start.starts_with("refs/")) && !exists {
-        resolve(system, CODE, tree, &target)?
-            .ok_or_else(|| Failure::new(CODE, "start names no ref"))?;
+    let resolved_start = if start.is_some_and(|start| start.starts_with("refs/")) && !exists {
+        Some(
+            resolve(system, CODE, tree, &target)?
+                .ok_or_else(|| Failure::new(CODE, "start names no ref"))?,
+        )
+    } else {
+        None
+    };
+    let already_guarded = guarded_commit
+        .is_some_and(|guarded| resolved_start.as_deref() == Some(guarded) || target == guarded);
+    if !already_guarded {
+        guard_tree(system, tree, &target, disk)?;
     }
-    guard_tree(system, tree, &target)?;
     if exists {
         system.text(
             CODE,
@@ -636,11 +672,15 @@ fn recreate(
     tree: &Path,
     wanted: &str,
     plan: &Recreate,
+    disk: Option<&Disk>,
+    guarded_commit: Option<&str>,
 ) -> Result<u32, Failure> {
     if plan.repeat {
         return Ok(0);
     }
-    guard_tree(system, tree, &plan.commit)?;
+    if guarded_commit != Some(plan.commit.as_str()) {
+        guard_tree(system, tree, &plan.commit, disk)?;
+    }
     system.text(
         CODE,
         tree,
@@ -673,7 +713,12 @@ fn kind(tree: &Path, disk: Option<&Disk>, relative: &[u8]) -> Result<Option<bool
 /// target and of the index, the disk must hold no folder there, and no file the index lacks. For every folder the target
 /// needs, the disk must hold a folder that is no repository, nothing, or a file the index tracks. A submodule in the target
 /// or the index refuses. Paths that only share a folder are no collision.
-fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Failure> {
+fn guard_tree(
+    system: &NodeSystem,
+    tree: &Path,
+    target: &str,
+    cached_disk: Option<&Disk>,
+) -> Result<(), Failure> {
     let refused = |detail: &str| Err(Failure::new(REFUSED, detail.to_owned()));
     let listed = system.bytes(
         CODE,
@@ -688,7 +733,13 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
         ],
     )?;
     let staged = system.bytes(CODE, tree, &["ls-files", "-z", "--stage"])?;
-    let disk = system.listing(tree, WALK_LIMIT)?;
+    let owned_disk;
+    let disk = if let Some(cached) = cached_disk {
+        Some(cached)
+    } else {
+        owned_disk = system.listing(tree, WALK_LIMIT)?;
+        owned_disk.as_ref()
+    };
     let mut wanted = Vec::new();
     for entry in entries(&listed) {
         let (meta, path) = split_tab(entry)?;
@@ -706,7 +757,7 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
         tracked.insert(path);
     }
     for path in wanted.iter().chain(tracked.iter()) {
-        match kind(tree, disk.as_ref(), path)? {
+        match kind(tree, disk, path)? {
             Some(true) => {
                 return refused("a folder sits at a path the work tree tracks or the target holds")
             }
@@ -718,7 +769,7 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
     }
     let folders: HashSet<&[u8]> = wanted.iter().flat_map(|path| ancestors(path)).collect();
     for folder in folders {
-        match kind(tree, disk.as_ref(), folder)? {
+        match kind(tree, disk, folder)? {
             Some(false) if !tracked.contains(folder) => {
                 return refused("an untracked file sits where the target needs a folder")
             }
@@ -756,9 +807,13 @@ fn repository(folder: &Path) -> bool {
 /// Refuses (`git.nested_repository`) when any folder below the work tree's root, tracked or untracked, ignored or not, is
 /// another repository. The walk reads the disk, never follows a link, and skips only the root's own `.git`. A tree too
 /// large to walk refuses too.
-pub(crate) fn nested_repositories(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
-    if let Some(disk) = system.listing(tree, WALK_LIMIT)? {
-        return nested_in(&disk);
+fn nested_repositories_with(
+    _system: &NodeSystem,
+    tree: &Path,
+    disk: Option<&Disk>,
+) -> Result<(), Failure> {
+    if let Some(disk) = disk {
+        return nested_in(disk);
     }
     let failed = |error: std::io::Error| Failure::new(CODE, error.to_string());
     let mut pending = vec![tree.to_path_buf()];
@@ -1055,5 +1110,27 @@ mod lock_tests {
         .expect_err("staged dirty");
         assert_eq!(err.code, "git.checkout_changed");
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), c1);
+    }
+
+    #[test]
+    fn head_commit_reads_commit_or_none_when_unborn() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let tree = dir.path().join("work");
+        std::fs::create_dir(&tree).expect("work");
+        git(&tree, &["init", "--quiet", "-b", "main"]);
+        let system = crate::NodeSystem::new();
+        let path = tree.to_str().expect("utf8");
+        assert_eq!(
+            super::head_commit(&system, path, None).expect("unborn"),
+            None
+        );
+        std::fs::write(tree.join("a.txt"), "one\n").expect("write");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "c1"]);
+        let c1 = git(&tree, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            super::head_commit(&system, path, None).expect("committed"),
+            Some(c1)
+        );
     }
 }

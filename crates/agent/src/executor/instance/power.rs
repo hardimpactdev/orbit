@@ -185,6 +185,70 @@ fn live_power_id(name: &str) -> Result<&str, String> {
         .ok_or_else(|| "invalid live release name".into())
 }
 
+fn prep_power_id(instance_id: u64) -> String {
+    format!("prepare-{instance_id}")
+}
+
+/// Freezes a production preparation container into swap, or stops it when swap is absent or full.
+pub(super) fn sleep_preparation(
+    settings: &Settings,
+    instance_id: u64,
+) -> Result<orbit_power::Receipt, String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .sleep(&id, orbit_proto::action::INSTANCE_DEPLOY)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Resumes a frozen production preparation container and restores its swap limits.
+pub(super) fn resume_preparation(
+    settings: &Settings,
+    instance_id: u64,
+) -> Result<orbit_power::WakeReceipt, String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .wake(&id, WebProbe::NotConfigured, None)
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// Drops saved power state for a stopped or deleted preparation container.
+pub(super) fn discard_preparation(settings: &Settings, instance_id: u64) -> Result<(), String> {
+    let id = prep_power_id(instance_id);
+    let power = power(settings)?;
+    locked(power, &id, || {
+        power
+            .discard_stopped(&id)
+            .map_err(|error| error.to_string())
+    })?;
+    match std::fs::remove_dir(format!("{}/power/{id}", settings.state)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove preparation sleep state: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Drops saved power state for a stopped or deleted release container.
+pub(super) fn discard_release(settings: &Settings, name: &str) -> Result<(), String> {
+    let id = live_power_id(name)?;
+    let power = power(settings)?;
+    locked(power, id, || {
+        power.discard_stopped(id).map_err(|error| error.to_string())
+    })?;
+    match std::fs::remove_dir(format!("{}/power/{id}", settings.state)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove release sleep state: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Resumes a frozen release and restores its swap limits while the caller holds its release lock.
 pub(super) fn resume_release(
     settings: &Settings,
@@ -208,7 +272,21 @@ pub(in crate::executor) fn wake_live(
     live: &super::Live,
     ready: Option<Duration>,
 ) -> Result<orbit_power::WakeReceipt, String> {
-    let receipt = resume_release(&ctx.roles, &live.name, WebProbe::Required, ready)?;
+    wake_live_with_ready(ctx, instance_id, live, WebProbe::Required, ready, None)
+}
+
+fn wake_live_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    live: &super::Live,
+    probe: WebProbe,
+    ready: Option<Duration>,
+    on_ready: Option<&mut dyn FnMut()>,
+) -> Result<orbit_power::WakeReceipt, String> {
+    let receipt = resume_release(&ctx.roles, &live.name, probe, ready)?;
+    if let Some(cb) = on_ready {
+        cb();
+    }
     swap(&ctx.roles, instance_id, false)?;
     Ok(receipt)
 }
@@ -377,24 +455,24 @@ pub enum Visitors {
 /// container, or discards stale sleep state and boots a Stopped one, then finishes the wake to close swap limits.
 /// Either way the running container passes `check` (its recorded address) before the wake stands; a container that
 /// fails it is parked (`park`: stopped) so it never serves at a wrong address and the next wake boots and checks it
-/// again. Answers `("resumed"|"booted", receipt)`.
+/// again. Answers `("resumed"|"booted", outcome)`.
 fn wake_with<T>(
-    mut wake_once: impl FnMut() -> Result<T, String>,
+    mut wake_once: impl FnMut(bool) -> Result<T, String>,
     boot: impl FnOnce() -> Result<(), String>,
-    check: impl FnOnce() -> Result<(), String>,
+    check: impl FnOnce(Option<&T>) -> Result<(), String>,
     park: impl FnOnce(),
 ) -> Result<(&'static str, T), String> {
-    match wake_once() {
-        Ok(receipt) => {
-            check().inspect_err(|_| park())?;
-            Ok(("resumed", receipt))
+    match wake_once(false) {
+        Ok(outcome) => {
+            check(Some(&outcome)).inspect_err(|_| park())?;
+            Ok(("resumed", outcome))
         }
         // Sleep stopped a container whose memory did not fit in swap: boot it, then finish the wake.
         Err(e) if e == "instance.container_stopped" => {
             boot()?;
-            check().inspect_err(|_| park())?;
-            let receipt = wake_once()?;
-            Ok(("booted", receipt))
+            check(None).inspect_err(|_| park())?;
+            let outcome = wake_once(true)?;
+            Ok(("booted", outcome))
         }
         Err(e) => Err(e),
     }
@@ -409,6 +487,15 @@ fn wake_container(
     ctx: &Context,
     instance_id: u64,
     wake: Wake<'_>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    wake_container_with_ready(ctx, instance_id, wake, None)
+}
+
+fn wake_container_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    wake: Wake<'_>,
+    on_ready: Option<&mut dyn FnMut()>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
@@ -426,15 +513,23 @@ fn wake_container(
             }
             (current, staged) => current.or(staged),
         };
+        let strict_probe = if wake.probe == WebProbe::NotConfigured {
+            WebProbe::NotConfigured
+        } else {
+            WebProbe::Required
+        };
         let resume = |probe| {
             power
-                .wake(&id, probe, wake.ready)
+                .wake_network(&id, probe, wake.ready)
                 .map_err(|e| e.to_string())
         };
         let woke = wake_with(
-            || {
+            |booted| {
                 resume(if env.is_some() || websocket_env.is_some() {
                     WebProbe::NotConfigured
+                } else if booted {
+                    // A freshly booted container must pass a full HTTP readiness probe before visitors reach it.
+                    strict_probe
                 } else {
                     wake.probe
                 })
@@ -447,13 +542,22 @@ fn wake_container(
                     super::pin_address(&project, &name, ip)?;
                 }
                 start_container(&project, &name, None)?;
-                if wake.probe == WebProbe::Required && wake.pin.is_none() {
+                if wake.probe != WebProbe::NotConfigured && wake.pin.is_none() {
                     address(&project, &name)?;
                 }
                 Ok(())
             },
-            || match wake.pin {
-                Some(ip) => check_address(&project, &name, ip),
+            |outcome| match wake.pin {
+                Some(ip) => match outcome {
+                    Some(outcome) => check_address_from(
+                        &project,
+                        &name,
+                        ip,
+                        outcome.address,
+                        outcome.pinned_address.as_deref(),
+                    ),
+                    None => check_address(&project, &name, ip),
+                },
                 None => Ok(()),
             },
             || {
@@ -464,10 +568,7 @@ fn wake_container(
                 }
             },
         );
-        let woke = woke.and_then(|(how, receipt)| {
-            if how == "resumed" {
-                super::rebind::sync_running_model_env(ctx, &project, &name)?;
-            }
+        let woke = woke.and_then(|(how, outcome)| {
             if env.is_some() || websocket_env.is_some() {
                 wait_systemd(&project, &name)?;
             }
@@ -479,19 +580,35 @@ fn wake_container(
                 apply_dev_env(ctx, instance_id, &project, &name, env)?;
             }
             if env.is_some() || websocket_env.is_some() {
-                resume(wake.probe)?;
+                resume(strict_probe)?;
             }
-            Ok((how, receipt))
+            Ok((how, outcome.receipt))
         });
         match woke {
-            Ok(woke) => {
+            Ok((how, receipt)) => {
                 if env.is_some() {
                     pending::drop_kept(&ctx.roles, instance_id)?;
+                }
+                // Release held visits immediately once the container is awake and web-ready; keep the power and
+                // instance locks while swapping Caddy back and reconciling background config so no sleep can interleave.
+                let released_early = on_ready.is_some();
+                if let Some(cb) = on_ready {
+                    cb();
                 }
                 if wake.visitors == Visitors::Release {
                     swap(&ctx.roles, instance_id, false)?;
                 }
-                Ok(woke)
+                if how == "resumed"
+                    && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
+                {
+                    if released_early {
+                        // Visits are already serving and Caddy is swapped; do not suppress the Awake notice.
+                        tracing::warn!(instance_id, %error, "sync running model env after wake failed");
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Ok((how, receipt))
             }
             Err(error) => {
                 // The container got a newer file than the one it holds only if the write ran; keep it for the next wake.
@@ -579,6 +696,33 @@ fn check_address(project: &str, name: &str, ip: &str) -> Result<(), String> {
     super::pin_address(project, name, ip)
 }
 
+/// Verifies `ip` and its NIC pin using the network state already read during `orbit_power::Power::wake_network`,
+/// falling back to [`check_address`] / [`super::pin_address`] only when the container lacked an address or pin.
+fn check_address_from(
+    project: &str,
+    name: &str,
+    ip: &str,
+    observed: Option<std::net::IpAddr>,
+    pinned: Option<&str>,
+) -> Result<(), String> {
+    if let Some(got) = observed {
+        let got = got.to_string();
+        if got != ip {
+            return Err(format!(
+                "instance.address_changed: container {name} came up with {got}, not {ip}"
+            ));
+        }
+        return match pinned {
+            Some(reserved) if reserved == ip => Ok(()),
+            Some(other) => Err(format!(
+                "instance.address_changed: container {name} reserves {other}, not {ip}"
+            )),
+            None => super::pin_address(project, name, ip),
+        };
+    }
+    check_address(project, name, ip)
+}
+
 /// Wakes an existing development container through `orbit_power` (unfreezing a Frozen container, or discarding stale
 /// sleep state and booting a Stopped one) without requiring the app's HTTP port to answer, swaps its sites back, then
 /// waits until systemd inside the container is ready. `pin` names the address a boot reserves and must keep, as
@@ -638,24 +782,40 @@ fn wake_selected(
     production: bool,
     wake: Wake<'_>,
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    wake_selected_with_ready(ctx, instance_id, production, wake, None)
+}
+
+fn wake_selected_with_ready(
+    ctx: &Context,
+    instance_id: u64,
+    production: bool,
+    wake: Wake<'_>,
+    on_ready: Option<&mut dyn FnMut()>,
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     if production {
         let live = super::live(ctx, instance_id)
             .map_err(|error| error.to_string())?
             .ok_or("instance has no live release")?;
-        return wake_live(ctx, instance_id, &live, wake.ready).map(|receipt| ("resumed", receipt));
+        return wake_live_with_ready(ctx, instance_id, &live, wake.probe, wake.ready, on_ready)
+            .map(|receipt| ("resumed", receipt));
     }
-    wake_container(ctx, instance_id, wake)
+    wake_container_with_ready(ctx, instance_id, wake, on_ready)
 }
 
 /// The agent's own wake on a visit to `wake.sock`, under Instance `instance_id`'s order hold, so it never runs beside an
-/// order of the Instance. Answers whether it woke the Instance: an Instance whose sites no longer point at
-/// `wake.sock` (another wake, or a transfer, came first) is left as it is.
-pub fn wake_on_visit(
+/// order of the Instance. Calls `on_ready` with the container's `host:port` upstream as soon as the container is awake
+/// and web-ready (before swapping Caddy back and reconciling background config). The returned guard `G` stays alive
+/// until post-wake cleanup finishes and drops before `instance_lock` is released, so callers can serve concurrent visits
+/// directly without racing a subsequent sleep. Answers whether it woke the Instance.
+pub fn wake_on_visit<G>(
     ctx: &Context,
     instance_id: u64,
+    on_ready: impl FnOnce(String) -> G,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
     let mut order = crate::executor::instance_lock::hold(instance_id);
-    let (sleeping, address, production) = caddy::block_on(async {
+    // Declared after `order` so `G` always drops before `instance_lock` is released.
+    let mut _ready_guard: Option<G> = None;
+    let (sleeping, address, upstream, production) = caddy::block_on(async {
         let held = crate::executor::roles::caddy::node(&ctx.roles)
             .hold()
             .await?;
@@ -665,9 +825,20 @@ pub fn wake_on_visit(
             .values()
             .find_map(|site| site.dev_address(instance_id))
             .map(str::to_owned);
+        let upstream = if let Some(live) = state.releases.get(&instance_id) {
+            Some(live.address.clone())
+        } else {
+            state
+                .sites
+                .values()
+                .filter(|s| s.instance() == Some(instance_id))
+                .find_map(|s| s.upstream.as_deref().and_then(|u| Dial::from_url(u).ok()))
+                .map(|dial| dial.address)
+        };
         Ok::<_, String>((
             state.sleeping.contains_key(&instance_id),
             address,
+            upstream,
             state.releases.contains_key(&instance_id),
         ))
     })??;
@@ -675,19 +846,34 @@ pub fn wake_on_visit(
         // HTTP activity comes from Caddy. Calendar wakes add no activity of their own.
         order.preserve_activity();
     }
+    let upstream = upstream.ok_or_else(|| {
+        format!("instance.not_routed: Instance {instance_id} has no site on this node")
+    })?;
     if !sleeping {
+        _ready_guard = Some(on_ready(upstream));
         return Ok(None);
     }
     let wake = Wake {
-        probe: WebProbe::Required,
+        // A frozen container's web server is already initialized and the visitor's own HTTP request follows
+        // immediately, so verify TCP readiness on frozen resumes instead of rendering `GET /` twice. Cold boots
+        // still upgrade to `WebProbe::Required`.
+        probe: WebProbe::TcpReady,
         pin: address.as_deref(),
         ..Wake::headless(Visitors::Release)
     };
-    let (how, receipt) = wake_selected(ctx, instance_id, production, wake)?;
+    let mut ready_cb = Some((on_ready, upstream));
+    let mut fire_ready = || {
+        if let Some((cb, addr)) = ready_cb.take() {
+            _ready_guard = Some(cb(addr));
+        }
+    };
+    let (how, receipt) =
+        wake_selected_with_ready(ctx, instance_id, production, wake, Some(&mut fire_ready))?;
     tracing::info!(
         instance = instance_id,
         wake = how,
         restore = %receipt.restore,
+        restore_us = receipt.restore_us,
         total_us = receipt.total_us,
         "woke a sleeping Instance on a visit"
     );
@@ -958,12 +1144,16 @@ mod tests {
         // and the address is checked.
         let events = RefCell::new(Vec::new());
         let (how, receipt) = wake_with(
-            || Ok("complete"),
+            |booted| {
+                assert!(!booted);
+                Ok("complete")
+            },
             || {
                 events.borrow_mut().push("boot");
                 Ok(())
             },
-            || {
+            |outcome| {
+                assert_eq!(outcome, Some(&"complete"));
                 events.borrow_mut().push("check");
                 Ok(())
             },
@@ -974,15 +1164,17 @@ mod tests {
         assert_eq!(*events.borrow(), ["check"]);
 
         // Stopped-asleep: the first wake discards the stale plan and returns instance.container_stopped; boot starts
-        // the container, the address is checked, and the second wake finishes.
+        // the container, the address is checked, and the second wake finishes with booted=true.
         let events = RefCell::new(Vec::new());
         let stopped = std::cell::Cell::new(true);
         let (how, receipt) = wake_with(
-            || {
+            |booted| {
                 if stopped.get() {
+                    assert!(!booted);
                     events.borrow_mut().push("wake:stopped");
                     Err("instance.container_stopped".into())
                 } else {
+                    assert!(booted);
                     events.borrow_mut().push("wake:finish");
                     Ok("not_needed")
                 }
@@ -992,7 +1184,8 @@ mod tests {
                 stopped.set(false);
                 Ok(())
             },
-            || {
+            |outcome| {
+                assert!(outcome.is_none());
                 events.borrow_mut().push("check");
                 Ok(())
             },
@@ -1008,12 +1201,12 @@ mod tests {
         // Any other error propagates without attempting a boot.
         let mut boots = 0;
         let err = wake_with::<()>(
-            || Err("instance.container_frozen_unmanaged".into()),
+            |_| Err("instance.container_frozen_unmanaged".into()),
             || {
                 boots += 1;
                 Ok(())
             },
-            || panic!("a failed wake checks nothing"),
+            |_| panic!("a failed wake checks nothing"),
             || panic!("a failed wake parks nothing"),
         )
         .unwrap_err();
@@ -1025,12 +1218,12 @@ mod tests {
     /// path and on the running path alike: it never serves at the wrong address, and the next wake boots and checks it.
     #[test]
     fn a_wake_at_another_address_parks_the_container_and_fails() {
-        let changed = || -> Result<(), String> {
+        let changed = |_: Option<&()>| -> Result<(), String> {
             Err("instance.address_changed: container instance-3 came up with 10.253.0.9, not 10.253.0.30".into())
         };
         let events = RefCell::new(Vec::new());
         let err = wake_with(
-            || {
+            |_| {
                 let first = events.borrow().is_empty();
                 events.borrow_mut().push("wake");
                 if first {
@@ -1052,7 +1245,7 @@ mod tests {
 
         let events = RefCell::new(Vec::new());
         let err = wake_with(
-            || {
+            |_| {
                 events.borrow_mut().push("wake");
                 Ok(())
             },
@@ -1063,5 +1256,41 @@ mod tests {
         .unwrap_err();
         assert!(err.starts_with("instance.address_changed"), "{err}");
         assert_eq!(*events.borrow(), ["wake", "park"]);
+    }
+
+    #[test]
+    fn check_address_from_verifies_matching_pinned_address_without_incus() {
+        let ip = "10.253.2.2".parse().unwrap();
+        assert!(
+            check_address_from(
+                "orbit-instances",
+                "instance-11",
+                "10.253.2.2",
+                Some(ip),
+                Some("10.253.2.2")
+            )
+            .is_ok()
+        );
+        let mismatch = check_address_from(
+            "orbit-instances",
+            "instance-11",
+            "10.253.2.9",
+            Some(ip),
+            Some("10.253.2.2"),
+        )
+        .unwrap_err();
+        assert!(
+            mismatch.starts_with("instance.address_changed"),
+            "{mismatch}"
+        );
+        let bad_pin = check_address_from(
+            "orbit-instances",
+            "instance-11",
+            "10.253.2.2",
+            Some(ip),
+            Some("10.253.2.9"),
+        )
+        .unwrap_err();
+        assert!(bad_pin.starts_with("instance.address_changed"), "{bad_pin}");
     }
 }

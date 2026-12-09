@@ -463,8 +463,14 @@ fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(
     wait_systemd(project, name)
 }
 
+/// Whether `systemctl is-system-running --wait` reported a booted systemd ready for unit control.
+fn systemd_state_ready(output: &str) -> bool {
+    matches!(output.trim(), "running" | "degraded")
+}
+
 /// Waits until the container's systemd has booted; `degraded` still counts as up. Right after a start its bus may not
-/// exist yet, and `systemctl` then fails at once instead of waiting: that is retried for up to 90 seconds.
+/// exist yet, and `systemctl is-system-running --wait` then exits immediately with `offline` or a bus connect error:
+/// retry until it reports `running` or `degraded`, or the 90-second deadline expires.
 fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -472,14 +478,23 @@ fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
             project,
             name,
             90,
-            &["systemctl", "is-system-running", "--wait"],
+            &[
+                "sh",
+                "-c",
+                "state=$(systemctl is-system-running --wait 2>&1 || true); printf '%s' \"$state\"",
+            ],
         ) {
-            Ok(_) => return Ok(()),
-            Err(e) if !e.contains("Failed to connect") => return Ok(()),
+            Ok(state) if systemd_state_ready(&state) => return Ok(()),
+            Ok(state) if Instant::now() >= deadline => {
+                return Err(format!(
+                    "systemd in {name} did not come up within 90s ({})",
+                    state.trim()
+                ));
+            }
             Err(e) if Instant::now() >= deadline => {
                 return Err(format!("systemd in {name} did not come up within 90s: {e}"));
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
 }
@@ -494,7 +509,7 @@ fn address(project: &str, name: &str) -> Result<String, String> {
         if Instant::now() >= deadline {
             return Err(format!("container {name} got no IPv4 address within 60s"));
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -574,15 +589,8 @@ fn checkout(
                 .map_err(git_error)?
         }
         None => {
-            let read = orbit_git::worktree_read(
-                &system,
-                &orbit_git::WorktreeInput::counts(WORKSPACE, Some(at.clone()))
-                    .map_err(git_error)?,
-            )
-            .map_err(git_error)?;
-            let orbit_git::Worktree::Counted {
-                head: Some(head), ..
-            } = read
+            let Some(head) =
+                orbit_git::head_commit(&system, WORKSPACE, Some(&at)).map_err(git_error)?
             else {
                 return Err("the seed's workspace has no commit".into());
             };
@@ -692,39 +700,37 @@ fn bridge_gateway(s: &Settings) -> Result<String, String> {
     incus::bridge_address(&bridge)?.ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
 }
 
-fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for unit in units {
-        loop {
-            if exec(
-                project,
-                name,
-                15,
-                &["systemctl", "is-active", "--quiet", "--", unit],
-            )
-            .is_ok()
-            {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("{unit} did not become active within 30s"));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    Ok(())
-}
+/// Shell script that waits up to 30s until EVERY listed systemd unit is active (`systemctl is-active` with multiple
+/// arguments returns 0 if ANY one unit is active, so each unit must be checked individually).
+const WAIT_ACTIVE_SCRIPT: &str = r#"
+for i in $(seq 1 600); do
+    all=1
+    for u in "$@"; do
+        if ! systemctl is-active --quiet -- "$u"; then
+            all=0
+            break
+        fi
+    done
+    if [ "$all" -eq 1 ]; then
+        exit 0
+    fi
+    sleep 0.05
+done
+for u in "$@"; do
+    if ! systemctl is-active --quiet -- "$u"; then
+        printf '%s did not become active within 30s\n' "$u" >&2
+        exit 1
+    fi
+done
+"#;
 
-fn wait_port(project: &str, name: &str, port: u16) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let probe = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
-    while exec(project, name, 10, &["bash", "-c", &probe]).is_err() {
-        if Instant::now() >= deadline {
-            return Err(format!("nothing answers on port {port} within 30s"));
-        }
-        std::thread::sleep(Duration::from_millis(500));
+fn wait_active(project: &str, name: &str, units: &[String]) -> Result<(), String> {
+    if units.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut argv = vec!["sh", "-c", WAIT_ACTIVE_SCRIPT, "sh"];
+    argv.extend(units.iter().map(String::as_str));
+    exec(project, name, 45, &argv).map(drop)
 }
 
 /// One snapshot of the container, `present` or `absent`.
@@ -1185,6 +1191,70 @@ mod tests {
                 .unwrap()
                 .teardown_steps
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn systemd_state_ready_accepts_only_running_or_degraded() {
+        assert!(systemd_state_ready("running\n"));
+        assert!(systemd_state_ready("degraded\n"));
+        assert!(!systemd_state_ready("offline\n"));
+        assert!(!systemd_state_ready("initializing\n"));
+        assert!(!systemd_state_ready("starting\n"));
+        assert!(!systemd_state_ready(
+            "Failed to connect to system scope bus via local transport: No such file or directory\n"
+        ));
+        assert!(!systemd_state_ready(""));
+    }
+
+    #[test]
+    fn wait_active_script_requires_all_units_to_be_active() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake_systemctl = bin.join("systemctl");
+        // Emulates real `systemctl is-active`: returns 0 if ANY passed unit is `a.service`, non-zero if ONLY `b.service`.
+        std::fs::write(
+            &fake_systemctl,
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = \"a.service\" ] && exit 0; done\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let short_script = WAIT_ACTIVE_SCRIPT
+            .replace("seq 1 600", "seq 1 2")
+            .replace("0.05", "0.01");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // Single active unit succeeds.
+        let ok = std::process::Command::new("sh")
+            .args(["-c", &short_script, "sh", "a.service"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+
+        // Active + inactive unit MUST fail (not pass because `a.service` is active).
+        let fail = std::process::Command::new("sh")
+            .args(["-c", &short_script, "sh", "a.service", "b.service"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(!fail.status.success());
+        assert!(
+            String::from_utf8_lossy(&fail.stderr).contains("b.service did not become active"),
+            "{}",
+            String::from_utf8_lossy(&fail.stderr)
         );
     }
 }
