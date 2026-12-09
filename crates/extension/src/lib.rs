@@ -203,6 +203,11 @@ pub trait Extension: Send + Sync + 'static {
     /// These routes are outside the operator API and are responsible for checking their extension switch.
     fn node_routes(&self, _router: &mut laravel::routing::Router) {}
 
+    /// The caller's existing profile for profile-scoped realtime events, when this extension owns profiles.
+    fn realtime_profile<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Migrations for extension-owned tables. The Gateway runs them regardless of the switch.
     /// Use unique names that sort after any migrations they depend on.
     fn migrations(&self) -> Migrations {

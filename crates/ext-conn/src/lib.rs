@@ -13,8 +13,9 @@
 //! | `conn:profile:settings:patch` | `PATCH /conn/profiles/{profile}/settings` | `conn-profile-settings-patch` |
 
 use axum::{Extension as RequestExtension, Json, body::Bytes, extract::Path, http::StatusCode};
+use futures::future::BoxFuture;
 use laravel::{container::Inject, db::Migrations};
-use orbit_extension::{Api, Caller, Extension, Host, Refusal, Registry};
+use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::Value;
 
 mod profiles;
@@ -58,6 +59,10 @@ impl Extension for Conn {
 
     fn migrations(&self) -> Migrations {
         conn_migrations()
+    }
+
+    fn realtime_profile<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(store::binding(node))
     }
 }
 

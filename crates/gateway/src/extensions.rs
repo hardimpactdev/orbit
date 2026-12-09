@@ -21,6 +21,17 @@ pub async fn reconcile_runtime(slug: &str) {
     }
 }
 
+/// Resolves a node's realtime profile through the enabled extensions that own profile data.
+pub(crate) async fn realtime_profile(node: &str) -> crate::api::ApiResult<Option<i64>> {
+    let enabled = crate::db::extensions::enabled().await?;
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Some(profile) = extension.realtime_profile(node).await? {
+            return Ok(Some(profile));
+        }
+    }
+    Ok(None)
+}
+
 /// Dispatches database credential invalidations after the SQLite write has committed.
 pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
     if targets.is_empty() {

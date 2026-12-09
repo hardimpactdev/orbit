@@ -3,47 +3,93 @@
 use std::net::SocketAddr;
 
 use axum::{
+    Extension,
+    body::Bytes,
     extract::ConnectInfo,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use laravel::{container::Inject, http::Request};
+use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, ApiResult, data};
+use super::{ApiError, ApiResult, data, optional_json};
 use crate::AppState;
 use crate::access::Caller;
+use crate::{extensions, realtime};
+
+const AUTH_PATH: &str = "/realtime/auth";
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("realtime:show", "/realtime", show);
-    route.post("realtime:auth", "/realtime/auth", authenticate);
+    route.post("realtime:auth", AUTH_PATH, authenticate);
     route.http_only("realtime:auth");
 }
 
-async fn show(state: Inject<AppState>) -> ApiResult {
+async fn show(state: Inject<AppState>, request: Request) -> ApiResult {
+    let subject = orbit_proto::subject::events_all(&state.subject_prefix);
+    let profile = match request.extension::<Caller>() {
+        Some(caller) => extensions::realtime_profile(&caller.node).await?,
+        None => None,
+    };
     Ok(data(json!({
         "url": state.realtime_url.as_deref(),
-        "subject": orbit_proto::subject::events_all(&state.subject_prefix),
-        "events": crate::realtime::EVENT_TYPES,
+        "subject": subject,
+        "subjects": {
+            "fleet": subject,
+            "profile": profile.map(|id| realtime::profile_subject(&state.subject_prefix, id, ">")),
+        },
+        "auth_endpoint": format!("/api/v1{AUTH_PATH}"),
+        "events": realtime::EVENT_TYPES,
     })))
 }
 
-async fn authenticate(state: Inject<AppState>, request: Request) -> ApiResult<Response> {
-    let (Some(caller), Some(peer)) = (
-        request.extension::<Caller>(),
-        request.extension::<ConnectInfo<SocketAddr>>(),
-    ) else {
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantInput {
+    profile: Option<i64>,
+}
+
+async fn authenticate(
+    state: Inject<AppState>,
+    caller: Option<Extension<Caller>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let (Some(Extension(caller)), Some(Extension(ConnectInfo(peer)))) = (caller, peer) else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "peer.identity_unknown",
             "Active WireGuard peer identity required.",
         ));
     };
+    let input: GrantInput = optional_json(&body).map_err(|_| {
+        ApiError::validation(
+            "body",
+            "Expected a JSON object with an optional profile ID.",
+        )
+    })?;
+    if let Some(profile) = input.profile {
+        if profile <= 0 {
+            return Err(ApiError::validation(
+                "profile",
+                "The profile ID must be positive.",
+            ));
+        }
+        if extensions::realtime_profile(&caller.node).await? != Some(profile) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "realtime.profile_forbidden",
+                "The caller needs an active binding to the requested realtime profile.",
+            ));
+        }
+    }
     let (token, expires_at) = state.nats_keys.mint_realtime_grant(
         &caller.node,
-        peer.0.ip(),
+        peer.ip(),
         &state.subject_prefix,
         chrono::Utc::now().timestamp(),
+        input.profile,
     );
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -175,6 +221,11 @@ mod tests {
         let (status, body) = call(&s, Method::GET, "/api/v1/realtime", None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["subject"], "orbit.events.>");
+        assert_eq!(
+            body["data"]["subjects"],
+            json!({"fleet": "orbit.events.>", "profile": null})
+        );
+        assert_eq!(body["data"]["auth_endpoint"], "/api/v1/realtime/auth");
         assert_eq!(body["data"]["url"], serde_json::Value::Null);
         assert!(
             body["data"]["events"]
@@ -194,6 +245,9 @@ mod tests {
             .app
             .post("/api/v1/realtime/auth")
             .with_ip(crate::api::tests::SERVING_IP)
+            .header("host", "gateway.orbit")
+            .header("origin", "http://gateway.orbit")
+            .header("sec-fetch-site", "same-origin")
             .await;
         let after = chrono::Utc::now().timestamp();
         assert_eq!(response.status(), StatusCode::OK);
@@ -232,15 +286,70 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn realtime_conn_grants_require_the_enabled_profile_binding(app: Application) {
+        let s = state(&app).await;
+        let auth = "/api/v1/realtime/auth";
+        let forbidden = "realtime.profile_forbidden";
+        let (status, body) = call(&s, Method::POST, auth, Some(json!({"profile": 1}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], forbidden);
+        s.app
+            .post("/api/v1/extensions/conn/enable")
+            .with_ip(crate::api::tests::SERVING_IP)
+            .await
+            .assert_ok();
+        let (status, created) = call(
+            &s,
+            Method::POST,
+            "/api/v1/conn/profiles",
+            Some(json!({"name": "office"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let profile = created["data"]["id"].as_i64().unwrap();
+        let (status, body) = call(&s, Method::POST, auth, Some(json!({"profile": profile}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], forbidden);
+        s.app
+            .put("/api/v1/conn/me/profile")
+            .with_ip(crate::api::tests::SERVING_IP)
+            .json(json!({"profile_id": profile}))
+            .await
+            .assert_ok();
+
+        let (status, body) = call(&s, Method::GET, "/api/v1/realtime", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["data"]["subjects"]["profile"],
+            format!("orbit.profiles.{profile}.>")
+        );
+        for (requested, expected) in [
+            (profile, StatusCode::OK),
+            (profile + 1, StatusCode::FORBIDDEN),
+            (0, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let (status, body) =
+                call(&s, Method::POST, auth, Some(json!({"profile": requested}))).await;
+            assert_eq!(status, expected, "{body}");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn realtime_auth_refuses_cross_origin_posts_from_known_peers(app: Application) {
         let s = state(&app).await;
         let response = s
             .app
             .post("/api/v1/realtime/auth")
             .with_ip(crate::api::tests::SERVING_IP)
+            .header("host", "gateway.orbit")
             .header("origin", "https://other.example")
-            .header("sec-fetch-site", "cross-site")
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.json()["error"]["code"], "peer.origin_forbidden");
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
     }
 }

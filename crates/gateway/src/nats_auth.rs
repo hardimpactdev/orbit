@@ -4,7 +4,7 @@
 //! its nkey and receives a user JWT scoped to that node's subjects for an hour.
 //!
 //! WebSocket clients present a peer-bound grant from `POST /api/v1/realtime/auth` and may only
-//! subscribe to record events until their access is removed or the grant expires.
+//! subscribe to fleet events and, for a profile grant, their profile's events.
 //!
 //! Ported from Orbit's `NatsCredentials.php` (nkeys, JWTs in `nsc`'s format) and
 //! `NodeBusAccess.php` (the callout's answer and a node's permissions).
@@ -117,16 +117,18 @@ struct RealtimeGrant {
     prefix: String,
     expires_at: i64,
     id: uuid::Uuid,
+    profile: Option<i64>,
 }
 
 impl Keys {
-    /// Mints an events grant for the caller's WireGuard peer and returns its Unix expiry in seconds.
+    /// Mints an events grant for the caller's peer and optional profile, with a Unix expiry in seconds.
     pub(crate) fn mint_realtime_grant(
         &self,
         node: &str,
         peer: IpAddr,
         prefix: &str,
         now: i64,
+        profile: Option<i64>,
     ) -> (String, i64) {
         let expires_at = now + REALTIME_GRANT_SECS;
         let grant = RealtimeGrant {
@@ -135,6 +137,7 @@ impl Keys {
             prefix: prefix.to_owned(),
             expires_at,
             id: uuid::Uuid::new_v4(),
+            profile,
         };
         let body = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&grant).expect("realtime grant claims serialize"));
@@ -230,7 +233,11 @@ const NODE_RESPONSES: (u32, i64) = (
 #[derive(Debug, PartialEq)]
 enum Admitted {
     Node(String, bool),
-    Realtime { node: String, expires_at: i64 },
+    Realtime {
+        node: String,
+        expires_at: i64,
+        profile: Option<i64>,
+    },
 }
 
 /// The parts of an authorization request the callout reads.
@@ -326,12 +333,22 @@ impl Keys {
                 Some(NODE_RESPONSES),
                 now + LIFETIME_SECS,
             ),
-            Admitted::Realtime { node, expires_at } => (
-                realtime_user(node),
-                (Vec::new(), vec![subject::events_all(prefix)]),
-                None,
-                *expires_at,
-            ),
+            Admitted::Realtime {
+                node,
+                expires_at,
+                profile,
+            } => {
+                let mut subscribe = vec![subject::events_all(prefix)];
+                if let Some(profile) = profile {
+                    subscribe.push(crate::realtime::profile_subject(prefix, *profile, ">"));
+                }
+                (
+                    realtime_user(node),
+                    (Vec::new(), subscribe),
+                    None,
+                    *expires_at,
+                )
+            }
         };
         // An empty allow list allows everything, so a user that publishes nothing is denied every subject.
         let publish = if publish.is_empty() {
@@ -390,7 +407,7 @@ impl Keys {
                     .flatten()
                     .map(|node| (node, false))
             },
-            async |_, _| false,
+            async |_| false,
         )
         .await;
         claims(response.as_bytes()).expect("response jwt claims")
@@ -423,7 +440,7 @@ async fn identify<F, Fut>(
     prefix: &str,
     now: i64,
     node_for: F,
-    realtime_allowed: impl AsyncFnOnce(&str, IpAddr) -> bool,
+    realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
 ) -> Result<Admitted, &'static str>
 where
     F: FnOnce(String) -> Fut,
@@ -434,12 +451,13 @@ where
         let grant = keys
             .verify_realtime_grant(token, req.peer, prefix, now)
             .ok_or("nats.grant_invalid")?;
-        if !realtime_allowed(&grant.node, grant.peer).await {
+        if !realtime_allowed(&grant).await {
             return Err("nats.grant_invalid");
         }
         return Ok(Admitted::Realtime {
             node: grant.node,
             expires_at: grant.expires_at,
+            profile: grant.profile,
         });
     }
     if !req.plain_client || req.token.is_some() {
@@ -464,7 +482,7 @@ async fn authorize<F, Fut>(
     req: &Request,
     now: i64,
     node_for: F,
-    realtime_allowed: impl AsyncFnOnce(&str, IpAddr) -> bool,
+    realtime_allowed: impl AsyncFnOnce(&RealtimeGrant) -> bool,
 ) -> String
 where
     F: FnOnce(String) -> Fut,
@@ -483,19 +501,24 @@ where
     keys.response(&req.user_nkey, &req.server, now, answer)
 }
 
-async fn realtime_allowed(state: &AppState, node: &str, peer: IpAddr) -> db::Result<bool> {
+async fn realtime_allowed(state: &AppState, grant: &RealtimeGrant) -> crate::api::ApiResult<bool> {
+    let node = grant.node.as_str();
     if state
         .locks
         .held(&crate::locks::Locks::node_access_key(node))
         || db::node_removal::claimed(node).await?
-        || !access::caller(peer)
+        || !access::caller(grant.peer)
             .await?
             .is_some_and(|caller| caller.node == node)
+        // realtime:auth uses the same Gateway authority rule through Scope::Gateway.
+        || !access::has_gateway_authority(state, node).await?
     {
         return Ok(false);
     }
-    // realtime:auth uses the same Gateway authority rule through Scope::Gateway.
-    access::has_gateway_authority(state, node).await
+    match grant.profile {
+        Some(profile) => Ok(crate::extensions::realtime_profile(node).await? == Some(profile)),
+        None => Ok(true),
+    }
 }
 
 #[cfg(test)]
@@ -523,12 +546,13 @@ pub(crate) async fn test_realtime_grant(
         &state.subject_prefix,
         chrono::Utc::now().timestamp(),
         async |_| None,
-        async |node, peer| realtime_allowed(state, node, peer).await.unwrap(),
+        async |grant| realtime_allowed(state, grant).await.unwrap(),
     )
     .await
         == Ok(Admitted::Realtime {
             node: node.into(),
             expires_at,
+            profile: None,
         })
 }
 
@@ -761,13 +785,11 @@ pub(crate) async fn serve(
             &req,
             now,
             node_for,
-            async |node, peer| {
-                realtime_allowed(&state, node, peer)
-                    .await
-                    .unwrap_or_else(|err| {
-                        tracing::error!(%err, "look up realtime Gateway access");
-                        false
-                    })
+            async |grant| {
+                realtime_allowed(&state, grant).await.unwrap_or_else(|err| {
+                    tracing::error!(error = %err.text(), "look up realtime Gateway access");
+                    false
+                })
             },
         )
         .await;
@@ -821,7 +843,7 @@ pub(crate) mod tests {
 
     const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
-    fn keys() -> Keys {
+    pub(crate) fn keys() -> Keys {
         Keys::from_seed(SEED).unwrap()
     }
 
@@ -866,7 +888,7 @@ pub(crate) mod tests {
                         &req,
                         now,
                         async |k| known.get(&k).cloned(),
-                        async |_, _| true,
+                        async |_| true,
                     )
                     .await;
                     let _ = answers.publish(reply, answer.into()).await;
@@ -936,6 +958,7 @@ pub(crate) mod tests {
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 "omega",
                 chrono::Utc::now().timestamp(),
+                None,
             );
             async_nats::ConnectOptions::with_token(token)
                 .connect(&self.websocket_url)
@@ -1645,7 +1668,7 @@ pub(crate) mod tests {
             &request(payload).expect("a readable request"),
             1000,
             async |key: String| (key == public).then(|| ("a".to_owned(), false)),
-            async |_, _| true,
+            async |_| true,
         )
         .await;
         verified(&keys().issuer, &response)
@@ -1691,6 +1714,7 @@ pub(crate) mod tests {
             &vec![
                 json!("_INBOX.a.>"),
                 json!("omega.agent.a.rpc"),
+                json!("omega.conn.inventory_changed"),
                 json!("$KV.omega_ai_router_guards.>"),
                 json!("omega.model_forwarding.changed")
             ]
@@ -1812,16 +1836,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_realtime_grant_only_receives_record_events_until_its_original_expiry() {
         let keys = keys();
-        let (token, expires_at) =
-            keys.mint_realtime_grant("laptop", "10.0.0.2".parse().unwrap(), "omega", 900);
-        let request = realtime_request(json!({"auth_token": token}), "::ffff:10.0.0.2");
-        let response = answer(&request, &KeyPair::new_user()).await;
-        let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
-        assert_eq!(user["name"], "realtime-laptop");
-        assert_eq!(user["exp"], expires_at);
-        assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
-        assert_eq!(user["nats"]["sub"]["allow"], json!(["omega.events.>"]));
-        assert!(user["nats"].get("resp").is_none());
+        for (profile, subjects) in [
+            (None, json!(["omega.events.>"])),
+            (Some(7), json!(["omega.events.>", "omega.profiles.7.>"])),
+        ] {
+            let (token, expires_at) = keys.mint_realtime_grant(
+                "laptop",
+                "10.0.0.2".parse().unwrap(),
+                "omega",
+                900,
+                profile,
+            );
+            let request = realtime_request(json!({"auth_token": token}), "::ffff:10.0.0.2");
+            let response = answer(&request, &KeyPair::new_user()).await;
+            let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
+            assert_eq!(user["name"], "realtime-laptop");
+            assert_eq!(user["exp"], expires_at);
+            assert_eq!(expires_at, 900 + REALTIME_GRANT_SECS);
+            assert_eq!(user["nats"]["pub"], json!({"deny": [">"]}));
+            assert_eq!(user["nats"]["sub"]["allow"], subjects);
+            assert!(user["nats"].get("resp").is_none());
+        }
     }
 
     #[tokio::test]
@@ -1829,9 +1864,9 @@ pub(crate) mod tests {
         let keys = keys();
         let node = KeyPair::new_user();
         let peer = "10.0.0.2".parse().unwrap();
-        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900);
-        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100);
-        let (other_prefix, _) = keys.mint_realtime_grant("laptop", peer, "another", 900);
+        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900, None);
+        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100, None);
+        let (other_prefix, _) = keys.mint_realtime_grant("laptop", peer, "another", 900, None);
         let (body, signature) = valid.split_once('.').unwrap();
         let mut forged = URL_SAFE_NO_PAD.decode(signature).unwrap();
         forged[0] ^= 1;

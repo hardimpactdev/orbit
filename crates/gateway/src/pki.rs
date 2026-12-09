@@ -15,8 +15,9 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::pki::NodePki;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa, Issuer,
-    KeyPair, KeyUsagePurpose, NameConstraints, PKCS_ECDSA_P256_SHA256, PublicKeyData as _,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+    PKCS_ECDSA_P256_SHA256, PublicKeyData as _,
 };
 use x509_parser::certificate::X509Certificate;
 use zeroize::Zeroizing;
@@ -244,6 +245,33 @@ fn name(common: &str) -> DistinguishedName {
     dn.push(DnType::OrganizationName, "Orbit");
     dn.push(DnType::CommonName, common);
     dn
+}
+
+/// A P-256 TLS server leaf for a DNS name or IP address, valid for up to one year under the Fleet Root CA.
+pub(crate) fn issue_server(
+    root: &Authority,
+    host: &str,
+    now: DateTime<Utc>,
+) -> Result<(String, Zeroizing<String>), Error> {
+    let der = der_of(&root.certificate)?;
+    let root_cert = parse(&der)?;
+    let root_end = not_after(&root_cert)?;
+    let root_start = root_cert.validity().not_before.timestamp();
+    if now.timestamp() < root_start || now >= root_end {
+        return Err(Error::Expired);
+    }
+    let signer = Issuer::from_ca_cert_pem(&root.certificate, key_pair(&root.key)?)
+        .map_err(|e| Error::Certificate(e.to_string()))?;
+    let pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed)?;
+    let mut params = CertificateParams::new(vec![host.to_owned()]).map_err(failed)?;
+    params.distinguished_name = name(host);
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+    params.not_before = to_time(now - BACKDATE)?;
+    params.not_after = to_time((now + TimeDelta::days(365)).min(root_end))?;
+    let cert = params.signed_by(&pair, &signer).map_err(failed)?;
+    Ok((cert.pem(), Zeroizing::new(pair.serialize_pem())))
 }
 
 /// A node's intermediate: ECDSA P-256, `CA:TRUE` with path length 0, `keyCertSign`, valid for [`INTERMEDIATE_DAYS`]

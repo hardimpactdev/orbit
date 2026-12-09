@@ -80,9 +80,7 @@ impl Pending {
             EventData::Extension {
                 audience: Audience::Profile(id),
                 ..
-            } => {
-                format!("{prefix}.profiles.{id}.{}", self.kind)
-            }
+            } => profile_subject(prefix, id, self.kind),
             EventData::Core { .. }
             | EventData::Extension {
                 audience: Audience::Fleet,
@@ -90,6 +88,10 @@ impl Pending {
             } => orbit_proto::subject::events(prefix, self.kind),
         }
     }
+}
+
+pub(crate) fn profile_subject(prefix: &str, profile: i64, kind: &str) -> String {
+    format!("{prefix}.profiles.{profile}.{kind}")
 }
 
 /// Where committed events wait for the publisher: an unbounded channel, so queuing never blocks a commit.
@@ -1597,17 +1599,17 @@ mod tests {
             .await
             .unwrap();
         let now = Utc::now().timestamp();
-        let (token, _) = s
-            .nats_keys
-            .mint_realtime_grant(client_node, peer, &s.subject_prefix, now);
+        let (token, _) =
+            s.nats_keys
+                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now, None);
         let token = token.as_str();
         let (expired, _) =
             s.nats_keys
-                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now - 900);
+                .mint_realtime_grant(client_node, peer, &s.subject_prefix, now - 900, None);
         let other_peer = "127.0.0.2".parse().unwrap();
         let (bound_elsewhere, _) =
             s.nats_keys
-                .mint_realtime_grant(client_node, other_peer, &s.subject_prefix, now);
+                .mint_realtime_grant(client_node, other_peer, &s.subject_prefix, now, None);
         for options in [
             ConnectOptions::new(),
             ConnectOptions::with_token("api-token".into()),
@@ -1708,6 +1710,7 @@ mod tests {
             peer,
             &s.subject_prefix,
             Utc::now().timestamp() - 897,
+            None,
         );
         let (send, mut disconnected) = mpsc::unbounded_channel();
         let _client = ConnectOptions::with_token(short)
@@ -1785,6 +1788,7 @@ mod tests {
                 std::net::Ipv4Addr::LOCALHOST.into(),
                 &s.subject_prefix,
                 Utc::now().timestamp(),
+                None,
             );
 
             if !delete_node {

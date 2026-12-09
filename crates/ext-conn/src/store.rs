@@ -147,7 +147,7 @@ pub(crate) async fn save(profile: &Profile) -> Result<()> {
 
 /// The id of the profile `node` is bound to.
 pub(crate) async fn binding(node: &str) -> Result<Option<i64>> {
-    sql("SELECT profile_id FROM conn_profile_bindings WHERE node = ?1")?
+    sql("SELECT p.id FROM conn_profile_bindings b JOIN conn_profiles p ON p.id = b.profile_id WHERE b.node = ?1")?
         .bind(node.to_owned())
         .scalar::<i64>()
         .await

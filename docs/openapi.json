@@ -14825,7 +14825,7 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Returns the NATS WebSocket URL and subject a client subscribes to for record events, and the event types. WebSocket clients mint a 15-minute peer-bound scoped grant from `POST /api/v1/realtime/auth` before connecting; the grant allows subscribing to `subject` only. Each event is `{type, id, at, data}`, with `data` as the record's fixed commit-time snapshot (or a short snapshot for `*.deleted`). The answer holds no secret.",
+        "description": "Returns the NATS WSS URL under the Fleet Root CA, the fleet and caller's bound profile subjects, the grant endpoint, and the fleet event types. Each fleet event is `{type, id, at, data}`, with `data` as the record's fixed commit-time snapshot (or a short snapshot for `*.deleted`). The answer holds no secret.",
         "responses": {
           "200": {
             "description": "Where to subscribe.",
@@ -14858,7 +14858,27 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Requires a WireGuard caller with Gateway access. Mints a 15-minute grant bound to the caller's address. Send it as the NATS WebSocket CONNECT token to subscribe to record events.",
+        "description": "Requires a WireGuard caller with Gateway access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. NATS checks the peer and profile binding at connect time.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "profile": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "The caller's bound Conn profile ID. Omit for fleet events only."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "A realtime WebSocket grant.",
@@ -14900,7 +14920,7 @@
             }
           },
           "403": {
-            "description": "The caller has no Gateway access or the browser origin is forbidden.",
+            "description": "The caller has no Gateway access, the browser origin is forbidden, or the requested profile is unavailable or not bound to the caller (`realtime.profile_forbidden`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14908,6 +14928,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -22885,6 +22908,8 @@
         "required": [
           "url",
           "subject",
+          "subjects",
+          "auth_endpoint",
           "events"
         ],
         "properties": {
@@ -22893,12 +22918,39 @@
               "string",
               "null"
             ],
-            "description": "NATS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured."
+            "description": "NATS WSS URL for clients (`ORBIT_REALTIME_URL`, such as `wss://gateway.orbit:4223`), or null when not configured. Trust the Fleet Root CA from `GET /api/v1/ca/root`."
           },
           "subject": {
             "type": "string",
             "description": "Subject to subscribe to, `<prefix>.events.>`.",
             "example": "orbit.events.>"
+          },
+          "subjects": {
+            "type": "object",
+            "required": [
+              "fleet",
+              "profile"
+            ],
+            "properties": {
+              "fleet": {
+                "type": "string",
+                "description": "Fleet events subject, available with any realtime grant.",
+                "example": "orbit.events.>"
+              },
+              "profile": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The caller's Conn profile events subject, or null when the caller has no active profile binding. Subscribe with a grant for this profile.",
+                "example": "orbit.profiles.7.>"
+              }
+            }
+          },
+          "auth_endpoint": {
+            "type": "string",
+            "const": "/api/v1/realtime/auth",
+            "description": "POST here for a new WSS grant."
           },
           "events": {
             "type": "array",

@@ -108,6 +108,11 @@ impl WireGuardNetwork {
     pub(crate) fn testing() -> Self {
         Self::parse("10.44.0.0/24").expect("the test WireGuard subnet is a network CIDR")
     }
+
+    #[cfg(test)]
+    pub(crate) fn testing_peer(peer: IpAddr) -> Self {
+        Self(IpNet::from(peer))
+    }
 }
 
 /// Resolves an HTTP or MCP socket peer within the configured WireGuard network.
