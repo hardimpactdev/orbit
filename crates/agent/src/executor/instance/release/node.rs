@@ -985,7 +985,7 @@ fn probe_ready(
         if left.is_zero() {
             break;
         }
-        system.sleep(Duration::from_millis(if round { 200 } else { 1000 }).min(left));
+        system.sleep(Duration::from_millis(if round { 50 } else { 100 }).min(left));
     }
     Err(ActionError::coded(
         "deployment.not_ready",
@@ -1456,57 +1456,40 @@ impl Releases for Node<'_> {
     fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, ActionError> {
         let p = self.plan()?;
         let name = self.name(sha);
-        let head = as_agent(
-            &self.project,
-            &name,
-            WORKSPACE,
-            60,
-            &[],
-            &["git", "--no-replace-objects", "rev-parse", "HEAD"],
-        )?;
-        if head.trim() != sha {
-            return Err(ActionError::coded(
-                "deployment.selection_invalid",
-                "different revision in the candidate",
-            ));
-        }
-        if check_links {
-            let script =
-                r#"l="$1/public/storage"; if [ -L "$l" ] && [ ! -e "$l" ]; then exit 3; fi"#;
-            self.sh(&name, 30, script, &[&p.application]).map_err(|_| {
-                ActionError::coded(
-                    "deployment.not_ready",
-                    "the candidate's public storage link does not resolve",
-                )
-            })?;
-        }
         let web = self.web_unit();
-        exec(
-            &self.project,
+        let check_flag = if check_links { "1" } else { "0" };
+        if let Err(err) = self.sh(
             &name,
             120,
-            &["systemctl", "start", "--", &web],
-        )?;
-        wait_active(&self.project, &name, std::slice::from_ref(&web))
-            .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
-        as_agent(
-            &self.project,
-            &name,
-            WORKSPACE,
-            30,
-            &[],
-            &[
-                "php",
-                "-r",
-                "exit(extension_loaded('pcov') || extension_loaded('php_data_bridge') ? 1 : 0);",
-            ],
-        )
-        .map_err(|_| {
-            ActionError::coded(
-                "deployment.not_ready",
-                "the release loads PCOV or the PHP Data Bridge",
-            )
-        })?;
+            READY_CHECK_SCRIPT,
+            &[sha, &p.application, check_flag, &web],
+        ) {
+            let text = err.to_string();
+            if text.contains("READY_ERR:revision") {
+                return Err(ActionError::coded(
+                    "deployment.selection_invalid",
+                    "different revision in the candidate",
+                ));
+            }
+            if text.contains("READY_ERR:storage_link") {
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    "the candidate's public storage link does not resolve",
+                ));
+            }
+            if text.contains("READY_ERR:php_ext") {
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    "the release loads PCOV or the PHP Data Bridge",
+                ));
+            }
+            if text.contains("READY_ERR:web_inactive") {
+                wait_active(&self.project, &name, std::slice::from_ref(&web))
+                    .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
+            } else {
+                return Err(err);
+            }
+        }
         let ip = address(&self.project, &name)?;
         // The release switch sends this address to Caddy. Reserve it on the bridge so it survives a reboot.
         pin_address(None, &self.project, &name, &ip)?;
@@ -1517,37 +1500,8 @@ impl Releases for Node<'_> {
     fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, ActionError> {
         let name = self.name(sha);
         let prefix = &self.s().prefix;
-        let listed = exec(
-            &self.project,
-            &name,
-            30,
-            &["systemctl", "list-unit-files", "--plain", "--no-legend"],
-        )?;
-        let mut units = Vec::new();
-        for unit in listed.lines().filter_map(|l| l.split_whitespace().next()) {
-            // A Schedule's run is not handed over, only its timer (Orbit's handover): a switch back that started the
-            // service again would repeat a run that finished.
-            let ours = unit.starts_with(&format!("{prefix}-process-"))
-                || (unit.starts_with(&format!("{prefix}-schedule-")) && unit.ends_with(".timer"));
-            if !ours {
-                continue;
-            }
-            let ask = |verb: &str| {
-                exec(
-                    &self.project,
-                    &name,
-                    15,
-                    &["systemctl", verb, "--quiet", "--", unit],
-                )
-                .is_ok()
-            };
-            units.push(UnitState {
-                name: unit.to_owned(),
-                active: ask("is-active"),
-                enabled: ask("is-enabled"),
-            });
-        }
-        Ok(units)
+        let out = self.sh(&name, 30, CAPTURE_WORK_SCRIPT, &[prefix])?;
+        Ok(parse_captured_work(&out))
     }
 
     fn public_statuses(&mut self) -> Result<Vec<u16>, ActionError> {
@@ -1644,21 +1598,15 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
 
     fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError> {
         let name = self.name(sha);
-        let running: Vec<String> = units
+        let mut all: Vec<String> = units
             .iter()
             .filter(|u| u.running)
             .map(|u| u.name.clone())
             .collect();
-        for unit in running.iter().chain(std::iter::once(&self.web_unit())) {
-            exec(
-                &self.project,
-                &name,
-                120,
-                &["systemctl", "enable", "--now", "--", unit],
-            )?;
-        }
-        let mut all = running;
         all.push(self.web_unit());
+        let mut argv = vec!["systemctl", "enable", "--now", "--"];
+        argv.extend(all.iter().map(String::as_str));
+        exec(&self.project, &name, 120, &argv)?;
         wait_active(&self.project, &name, &all)?;
         self.set_autostart(sha, true)
     }
@@ -1828,6 +1776,53 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
                 )
             })
     }
+}
+
+/// Starts the web server and checks revision, storage link, PHP extensions, and web unit active state in one exec.
+const READY_CHECK_SCRIPT: &str = r#"sha=$1; app=$2; check_links=$3; web=$4
+systemctl start -- "$web"
+head=$(runuser -u agent -- git -C /srv/workspace --no-replace-objects rev-parse HEAD)
+if [ "$head" != "$sha" ]; then echo "READY_ERR:revision" >&2; exit 11; fi
+if [ "$check_links" = "1" ]; then
+  l="$app/public/storage"
+  if [ -L "$l" ] && [ ! -e "$l" ]; then echo "READY_ERR:storage_link" >&2; exit 12; fi
+fi
+if ! runuser -u agent -- php -r "exit(extension_loaded('pcov') || extension_loaded('php_data_bridge') ? 1 : 0);"; then
+  echo "READY_ERR:php_ext" >&2; exit 13
+fi
+if ! systemctl is-active --quiet -- "$web"; then echo "READY_ERR:web_inactive" >&2; exit 14; fi"#;
+
+/// Lists this release's Process units and Schedule timers with their active and enabled states in one exec.
+/// A Schedule's `.service` is intentionally excluded (only its `.timer` hands over).
+const CAPTURE_WORK_SCRIPT: &str = r#"prefix=$1
+systemctl list-unit-files --plain --no-legend | awk '{print $1}' | while IFS= read -r unit; do
+  case "$unit" in
+    "${prefix}-process-"*|"${prefix}-schedule-"*.timer)
+      active=0; if systemctl is-active --quiet -- "$unit"; then active=1; fi
+      enabled=0; if systemctl is-enabled --quiet -- "$unit"; then enabled=1; fi
+      printf '%s\t%s\t%s\n' "$unit" "$active" "$enabled"
+      ;;
+  esac
+done"#;
+
+fn parse_captured_work(output: &str) -> Vec<UnitState> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let active = parts.next()? == "1";
+            let enabled = parts.next()? == "1";
+            Some(UnitState {
+                name: name.to_owned(),
+                active,
+                enabled,
+            })
+        })
+        .collect()
 }
 
 /// Hashes Git HEAD, workspace entries and file contents outside `.git`, `vendor`, and `node_modules`,
@@ -3049,5 +3044,25 @@ mod tests {
         fs::write(ws.join("public/build/app.js"), "console.log(2)\n").unwrap();
         let d3 = digest();
         assert_ne!(d3, d2);
+    }
+
+    #[test]
+    fn parse_captured_work_reads_batched_unit_states() {
+        let out = "orbit-process-1-ssr.service\t1\t1\norbit-schedule-2.timer\t0\t1\n\n";
+        assert_eq!(
+            parse_captured_work(out),
+            vec![
+                UnitState {
+                    name: "orbit-process-1-ssr.service".into(),
+                    active: true,
+                    enabled: true,
+                },
+                UnitState {
+                    name: "orbit-schedule-2.timer".into(),
+                    active: false,
+                    enabled: true,
+                },
+            ]
+        );
     }
 }
