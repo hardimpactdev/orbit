@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use orbit_incus::{DeviceRequest, FileOwner, FilePath, Inner, Local, Session};
+use orbit_incus::{DeviceRequest, FileOwner, FilePath, Inner, Local, Session, State};
 
 use super::{AGENT_UID, WORKSPACE, incus::incus_error};
 
@@ -97,19 +97,25 @@ fn has_device(project: &str, name: &str) -> Result<bool, String> {
 
 /// Keeps the seed's GitHub credential socket out of a restricted clone.
 pub(super) fn restrict(project: &str, name: &str) -> Result<(), String> {
+    restrict_at(project, name, None)
+}
+
+fn restrict_at(project: &str, name: &str, socket: Option<String>) -> Result<(), String> {
     orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
         project: project.into(),
         instance: name.into(),
         config: BTreeMap::from([(RESTRICTED.into(), "true".into())]),
         timeout_ms: 60_000,
-        ..Default::default()
+        socket: socket.clone(),
     })
     .map_err(incus_error)?;
     orbit_incus::device_ensure(&DeviceRequest {
         project: project.into(),
         instance: name.into(),
         device: DEVICE_NAME.into(),
+        state: State::Absent,
         timeout_ms: 60_000,
+        socket,
         ..DeviceRequest::default()
     })
     .map(drop)

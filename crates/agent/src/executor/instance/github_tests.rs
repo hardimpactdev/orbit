@@ -323,6 +323,51 @@ fn the_typed_incus_device_mounts_only_the_socket_directory_read_only() {
 }
 
 #[test]
+fn restricting_a_clone_marks_it_restricted_and_removes_the_github_socket_device() {
+    let incus = Fake::new();
+    incus.insert(
+        INSTANCE_API,
+        json!({
+            "name": INSTANCE,
+            "config": {},
+            "devices": {
+                "eth0": {"type": "nic"},
+                "orbit-github": {
+                    "type": "disk",
+                    "path": "/opt/orbit-github-credentials",
+                    "source": "/var/lib/orbit-test-github",
+                    "readonly": "true",
+                    "shift": "false",
+                    "required": "false"
+                }
+            }
+        }),
+    );
+    restrict_at(PROJECT, INSTANCE, Some(incus.socket())).unwrap();
+    restrict_at(PROJECT, INSTANCE, Some(incus.socket())).unwrap();
+    let container = incus.doc(INSTANCE_API).unwrap();
+    assert_eq!(container["config"][RESTRICTED], "true");
+    assert!(container["devices"].get(DEVICE_NAME).is_none());
+    assert_eq!(container["devices"]["eth0"]["type"], "nic");
+    assert_eq!(
+        incus
+            .calls()
+            .iter()
+            .filter(|call| call.method == "PATCH")
+            .count(),
+        1
+    );
+    assert_eq!(
+        incus
+            .calls()
+            .iter()
+            .filter(|call| call.method == "PUT")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn origin_is_set_for_both_fetch_and_push_and_repaired_on_repeat() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("incus.sock");
