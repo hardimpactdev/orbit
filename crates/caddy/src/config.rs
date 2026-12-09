@@ -76,8 +76,8 @@ pub struct Server {
     pub routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub trusted_proxies_strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies_strict: Option<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<TlsConnectionPolicy>,
 }

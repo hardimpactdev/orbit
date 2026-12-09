@@ -216,7 +216,7 @@ fn restricted_proxy_passes_caddys_client_ip_to_plausible() {
     assert_eq!(
         proxy["headers"]["request"],
         json!({
-            "set": {"Host": ["analytics.orbit"], "X-Plausible-IP": ["{http.request.client_ip}"]},
+            "set": {"Host": ["analytics.orbit"], "X-Plausible-IP": ["{http.vars.client_ip}"]},
             "delete": ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"],
         })
     );
@@ -378,6 +378,26 @@ fn only_handler_changes_are_patchable() {
 }
 
 #[test]
+fn trusted_proxy_strictness_serializes_as_an_integer_on_both_listeners() {
+    let sites = state(&[json!({
+        "id": 8, "domain": "protected.orbit", "publication": "private",
+        "upstream": "http://127.0.0.1:13000",
+        "authorization": {"gateway": "10.44.0.7:8080", "path": "/api/v1/example/authorize"}
+    })]);
+    let behind_front = json_of(&config(&base(8480, 8443), &sites));
+    let servers = &behind_front["apps"]["http"]["servers"];
+    assert_eq!(servers["orbit"]["trusted_proxies_strict"], json!(1));
+    assert_eq!(servers["orbit_http"]["trusted_proxies_strict"], json!(1));
+
+    let standalone = json_of(&config(&base(80, 443), &sites));
+    assert!(
+        standalone["apps"]["http"]["servers"]["orbit"]
+            .get("trusted_proxies_strict")
+            .is_none()
+    );
+}
+
+#[test]
 fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
     let sites = state(&[json!({
         "id": 8, "domain": "protected.orbit", "publication": "private",
@@ -393,7 +413,7 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
     );
     assert_eq!(
         check["headers"]["request"]["set"]["X-Orbit-Forwarded-Peer"],
-        json!(["{http.request.client_ip}"])
+        json!(["{http.vars.client_ip}"])
     );
     assert_eq!(
         check["headers"]["request"]["delete"],

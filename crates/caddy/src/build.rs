@@ -34,6 +34,8 @@ pub const AUTHORITY: &str = "orbit";
 const HOUR: u64 = 3_600_000_000_000;
 /// The answer of a production Route before its first release.
 const UNAVAILABLE: &str = "Orbit Route unavailable";
+// Caddy's resolved client IP, including forwarded addresses only from trusted proxies.
+const CLIENT_IP: &str = "{http.vars.client_ip}";
 const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
 /// What the configuration takes from the node's settings.
@@ -211,12 +213,13 @@ pub fn config(base: &Base, state: &State) -> Config {
         source: "static",
         ranges: trusted_sources.into_iter().collect(),
     });
+    let trusted_proxies_strict = (checks_peer && trusted.is_some()).then_some(1);
     servers.insert(
         SITES.to_owned(),
         Server {
             listen: vec![format!(":{}", base.https_port)],
             routes: https,
-            trusted_proxies_strict: checks_peer && trusted.is_some(),
+            trusted_proxies_strict,
             trusted_proxies: trusted.clone(),
             tls_connection_policies: legacy_tls,
         },
@@ -227,7 +230,7 @@ pub fn config(base: &Base, state: &State) -> Config {
             Server {
                 listen: vec![format!(":{}", base.http_port)],
                 routes: loopback,
-                trusted_proxies_strict: checks_peer && trusted.is_some(),
+                trusted_proxies_strict,
                 trusted_proxies: trusted,
                 tls_connection_policies: Vec::new(),
             },
@@ -570,7 +573,7 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
             request: HeaderOperations {
                 set: BTreeMap::from([(
                     orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
-                    vec!["{http.request.client_ip}".into()],
+                    vec![CLIENT_IP.into()],
                 )]),
                 delete: ["Authorization", "Cookie", "Origin", "Sec-Fetch-Site"]
                     .into_iter()
@@ -617,10 +620,9 @@ fn proxy(
         };
         if restricted.is_some() {
             // The stack's proxy sees this node as its peer. Carry the visitor IP resolved here.
-            request.set.insert(
-                "X-Plausible-IP".into(),
-                vec!["{http.request.client_ip}".into()],
-            );
+            request
+                .set
+                .insert("X-Plausible-IP".into(), vec![CLIENT_IP.into()]);
             request.delete = ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"]
                 .into_iter()
                 .map(str::to_owned)
@@ -696,7 +698,7 @@ fn listener_server(listener: &Listener) -> Server {
             ..Route::default()
         }],
         trusted_proxies: None,
-        trusted_proxies_strict: false,
+        trusted_proxies_strict: None,
         tls_connection_policies: Vec::new(),
     }
 }

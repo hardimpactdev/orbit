@@ -1,9 +1,11 @@
-use std::time::Duration;
+use std::{error::Error, io, time::Duration};
 
 use laravel::db::Connection;
 use orbit_extension::{Host, HostResult, Refusal, Secret};
 use reqwest::{Certificate, Client, StatusCode, redirect::Policy};
+use rustls::{AlertDescription, Error as TlsError};
 use serde::Serialize;
+use tryhard::RetryPolicy;
 
 use crate::store::{self, Credentials, Stack};
 
@@ -30,6 +32,25 @@ impl Grafana {
             client,
             origin: format!("https://{}:{}", placement.domain, tls.destination.port()),
         })
+    }
+
+    async fn wait_for_tls(&self) -> HostResult<()> {
+        // Caddy loads the route before its internal issuer has the certificate ready.
+        let url = format!("{}/api/health", self.origin);
+        let probe = tryhard::retry_fn(|| self.client.get(&url).send())
+            .retries(8)
+            .custom_backoff(|attempt, error: &reqwest::Error| {
+                if !error.is_connect() || !received_internal_alert(error) {
+                    return RetryPolicy::Break;
+                }
+                let delay = Duration::from_millis(50 * 2_u64.pow(attempt - 1));
+                RetryPolicy::Delay(delay.min(Duration::from_millis(500)))
+            });
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+        Ok(())
     }
 
     async fn accepts(&self, username: &Secret, password: &Secret) -> HostResult<bool> {
@@ -81,6 +102,26 @@ impl Grafana {
     }
 }
 
+fn received_internal_alert(mut error: &(dyn Error + 'static)) -> bool {
+    loop {
+        if let Some(tls) = error.downcast_ref::<TlsError>() {
+            return matches!(
+                tls,
+                TlsError::AlertReceived(AlertDescription::InternalError)
+            );
+        }
+        let source = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| -> &(dyn Error + 'static) { inner })
+            .or_else(|| error.source());
+        let Some(source) = source else {
+            return false;
+        };
+        error = source;
+    }
+}
+
 pub(super) fn missing() -> Refusal {
     Refusal::conflict(
         "metrics.credentials_missing",
@@ -126,6 +167,7 @@ pub(super) async fn initialize(
         password: Secret::new("admin"),
     };
     let client = Grafana::connect(host, placement).await?;
+    client.wait_for_tls().await?;
     if let Some(active) = store::credentials(db).await? {
         if !client.accepts(&active.username, &active.password).await? {
             if let Some(pending) = store::pending_password(db).await?

@@ -3390,8 +3390,11 @@ dependencies = [
  "laravel-rust",
  "orbit-extension",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "tokio",
+ "tryhard",
  "uuid",
 ]
 

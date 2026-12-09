@@ -31,7 +31,7 @@ use crate::{
     },
     bus::{Bus, fake::Agent},
     db,
-    private_https::serve_https,
+    private_https::serve_https_with_certificate_pending,
 };
 
 const NODE: &str = "services";
@@ -55,7 +55,7 @@ struct Grafana {
 }
 
 impl Grafana {
-    async fn start(app: &Application) -> Self {
+    async fn start(app: &Application, certificate_pending: bool) -> Self {
         let cert = rcgen::generate_simple_self_signed(vec!["metrics.orbit".to_owned()]).unwrap();
         let config = ServerConfig::builder()
             .with_no_client_auth()
@@ -83,7 +83,12 @@ impl Grafana {
             .route("/api/user", get(Self::verify))
             .route("/api/user/password", put(Self::change))
             .with_state(Arc::clone(&login));
-        let server = serve_https(listener, TlsAcceptor::from(Arc::new(config)), router);
+        let server = serve_https_with_certificate_pending(
+            listener,
+            TlsAcceptor::from(Arc::new(config)),
+            router,
+            certificate_pending,
+        );
         Self { login, server }
     }
 
@@ -214,7 +219,7 @@ async fn seed_node(app: &Application, node: &str, ip: Ipv4Addr) {
 
 #[laravel::test(app = testing)]
 async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: Application) {
-    let grafana = Grafana::start(&app).await;
+    let grafana = Grafana::start(&app, true).await;
     for (method, path) in [
         (Method::POST, METRICS),
         (Method::DELETE, METRICS),
@@ -438,7 +443,7 @@ fn testing_exporters() -> Application {
 
 #[laravel::test(app = testing_exporters)]
 async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app: Application) {
-    let _grafana = Grafana::start(&app).await;
+    let _grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
     seed_node(&app, EXPORTER, EXPORTER_IP).await;
     let state = state(&app).await;
@@ -583,7 +588,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
 async fn metrics_credentials_reset_recovers_a_grafana_change_after_failed_promotion(
     app: Application,
 ) {
-    let grafana = Grafana::start(&app).await;
+    let grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
     app.get(CREDENTIALS).await.assert_status(409);
     app.post(RESET).await.assert_status(409);

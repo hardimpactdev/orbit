@@ -10,8 +10,11 @@ chrono.workspace = true
 laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tryhard = "0.5"
 uuid.workspace = true
 
 
