@@ -99,7 +99,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
-        wireguard_peer: orbit_agent_vpn::observe(&s.prefix),
+        wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface()),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         metrics: None,
         instance_power: match instance_power(s) {

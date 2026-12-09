@@ -100,6 +100,7 @@ impl Config {
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
+                wireguard_interface: opt_str("ORBIT_WIREGUARD_INTERFACE"),
                 prefix,
             },
             nats_url,
@@ -128,6 +129,12 @@ impl Config {
             is_name_prefix(&self.roles.prefix),
             "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
+        if let Some(iface) = &self.roles.wireguard_interface {
+            anyhow::ensure!(
+                orbit_firewall::policy::valid_interface(iface),
+                "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
+            );
+        }
         anyhow::ensure!(
             executor::node_remove::valid_unit_name(&self.agent_unit),
             "ORBIT_AGENT_UNIT must be a systemd unit name"
@@ -511,6 +518,7 @@ mod tests {
                 role_settings: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
+                wireguard_interface: None,
                 prefix: "orbit".into(),
             },
         };

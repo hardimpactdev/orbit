@@ -33,6 +33,9 @@ pub struct Settings {
     pub agent_nats_port: std::num::NonZeroU16,
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
+    /// Optional WireGuard interface name override (`ORBIT_WIREGUARD_INTERFACE`), defaulting to `prefix`.
+    /// Used on coexistence hosts (`ORBIT_NAME_PREFIX=orbit-omega`) that share the live `orbit` WireGuard mesh.
+    pub wireguard_interface: Option<String>,
     /// Caddy's HTTP and HTTPS ports (owned by Gateway `RoleSettings`, default 80 / 443).
     pub http_port: u16,
     pub https_port: u16,
@@ -92,6 +95,11 @@ impl Settings {
     /// The system user the agent's Swamp bootstrap creates; it owns role processes.
     pub fn user(&self) -> &str {
         &self.prefix
+    }
+
+    /// The WireGuard interface this agent observes and manages (`ORBIT_WIREGUARD_INTERFACE`, defaulting to `prefix`).
+    pub fn wireguard_interface(&self) -> &str {
+        self.wireguard_interface.as_deref().unwrap_or(&self.prefix)
     }
 
     /// `/etc/<prefix>`, `/opt/<prefix>`, `/var/lib/<prefix>`, `/var/cache/<prefix>`.
@@ -602,6 +610,7 @@ pub(crate) mod tests {
             firewall_ports: None,
             agent_nats_port: std::num::NonZeroU16::new(4253).unwrap(),
             prefix: prefix.into(),
+            wireguard_interface: None,
             http_port: 80,
             https_port: 443,
             websocket_port: 8790,

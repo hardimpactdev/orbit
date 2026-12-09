@@ -19,7 +19,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !has_vpn_role(ctx) {
         return Err("vpn.role_missing: add the vpn role first".into());
     }
-    let host = host(&ctx.roles.prefix)?;
+    let host = host(ctx.roles.wireguard_interface())?;
     if host.is_system() {
         roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
@@ -38,7 +38,7 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             "wireguard.node_is_hub: the vpn node's interface is the hub (vpn.converge)".into(),
         );
     }
-    let host = host(&ctx.roles.prefix)?;
+    let host = host(ctx.roles.wireguard_interface())?;
     if host.is_system() {
         roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
@@ -47,7 +47,7 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Stops the hub after the `vpn` role has been removed.
 pub fn role_removed(ctx: &Context, purge: bool) -> Result<Value, String> {
-    remove_hub(&host(&ctx.roles.prefix)?, &ctx.dns, purge)
+    remove_hub(&host(ctx.roles.wireguard_interface())?, &ctx.dns, purge)
 }
 
 #[cfg(test)]

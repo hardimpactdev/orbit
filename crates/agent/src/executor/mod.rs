@@ -269,6 +269,7 @@ pub(crate) mod tests {
                 firewall_ports: None,
                 agent_nats_port: std::num::NonZeroU16::new(4253).unwrap(),
                 prefix: "orbit".into(),
+                wireguard_interface: None,
                 http_port: 80,
                 https_port: 443,
                 websocket_port: 8790,

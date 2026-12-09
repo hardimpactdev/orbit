@@ -103,8 +103,9 @@ pub fn host_policy_for(
     if ssh.is_empty() {
         ssh.insert(22);
     }
-    let wireguard_interface = orbit_firewall::policy::valid_interface(&effective.prefix)
-        .then(|| effective.prefix.clone());
+    let wg_iface = effective.wireguard_interface();
+    let wireguard_interface =
+        orbit_firewall::policy::valid_interface(wg_iface).then(|| wg_iface.to_owned());
     let incus_bridge = Some(roles::instances::bridge(&effective));
     let mut bridge_input_ports = vec![
         roles::egress::PORT,
@@ -244,7 +245,7 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
         Self {
             roles,
             netfilter: NodeNetfilter,
-            wg_config: orbit_agent_vpn::Host::system(&roles.prefix).config(),
+            wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface()).config(),
         }
     }
 }

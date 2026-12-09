@@ -88,6 +88,9 @@ pub trait Bootstrap: Send + Sync {
 pub struct Settings {
     /// Names `/opt/<prefix>-agent`, `/etc/<prefix>`, `<prefix>-agent.service` and the sudo rule.
     pub prefix: String,
+    /// Optional WireGuard interface override passed into `agent.env` (`ORBIT_WIREGUARD_INTERFACE`)
+    /// so coexistence nodes (`ORBIT_NAME_PREFIX=orbit-omega`) share the existing `orbit` WireGuard mesh.
+    pub wireguard_interface: Option<String>,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
     /// Gateway transport ports used before a node receives its first configuration order.
@@ -343,6 +346,9 @@ pub fn script(s: &Script) -> String {
         "ORBIT_FIREWALL_PORTS='{firewall_ports}'\nORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service",
         s.settings.agent_nats_url, s.target.name, s.settings.subject_prefix,
     );
+    if let Some(iface) = &s.settings.wireguard_interface {
+        env.push_str(&format!("\nORBIT_WIREGUARD_INTERFACE={iface}"));
+    }
     if let Some(proxy) = &s.target.instance_proxy {
         env.push_str(&format!("\nORBIT_INSTANCE_PROXY={proxy}"));
     }
@@ -533,6 +539,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             prefix: "orbit-omega".into(),
+            wireguard_interface: None,
             agent_nats_url: "nats://10.232.2.11:4222".into(),
             firewall_ports: crate::firewall::GatewayPorts::default().transport(),
             subject_prefix: "omega".into(),
@@ -931,6 +938,22 @@ mod tests {
                 "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
             )
         );
+    }
+
+    #[test]
+    fn wireguard_interface_override_goes_into_the_agent_config() {
+        let mut s = settings();
+        s.wireguard_interface = Some("orbit".into());
+        let out = script(&Script {
+            settings: &s,
+            target: &target(),
+            login_key: "ssh-ed25519 AAAA",
+            agent: &agent(),
+            seed_len: 58,
+        });
+        assert!(out.contains(
+            "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
+        ));
     }
 
     #[test]

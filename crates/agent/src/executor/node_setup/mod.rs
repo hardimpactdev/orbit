@@ -364,6 +364,7 @@ impl Input {
 #[derive(Debug, Clone)]
 pub struct SetupConfig {
     pub prefix: String,
+    pub wireguard_interface: String,
     pub state_dir: PathBuf,
     pub roles_lock: Option<PathBuf>,
     pub sshd_owner: sshd::Owner,
@@ -421,7 +422,7 @@ pub fn run_setup(
             files,
             host,
             recovery,
-            &cfg.prefix,
+            &cfg.wireguard_interface,
             &input.packages,
             input.dns_policy,
             cfg.peer_lock_wait,
@@ -474,6 +475,7 @@ pub fn node_setup(ctx: &Context, params: &Value) -> Result<Value, String> {
     let state_dir = PathBuf::from(&ctx.roles.state);
     let cfg = SetupConfig {
         prefix: ctx.roles.prefix.clone(),
+        wireguard_interface: ctx.roles.wireguard_interface().to_owned(),
         roles_lock: Some(state_dir.join("roles.lock")),
         state_dir,
         sshd_owner: sshd::Owner::ROOT,

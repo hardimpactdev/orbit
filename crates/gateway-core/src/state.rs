@@ -95,6 +95,9 @@ impl Config {
         let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
+        let wireguard_interface = std::env::var("ORBIT_WIREGUARD_INTERFACE")
+            .ok()
+            .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
         let agent_nats_url = var("ORBIT_AGENT_NATS_URL", &nats_url);
         let realtime_url = nats_config::realtime_url()?.map(String::from);
@@ -123,6 +126,7 @@ impl Config {
                 firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
+                wireguard_interface,
                 prefix,
             },
             nats_url,
@@ -158,6 +162,15 @@ impl Config {
             orbit_proto::is_name_prefix(&self.bootstrap.prefix),
             "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
+        if let Some(iface) = &self.bootstrap.wireguard_interface {
+            anyhow::ensure!(
+                (1..=15).contains(&iface.len())
+                    && iface
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "ORBIT_WIREGUARD_INTERFACE must be a valid Linux interface name (1-15 chars)"
+            );
+        }
         let url = &self.bootstrap.agent_nats_url;
         anyhow::ensure!(
             ["nats://", "tls://", "ws://", "wss://"]

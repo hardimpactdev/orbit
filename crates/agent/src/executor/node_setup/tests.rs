@@ -189,6 +189,7 @@ fn fixture(prefix: &str) -> (tempfile::TempDir, Files, FakeHost, SetupConfig, In
     })));
     let cfg = SetupConfig {
         prefix: prefix.into(),
+        wireguard_interface: prefix.into(),
         state_dir: files.path("/var/lib/agent"),
         roles_lock: None,
         sshd_owner: sshd::Owner {
