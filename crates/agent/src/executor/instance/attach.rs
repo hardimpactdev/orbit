@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 use orbit_incus::{AclRequest, DeviceRequest, Local};
+use orbit_proto::production::ReleaseRole;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -38,6 +39,9 @@ struct Params {
     /// `production` for a production Instance; absent for a development container.
     #[serde(default)]
     flavor: Option<String>,
+    /// Which side of a production release this action targets (`combined`, `web`, or `worker`).
+    #[serde(default)]
+    role: ReleaseRole,
     instance_id: u64,
     /// The application folder, which holds `.env`.
     application: String,
@@ -185,7 +189,7 @@ pub fn connection_environment(
         &p.environment.remove,
     )?;
     let restarted = if changed {
-        refresh(s, &project, &name, &p.application)?
+        refresh_for_role(s, &project, &name, &p.application, p.role)?
     } else {
         Vec::new()
     };
@@ -414,7 +418,17 @@ pub(super) fn refresh(
     name: &str,
     application: &str,
 ) -> Result<Vec<String>, String> {
-    refresh_on(&Local::default(), s, project, name, application)
+    refresh_for_role(s, project, name, application, ReleaseRole::Combined)
+}
+
+pub(super) fn refresh_for_role(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    application: &str,
+    role: ReleaseRole,
+) -> Result<Vec<String>, String> {
+    refresh_on_for_role(&Local::default(), s, project, name, application, role)
 }
 
 pub(super) fn refresh_on(
@@ -423,6 +437,25 @@ pub(super) fn refresh_on(
     project: &str,
     name: &str,
     application: &str,
+) -> Result<Vec<String>, String> {
+    refresh_on_for_role(client, s, project, name, application, ReleaseRole::Combined)
+}
+
+fn filter_refresh_units(units: Vec<String>, prefix: &str, role: ReleaseRole) -> Vec<String> {
+    let web_unit = format!("{prefix}-frankenphp.service");
+    match role {
+        ReleaseRole::Worker => units.into_iter().filter(|u| u != &web_unit).collect(),
+        ReleaseRole::Combined | ReleaseRole::Web => units,
+    }
+}
+
+pub(super) fn refresh_on_for_role(
+    client: &Local,
+    s: &Settings,
+    project: &str,
+    name: &str,
+    application: &str,
+    role: ReleaseRole,
 ) -> Result<Vec<String>, String> {
     let run = |secs, argv: &[&str]| exec_private(client, project, name, "/", secs, argv);
     let cached = format!("{application}/bootstrap/cache/config.php");
@@ -445,6 +478,7 @@ pub(super) fn refresh_on(
         .filter_map(|l| l.split_whitespace().next())
         .map(str::to_owned)
         .collect();
+    let units = filter_refresh_units(units, &s.prefix, role);
     if !units.is_empty() {
         let mut argv = vec!["systemctl", "try-restart", "--"];
         argv.extend(units.iter().map(String::as_str));
@@ -653,5 +687,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message().contains("inside the workspace"), "{err}");
+    }
+
+    #[test]
+    fn worker_role_refresh_skips_frankenphp_unit() {
+        let active = vec![
+            "orbit-frankenphp.service".to_owned(),
+            "orbit-process-1-horizon.service".to_owned(),
+            "orbit-process-2-ssr.service".to_owned(),
+        ];
+        assert_eq!(
+            filter_refresh_units(active.clone(), "orbit", ReleaseRole::Worker),
+            vec![
+                "orbit-process-1-horizon.service".to_owned(),
+                "orbit-process-2-ssr.service".to_owned(),
+            ]
+        );
+        assert_eq!(
+            filter_refresh_units(active.clone(), "orbit", ReleaseRole::Combined),
+            active
+        );
     }
 }

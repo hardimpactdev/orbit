@@ -358,6 +358,67 @@ fn refuse_unsupported(volume: &Value, name: &str) -> Result<(), Failure> {
 }
 
 impl Local {
+    /// Lists custom volume names in `pool` and `project` (excluding snapshot URLs that Incus
+    /// includes alongside custom volumes in the collection response). Returns an empty list if the
+    /// storage pool or project has no custom volumes (or returns HTTP 404).
+    ///
+    /// # Errors
+    ///
+    /// Returns `incus.input_invalid` for invalid resource names, `incus.api_failed` if Incus
+    /// refuses the request or returns unexpected volume URLs, or `incus.operation_timeout` past
+    /// `deadline`.
+    pub fn volume_names(
+        &self,
+        project: &str,
+        pool: &str,
+        deadline: Instant,
+    ) -> Result<Vec<String>, Failure> {
+        resources(&[project, pool])?;
+        let pool_enc = encoded(pool);
+        let path = format!(
+            "/1.0/storage-pools/{pool_enc}/volumes/custom?project={}",
+            encoded(project),
+        );
+        let Some(urls) = self.query_optional::<Vec<String>>(&path, deadline)? else {
+            return Ok(Vec::new());
+        };
+        let encoded_prefix = format!("/1.0/storage-pools/{pool_enc}/volumes/custom/");
+        let raw_prefix = format!("/1.0/storage-pools/{pool}/volumes/custom/");
+        let mut names = Vec::with_capacity(urls.len());
+        for entry in &urls {
+            let entry_path = entry.split_once('?').map_or(entry.as_str(), |(p, _)| p);
+            let rest = entry_path
+                .strip_prefix(&encoded_prefix)
+                .or_else(|| entry_path.strip_prefix(&raw_prefix))
+                .filter(|seg| !seg.is_empty())
+                .ok_or_else(|| {
+                    Failure::new(
+                        API_FAILED,
+                        format!("GET {path}: unexpected custom volume URL {entry:?}"),
+                    )
+                })?;
+            // Incus lists custom volume snapshots alongside custom volumes under
+            // `/volumes/custom/<name>/snapshots/<snap>`. Skip snapshot URLs here.
+            if rest.contains("/snapshots/") {
+                continue;
+            }
+            if rest.contains('/') {
+                return Err(Failure::new(
+                    API_FAILED,
+                    format!("GET {path}: unexpected custom volume URL {entry:?}"),
+                ));
+            }
+            let decoded = percent_decode(rest).ok_or_else(|| {
+                Failure::new(
+                    API_FAILED,
+                    format!("GET {path}: invalid percent-encoding in custom volume URL {entry:?}"),
+                )
+            })?;
+            names.push(decoded);
+        }
+        Ok(names)
+    }
+
     /// Creates a snapshot named `snapshot` of custom volume `volume` in `pool` and `project`, and
     /// waits for Incus to finish.
     ///
@@ -2115,5 +2176,62 @@ mod tests {
         assert_eq!(err.code, API_FAILED);
         assert!(err.detail.contains("target migration failed"), "{err}");
         assert!(err.detail.contains("no space left"), "{err}");
+    }
+
+    #[test]
+    fn volume_names_lists_custom_volumes_and_skips_snapshot_urls() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/projects/orbit-prod",
+            json!({"name": "orbit-prod", "config": {"features.storage.volumes": "true"}}),
+        );
+        let local = Local::at(&fake.socket());
+        assert_eq!(
+            local
+                .volume_names("orbit-prod", "orbit-releases", deadline())
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        crate::volume_ensure(&Input {
+            socket: Some(fake.socket()),
+            project: "orbit-prod".into(),
+            pool: "orbit-releases".into(),
+            name: "workspace-stage-7".into(),
+            state: State::Present,
+            timeout_ms: 5_000,
+            config: BTreeMap::new(),
+            with_snapshots: false,
+        })
+        .unwrap();
+        crate::volume_ensure(&Input {
+            socket: Some(fake.socket()),
+            project: "orbit-prod".into(),
+            pool: "orbit-releases".into(),
+            name: "workspace-7-aaaaaaaaaaaa".into(),
+            state: State::Present,
+            timeout_ms: 5_000,
+            config: BTreeMap::new(),
+            with_snapshots: false,
+        })
+        .unwrap();
+        local
+            .volume_snapshot_create(
+                "orbit-prod",
+                "orbit-releases",
+                "workspace-stage-7",
+                "aaaaaaaaaaaa",
+                deadline(),
+            )
+            .unwrap();
+        let names = local
+            .volume_names("orbit-prod", "orbit-releases", deadline())
+            .unwrap();
+        assert_eq!(
+            names,
+            vec![
+                "workspace-7-aaaaaaaaaaaa".to_owned(),
+                "workspace-stage-7".to_owned()
+            ]
+        );
     }
 }

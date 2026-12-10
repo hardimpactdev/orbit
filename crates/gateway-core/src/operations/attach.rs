@@ -21,6 +21,7 @@ use std::net::Ipv4Addr;
 
 use chrono::Utc;
 use orbit_proto::action;
+use orbit_proto::production::ReleaseRole;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -33,6 +34,7 @@ use crate::{
         node_services as nsdb,
         websockets::{self as wdb, App},
     },
+    split_services,
 };
 
 /// Operation kinds.
@@ -222,6 +224,32 @@ pub fn access(
 /// The Instance's whole access from what it has attached now ([`access`]): what each of its release containers gets.
 pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Value> {
     current_access_with_services(i, suffix, &nsdb::list(i.id).await?).await
+}
+
+/// The Instance's whole access computed for a specific target node (`i.node` or `worker_node`).
+pub async fn current_access_for_node(
+    i: &Instance,
+    target_node: &str,
+    suffix: &str,
+) -> crate::db::Result<Value> {
+    let services = nsdb::list(i.id).await?;
+    let prefixes: Vec<String> = ddb::targets(i.id)
+        .await?
+        .into_iter()
+        .map(|t| t.prefix)
+        .collect();
+    let records = match wdb::target(i.id).await? {
+        Some(_) => wdb::node_records().await?,
+        None => Vec::new(),
+    };
+    Ok(access(
+        target_node,
+        &prefixes,
+        &i.environment,
+        listener_for(target_node, &records),
+        suffix,
+        &services,
+    ))
 }
 
 pub async fn current_access_with_services(
@@ -437,6 +465,15 @@ pub struct Change {
 impl Change {
     /// The node's params. Values to remove travel as fingerprints only.
     fn params(&self, stored: &Map<String, Value>) -> Value {
+        self.params_for(stored, &self.access, None)
+    }
+
+    fn params_for(
+        &self,
+        stored: &Map<String, Value>,
+        access: &Value,
+        role: Option<ReleaseRole>,
+    ) -> Value {
         let set: Vec<Value> = self
             .set
             .iter()
@@ -452,13 +489,112 @@ impl Change {
             "instance_id": self.instance_id,
             "application": self.application,
             "environment": {"set": set, "remove": remove},
-            "access": self.access,
+            "access": access,
         });
         if self.production {
             params["flavor"] = json!("production");
         }
+        if let Some(role) = role {
+            params["role"] = json!(role);
+        }
         params
     }
+}
+
+/// Adapts a web-side `Access` document to `worker_node`: preserves all database and node-service
+/// endpoints while substituting `worker_node`'s preferred Reverb listener if `reverb.<suffix>` is present.
+async fn worker_access_from(
+    worker_node: &str,
+    web_base_access: &Value,
+    suffix: &str,
+) -> Result<Value, super::JobError> {
+    let reverb_host = format!("reverb.{suffix}");
+    let old_reverb_addr = web_base_access
+        .get("hosts")
+        .and_then(Value::as_array)
+        .and_then(|hosts| {
+            hosts.iter().find_map(|h| {
+                (h.get("name").and_then(Value::as_str) == Some(reverb_host.as_str()))
+                    .then(|| h.get("address").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            })
+        });
+    let Some(old_addr) = old_reverb_addr else {
+        return Ok(web_base_access.clone());
+    };
+    let records = wdb::node_records().await.map_err(db_err)?;
+    let Some(listener) = listener_for(worker_node, &records) else {
+        return Ok(web_base_access.clone());
+    };
+    let Some(new_addr) = server_address(
+        worker_node,
+        &listener.node,
+        Some(&listener.address),
+        listener.bridge_address.as_deref(),
+    ) else {
+        return Ok(web_base_access.clone());
+    };
+    let new_addr_str = new_addr.to_string();
+    if new_addr_str == old_addr {
+        return Ok(web_base_access.clone());
+    }
+    let mut out = web_base_access.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let mut endpoints: Vec<Value> = obj
+            .get("endpoints")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| {
+                !(e.get("address").and_then(Value::as_str) == Some(old_addr.as_str())
+                    && e.get("port").and_then(Value::as_u64) == Some(u64::from(REVERB_PORT)))
+            })
+            .collect();
+        endpoints.push(json!({"address": new_addr_str, "port": REVERB_PORT}));
+        endpoints.sort_by_key(Value::to_string);
+        endpoints.dedup();
+        obj.insert("endpoints".into(), Value::Array(endpoints));
+
+        let mut hosts: Vec<Value> = obj
+            .get("hosts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.get("name").and_then(Value::as_str) != Some(reverb_host.as_str()))
+            .collect();
+        hosts.push(json!({"address": new_addr_str, "name": reverb_host}));
+        hosts.sort_by_key(Value::to_string);
+        hosts.dedup();
+        obj.insert("hosts".into(), Value::Array(hosts));
+    }
+    Ok(out)
+}
+
+/// Preserves a live split Instance's web-side SSR/Nightwatch `Access` (worker host + proxy
+/// endpoints) whenever an attachment change updates `Access` on web `i.node`.
+async fn web_access_with_split_services(
+    state: &AppState,
+    i: &Instance,
+    worker_node: &str,
+    base_access: Value,
+    read_step: &str,
+) -> Result<Value, super::JobError> {
+    if i.release_live.is_none() {
+        return Ok(base_access);
+    }
+    let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
+    let exposed =
+        split_services::read_worker_exposed_services(state, i.id, worker_node, Some(read_step))
+            .await?;
+    Ok(split_services::merge_web_access(
+        base_access,
+        i.id,
+        &state.domain_suffix,
+        peers.worker_peer_v4,
+        &exposed,
+    ))
 }
 
 /// Retargets an attached Instance's network access without rewriting its app credentials.
@@ -479,6 +615,15 @@ pub async fn rebind_websocket(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    let services = nsdb::list(i.id).await.map_err(db_err)?;
+    let web_base_access = access(
+        &i.node,
+        &prefixes,
+        &i.environment,
+        listener,
+        &state.domain_suffix,
+        &services,
+    );
     let change = Change {
         instance_id: i.id,
         node: i.node.clone(),
@@ -486,15 +631,50 @@ pub async fn rebind_websocket(
         application,
         set: Map::new(),
         forget: Vec::new(),
-        access: access(
-            &i.node,
+        access: web_base_access.clone(),
+    };
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        require_online(state, worker_node).await?;
+        let read_step = format!("{step}-worker-read");
+        let web_access =
+            web_access_with_split_services(state, i, worker_node, web_base_access, &read_step)
+                .await?;
+        let records = match listener {
+            Some(_) => wdb::node_records().await.map_err(db_err)?,
+            None => Vec::new(),
+        };
+        let worker_listener = match listener {
+            Some(_) => listener_for(worker_node, &records).or(listener),
+            None => None,
+        };
+        let worker_access = access(
+            worker_node,
             &prefixes,
             &i.environment,
-            listener,
+            worker_listener,
             &state.domain_suffix,
-            &nsdb::list(i.id).await.map_err(db_err)?,
-        ),
-    };
+            &services,
+        );
+        let web_step = format!("{step}-web");
+        let worker_step = format!("{step}-worker");
+        let web_out = send_step(
+            state,
+            &i.node,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &web_step,
+            change.params_for(&i.environment, &web_access, Some(ReleaseRole::Web)),
+        )
+        .await?;
+        send_step(
+            state,
+            worker_node,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &worker_step,
+            change.params_for(&i.environment, &worker_access, Some(ReleaseRole::Worker)),
+        )
+        .await?;
+        return Ok(web_out);
+    }
     send_step(
         state,
         &i.node,
@@ -522,14 +702,53 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
-    let out = send_step(
-        &state,
-        &change.node,
-        action::INSTANCE_CONNECTION_ENVIRONMENT,
-        &step,
-        change.params(&current.environment),
-    )
-    .await?;
+    let (out, worker_out) = if let Some(worker_node) = current.worker_node.as_deref() {
+        require_online(&state, worker_node).await?;
+        let read_step = format!("{step}-worker-read");
+        let web_access = web_access_with_split_services(
+            &state,
+            &current,
+            worker_node,
+            change.access.clone(),
+            &read_step,
+        )
+        .await?;
+        let worker_access =
+            worker_access_from(worker_node, &change.access, &state.domain_suffix).await?;
+        let web_step = format!("{step}-web");
+        let worker_step = format!("{step}-worker");
+        let web_out = send_step(
+            &state,
+            &change.node,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &web_step,
+            change.params_for(&current.environment, &web_access, Some(ReleaseRole::Web)),
+        )
+        .await?;
+        let worker_out = send_step(
+            &state,
+            worker_node,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &worker_step,
+            change.params_for(
+                &current.environment,
+                &worker_access,
+                Some(ReleaseRole::Worker),
+            ),
+        )
+        .await?;
+        (web_out, Some(worker_out))
+    } else {
+        let out = send_step(
+            &state,
+            &change.node,
+            action::INSTANCE_CONNECTION_ENVIRONMENT,
+            &step,
+            change.params(&current.environment),
+        )
+        .await?;
+        (out, None)
+    };
     let env = crate::db::transaction(async |_| {
         let mut env = idb::get(change.instance_id)
             .await?
@@ -549,14 +768,18 @@ where
     .map_err(db_err)?;
     let mut result = summary;
     result["key_count"] = json!(env.len());
-    // `deferred`: no release serves yet, so the stored keys are the change.
-    result["changed"] = json!(
+    let changed_of = |report: &Value| {
         matches!(
-            out["environment"]["status"].as_str(),
+            report["environment"]["status"].as_str(),
             Some("changed" | "deferred")
-        ) || out["access"]["changed"] == true
-    );
+        ) || report["access"]["changed"] == true
+    };
+    // `deferred`: no release serves yet, so the stored keys are the change.
+    result["changed"] = json!(changed_of(&out) || worker_out.as_ref().is_some_and(changed_of));
     result["node"] = out;
+    if let Some(worker) = worker_out {
+        result["worker"] = worker;
+    }
     Ok(result)
 }
 

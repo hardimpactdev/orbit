@@ -21,7 +21,10 @@ use std::time::Instant;
 
 use chrono::Utc;
 use orbit_proto::action;
-use orbit_proto::production::{Capacity, HEALTH_PATH, Memory};
+use orbit_proto::production::{
+    Capacity, ExposedService, HEALTH_PATH, Memory, SplitCutoverPhase, SplitPushTarget,
+    SplitWebAction,
+};
 use serde_json::{Value, json};
 
 use super::instances::{
@@ -32,8 +35,10 @@ use super::processes as jobs;
 use super::schedules;
 use super::{
     JobResult, current_operation, db_err, load_step, record_step, require_online, send_action,
+    send_step,
 };
 use crate::locks::{Key, ResourceKind};
+use crate::split_services::{self, SplitPeers};
 use crate::{
     AppState,
     api::routes::published,
@@ -99,6 +104,9 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
         })?;
     require_online(state, &candidate.node).await?;
     require_online(state, &i.node).await?;
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        require_online(state, worker_node).await?;
+    }
     super::power::ensure_awake(state, &candidate, Some("candidate-wake")).await?;
     let mut phases = serde_json::Map::new();
     // Orbit's "Check candidate source": the tree can change after admission, and the release builds from it.
@@ -136,13 +144,27 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
         json!({"state": "done", "seconds": secs(t)}),
     );
     let t = Instant::now();
-    let made = send_action(
-        state,
-        &i.node,
-        action::INSTANCE_CREATE,
-        json!({"flavor": "production", "instance_id": i.id}),
-    )
-    .await?;
+    let create_params = json!({"flavor": "production", "instance_id": i.id});
+    let made = if let Some(worker_node) = i.worker_node.as_deref() {
+        send_step(
+            state,
+            worker_node,
+            action::INSTANCE_CREATE,
+            "create-worker",
+            create_params.clone(),
+        )
+        .await?;
+        send_step(
+            state,
+            &i.node,
+            action::INSTANCE_CREATE,
+            "create-web",
+            create_params,
+        )
+        .await?
+    } else {
+        send_action(state, &i.node, action::INSTANCE_CREATE, create_params).await?
+    };
     phases.insert(
         "volume".into(),
         json!({"state": "done", "seconds": secs(t)}),
@@ -275,6 +297,9 @@ pub async fn deploy(
 ) -> JobResult {
     let started = Instant::now();
     require_online(state, &i.node).await?;
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        require_online(state, worker_node).await?;
+    }
     // The first release builds the commit the clone took; later ones the named commit, else the commit already
     // recorded for this Operation (on resume after a restart), else the branch's head (Orbit's `RemoteBranchHeads`).
     let commit = match commit {
@@ -311,10 +336,32 @@ pub async fn deploy(
         ));
     }
     let routes = release_routes(i).await?;
-    let t = Instant::now();
     let operation = current_operation()
         .ok_or("a release runs inside an Operation")?
         .to_string();
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
+        let t = Instant::now();
+        reserve_split(state, i, worker_node, &operation).await?;
+        let capacity_secs = secs(t);
+        let released =
+            release_split(state, i, p, worker_node, peers, &operation, &commit, routes).await;
+        cdb::free(&operation).await.map_err(db_err)?;
+        let (prepared, res) = released?;
+        return finish(
+            state,
+            ReleaseFinish {
+                instance: i,
+                commit: &commit,
+                prepared: &prepared,
+                started,
+                capacity_secs: Some(capacity_secs),
+            },
+            res,
+        )
+        .await;
+    }
+    let t = Instant::now();
     reserve(state, i, &operation).await?;
     let capacity_secs = secs(t);
     let released = release(state, i, p, &commit, routes).await;
@@ -333,6 +380,475 @@ pub async fn deploy(
         res,
     )
     .await
+}
+
+/// Dual-node capacity check and reservation for a split deploy: locks both nodes in deterministic
+/// sorted name order, applies [`need_build`] on `worker_node` and [`need_web`] on web `i.node`,
+/// and reserves both only once both pass admission.
+async fn reserve_split(
+    state: &AppState,
+    i: &Instance,
+    worker_node: &str,
+    operation: &str,
+) -> Result<(), JobError> {
+    let mut lock_nodes = [i.node.as_str(), worker_node];
+    lock_nodes.sort_unstable();
+    let _locks = state
+        .locks
+        .claim(
+            lock_nodes
+                .into_iter()
+                .map(|n| Key::new(ResourceKind::Capacity, n)),
+            None,
+        )
+        .await
+        .map_err(|_| "the capacity lock was not taken")?;
+
+    let worker_raw = send_step(
+        state,
+        worker_node,
+        action::INSTANCE_CAPACITY_READ,
+        "capacity-worker",
+        json!({"instance_id": i.id}),
+    )
+    .await?;
+    let web_raw = send_step(
+        state,
+        &i.node,
+        action::INSTANCE_CAPACITY_READ,
+        "capacity-web",
+        json!({"instance_id": i.id}),
+    )
+    .await?;
+
+    let worker_existing = cdb::of_node(operation, worker_node).await.map_err(db_err)?;
+    let web_existing = cdb::of_node(operation, &i.node).await.map_err(db_err)?;
+
+    let worker_held = if worker_existing.is_none() {
+        let figures: Capacity = serde_json::from_value(worker_raw).map_err(|e| {
+            JobError::coded(
+                "deployment.node_capacity",
+                format_args!("invalid worker node measurements: {e}"),
+            )
+        })?;
+        let need = need_build(&figures)?;
+        let others = cdb::others(worker_node, operation).await.map_err(db_err)?;
+        admit(&need, others)?;
+        Some(Held {
+            ram: need.ram.saturating_sub(GIB),
+            pool: need.disk,
+        })
+    } else {
+        None
+    };
+
+    let web_held = if web_existing.is_none() {
+        let figures: Capacity = serde_json::from_value(web_raw).map_err(|e| {
+            JobError::coded(
+                "deployment.node_capacity",
+                format_args!("invalid web node measurements: {e}"),
+            )
+        })?;
+        let need = need_web(&figures)?;
+        let others = cdb::others(&i.node, operation).await.map_err(db_err)?;
+        admit(&need, others)?;
+        Some(Held {
+            ram: need.ram.saturating_sub(WEB_RAM_HEADROOM),
+            pool: need.disk,
+        })
+    } else {
+        None
+    };
+
+    let now = Utc::now();
+    if let Some(held) = worker_held {
+        cdb::reserve(operation, worker_node, i.id, held, now)
+            .await
+            .map_err(db_err)?;
+    }
+    if let Some(held) = web_held {
+        cdb::reserve(operation, &i.node, i.id, held, now)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// Shared release fields common to split worker/web deploys and rollbacks.
+struct SplitReleaseSpec {
+    app: String,
+    web_root: String,
+    shared_paths: Vec<String>,
+    before_steps: Vec<Value>,
+    after_steps: Vec<Value>,
+    schedules: Vec<orbit_proto::ScheduleDefinition>,
+    runtime: orbit_proto::runtimes::Selection,
+}
+
+async fn split_release_spec(i: &Instance, p: &Project) -> Result<SplitReleaseSpec, JobError> {
+    let root = web_root(i, p).ok_or_else(|| {
+        JobError::coded(
+            "deployment.not_ready",
+            "a production Instance serves web pages",
+        )
+    })?;
+    let app = application(i, p);
+    let relative = app
+        .strip_prefix(ops::WORKSPACE)
+        .map(|r| r.trim_start_matches('/'))
+        .unwrap_or_default();
+    let shared_paths = match &i.shared_paths {
+        Some(paths) => paths.clone(),
+        None => default_shared_paths(p, relative),
+    };
+    let steps = crate::db::steps::deploy_steps(i.id).await.map_err(db_err)?;
+    let (before, after): (Vec<_>, Vec<_>) = steps
+        .into_iter()
+        .partition(|s| s.phase == crate::db::steps::phase::BEFORE);
+    let encode_step = |s: crate::db::steps::DeployStep| {
+        json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
+            "required": s.required, "inputs": s.inputs})
+    };
+    let schedules = schedules::release_definitions(i, p).await?;
+    let runtime = super::instances::runtime_selection(i).await?;
+    Ok(SplitReleaseSpec {
+        app,
+        web_root: root,
+        shared_paths,
+        before_steps: before.into_iter().map(encode_step).collect(),
+        after_steps: after.into_iter().map(encode_step).collect(),
+        schedules,
+        runtime,
+    })
+}
+
+fn started_processes(prepared: &jobs::InstancePlan) -> Value {
+    prepared
+        .records
+        .iter()
+        .filter(|p| p.desired_state == jobs::RUNNING)
+        .map(|p| json!({"process_id": p.id, "state": "active"}))
+        .collect()
+}
+
+/// Executes a 4-stage split deploy across `worker_node` and web `i.node`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal split deploy stage orchestrator"
+)]
+async fn release_split(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    worker_node: &str,
+    peers: SplitPeers,
+    operation: &str,
+    commit: &str,
+    routes: Vec<Value>,
+) -> Result<(jobs::InstancePlan, JobResult), JobError> {
+    crate::operations::ensure_runtimes(state, worker_node).await?;
+    crate::operations::ensure_runtimes(state, &i.node).await?;
+
+    let source_token =
+        crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
+            .await?
+            .map(|t| t.token);
+
+    // Converge Incus `:8444` peer trust between worker (client) and web (HTTPS server).
+    let identity = send_step(
+        state,
+        worker_node,
+        action::INCUS_PEER_CLIENT_IDENTITY,
+        "peer-identity",
+        json!({}),
+    )
+    .await?;
+    let client_cert_pem = identity["certificate_pem"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "worker node returned no Incus peer client certificate",
+        )
+    })?;
+    let trust = send_step(
+        state,
+        &i.node,
+        action::INCUS_PEER_TRUST_ENSURE,
+        "peer-trust",
+        json!({
+            "bind_address": format!("{}:8444", peers.web_peer_v4),
+            "peer_source_ip": peers.worker_peer_v4.to_string(),
+            "client_name": format!("orbit-peer-{worker_node}"),
+            "client_cert_pem": client_cert_pem,
+        }),
+    )
+    .await?;
+    let server_cert_pem = trust["server_cert_pem"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "web node returned no Incus peer server certificate",
+        )
+    })?;
+    let server_cert_fingerprint = trust["server_cert_fingerprint"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "web node returned no Incus peer server fingerprint",
+        )
+    })?;
+    let releases_name = format!("{}-releases", state.name_prefix);
+    let push_target = SplitPushTarget {
+        target_base_url: format!("https://{}:8444", peers.web_peer_v4),
+        target_project: releases_name.clone(),
+        target_pool: releases_name,
+        server_cert_pem: server_cert_pem.to_owned(),
+        server_cert_fingerprint: server_cert_fingerprint.to_owned(),
+    };
+
+    let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
+    let built_plan: Result<_, JobError> = async {
+        let spec = split_release_spec(i, p).await?;
+        let prev_exposed = if i.release_live.is_some() {
+            split_services::read_worker_exposed_services(
+                state,
+                i.id,
+                worker_node,
+                Some("worker-read"),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let slot = split_services::next_slot(i.id, &prev_exposed);
+        let exposed_services = split_services::plan_exposed_services(
+            i.id,
+            &state.name_prefix,
+            &prepared.records,
+            &i.environment,
+            peers.worker_peer_v4,
+            Some(peers.web_peer_v4),
+            slot,
+        );
+        let worker_access =
+            super::attach::current_access_for_node(i, worker_node, &state.domain_suffix)
+                .await
+                .map_err(db_err)?;
+        let web_base_access =
+            super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
+                .await
+                .map_err(db_err)?;
+        let web_access = split_services::merge_web_access(
+            web_base_access,
+            i.id,
+            &state.domain_suffix,
+            peers.worker_peer_v4,
+            &exposed_services,
+        );
+        let web_env = split_services::web_environment(
+            &i.environment,
+            i.id,
+            &state.domain_suffix,
+            peers.worker_peer_v4,
+            &exposed_services,
+        );
+        Ok((spec, exposed_services, worker_access, web_access, web_env))
+    }
+    .await;
+
+    let (spec, exposed_services, worker_access, web_access, web_env) = match built_plan {
+        Ok(v) => v,
+        Err(e) => {
+            jobs::abandon_instance_plan(&prepared).await?;
+            return Err(e);
+        }
+    };
+
+    let worker_prepare_params = json!({
+        "flavor": "production",
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "operation": operation,
+        "commit": commit,
+        "expected_live": i.release_live,
+        "repository_url": p.repository_url,
+        "source_token": source_token,
+        "branch": i.deployment_branch(),
+        "application": spec.app,
+        "shared_paths": spec.shared_paths,
+        "environment": render_env(&i.environment),
+        "steps": spec.before_steps,
+        "processes": jobs::instance_params(&prepared.records),
+        "schedules": spec.schedules,
+        "access": worker_access,
+        "runtime": spec.runtime,
+        "push_target": push_target,
+        "exposed_services": exposed_services,
+    });
+
+    // Stage 1: build + clone worker + pre-warm SSR/NW + stage & push Btrfs workspace volume.
+    let worker_prep = match send_step(
+        state,
+        worker_node,
+        action::INSTANCE_SPLIT_WORKER_PREPARE,
+        "worker-prepare",
+        worker_prepare_params,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => return Ok((prepared, Err(e))),
+    };
+
+    let staging_volume = worker_prep["staging_volume"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("workspace-stage-{}", i.id));
+    let snapshot = worker_prep["snapshot"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| commit[..commit.len().min(12)].to_owned());
+    let artifact = worker_prep["artifact"].as_str().map(str::to_owned);
+    let build_bytes = worker_prep["build_bytes"].as_u64().unwrap_or(0);
+    let worker_units = worker_prep["units"].clone();
+
+    // Stage 2: quiesce previous worker's timers & non-exposed Processes while keeping old SSR alive.
+    let quiesced = match send_step(
+        state,
+        worker_node,
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        "worker-quiesce",
+        json!({
+            "phase": SplitCutoverPhase::QuiescePrevious,
+            "instance_id": i.id,
+            "commit": commit,
+            "previous": i.release_live,
+        }),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = send_step(
+                state,
+                worker_node,
+                action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                "worker-abort",
+                json!({
+                    "phase": SplitCutoverPhase::AbortCandidate,
+                    "instance_id": i.id,
+                    "commit": commit,
+                    "previous": i.release_live,
+                    "operation": operation,
+                    "action": SplitWebAction::Deploy,
+                    "exposed_services": exposed_services,
+                }),
+            )
+            .await;
+            return Ok((prepared, Err(e)));
+        }
+    };
+    let previous_work = quiesced["previous_work"].clone();
+
+    // Stage 3: materialize & switch web release container on web `i.node`.
+    let web_params = json!({
+        "action": SplitWebAction::Deploy,
+        "flavor": "production",
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "operation": operation,
+        "commit": commit,
+        "expected_live": i.release_live,
+        "staging_volume": staging_volume,
+        "snapshot": snapshot,
+        "artifact": artifact,
+        "build_bytes": build_bytes,
+        "routes": routes,
+        "health_path": HEALTH_PATH,
+        "application": spec.app,
+        "web": {"root": spec.web_root, "application": spec.app},
+        "shared_paths": spec.shared_paths,
+        "environment": render_env(&web_env),
+        "after_steps": spec.after_steps,
+        "access": web_access,
+        "runtime": spec.runtime,
+    });
+    let web_out = match send_step(
+        state,
+        &i.node,
+        action::INSTANCE_SPLIT_WEB_DEPLOY,
+        "web-deploy",
+        web_params,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(web_err) => {
+            let abort_res = send_step(
+                state,
+                worker_node,
+                action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                "worker-abort",
+                json!({
+                    "phase": SplitCutoverPhase::AbortCandidate,
+                    "instance_id": i.id,
+                    "commit": commit,
+                    "previous": i.release_live,
+                    "operation": operation,
+                    "action": SplitWebAction::Deploy,
+                    "exposed_services": exposed_services,
+                    "previous_work": previous_work,
+                }),
+            )
+            .await;
+            let combined = match abort_res {
+                Ok(_) => web_err,
+                Err(abort_err) => web_err.map_message(|text| {
+                    format!("{text}; worker candidate abort failed too: {abort_err}")
+                }),
+            };
+            return Ok((prepared, Err(combined)));
+        }
+    };
+
+    // Stage 4: activate candidate worker's full Processes & Schedules and retire old worker.
+    let worker_active = send_step(
+        state,
+        worker_node,
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        "worker-activate",
+        json!({
+            "phase": SplitCutoverPhase::ActivateCandidate,
+            "instance_id": i.id,
+            "commit": commit,
+            "previous": i.release_live,
+            "exposed_services": exposed_services,
+            "units": worker_units,
+        }),
+    )
+    .await;
+    if let Err(e) = worker_active {
+        return Ok((prepared, Err(e)));
+    }
+
+    let mut best_effort: Vec<Value> = worker_prep["best_effort_failed"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(web_failed) = web_out["best_effort_failed"].as_array() {
+        best_effort.extend(web_failed.iter().cloned());
+    }
+    let out = json!({
+        "action": "deploy",
+        "commit": commit,
+        "artifact": web_out["artifact"],
+        "address": web_out["address"],
+        "previous": i.release_live,
+        "started": started_processes(&prepared),
+        "best_effort_failed": best_effort,
+        "phases": {
+            "worker": worker_prep["phases"],
+            "web": web_out["phases"],
+        },
+    });
+    Ok((prepared, Ok(out)))
 }
 
 /// The deploy's release on the node, once its capacity is reserved.
@@ -427,6 +943,9 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
     let started = Instant::now();
     let (i, p) = (i.clone(), p.clone());
     require_online(state, &i.node).await?;
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        require_online(state, worker_node).await?;
+    }
     let old = i.release_old.clone().ok_or_else(|| {
         JobError::coded(
             "rollback.release_not_retained",
@@ -434,6 +953,9 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         )
     })?;
     let routes = release_routes(&i).await?;
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        return roll_back_split(state, &i, &p, worker_node, &old, routes, started).await;
+    }
     let prepared = jobs::plan_instance_processes(&target(&i, &p)).await?;
     let mut params = match plan(state, &i, &p, &old, routes, &prepared).await {
         Ok(params) => params,
@@ -451,6 +973,193 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
         ReleaseFinish {
             instance: &i,
             commit: &old,
+            prepared: &prepared,
+            started,
+            capacity_secs: None,
+        },
+        res,
+    )
+    .await
+}
+
+/// Paired zero-transfer rollback across `worker_node` and web `i.node`.
+async fn roll_back_split(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    worker_node: &str,
+    old: &str,
+    routes: Vec<Value>,
+    started: Instant,
+) -> JobResult {
+    let operation = current_operation()
+        .ok_or("a release runs inside an Operation")?
+        .to_string();
+    let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
+    let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
+    let spec = match split_release_spec(i, p).await {
+        Ok(spec) => spec,
+        Err(e) => {
+            jobs::abandon_instance_plan(&prepared).await?;
+            return Err(e);
+        }
+    };
+
+    // Stage 1: wake retained old worker, ensure its proxy devices + LAN rules, pre-warm its
+    // SSR/Nightwatch, and quiesce current live worker's non-exposed work.
+    let worker_prep = match send_step(
+        state,
+        worker_node,
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        "worker-rollback-prepare",
+        json!({
+            "phase": SplitCutoverPhase::RollbackPrepare,
+            "instance_id": i.id,
+            "commit": old,
+            "previous": i.release_live,
+        }),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            return finish(
+                state,
+                ReleaseFinish {
+                    instance: i,
+                    commit: old,
+                    prepared: &prepared,
+                    started,
+                    capacity_secs: None,
+                },
+                Err(e),
+            )
+            .await;
+        }
+    };
+
+    let old_exposed: Vec<ExposedService> =
+        match worker_prep.get("exposed_services").filter(|v| !v.is_null()) {
+            Some(raw) => serde_json::from_value(raw.clone()).map_err(|e| {
+                JobError::coded(
+                    "deployment.selection_invalid",
+                    format_args!("invalid worker rollback exposed_services: {e}"),
+                )
+            })?,
+            None => Vec::new(),
+        };
+    let previous_work = worker_prep["previous_work"].clone();
+    let old_units = worker_prep["units"].clone();
+
+    let web_base_access = super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
+        .await
+        .map_err(db_err)?;
+    let web_access = split_services::merge_web_access(
+        web_base_access,
+        i.id,
+        &state.domain_suffix,
+        peers.worker_peer_v4,
+        &old_exposed,
+    );
+    let web_env = split_services::web_environment(
+        &i.environment,
+        i.id,
+        &state.domain_suffix,
+        peers.worker_peer_v4,
+        &old_exposed,
+    );
+
+    // Stage 2: wake & switch retained old web container with zero volume transfer.
+    let web_params = json!({
+        "action": SplitWebAction::Rollback,
+        "flavor": "production",
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "operation": operation,
+        "commit": old,
+        "expected_live": i.release_live,
+        "routes": routes,
+        "health_path": HEALTH_PATH,
+        "application": spec.app,
+        "web": {"root": spec.web_root, "application": spec.app},
+        "shared_paths": spec.shared_paths,
+        "environment": render_env(&web_env),
+        "after_steps": [],
+        "access": web_access,
+        "runtime": spec.runtime,
+    });
+    let web_res = send_step(
+        state,
+        &i.node,
+        action::INSTANCE_SPLIT_WEB_DEPLOY,
+        "web-rollback",
+        web_params,
+    )
+    .await;
+
+    let res = match web_res {
+        Err(web_err) => {
+            let abort_res = send_step(
+                state,
+                worker_node,
+                action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                "worker-rollback-abort",
+                json!({
+                    "phase": SplitCutoverPhase::AbortCandidate,
+                    "instance_id": i.id,
+                    "commit": old,
+                    "previous": i.release_live,
+                    "action": SplitWebAction::Rollback,
+                    "exposed_services": old_exposed,
+                    "previous_work": previous_work,
+                }),
+            )
+            .await;
+            Err(match abort_res {
+                Ok(_) => web_err,
+                Err(abort_err) => web_err.map_message(|text| {
+                    format!("{text}; worker rollback abort failed too: {abort_err}")
+                }),
+            })
+        }
+        Ok(web_out) => {
+            // Stage 3: activate old worker's Processes & Schedules and retire former live worker.
+            match send_step(
+                state,
+                worker_node,
+                action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                "worker-rollback-activate",
+                json!({
+                    "phase": SplitCutoverPhase::ActivateCandidate,
+                    "instance_id": i.id,
+                    "commit": old,
+                    "previous": i.release_live,
+                    "exposed_services": old_exposed,
+                    "units": old_units,
+                }),
+            )
+            .await
+            {
+                Ok(_) => Ok(json!({
+                    "action": "rollback",
+                    "commit": old,
+                    "artifact": web_out["artifact"],
+                    "address": web_out["address"],
+                    "previous": i.release_live,
+                    "started": started_processes(&prepared),
+                    "best_effort_failed": [],
+                    "phases": {"web": web_out["phases"]},
+                })),
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    finish(
+        state,
+        ReleaseFinish {
+            instance: i,
+            commit: old,
             prepared: &prepared,
             started,
             capacity_secs: None,

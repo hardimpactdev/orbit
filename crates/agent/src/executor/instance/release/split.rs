@@ -1,0 +1,1698 @@
+//! Split worker/web production release actions (`instance.split_worker_prepare`,
+//! `instance.split_web_deploy`, `instance.split_worker_cutover`).
+//!
+//! In a split production Instance, `worker_node` runs builds, Processes, Schedules, and any
+//! internal LAN-bridged services (Inertia SSR / Nightwatch) without FrankenPHP, while the paired
+//! web node (`instance.node`) runs slim FrankenPHP containers backed by local Btrfs CoW workspace
+//! volumes cloned from snapshots incrementally pushed over Incus `:8444`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU16;
+use std::time::{Duration, Instant};
+
+use orbit_firewall::policy::LanPeerPort;
+use orbit_incus::{
+    DeviceRequest, Local, PeerTls, State, VolumeCopyScope, VolumePushRefresh, VolumeRequest,
+};
+use orbit_proto::ActionError;
+use orbit_proto::production::{
+    ExposedService, ExposedServiceKind, SplitCutoverPhase, SplitPushTarget, SplitWebAction,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::super::super::roles::instances;
+use super::super::super::{Context, firewall};
+use super::super::phases::{Outcome, Phases, Step};
+use super::super::render::Web;
+use super::super::{
+    AGENT_UID, APP_GID, WORKSPACE, as_agent, attach, create_from_image, exec, incus,
+    own_machine_id, parse, peer, pull_file, push_file, start_container, valid_branch, wait_active,
+};
+use super::flow::{
+    Inventory, Record, Releases as _, Unit, UnitState, production_step_digest, short,
+};
+use super::node::{
+    FLAVOR, KEY, LinkCheck, Node, ORBIT_RELEASE_STAMP_FILE, StepMount, attach_shared,
+    delete_container, ensure_volume, format_release_stamp, probe_public_rounds,
+};
+use super::{RouteSpec, is_commit, valid_shared};
+
+/// In-place mtime+size-preserving Python workspace sync fallback used inside `prepare-instance-<id>`
+/// when `rsync` is not installed in the container image. Skips unchanged regular files so Btrfs
+/// keeps shared extents across incremental `btrfs send -p` snapshots, and creates new files in place
+/// so `/mnt/orbit-stage`'s default POSIX ACL (`d:g:www-data:rwX`) propagates automatically.
+const STAGE_SYNC_PYTHON: &str = r#"import fnmatch, os, shutil, stat, sys
+
+src_root = os.path.abspath(sys.argv[1])
+dst_root = os.path.abspath(sys.argv[2])
+raw_excludes = [a[len("--exclude="):] for a in sys.argv[3:] if a.startswith("--exclude=")]
+
+def is_excluded(rel_posix):
+    parts = rel_posix.split("/")
+    for pat in raw_excludes:
+        if pat.startswith("/"):
+            anchored = pat[1:]
+            if fnmatch.fnmatchcase(rel_posix, anchored):
+                return True
+        else:
+            if any(fnmatch.fnmatchcase(part, pat) for part in parts) or fnmatch.fnmatchcase(rel_posix, pat):
+                return True
+    return False
+
+def remove_path(path):
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+def sync_dir(rel_dir):
+    src_dir = src_root if not rel_dir else os.path.join(src_root, rel_dir)
+    dst_dir = dst_root if not rel_dir else os.path.join(dst_root, rel_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+
+    src_entries = {}
+    for entry in os.scandir(src_dir):
+        rel = entry.name if not rel_dir else f"{rel_dir}/{entry.name}"
+        if is_excluded(rel):
+            continue
+        src_entries[entry.name] = (entry.path, rel)
+
+    for entry in list(os.scandir(dst_dir)):
+        if entry.name not in src_entries:
+            remove_path(entry.path)
+
+    for name, (src_path, rel) in src_entries.items():
+        dst_path = os.path.join(dst_dir, name)
+        src_st = os.lstat(src_path)
+        src_mode = src_st.st_mode
+
+        if stat.S_ISLNK(src_mode):
+            target = os.readlink(src_path)
+            if os.path.lexists(dst_path):
+                dst_st = os.lstat(dst_path)
+                if stat.S_ISLNK(dst_st.st_mode) and os.readlink(dst_path) == target:
+                    continue
+                remove_path(dst_path)
+            os.symlink(target, dst_path)
+        elif stat.S_ISDIR(src_mode):
+            if os.path.lexists(dst_path):
+                dst_st = os.lstat(dst_path)
+                if not stat.S_ISDIR(dst_st.st_mode) or stat.S_ISLNK(dst_st.st_mode):
+                    remove_path(dst_path)
+            sync_dir(rel)
+        elif stat.S_ISREG(src_mode):
+            if os.path.lexists(dst_path):
+                dst_st = os.lstat(dst_path)
+                if (
+                    stat.S_ISREG(dst_st.st_mode)
+                    and not stat.S_ISLNK(dst_st.st_mode)
+                    and dst_st.st_size == src_st.st_size
+                    and dst_st.st_mtime_ns == src_st.st_mtime_ns
+                ):
+                    continue
+                remove_path(dst_path)
+            shutil.copyfile(src_path, dst_path)
+            desired_mode = (stat.S_IMODE(src_mode) & 0o777) | 0o060
+            if stat.S_IMODE(src_mode) & 0o100:
+                desired_mode |= 0o010
+            os.chmod(dst_path, desired_mode)
+            os.utime(dst_path, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+
+sync_dir("")
+"#;
+
+/// Mount point inside `prepare-instance-<id>` where `workspace-stage-<id>` is temporarily mounted
+/// while staging the stripped web workspace.
+const STAGE_MOUNT: &str = "/mnt/orbit-stage";
+/// Temporary Incus disk device name used on `prepare-instance-<id>` during staging.
+const STAGE_DEVICE: &str = "workspace-stage";
+/// Incus disk device name mounting `workspace-<id>-<sha12>` at `/srv/workspace` on web releases.
+const WORKSPACE_DEVICE: &str = "workspace";
+
+/// Persistent staging custom volume holding stripped web workspace snapshots for Instance `id`.
+pub(super) fn staging_volume_name(id: u64) -> String {
+    format!("workspace-stage-{id}")
+}
+
+/// Per-release writable CoW workspace volume on the web node for commit `sha`.
+pub(super) fn workspace_volume_name(id: u64, sha: &str) -> String {
+    format!("workspace-{id}-{}", short(sha))
+}
+
+/// Incus `proxy` device name on a split worker container for `kind`.
+pub(super) fn split_proxy_device_name(kind: ExposedServiceKind) -> String {
+    format!("orbit-split-{}", kind.as_str())
+}
+
+/// Prefix of all `lan_peers.json` firewall rule keys owned by split Instance `id`.
+pub(super) fn split_lan_peer_prefix(id: u64) -> String {
+    format!("split-svc:{id}:")
+}
+
+/// Key in `lan_peers.json` for one split worker exposed service rule.
+pub(super) fn split_lan_peer_key(id: u64, kind: ExposedServiceKind, host_port: u16) -> String {
+    format!("split-svc:{id}:{}:{host_port}", kind.as_str())
+}
+
+/// Snapshots in `existing` that are not in `keep` and may be pruned from `workspace-stage-<id>`.
+pub(super) fn snapshots_to_prune(existing: &[String], keep: &[&str]) -> Vec<String> {
+    let mut prune: Vec<String> = existing
+        .iter()
+        .filter(|snap| !keep.contains(&snap.as_str()))
+        .cloned()
+        .collect();
+    prune.sort();
+    prune
+}
+
+/// Returns unit names in `units` that are NOT in `exposed` (timers + non-exposed Processes such as
+/// Horizon), so quiescing the previous worker leaves its SSR/Nightwatch alive during web switchover.
+pub(super) fn non_exposed_units(units: &[UnitState], exposed: &[ExposedService]) -> Vec<String> {
+    units
+        .iter()
+        .filter(|u| !exposed.iter().any(|svc| svc.unit_name == u.name))
+        .map(|u| u.name.clone())
+        .collect()
+}
+
+/// Builds the `--exclude=...` arguments passed to `rsync` when staging `/srv/workspace/` into
+/// `workspace-stage-<id>` for the slim web node.
+pub(super) fn workspace_rsync_excludes(application: &str, shared_paths: &[String]) -> Vec<String> {
+    let mut excludes = vec![
+        "--exclude=node_modules".to_owned(),
+        "--exclude=.git".to_owned(),
+        "--exclude=.env".to_owned(),
+        "--exclude=/storage".to_owned(),
+        "--exclude=/bootstrap/cache/*".to_owned(),
+    ];
+    let rel = application
+        .strip_prefix(WORKSPACE)
+        .map(|r| r.trim_start_matches('/'))
+        .unwrap_or_default();
+    if !rel.is_empty() {
+        excludes.push(format!("--exclude=/{rel}/storage"));
+        excludes.push(format!("--exclude=/{rel}/bootstrap/cache/*"));
+    }
+    for sp in shared_paths {
+        let arg = format!("--exclude=/{sp}");
+        if !excludes.contains(&arg) {
+            excludes.push(arg);
+        }
+    }
+    excludes
+}
+
+// ---- Params & validation ----
+
+#[derive(Debug, Deserialize)]
+struct WorkerPrepareParams {
+    flavor: String,
+    instance_id: u64,
+    instance_name: String,
+    operation: String,
+    commit: String,
+    #[serde(default)]
+    expected_live: Option<String>,
+    repository_url: String,
+    #[serde(default)]
+    source_token: Option<String>,
+    branch: String,
+    application: String,
+    #[serde(default)]
+    shared_paths: Vec<String>,
+    /// The `.env` the Gateway rendered for the worker container. A secret.
+    environment: String,
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    processes: Vec<Value>,
+    #[serde(default)]
+    schedules: Vec<orbit_proto::ScheduleDefinition>,
+    access: attach::Access,
+    #[serde(default)]
+    runtime: Option<instances::Selection>,
+    push_target: SplitPushTarget,
+    #[serde(default)]
+    exposed_services: Vec<ExposedService>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebDeployParams {
+    action: SplitWebAction,
+    flavor: String,
+    instance_id: u64,
+    instance_name: String,
+    operation: String,
+    commit: String,
+    #[serde(default)]
+    expected_live: Option<String>,
+    #[serde(default)]
+    staging_volume: Option<String>,
+    #[serde(default)]
+    snapshot: Option<String>,
+    #[serde(default)]
+    artifact: Option<String>,
+    #[serde(default)]
+    build_bytes: u64,
+    routes: Vec<RouteSpec>,
+    health_path: String,
+    application: String,
+    web: Web,
+    #[serde(default)]
+    shared_paths: Vec<String>,
+    /// The `.env` the Gateway rendered for the web container (with split SSR/NW overrides). A secret.
+    environment: String,
+    #[serde(default)]
+    after_steps: Vec<Step>,
+    access: attach::Access,
+    #[serde(default)]
+    runtime: Option<instances::Selection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerCutoverParams {
+    phase: SplitCutoverPhase,
+    instance_id: u64,
+    commit: String,
+    #[serde(default)]
+    previous: Option<String>,
+    #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
+    action: Option<SplitWebAction>,
+    #[serde(default)]
+    exposed_services: Vec<ExposedService>,
+    #[serde(default)]
+    previous_work: Vec<UnitState>,
+    #[serde(default)]
+    units: Vec<Unit>,
+}
+
+fn validate_steps(steps: &mut [Step]) -> Result<(), String> {
+    use orbit_proto::step_limits::{MAX_SETUP_INPUT_BYTES, MAX_SETUP_INPUTS, normalize_input};
+    if steps.len() > 32 {
+        return Err("params.steps exceeds maximum step count".into());
+    }
+    for step in steps {
+        if !super::super::machine::valid_step_name(&step.name) {
+            return Err(format!("step {}: step name is not valid", step.name));
+        }
+        if step.inputs.len() > MAX_SETUP_INPUTS {
+            return Err(format!(
+                "step {}: inputs must be at most {MAX_SETUP_INPUTS} distinct workspace paths",
+                step.name
+            ));
+        }
+        for i in 0..step.inputs.len() {
+            let path =
+                normalize_input(&step.inputs[i], MAX_SETUP_INPUT_BYTES).ok_or_else(|| {
+                    format!(
+                        "step {}: inputs must be workspace paths without . or ..",
+                        step.name
+                    )
+                })?;
+            if step.inputs[..i].iter().any(|prior| prior == path) {
+                return Err(format!("step {}: duplicate input {path}", step.name));
+            }
+            let len = path.len();
+            step.inputs[i].truncate(len);
+        }
+    }
+    Ok(())
+}
+
+fn validate_operation(operation: &str) -> Result<(), String> {
+    if operation.is_empty()
+        || !operation
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("params.operation is not valid".into());
+    }
+    Ok(())
+}
+
+fn validate_exposed_services(services: &[ExposedService]) -> Result<(), String> {
+    for svc in services {
+        if svc.host_port == 0 || svc.container_port == 0 {
+            return Err(format!(
+                "exposed service {} has zero port",
+                svc.kind.as_str()
+            ));
+        }
+        if svc.unit_name.is_empty() || svc.unit_name.chars().any(char::is_control) {
+            return Err(format!(
+                "exposed service {} has invalid unit_name",
+                svc.kind.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_worker_prepare(p: &mut WorkerPrepareParams) -> Result<(), String> {
+    if p.flavor != "production" {
+        return Err("params.flavor must be production".into());
+    }
+    if !is_commit(&p.commit) || p.expected_live.as_deref().is_some_and(|c| !is_commit(c)) {
+        return Err("params.commit and params.expected_live must be full commit ids".into());
+    }
+    if !valid_branch(&p.branch) {
+        return Err("params.branch is not a branch name".into());
+    }
+    if !p.repository_url.starts_with("https://") || p.repository_url.contains(['\n', '\0', ' ']) {
+        return Err("params.repository_url must be an https URL".into());
+    }
+    if !super::super::in_workspace(&p.application) {
+        return Err("params.application must be inside the workspace".into());
+    }
+    if p.shared_paths.iter().any(|s| !valid_shared(s)) {
+        return Err("params.shared_paths must be workspace paths".into());
+    }
+    validate_operation(&p.operation)?;
+    validate_steps(&mut p.steps)?;
+    if !p.push_target.target_base_url.starts_with("https://")
+        || p.push_target.target_project.is_empty()
+        || p.push_target.target_pool.is_empty()
+        || p.push_target.server_cert_pem.is_empty()
+        || p.push_target.server_cert_fingerprint.is_empty()
+    {
+        return Err("params.push_target is incomplete".into());
+    }
+    validate_exposed_services(&p.exposed_services)?;
+    Ok(())
+}
+
+fn check_web_deploy(p: &WebDeployParams) -> Result<(), String> {
+    if p.flavor != "production" {
+        return Err("params.flavor must be production".into());
+    }
+    if !is_commit(&p.commit) || p.expected_live.as_deref().is_some_and(|c| !is_commit(c)) {
+        return Err("params.commit and params.expected_live must be full commit ids".into());
+    }
+    if !super::super::in_workspace(&p.application)
+        || !p
+            .web
+            .root
+            .as_deref()
+            .is_some_and(super::super::in_workspace)
+        || !super::super::in_workspace(&p.web.application)
+    {
+        return Err("params.application and params.web must be inside the workspace".into());
+    }
+    if p.health_path != orbit_proto::production::HEALTH_PATH {
+        return Err("params.health_path must be /up".into());
+    }
+    if p.routes.is_empty()
+        || p.routes.iter().any(|r| {
+            !orbit_caddy::site::valid_domain(&r.domain)
+                || !matches!(r.publication.as_str(), "private" | "public")
+        })
+    {
+        return Err("params.routes must name at least one domain, private or public".into());
+    }
+    if p.shared_paths.iter().any(|s| !valid_shared(s)) {
+        return Err("params.shared_paths must be workspace paths".into());
+    }
+    validate_operation(&p.operation)?;
+    if p.after_steps.len() > 32 {
+        return Err("params.after_steps exceeds maximum step count".into());
+    }
+    for step in &p.after_steps {
+        if !super::super::machine::valid_step_name(&step.name) {
+            return Err(format!("step {}: step name is not valid", step.name));
+        }
+        if !step.inputs.is_empty() {
+            return Err("params.after_steps cannot declare inputs".into());
+        }
+    }
+    if p.action == SplitWebAction::Deploy {
+        if p.staging_volume
+            .as_deref()
+            .is_none_or(|v| v.is_empty() || v.contains('/'))
+        {
+            return Err("params.staging_volume is required for split web deploy".into());
+        }
+        if p.snapshot
+            .as_deref()
+            .is_none_or(|s| s.is_empty() || s.contains('/'))
+        {
+            return Err("params.snapshot is required for split web deploy".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_worker_cutover(p: &WorkerCutoverParams) -> Result<(), String> {
+    if !is_commit(&p.commit) || p.previous.as_deref().is_some_and(|c| !is_commit(c)) {
+        return Err("params.commit and params.previous must be full commit ids".into());
+    }
+    if let Some(op) = p.operation.as_deref() {
+        validate_operation(op)?;
+    }
+    validate_exposed_services(&p.exposed_services)?;
+    Ok(())
+}
+
+// ---- Low-level device / firewall / volume helpers ----
+
+fn ensure_disk_device(
+    project: &str,
+    container: &str,
+    device: &str,
+    pool: &str,
+    volume: &str,
+    mount_path: &str,
+) -> Result<(), ActionError> {
+    orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: container.into(),
+        device: device.into(),
+        timeout_ms: 60_000,
+        config: Some(
+            [
+                ("type", "disk"),
+                ("pool", pool),
+                ("source", volume),
+                ("path", mount_path),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        ),
+        ..DeviceRequest::default()
+    })
+    .map(drop)
+    .map_err(|f| ActionError::from(incus::incus_error(f)))
+}
+
+fn remove_device(project: &str, container: &str, device: &str) -> Result<(), ActionError> {
+    orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: container.into(),
+        device: device.into(),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        ..DeviceRequest::default()
+    })
+    .map(drop)
+    .map_err(|f| ActionError::from(incus::incus_error(f)))
+}
+
+fn install_exposed_services(
+    node: &Node<'_>,
+    container: &str,
+    services: &[ExposedService],
+) -> Result<(), ActionError> {
+    for svc in services {
+        let dev_name = split_proxy_device_name(svc.kind);
+        let listen = format!("tcp:{}:{}", svc.listen_ip, svc.host_port);
+        let connect = format!("tcp:127.0.0.1:{}", svc.container_port);
+        orbit_incus::device_ensure(&DeviceRequest {
+            project: node.project_name().into(),
+            instance: container.into(),
+            device: dev_name,
+            timeout_ms: 60_000,
+            config: Some(
+                [
+                    ("type", "proxy"),
+                    ("listen", listen.as_str()),
+                    ("connect", connect.as_str()),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            ),
+            ..DeviceRequest::default()
+        })
+        .map_err(incus::incus_error)?;
+
+        if let Some(web_ip) = svc.web_peer_ip
+            && web_ip.is_private()
+        {
+            let port = NonZeroU16::new(svc.host_port)
+                .ok_or("exposed service host_port must be non-zero")?;
+            let key = split_lan_peer_key(node.id(), svc.kind, svc.host_port);
+            firewall::set_lan_peer(
+                node.s(),
+                &key,
+                LanPeerPort {
+                    source: web_ip,
+                    port,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn prewarm_exposed_services(
+    project: &str,
+    container: &str,
+    services: &[ExposedService],
+) -> Result<(), ActionError> {
+    let units: Vec<String> = services.iter().map(|s| s.unit_name.clone()).collect();
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut argv = vec!["systemctl", "start", "--"];
+    argv.extend(units.iter().map(String::as_str));
+    exec(project, container, 120, &argv)?;
+    wait_active(project, container, &units)
+        .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))
+}
+
+fn remove_exposed_proxy_devices(project: &str, container: &str) -> Result<(), ActionError> {
+    if incus::instance(project, container)?.is_none() {
+        return Ok(());
+    }
+    for kind in [ExposedServiceKind::Ssr, ExposedServiceKind::Nightwatch] {
+        remove_device(project, container, &split_proxy_device_name(kind))?;
+    }
+    Ok(())
+}
+
+fn remove_exposed_firewall_rules(
+    node: &Node<'_>,
+    removing: &[ExposedService],
+    keep: &[ExposedService],
+) -> Result<(), ActionError> {
+    let kept: BTreeSet<(ExposedServiceKind, u16)> =
+        keep.iter().map(|s| (s.kind, s.host_port)).collect();
+    for svc in removing {
+        if kept.contains(&(svc.kind, svc.host_port)) {
+            continue;
+        }
+        let key = split_lan_peer_key(node.id(), svc.kind, svc.host_port);
+        firewall::remove_lan_peer(node.s(), &key)?;
+    }
+    Ok(())
+}
+
+fn delete_workspace_volume(project: &str, pool: &str, volume: &str) -> Result<(), ActionError> {
+    orbit_incus::volume_ensure(&VolumeRequest {
+        project: project.into(),
+        pool: pool.into(),
+        name: volume.into(),
+        state: State::Absent,
+        with_snapshots: true,
+        timeout_ms: 300_000,
+        ..VolumeRequest::default()
+    })
+    .map(drop)
+    .map_err(|f| ActionError::from(incus::incus_error(f)))
+}
+
+// ---- Action 1: instance.split_worker_prepare ----
+
+/// `instance.split_worker_prepare` (runs on `worker_node`).
+pub fn split_worker_prepare(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let mut p: WorkerPrepareParams = parse(params)?;
+    check_worker_prepare(&mut p)?;
+
+    let mut phases = Phases::default();
+    let mut node = Node::new(ctx, p.instance_id, None)?;
+    let _lock = node.lock()?;
+    let inventory = node.inventory()?;
+    if node.live_link()?.as_deref() != p.expected_live.as_deref().map(short)
+        || inventory.live != p.expected_live
+    {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "admitted live differs from the worker release inventory",
+        ));
+    }
+    if [&inventory.live, &inventory.old].contains(&&Some(p.commit.clone())) {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "the commit is already retained as live or old: deploy another commit, or roll back to old",
+        ));
+    }
+
+    let mut failed_steps: Vec<String> = Vec::new();
+    let (units, artifact, build_bytes) = phases.run("build", || {
+        node.wake_preparation_for(
+            &p.operation,
+            &p.repository_url,
+            &p.branch,
+            p.source_token.as_deref(),
+            p.runtime.as_ref(),
+        )?;
+        node.checkout_for(
+            &p.commit,
+            &p.repository_url,
+            &p.branch,
+            p.source_token.as_deref(),
+            &p.application,
+        )?;
+        let prep = node.prep();
+        node.shared_links_in(&prep, &p.application, &p.shared_paths)?;
+        let units = node.install_worker_in(
+            &prep,
+            &p.access,
+            &p.application,
+            &p.environment,
+            &p.processes,
+            &p.schedules,
+        )?;
+
+        let step_names: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect();
+        let mut all_inputs: Vec<String> = Vec::new();
+        for step in &p.steps {
+            for path in &step.inputs {
+                if !all_inputs.contains(path) {
+                    all_inputs.push(path.clone());
+                }
+            }
+        }
+        let input_map: HashMap<String, Option<String>> = if all_inputs.is_empty() {
+            HashMap::new()
+        } else {
+            let ids = node.input_ids(&all_inputs)?;
+            all_inputs.into_iter().zip(ids).collect()
+        };
+
+        for (index, step) in p.steps.iter().enumerate() {
+            crate::executor::cancellation::checkpoint()?;
+            let step_digest = if step.inputs.is_empty() {
+                None
+            } else {
+                let ids: Vec<Option<String>> = step
+                    .inputs
+                    .iter()
+                    .map(|path| input_map.get(path).cloned().flatten())
+                    .collect();
+                production_step_digest(step, &ids)
+            };
+            if step_digest.is_some() && node.step_record(&step.name)? == step_digest {
+                crate::executor::progress::report(
+                    &format!("step:{}", step.name),
+                    "skipped",
+                    None,
+                    None,
+                );
+                continue;
+            }
+            if !step.inputs.is_empty() {
+                node.set_step_record(&step.name, None, &step_names)?;
+            }
+            if let Err(e) = node.run_step_for(
+                &prep,
+                &p.instance_name,
+                &p.application,
+                StepMount::WithPkgCache,
+                step,
+            ) {
+                if step.required {
+                    return Err(ActionError::coded(
+                        "deployment.step_failed",
+                        format_args!("build step {} ({}) failed: {e}", index + 1, step.name),
+                    ));
+                }
+                failed_steps.push(step.name.clone());
+            } else if let Some(d) = step_digest.as_deref() {
+                node.set_step_record(&step.name, Some(d), &step_names)?;
+            }
+        }
+
+        let artifact = node.digest_for(&p.application)?;
+        if !artifact
+            .strip_prefix("sha256:")
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(ActionError::coded(
+                "deployment.step_failed",
+                "invalid build digest",
+            ));
+        }
+        let build_bytes = node.build_bytes()?;
+        Ok(Outcome::Done((units, artifact, build_bytes)))
+    })?;
+
+    let candidate_name = node.name(&p.commit);
+    let prev_exposed = match &inventory.live {
+        Some(prev) => node
+            .record(prev)?
+            .map(|r| r.exposed_services)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    // Clone candidate worker container, attach proxy devices + LAN firewall rules, and pre-warm exposed services.
+    let prepare_candidate: Result<(String, String), ActionError> = (|| {
+        phases.run("clone", || {
+            // Clear any stale candidate left by an earlier failed attempt of this commit.
+            if incus::instance(node.project_name(), &candidate_name)?.is_some() {
+                delete_container(None, node.project_name(), &candidate_name)?;
+            }
+            node.clone_candidate_for(&p.commit, &p.operation, &artifact)?;
+            attach::converge(
+                node.s(),
+                p.instance_id,
+                node.project_name(),
+                &candidate_name,
+                &p.access,
+            )?;
+            Ok(Outcome::Done(()))
+        })?;
+
+        phases.run("expose", || {
+            install_exposed_services(&node, &candidate_name, &p.exposed_services)?;
+            prewarm_exposed_services(node.project_name(), &candidate_name, &p.exposed_services)?;
+            Ok(Outcome::Done(()))
+        })?;
+
+        let (staging_vol, snap) = phases.run("stage_and_push", || {
+            let pool = instances::pool(node.s(), FLAVOR);
+            let staging_vol = staging_volume_name(p.instance_id);
+            let snap = short(&p.commit).to_owned();
+            let prep = node.prep();
+
+            orbit_incus::volume_ensure(&VolumeRequest {
+                project: node.project_name().into(),
+                pool: pool.clone(),
+                name: staging_vol.clone(),
+                timeout_ms: 120_000,
+                ..VolumeRequest::default()
+            })
+            .map_err(incus::incus_error)?;
+
+            ensure_disk_device(
+                node.project_name(),
+                &prep,
+                STAGE_DEVICE,
+                &pool,
+                &staging_vol,
+                STAGE_MOUNT,
+            )?;
+            let stage_result: Result<(), ActionError> = (|| {
+                let excludes = workspace_rsync_excludes(&p.application, &p.shared_paths);
+                let stage_script = r#"py=$1; shift
+install -d -o agent -g www-data -m 2770 /mnt/orbit-stage
+setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX /mnt/orbit-stage
+if command -v rsync >/dev/null 2>&1; then
+  runuser -u agent -- rsync -a -A -X --delete "$@" /srv/workspace/ /mnt/orbit-stage/
+else
+  runuser -u agent -- python3 -c "$py" /srv/workspace /mnt/orbit-stage "$@"
+fi"#;
+                let mut args: Vec<&str> = Vec::with_capacity(excludes.len() + 1);
+                args.push(STAGE_SYNC_PYTHON);
+                args.extend(excludes.iter().map(String::as_str));
+                node.sh(&prep, 600, stage_script, &args)?;
+                let stamp = format_release_stamp(&p.commit, p.instance_id);
+                push_file(
+                    node.project_name(),
+                    &prep,
+                    &format!("{STAGE_MOUNT}/{ORBIT_RELEASE_STAMP_FILE}"),
+                    AGENT_UID,
+                    APP_GID,
+                    "0644",
+                    stamp.as_bytes(),
+                )?;
+                Ok(())
+            })();
+            let detach_result = remove_device(node.project_name(), &prep, STAGE_DEVICE);
+            stage_result?;
+            detach_result?;
+
+            let local = Local::default();
+            let snap_deadline = Instant::now() + Duration::from_secs(120);
+            let existing = local
+                .volume_snapshot_list(node.project_name(), &pool, &staging_vol, snap_deadline)
+                .map_err(incus::incus_error)?;
+            if existing.iter().any(|s| s == &snap) {
+                local
+                    .volume_snapshot_delete(
+                        node.project_name(),
+                        &pool,
+                        &staging_vol,
+                        &snap,
+                        snap_deadline,
+                    )
+                    .map_err(incus::incus_error)?;
+            }
+            local
+                .volume_snapshot_create(
+                    node.project_name(),
+                    &pool,
+                    &staging_vol,
+                    &snap,
+                    snap_deadline,
+                )
+                .map_err(incus::incus_error)?;
+
+            let mut keep: Vec<&str> = vec![snap.as_str()];
+            if let Some(live) = inventory.live.as_deref() {
+                keep.push(short(live));
+            }
+            if let Some(old) = inventory.old.as_deref() {
+                keep.push(short(old));
+            }
+            for stale in snapshots_to_prune(&existing, &keep) {
+                local
+                    .volume_snapshot_delete(
+                        node.project_name(),
+                        &pool,
+                        &staging_vol,
+                        &stale,
+                        snap_deadline,
+                    )
+                    .map_err(incus::incus_error)?;
+            }
+
+            let (client_cert_pem, client_key_raw) = peer::load_client_identity(node.s())?;
+            let client_key_pem = Zeroizing::new(client_key_raw);
+            local
+                .volume_push_refresh(
+                    &VolumePushRefresh {
+                        source_project: node.project_name(),
+                        source_pool: &pool,
+                        source_volume: &staging_vol,
+                        target_project: &p.push_target.target_project,
+                        target_pool: &p.push_target.target_pool,
+                        target_volume: &staging_vol,
+                        target: &PeerTls {
+                            base_url: &p.push_target.target_base_url,
+                            client_cert_pem: &client_cert_pem,
+                            client_key_pem: &client_key_pem,
+                            server_cert_pem: &p.push_target.server_cert_pem,
+                            server_cert_sha256: Some(&p.push_target.server_cert_fingerprint),
+                        },
+                    },
+                    Instant::now() + Duration::from_secs(600),
+                )
+                .map_err(incus::incus_error)?;
+
+            Ok(Outcome::Done((staging_vol, snap)))
+        })?;
+
+        Ok((staging_vol, snap))
+    })();
+
+    let (staging_vol, snap) = match prepare_candidate {
+        Ok(res) => res,
+        Err(err) => {
+            // Best-effort cleanup of failed candidate worker & candidate LAN rules so worker stays clean.
+            let _ = remove_exposed_firewall_rules(&node, &p.exposed_services, &prev_exposed);
+            let _ = delete_container(None, node.project_name(), &candidate_name);
+            let _ = node.discard_seal(&p.operation);
+            let _ = node.park_preparation();
+            return Err(err);
+        }
+    };
+
+    // Best-effort park preparation container now that staging & clone finished.
+    let _ = phases.run("park_preparation", || match node.park_preparation() {
+        Ok(()) => Ok(Outcome::Done(())),
+        Err(error) => {
+            tracing::warn!(%error, "parking split preparation container failed; continuing");
+            Ok(Outcome::Skipped(()))
+        }
+    });
+
+    node.save_record(
+        &p.commit,
+        &Record {
+            artifact: artifact.clone(),
+            units: units.clone(),
+            build_bytes,
+            exposed_services: p.exposed_services.clone(),
+        },
+    )?;
+
+    Ok(json!({
+        "container": candidate_name,
+        "artifact": artifact,
+        "build_bytes": build_bytes,
+        "staging_volume": staging_vol,
+        "snapshot": snap,
+        "exposed_services": p.exposed_services,
+        "units": units,
+        "best_effort_failed": failed_steps,
+        "phases": phases.into_value(),
+    }))
+}
+
+// ---- Action 2: instance.split_web_deploy ----
+
+/// `instance.split_web_deploy` (runs on web `instance.node` for both `deploy` and `rollback`).
+pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let p: WebDeployParams = parse(params)?;
+    check_web_deploy(&p)?;
+
+    let mut phases = Phases::default();
+    let mut node = Node::new(ctx, p.instance_id, None)?;
+    let _lock = node.lock()?;
+    let inventory = node.inventory()?;
+    if node.live_link()?.as_deref() != p.expected_live.as_deref().map(short)
+        || inventory.live != p.expected_live
+    {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "admitted live differs from the web release inventory",
+        ));
+    }
+    match p.action {
+        SplitWebAction::Deploy
+            if [&inventory.live, &inventory.old].contains(&&Some(p.commit.clone())) =>
+        {
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "the commit is already retained as live or old: deploy another commit, or roll back to old",
+            ));
+        }
+        SplitWebAction::Rollback if inventory.old.as_deref() != Some(p.commit.as_str()) => {
+            return Err(ActionError::coded(
+                "rollback.release_not_retained",
+                "the selected release is not old",
+            ));
+        }
+        _ => {}
+    }
+
+    let pool = instances::pool(node.s(), FLAVOR);
+    let candidate_name = node.name(&p.commit);
+    let workspace_vol = workspace_volume_name(p.instance_id, &p.commit);
+    let artifact = match p.action {
+        SplitWebAction::Deploy => p
+            .artifact
+            .clone()
+            .unwrap_or_else(|| format!("sha256:{}", p.commit)),
+        SplitWebAction::Rollback => node
+            .record(&p.commit)?
+            .map(|r| r.artifact)
+            .or_else(|| node.artifact(&p.commit).ok())
+            .unwrap_or_else(|| format!("sha256:{}", p.commit)),
+    };
+
+    // Materialize or wake candidate web container and verify local readiness.
+    let prepare_res: Result<String, ActionError> = (|| {
+        match p.action {
+            SplitWebAction::Deploy => {
+                let staging_volume = p
+                    .staging_volume
+                    .as_deref()
+                    .ok_or("params.staging_volume is required")?;
+                let snapshot = p.snapshot.as_deref().ok_or("params.snapshot is required")?;
+
+                phases.run("materialize_web", || {
+                    let shared_vol = ensure_volume(node.s(), p.instance_id)?;
+                    // Clear any leftover failed attempt for this commit.
+                    delete_container(None, node.project_name(), &candidate_name)?;
+                    delete_workspace_volume(node.project_name(), &pool, &workspace_vol)?;
+
+                    Local::default()
+                        .volume_copy_local(
+                            node.project_name(),
+                            &pool,
+                            &format!("{staging_volume}/{snapshot}"),
+                            &workspace_vol,
+                            VolumeCopyScope::VolumeOnly,
+                            Instant::now() + Duration::from_secs(300),
+                        )
+                        .map_err(incus::incus_error)?;
+
+                    create_from_image(
+                        node.s(),
+                        FLAVOR,
+                        &candidate_name,
+                        Some(vec!["default".into()]),
+                    )?;
+
+                    let target = format!("instance-{}", p.instance_id);
+                    node.config_set(
+                        &candidate_name,
+                        &[
+                            ("boot.autostart", "false"),
+                            (&format!("{KEY}target"), &target),
+                            (&format!("{KEY}operation"), &p.operation),
+                            (&format!("{KEY}commit"), &p.commit),
+                            (&format!("{KEY}artifact"), &artifact),
+                            (&format!("{KEY}role"), "candidate"),
+                        ],
+                    )?;
+                    attach_shared(
+                        None,
+                        node.project_name(),
+                        &candidate_name,
+                        &pool,
+                        &shared_vol,
+                    )?;
+                    ensure_disk_device(
+                        node.project_name(),
+                        &candidate_name,
+                        WORKSPACE_DEVICE,
+                        &pool,
+                        &workspace_vol,
+                        WORKSPACE,
+                    )?;
+                    let selection = p
+                        .runtime
+                        .clone()
+                        .unwrap_or_else(instances::default_selection);
+                    super::super::record_selection(
+                        node.s(),
+                        FLAVOR,
+                        node.project_name(),
+                        &candidate_name,
+                        &selection,
+                    )?;
+                    own_machine_id(node.project_name(), &candidate_name)?;
+                    start_container(node.project_name(), &candidate_name, None)?;
+                    node.install_web_in(
+                        &candidate_name,
+                        &p.access,
+                        &p.application,
+                        &p.environment,
+                        &p.web,
+                    )?;
+                    node.shared_links_in(&candidate_name, &p.application, &p.shared_paths)?;
+                    let artisan = format!("{}/artisan", p.application);
+                    if pull_file(node.project_name(), &candidate_name, &artisan)?.is_some() {
+                        for cmd in ["config:cache", "route:cache", "view:cache"] {
+                            let _ = as_agent(
+                                node.project_name(),
+                                &candidate_name,
+                                &p.application,
+                                120,
+                                &[],
+                                &["php", "artisan", cmd, "--no-interaction"],
+                            );
+                        }
+                    }
+                    Ok(Outcome::Done(()))
+                })?;
+
+                phases.run("ready", || {
+                    let ip = node.ready_check_in(
+                        &p.commit,
+                        &p.application,
+                        LinkCheck::Verify,
+                        &p.health_path,
+                        &p.routes,
+                    )?;
+                    Ok(Outcome::Done(ip))
+                })
+            }
+            SplitWebAction::Rollback => {
+                phases.run("reawaken_web", || {
+                    node.resume(&p.commit)?;
+                    node.install_web_in(
+                        &candidate_name,
+                        &p.access,
+                        &p.application,
+                        &p.environment,
+                        &p.web,
+                    )?;
+                    let cached = format!("{}/bootstrap/cache/config.php", p.application);
+                    if pull_file(node.project_name(), &candidate_name, &cached)?.is_some() {
+                        as_agent(
+                            node.project_name(),
+                            &candidate_name,
+                            &p.application,
+                            120,
+                            &[],
+                            &["php", "artisan", "config:cache", "--no-interaction"],
+                        )
+                        .map_err(|e| {
+                            ActionError::coded(
+                                "deployment.step_failed",
+                                format_args!("config:cache: {e}"),
+                            )
+                        })?;
+                    }
+                    Ok(Outcome::Done(()))
+                })?;
+
+                phases.run("ready", || {
+                    let ip = node.ready_check_in(
+                        &p.commit,
+                        &p.application,
+                        LinkCheck::Skip,
+                        &p.health_path,
+                        &p.routes,
+                    )?;
+                    Ok(Outcome::Done(ip))
+                })
+            }
+        }
+    })();
+
+    let ip = match prepare_res {
+        Ok(ip) => ip,
+        Err(err) => {
+            match p.action {
+                SplitWebAction::Deploy => {
+                    let _ = delete_container(None, node.project_name(), &candidate_name);
+                    let _ = delete_workspace_volume(node.project_name(), &pool, &workspace_vol);
+                }
+                SplitWebAction::Rollback => {
+                    let _ = node.stop_web(&p.commit);
+                    let _ = node.retire(&p.commit);
+                }
+            }
+            return Err(err);
+        }
+    };
+
+    // Switchover: Caddy upstream + live symlink + enable FrankenPHP + public HTTPS /up x3.
+    let saved_upstream = node.upstream()?;
+    let previous = inventory.live.clone();
+    let previous_old = inventory.old.clone();
+    let upstream = node.dial_to(&ip);
+
+    let switch_res: Result<(), ActionError> = (|| {
+        phases.run("switch", || {
+            node.route_switch(Some(&upstream), Some(&p.commit))?;
+            node.enable(&p.commit, &[])?;
+            Ok(Outcome::Done(()))
+        })?;
+        phases.run("public_ready", || {
+            let port = node.s().effective().https_port;
+            let ca = node.fleet_root(&p.routes);
+            probe_public_rounds(
+                &orbit_host::NodeSystem::new(),
+                &p.routes,
+                port,
+                &p.health_path,
+                ca.as_deref(),
+                3,
+                Duration::from_secs(60),
+            )?;
+            Ok(Outcome::Done(()))
+        })
+    })();
+
+    if let Err(err) = switch_res {
+        // Reverse Caddy + live symlink back to previous live and clean up failed candidate.
+        let restore_err = node
+            .route_switch(saved_upstream.as_deref(), previous.as_deref())
+            .err();
+        let _ = node.disable_web(&p.commit);
+        let _ = node.set_autostart(&p.commit, false);
+        let _ = node.stop_web(&p.commit);
+        match p.action {
+            SplitWebAction::Deploy => {
+                let _ = delete_container(None, node.project_name(), &candidate_name);
+                let _ = delete_workspace_volume(node.project_name(), &pool, &workspace_vol);
+            }
+            SplitWebAction::Rollback => {
+                let _ = node.retire(&p.commit);
+            }
+        }
+        return Err(match restore_err {
+            Some(r) => err.map_message(|text| format!("{text}; restoring previous failed: {r}")),
+            None => err,
+        });
+    }
+
+    // Verified: record inventory & release metadata, drain/retire previous web, run after_steps, discard old-before.
+    let build_bytes = match p.action {
+        SplitWebAction::Deploy => p.build_bytes,
+        SplitWebAction::Rollback => node
+            .record(&p.commit)?
+            .map_or(p.build_bytes, |r| r.build_bytes),
+    };
+    node.save_record(
+        &p.commit,
+        &Record {
+            artifact: artifact.clone(),
+            units: Vec::new(),
+            build_bytes,
+            exposed_services: Vec::new(),
+        },
+    )?;
+    node.save_inventory(&Inventory {
+        live: Some(p.commit.clone()),
+        old: previous.clone(),
+    })?;
+
+    if let Some(prev) = &previous {
+        phases.run("retire_previous", || {
+            node.stop_web(prev)?;
+            node.retire(prev)?;
+            Ok(Outcome::Done(()))
+        })?;
+    }
+
+    let mut failed_steps: Vec<String> = Vec::new();
+    if p.action == SplitWebAction::Deploy && !p.after_steps.is_empty() {
+        phases.run("after_activation", || {
+            for (index, step) in p.after_steps.iter().enumerate() {
+                if let Err(e) = node.run_step_for(
+                    &candidate_name,
+                    &p.instance_name,
+                    &p.application,
+                    StepMount::ReleaseOnly,
+                    step,
+                ) {
+                    if step.required {
+                        return Err(ActionError::coded(
+                            "deployment.step_failed",
+                            format_args!(
+                                "after_activation step {} ({}) failed: {e}",
+                                index + 1,
+                                step.name
+                            ),
+                        ));
+                    }
+                    failed_steps.push(step.name.clone());
+                }
+            }
+            Ok(Outcome::Done(()))
+        })?;
+    }
+
+    if let Some(discard_sha) = &previous_old
+        && discard_sha != &p.commit
+        && Some(discard_sha) != previous.as_ref()
+    {
+        phases.run("discard_old", || {
+            node.discard(discard_sha)?;
+            let old_vol = workspace_volume_name(p.instance_id, discard_sha);
+            delete_workspace_volume(node.project_name(), &pool, &old_vol)?;
+            Ok(Outcome::Done(()))
+        })?;
+    }
+
+    Ok(json!({
+        "action": p.action,
+        "container": candidate_name,
+        "address": ip,
+        "artifact": artifact,
+        "build_bytes": build_bytes,
+        "live": p.commit,
+        "old": previous,
+        "best_effort_failed": failed_steps,
+        "phases": phases.into_value(),
+    }))
+}
+
+// ---- Action 3: instance.split_worker_cutover ----
+
+/// `instance.split_worker_cutover` (runs on `worker_node`).
+pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let p: WorkerCutoverParams = parse(params)?;
+    check_worker_cutover(&p)?;
+
+    let mut node = Node::new(ctx, p.instance_id, None)?;
+    let _lock = node.lock()?;
+    let inventory = node.inventory()?;
+
+    match p.phase {
+        SplitCutoverPhase::QuiescePrevious => {
+            let Some(prev) = p.previous.clone().or(inventory.live.clone()) else {
+                return Ok(json!({"previous_work": []}));
+            };
+            let prev_exposed = node
+                .record(&prev)?
+                .map(|r| r.exposed_services)
+                .unwrap_or_default();
+            let previous_work = if node.running(&prev)? {
+                let work = node.capture_work(&prev)?;
+                let to_stop = non_exposed_units(&work, &prev_exposed);
+                if !to_stop.is_empty() {
+                    node.stop_work(&prev, &to_stop)?;
+                }
+                work
+            } else {
+                Vec::new()
+            };
+            Ok(json!({"previous_work": previous_work}))
+        }
+        SplitCutoverPhase::RollbackPrepare => {
+            if inventory.old.as_deref() != Some(p.commit.as_str()) {
+                return Err(ActionError::coded(
+                    "rollback.release_not_retained",
+                    "the selected worker release is not old",
+                ));
+            }
+            let old_record = node.record(&p.commit)?.ok_or_else(|| {
+                ActionError::coded(
+                    "rollback.release_not_retained",
+                    "the retained worker release has no record",
+                )
+            })?;
+            let old_container = node.name(&p.commit);
+            node.resume(&p.commit)?;
+            install_exposed_services(&node, &old_container, &old_record.exposed_services)?;
+            prewarm_exposed_services(
+                node.project_name(),
+                &old_container,
+                &old_record.exposed_services,
+            )?;
+
+            let previous_work = if let Some(current_live) = inventory.live.clone() {
+                let live_exposed = node
+                    .record(&current_live)?
+                    .map(|r| r.exposed_services)
+                    .unwrap_or_default();
+                if node.running(&current_live)? {
+                    let work = node.capture_work(&current_live)?;
+                    let to_stop = non_exposed_units(&work, &live_exposed);
+                    if !to_stop.is_empty() {
+                        node.stop_work(&current_live, &to_stop)?;
+                    }
+                    work
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            Ok(json!({
+                "exposed_services": old_record.exposed_services,
+                "previous_work": previous_work,
+                "units": old_record.units,
+            }))
+        }
+        SplitCutoverPhase::ActivateCandidate => {
+            let candidate_name = node.name(&p.commit);
+            let record = node.record(&p.commit)?;
+            let units = if p.units.is_empty() {
+                record.as_ref().map(|r| r.units.clone()).unwrap_or_default()
+            } else {
+                p.units.clone()
+            };
+            let candidate_exposed = if p.exposed_services.is_empty() {
+                record
+                    .as_ref()
+                    .map(|r| r.exposed_services.clone())
+                    .unwrap_or_default()
+            } else {
+                p.exposed_services.clone()
+            };
+
+            let active_units: Vec<String> = units
+                .iter()
+                .filter(|u| u.running)
+                .map(|u| u.name.clone())
+                .collect();
+            if !active_units.is_empty() {
+                let mut argv = vec!["systemctl", "enable", "--no-reload", "--now", "--"];
+                argv.extend(active_units.iter().map(String::as_str));
+                exec(node.project_name(), &candidate_name, 120, &argv)?;
+                wait_active(node.project_name(), &candidate_name, &active_units)
+                    .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
+            }
+            node.set_autostart(&p.commit, true)?;
+
+            let previous = p.previous.clone().or(inventory.live.clone());
+            let previous_old = inventory.old.clone();
+            node.save_inventory(&Inventory {
+                live: Some(p.commit.clone()),
+                old: previous.clone(),
+            })?;
+            node.set_live_link(Some(&p.commit))?;
+
+            if let Some(prev) = &previous
+                && prev != &p.commit
+            {
+                let prev_exposed = node
+                    .record(prev)?
+                    .map(|r| r.exposed_services)
+                    .unwrap_or_default();
+                if node.running(prev)? {
+                    let remaining = node.capture_work(prev)?;
+                    let all_names: Vec<String> = remaining.into_iter().map(|u| u.name).collect();
+                    if !all_names.is_empty() {
+                        node.stop_work(prev, &all_names)?;
+                    }
+                }
+                node.retire(prev)?;
+                remove_exposed_proxy_devices(node.project_name(), &node.name(prev))?;
+                remove_exposed_firewall_rules(&node, &prev_exposed, &candidate_exposed)?;
+            }
+
+            if let Some(discard_sha) = &previous_old
+                && discard_sha != &p.commit
+                && Some(discard_sha) != previous.as_ref()
+            {
+                node.discard(discard_sha)?;
+            }
+
+            Ok(json!({
+                "live": p.commit,
+                "old": previous,
+                "units": units,
+            }))
+        }
+        SplitCutoverPhase::AbortCandidate => {
+            let previous = p.previous.clone().or(inventory.live.clone());
+            let prev_exposed = match &previous {
+                Some(prev) => node
+                    .record(prev)?
+                    .map(|r| r.exposed_services)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            if let Some(prev) = &previous
+                && !p.previous_work.is_empty()
+                && node.running(prev)?
+            {
+                node.restore_work(prev, &p.previous_work)?;
+            }
+
+            let candidate_exposed = if p.exposed_services.is_empty() {
+                node.record(&p.commit)?
+                    .map(|r| r.exposed_services)
+                    .unwrap_or_default()
+            } else {
+                p.exposed_services.clone()
+            };
+
+            if node.running(&p.commit)? {
+                let candidate_units: Vec<String> = candidate_exposed
+                    .iter()
+                    .map(|s| s.unit_name.clone())
+                    .collect();
+                if !candidate_units.is_empty() {
+                    let _ = node.stop_work(&p.commit, &candidate_units);
+                }
+            }
+            remove_exposed_firewall_rules(&node, &candidate_exposed, &prev_exposed)?;
+
+            let is_retained_old = p.action == Some(SplitWebAction::Rollback)
+                || inventory.old.as_deref() == Some(p.commit.as_str());
+            if is_retained_old {
+                let _ = remove_exposed_proxy_devices(node.project_name(), &node.name(&p.commit));
+                if !node.parked(&p.commit)? {
+                    node.retire(&p.commit)?;
+                }
+            } else if inventory.live.as_deref() != Some(p.commit.as_str()) {
+                let _ = node.set_autostart(&p.commit, false);
+                node.discard(&p.commit)?;
+                if let Some(op) = p.operation.as_deref() {
+                    let _ = node.discard_seal(op);
+                }
+            }
+
+            Ok(json!({
+                "aborted": true,
+                "restored": previous,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn split_naming_and_release_stamp_helpers_are_deterministic() {
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        assert_eq!(staging_volume_name(42), "workspace-stage-42");
+        assert_eq!(workspace_volume_name(42, sha), "workspace-42-abcdef012345");
+        assert_eq!(
+            split_proxy_device_name(ExposedServiceKind::Ssr),
+            "orbit-split-ssr"
+        );
+        assert_eq!(
+            split_proxy_device_name(ExposedServiceKind::Nightwatch),
+            "orbit-split-nightwatch"
+        );
+        assert_eq!(split_lan_peer_prefix(42), "split-svc:42:");
+        assert_eq!(
+            split_lan_peer_key(42, ExposedServiceKind::Ssr, 20_084),
+            "split-svc:42:ssr:20084"
+        );
+        assert_eq!(
+            split_lan_peer_key(42, ExposedServiceKind::Nightwatch, 24_084),
+            "split-svc:42:nightwatch:24084"
+        );
+        assert_eq!(ORBIT_RELEASE_STAMP_FILE, ".orbit-release");
+        assert_eq!(
+            format_release_stamp(sha, 42),
+            format!("commit={sha}\ninstance_id=42\n")
+        );
+    }
+
+    #[test]
+    fn snapshot_pruning_keeps_live_old_and_candidate_only() {
+        let existing = vec![
+            "111111111111".to_owned(),
+            "222222222222".to_owned(),
+            "333333333333".to_owned(),
+            "444444444444".to_owned(),
+        ];
+        assert_eq!(
+            snapshots_to_prune(&existing, &["444444444444", "333333333333", "222222222222"]),
+            vec!["111111111111".to_owned()]
+        );
+        assert_eq!(
+            snapshots_to_prune(&existing, &["444444444444"]),
+            vec![
+                "111111111111".to_owned(),
+                "222222222222".to_owned(),
+                "333333333333".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_exposed_units_keeps_ssr_and_nightwatch_running_during_quiesce() {
+        let work = vec![
+            UnitState {
+                name: "orbit-schedule-1.timer".into(),
+                active: true,
+                enabled: true,
+            },
+            UnitState {
+                name: "orbit-process-10-horizon.service".into(),
+                active: true,
+                enabled: true,
+            },
+            UnitState {
+                name: "orbit-process-11-ssr.service".into(),
+                active: true,
+                enabled: true,
+            },
+            UnitState {
+                name: "orbit-process-12-nightwatch.service".into(),
+                active: true,
+                enabled: true,
+            },
+        ];
+        let exposed = vec![
+            ExposedService {
+                kind: ExposedServiceKind::Ssr,
+                unit_name: "orbit-process-11-ssr.service".into(),
+                listen_ip: Ipv4Addr::new(10, 44, 0, 10),
+                host_port: 20_084,
+                container_port: 13_920,
+                web_peer_ip: Some(Ipv4Addr::new(10, 44, 0, 12)),
+            },
+            ExposedService {
+                kind: ExposedServiceKind::Nightwatch,
+                unit_name: "orbit-process-12-nightwatch.service".into(),
+                listen_ip: Ipv4Addr::new(10, 44, 0, 10),
+                host_port: 24_084,
+                container_port: 2_407,
+                web_peer_ip: Some(Ipv4Addr::new(10, 44, 0, 12)),
+            },
+        ];
+        assert_eq!(
+            non_exposed_units(&work, &exposed),
+            vec![
+                "orbit-schedule-1.timer".to_owned(),
+                "orbit-process-10-horizon.service".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn rsync_excludes_strip_dev_secrets_and_shared_paths_for_root_and_subdir_apps() {
+        let root_excludes = workspace_rsync_excludes("/srv/workspace", &["storage".into()]);
+        assert!(root_excludes.contains(&"--exclude=node_modules".to_owned()));
+        assert!(root_excludes.contains(&"--exclude=.git".to_owned()));
+        assert!(root_excludes.contains(&"--exclude=.env".to_owned()));
+        assert!(root_excludes.contains(&"--exclude=/storage".to_owned()));
+        assert!(root_excludes.contains(&"--exclude=/bootstrap/cache/*".to_owned()));
+
+        let subdir_excludes = workspace_rsync_excludes(
+            "/srv/workspace/apps/web",
+            &["apps/web/storage".into(), "uploads".into()],
+        );
+        assert!(subdir_excludes.contains(&"--exclude=/apps/web/storage".to_owned()));
+        assert!(subdir_excludes.contains(&"--exclude=/apps/web/bootstrap/cache/*".to_owned()));
+        assert!(subdir_excludes.contains(&"--exclude=/uploads".to_owned()));
+    }
+
+    #[test]
+    fn stage_sync_python_fallback_excludes_deletes_and_preserves_unchanged_inodes() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("vendor/pkg")).unwrap();
+        std::fs::create_dir_all(src.join("node_modules/foo")).unwrap();
+        std::fs::create_dir_all(src.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(src.join("storage/logs")).unwrap();
+        std::fs::create_dir_all(src.join("bootstrap/cache")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("vendor/pkg/lib.php"), "<?php return 1;\n").unwrap();
+        std::fs::write(src.join("index.php"), "<?php echo 'v1';\n").unwrap();
+        std::fs::write(src.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(src.join("node_modules/foo/a.js"), "x").unwrap();
+        std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(src.join("storage/logs/app.log"), "log").unwrap();
+        std::fs::write(src.join("bootstrap/cache/config.php"), "cached").unwrap();
+        symlink("vendor/pkg/lib.php", src.join("lib-link.php")).unwrap();
+        std::fs::write(dst.join("stale.txt"), "remove me").unwrap();
+
+        let excludes = workspace_rsync_excludes("/srv/workspace", &["storage".into()]);
+        let run_sync = || {
+            let mut cmd = std::process::Command::new("python3");
+            cmd.arg("-c").arg(STAGE_SYNC_PYTHON).arg(&src).arg(&dst);
+            for ex in &excludes {
+                cmd.arg(ex);
+            }
+            let out = cmd.output().expect("run STAGE_SYNC_PYTHON");
+            assert!(
+                out.status.success(),
+                "STAGE_SYNC_PYTHON failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_sync();
+        assert!(dst.join("vendor/pkg/lib.php").exists());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("index.php")).unwrap(),
+            "<?php echo 'v1';\n"
+        );
+        assert_eq!(
+            std::fs::read_link(dst.join("lib-link.php")).unwrap(),
+            std::path::PathBuf::from("vendor/pkg/lib.php")
+        );
+        assert!(!dst.join("stale.txt").exists());
+        assert!(!dst.join(".env").exists());
+        assert!(!dst.join("node_modules").exists());
+        assert!(!dst.join(".git").exists());
+        assert!(!dst.join("storage").exists());
+        assert!(dst.join("bootstrap/cache").is_dir());
+        assert!(!dst.join("bootstrap/cache/config.php").exists());
+
+        // Second sync with only index.php modified must leave vendor/pkg/lib.php's inode untouched.
+        let lib_before = std::fs::metadata(dst.join("vendor/pkg/lib.php")).unwrap();
+        std::fs::write(src.join("index.php"), "<?php echo 'v2-updated';\n").unwrap();
+        run_sync();
+
+        let lib_after = std::fs::metadata(dst.join("vendor/pkg/lib.php")).unwrap();
+        assert_eq!(lib_before.ino(), lib_after.ino());
+        assert_eq!(lib_before.mtime_nsec(), lib_after.mtime_nsec());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("index.php")).unwrap(),
+            "<?php echo 'v2-updated';\n"
+        );
+    }
+}

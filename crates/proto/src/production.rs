@@ -1,9 +1,113 @@
-//! Shared production release readiness and capacity measurements.
+//! Shared production release readiness, split-deploy contracts, and capacity measurements.
+
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
 /// The endpoint every production release must serve before it takes traffic.
 pub const HEALTH_PATH: &str = "/up";
+
+/// Which side of a production release a container or action targets.
+///
+/// Single-node production Instances always use [`ReleaseRole::Combined`]. Split production
+/// Instances run [`ReleaseRole::Web`] on `instance.node` (FrankenPHP + public routes, no
+/// Processes or Schedules) and [`ReleaseRole::Worker`] on `instance.worker_node` (builds,
+/// Processes, Schedules, and any internal LAN-bridged services, no FrankenPHP).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseRole {
+    /// Traditional single-node production release serving web, Processes, and Schedules together.
+    #[default]
+    Combined,
+    /// Web half of a split production release (FrankenPHP + Caddy routes only).
+    Web,
+    /// Worker half of a split production release (builds + Processes + Schedules, no FrankenPHP).
+    Worker,
+}
+
+/// Internal service kind bridged from a split `worker_node` to its paired web node over the
+/// cluster LAN / private peer address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExposedServiceKind {
+    /// Inertia Server-Side Rendering HTTP service.
+    Ssr,
+    /// Laravel Nightwatch ingest agent TCP service.
+    Nightwatch,
+}
+
+impl ExposedServiceKind {
+    /// Stable lowercase wire/device identifier (`"ssr"` or `"nightwatch"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssr => "ssr",
+            Self::Nightwatch => "nightwatch",
+        }
+    }
+}
+
+/// One internal service exposed by a split worker container via an Incus `proxy` device and an
+/// optional `/32` private LAN firewall allow rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposedService {
+    /// Whether this service is SSR or Nightwatch.
+    pub kind: ExposedServiceKind,
+    /// Systemd unit inside the worker container that serves `container_port`.
+    pub unit_name: String,
+    /// Worker host IPv4 address the Incus `proxy` device listens on.
+    pub listen_ip: Ipv4Addr,
+    /// Non-colliding worker host TCP port allocated from the active service slot.
+    pub host_port: u16,
+    /// Loopback TCP port the service listens on inside the worker container.
+    pub container_port: u16,
+    /// Web node's peer IPv4 address for scoping the worker host's `/32` private LAN firewall rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_peer_ip: Option<Ipv4Addr>,
+}
+
+/// Target Incus HTTPS peer coordinates for pushing the staged web workspace volume from
+/// `worker_node` to web `instance.node`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitPushTarget {
+    /// Target Incus HTTPS base URL (for example `https://10.44.0.12:8444`).
+    pub target_base_url: String,
+    /// Target Incus project receiving the staged workspace volume.
+    pub target_project: String,
+    /// Target Incus storage pool receiving the staged workspace volume.
+    pub target_pool: String,
+    /// PEM-encoded TLS certificate of the target Incus daemon for pinning.
+    pub server_cert_pem: String,
+    /// Lowercase SHA-256 hex fingerprint of `server_cert_pem`.
+    pub server_cert_fingerprint: String,
+}
+
+/// Action mode for [`crate::action::INSTANCE_SPLIT_WEB_DEPLOY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitWebAction {
+    /// Materialize a fresh candidate web container + CoW workspace volume from the staged snapshot.
+    Deploy,
+    /// Wake the retained `old` web container in place with zero volume transfer.
+    Rollback,
+}
+
+/// Coordination phase for [`crate::action::INSTANCE_SPLIT_WORKER_CUTOVER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitCutoverPhase {
+    /// Pause timers and non-exposed Processes on the previous live worker while keeping its
+    /// exposed SSR/Nightwatch services alive during web switchover.
+    QuiescePrevious,
+    /// Wake the retained `old` worker container, ensure its proxy devices + firewall rules,
+    /// pre-warm its exposed services, and quiesce the current live worker's non-exposed work.
+    RollbackPrepare,
+    /// Enable and start the candidate worker's full Processes + Schedule timers, promote worker
+    /// `inventory.json` and `live` symlink, stop the former live worker, and discard `old-before`.
+    ActivateCandidate,
+    /// Restore the previous live worker's quiesced work and tear down the aborted candidate.
+    AbortCandidate,
+}
 
 /// Measurements the Gateway needs before it reserves capacity for a deploy. All fields are bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

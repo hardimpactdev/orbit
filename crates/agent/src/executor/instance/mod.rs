@@ -67,7 +67,10 @@ pub use machine::{setup, source_read};
 pub use peer::{peer_client_identity, peer_trust_ensure};
 use release::SHARED;
 pub(super) use release::live_name;
-pub use release::{Live, capacity_read, live, release_environment, release_read, rollback};
+pub use release::{
+    Live, capacity_read, live, release_environment, release_read, rollback, split_web_deploy,
+    split_worker_cutover, split_worker_prepare,
+};
 pub use source::project_source;
 mod copy;
 mod power;

@@ -141,6 +141,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         }
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_DEPLOY => instance::deploy(ctx, &req.params),
+        action::INSTANCE_SPLIT_WORKER_PREPARE => instance::split_worker_prepare(ctx, &req.params),
+        action::INSTANCE_SPLIT_WEB_DEPLOY => instance::split_web_deploy(ctx, &req.params),
+        action::INSTANCE_SPLIT_WORKER_CUTOVER => instance::split_worker_cutover(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
         action::INSTANCE_ROLLBACK => instance::rollback(ctx, &req.params),
         action::INSTANCE_RELEASE_READ => instance::release_read(ctx, &req.params),

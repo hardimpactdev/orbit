@@ -23,9 +23,11 @@
 
 mod flow;
 mod node;
+mod split;
 mod stability;
 
 use orbit_proto::ActionError;
+use orbit_proto::production::ReleaseRole;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +39,7 @@ use super::render::Web;
 use super::{in_workspace, parse, valid_branch};
 pub use node::{Lock, SHARED, capacity_read};
 use node::{Node, Paths};
+pub use split::{split_web_deploy, split_worker_cutover, split_worker_prepare};
 
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
 /// log, a progress report, an error or the journal.
@@ -237,6 +240,8 @@ pub fn rollback(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
 struct InstanceParams {
     #[serde(default)]
     flavor: Option<String>,
+    #[serde(default)]
+    role: ReleaseRole,
     instance_id: u64,
 }
 
@@ -280,17 +285,24 @@ pub fn live_name(ctx: &Context, id: u64) -> Result<Option<(String, String)>, Act
     Node::new(ctx, id, None)?.live_container()
 }
 
-/// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}`.
+/// `instance.release_read`: Orbit's readback. Answers `{live, old, address, artifact}` (or
+/// `{live, old, artifact, exposed_services}` when `role` is `worker`).
 pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: InstanceParams = parse(params)?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
-    flow::readback(&mut node)
+    if p.role == ReleaseRole::Worker {
+        node.worker_readback()
+    } else {
+        flow::readback(&mut node)
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct EnvironmentParams {
     flavor: String,
+    #[serde(default)]
+    role: ReleaseRole,
     instance_id: u64,
     application: String,
     /// The `.env` the Gateway rendered. A secret.
@@ -327,7 +339,7 @@ pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, Actio
         .map_err(|e| format!("params.restart: {e}"))?;
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let lock = node.lock()?;
-    node.sync_environment(lock, &p.application, &p.environment, &units)
+    node.sync_environment(lock, &p.application, &p.environment, &units, p.role)
 }
 
 /// `instance.create` of a production Instance: the shared volume and the Instance's folder. A repeat changes nothing.

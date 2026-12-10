@@ -67,7 +67,6 @@ fn validate_key_pem(key_pem: &str) -> Result<(), String> {
 
 /// Loads this node's persisted `(client_cert_pem, client_key_pem)` for peer Incus mTLS calls
 /// (such as `volume_push_refresh`). Never logs or exposes the key in errors.
-#[allow(dead_code)]
 pub(crate) fn load_client_identity(settings: &Settings) -> Result<(String, String), String> {
     let cert_file = cert_path(settings);
     let key_file = key_path(settings);

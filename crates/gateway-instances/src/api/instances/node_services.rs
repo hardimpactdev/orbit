@@ -227,7 +227,11 @@ async fn add(
                     "Select a registered Docker Node Process.",
                 )
             })?;
-        require_access(&state, &caller, &Scope::Nodes(&[&i.node, &process.node])).await?;
+        let mut nodes: Vec<&str> = vec![&i.node, &process.node];
+        if let Some(worker) = i.worker_node.as_deref() {
+            nodes.push(worker);
+        }
+        require_access(&state, &caller, &Scope::Nodes(&nodes)).await?;
         if operations::processes::busy(&state, process.id)
             || db::node_removal::claimed(&process.node).await?
         {

@@ -600,3 +600,7 @@ mod tests;
 #[cfg(test)]
 #[path = "production/release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "production/split_tests.rs"]
+mod split_tests;

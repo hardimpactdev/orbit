@@ -431,7 +431,8 @@ pub mod fake {
     /// Each action's output, or its error.
     pub type Answer = fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>;
 
-    type Handler = dyn Fn(&str, &Value) -> Result<Value, orbit_proto::ActionError> + Send + Sync;
+    type Handler =
+        dyn Fn(&str, &str, &Value) -> Result<Value, orbit_proto::ActionError> + Send + Sync;
 
     pub struct Agent {
         answer: Box<Handler>,
@@ -469,6 +470,15 @@ pub mod fake {
     impl Agent {
         pub fn new(
             answer: impl Fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<Self> {
+            Self::new_with_node(move |_node, kind, params| answer(kind, params))
+        }
+
+        pub fn new_with_node(
+            answer: impl Fn(&str, &str, &Value) -> Result<Value, orbit_proto::ActionError>
             + Send
             + Sync
             + 'static,
@@ -613,7 +623,7 @@ pub mod fake {
                     node: node.to_owned(),
                     order: request.clone(),
                 });
-            let outcome = (self.answer)(&request.kind, &params);
+            let outcome = (self.answer)(node, &request.kind, &params);
             self.runs
                 .lock()
                 .expect("fake agent lock poisoned")
@@ -665,7 +675,7 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let outcome = (self.answer)(&order.kind, &params);
+                let outcome = (self.answer)(node, &order.kind, &params);
                 self.runs
                     .lock()
                     .expect("fake agent lock poisoned")
