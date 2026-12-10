@@ -388,21 +388,17 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     ]
 }
 
-fn proc_exes(proc_root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return Vec::new();
+/// Strict dotted-numeric version directory name (such as `2.11.7` or `2.10.0`).
+fn is_caddy_version_dir(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let Some(first) = parts.next() else {
+        return false;
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let pid = name.to_str()?;
-            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            fs::read_link(entry.path().join("exe")).ok()
-        })
-        .collect()
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    digits(first) && digits(second) && parts.all(digits)
 }
 
 fn referenced_versions(versions_dir: &Path, exes: &[PathBuf]) -> BTreeSet<String> {
@@ -443,7 +439,10 @@ fn prune_in(
                     }
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == keep_version || name.starts_with('.') || referenced.contains(&name) {
+                if !is_caddy_version_dir(&name)
+                    || name == keep_version
+                    || referenced.contains(&name)
+                {
                     continue;
                 }
                 let path = entry.path();
@@ -482,7 +481,7 @@ fn prune_in(
                     }
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == keep_deb || !name.ends_with(".deb") {
+                if name == keep_deb || !name.starts_with("caddy_") || !name.ends_with(".deb") {
                     continue;
                 }
                 let path = entry.path();
@@ -514,13 +513,41 @@ fn prune_in(
 }
 
 /// Best-effort pruning of old Caddy versions and stale cached `.deb` files.
+/// Fails closed (skips pruning with a warning) when `/proc` cannot be read.
 pub(super) fn prune(
     versions_dir: &Path,
     keep_version: &str,
     cache_dir: &Path,
     keep_deb: &str,
 ) -> Result<bool, String> {
-    let referenced = referenced_versions(versions_dir, &proc_exes(Path::new("/proc")));
+    prune_with(
+        versions_dir,
+        keep_version,
+        cache_dir,
+        keep_deb,
+        Path::new("/proc"),
+    )
+}
+
+fn prune_with(
+    versions_dir: &Path,
+    keep_version: &str,
+    cache_dir: &Path,
+    keep_deb: &str,
+    proc_root: &Path,
+) -> Result<bool, String> {
+    let exes = match super::proc_exes(proc_root) {
+        Ok(exes) => exes,
+        Err(error) => {
+            tracing::warn!(
+                proc_root = %proc_root.display(),
+                %error,
+                "skipping caddy prune: cannot read running processes"
+            );
+            return Ok(false);
+        }
+    };
+    let referenced = referenced_versions(versions_dir, &exes);
     Ok(prune_in(
         versions_dir,
         keep_version,
@@ -686,7 +713,22 @@ mod tests {
     }
 
     #[test]
-    fn prune_in_removes_old_caddy_versions_and_stale_debs() {
+    fn prune_in_removes_old_caddy_versions_and_stale_debs_while_preserving_unrelated_dirs() {
+        assert!(is_caddy_version_dir(pins::CADDY_VERSION));
+        assert!(is_caddy_version_dir("2.11.7"));
+        for bad in [
+            "custom",
+            "2.9.1-bak",
+            "v2.9.1",
+            "123",
+            "2..9",
+            ".2.9",
+            "2.9.",
+            "",
+        ] {
+            assert!(!is_caddy_version_dir(bad), "{bad} must not match");
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let versions = dir.path().join("opt/orbit/caddy");
         let cache = dir.path().join("var/cache/orbit/caddy");
@@ -694,10 +736,14 @@ mod tests {
         fs::create_dir_all(versions.join("2.9.1")).unwrap();
         fs::create_dir_all(versions.join("2.8.4")).unwrap();
         fs::create_dir_all(versions.join(".stage")).unwrap();
+        fs::create_dir_all(versions.join("custom-dir")).unwrap();
+        fs::create_dir_all(versions.join("2.8.4-backup")).unwrap();
+        fs::create_dir_all(versions.join("v2.8.4")).unwrap();
         fs::write(versions.join("README"), b"keep").unwrap();
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("caddy_2.10.0_linux_amd64.deb"), b"current").unwrap();
         fs::write(cache.join("caddy_2.9.1_linux_amd64.deb"), b"old").unwrap();
+        fs::write(cache.join("other_1.0.0.deb"), b"keep").unwrap();
         fs::write(cache.join("notes.txt"), b"keep").unwrap();
 
         let referenced = referenced_versions(&versions, &[versions.join("2.9.1/caddy")]);
@@ -713,11 +759,15 @@ mod tests {
         assert!(versions.join("2.10.0").is_dir());
         assert!(versions.join("2.9.1").is_dir());
         assert!(versions.join(".stage").is_dir());
+        assert!(versions.join("custom-dir").is_dir());
+        assert!(versions.join("2.8.4-backup").is_dir());
+        assert!(versions.join("v2.8.4").is_dir());
         assert!(versions.join("README").is_file());
         assert!(!versions.join("2.8.4").exists());
 
         assert!(cache.is_dir());
         assert!(cache.join("caddy_2.10.0_linux_amd64.deb").is_file());
+        assert!(cache.join("other_1.0.0.deb").is_file());
         assert!(cache.join("notes.txt").is_file());
         assert!(!cache.join("caddy_2.9.1_linux_amd64.deb").exists());
 
@@ -729,5 +779,30 @@ mod tests {
             "caddy_2.10.0_linux_amd64.deb",
             &referenced,
         ));
+    }
+
+    #[test]
+    fn caddy_prune_fails_closed_when_proc_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join("opt/orbit/caddy");
+        let cache = dir.path().join("var/cache/orbit/caddy");
+        fs::create_dir_all(versions.join("2.10.0")).unwrap();
+        fs::create_dir_all(versions.join("2.8.4")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("caddy_2.8.4_linux_amd64.deb"), b"old").unwrap();
+
+        let missing_proc = dir.path().join("no-proc");
+        assert_eq!(
+            prune_with(
+                &versions,
+                "2.10.0",
+                &cache,
+                "caddy_2.10.0_linux_amd64.deb",
+                &missing_proc,
+            ),
+            Ok(false)
+        );
+        assert!(versions.join("2.8.4").is_dir());
+        assert!(cache.join("caddy_2.8.4_linux_amd64.deb").is_file());
     }
 }

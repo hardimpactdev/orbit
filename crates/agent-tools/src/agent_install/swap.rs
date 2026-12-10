@@ -55,9 +55,10 @@ pub trait Host {
     /// The agent's last heartbeat health file.
     fn health(&mut self) -> Option<Health>;
     /// Executable paths of running processes on the host, used to keep versions still referenced
-    /// by live sibling units (such as `<prefix>-proxy.service`).
-    fn running_exes(&mut self) -> Vec<PathBuf> {
-        Vec::new()
+    /// by live sibling units (such as `<prefix>-proxy.service`). Returns `Err` when `/proc` cannot
+    /// be read so callers fail closed instead of pruning blindly.
+    fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
     }
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
@@ -96,7 +97,18 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
     if let Ok(Some(current)) = runtime::current(&plan.root) {
         keep.insert(current);
     }
-    for exe in host.running_exes() {
+    let exes = match host.running_exes() {
+        Ok(exes) => exes,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                root = %plan.root.display(),
+                "skipping agent version prune: cannot read running processes"
+            );
+            return;
+        }
+    };
+    for exe in exes {
         if let Some(version) = runtime::version_for_root(&plan.root, &exe) {
             keep.insert(version);
         }
@@ -127,12 +139,11 @@ fn proxy_unit_for(agent_unit: &str) -> Option<String> {
         .map(|prefix| format!("{prefix}-proxy.service"))
 }
 
-/// Reads `/proc/<pid>/exe` links under `proc_root`, skipping unreadable or vanished processes.
-fn proc_exes(proc_root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
-    entries
+/// Reads `/proc/<pid>/exe` links under `proc_root`, skipping vanished/inaccessible entries.
+/// Returns `Err` if `proc_root` itself cannot be read so callers fail closed.
+fn proc_exes(proc_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(proc_root)?;
+    Ok(entries
         .flatten()
         .filter(|entry| {
             entry
@@ -141,7 +152,7 @@ fn proc_exes(proc_root: &Path) -> Vec<PathBuf> {
                 .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
         })
         .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
-        .collect()
+        .collect())
 }
 
 pub(super) fn store(plan: &Plan, record: &InstallRecord) {
@@ -314,15 +325,15 @@ impl Host for System {
         serde_json::from_slice(&std::fs::read(super::health_path(&self.state)).ok()?).ok()
     }
 
-    fn running_exes(&mut self) -> Vec<PathBuf> {
-        let mut exes = proc_exes(Path::new("/proc"));
+    fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+        let mut exes = proc_exes(Path::new("/proc"))?;
         if let Some(proxy_unit) = self.proxy_unit.clone()
             && let Some(pid) = self.main_pid(&proxy_unit)
             && let Some(exe) = self.exe(pid)
         {
             exes.push(exe);
         }
-        exes
+        Ok(exes)
     }
 
     fn now(&self) -> Instant {
@@ -349,6 +360,7 @@ mod tests {
         running: Option<String>,
         restarts: Vec<String>,
         running_exes: Vec<PathBuf>,
+        fail_running_exes: bool,
     }
 
     impl Fake {
@@ -362,6 +374,7 @@ mod tests {
                 running: Some(plan.previous.clone()),
                 restarts: Vec::new(),
                 running_exes: Vec::new(),
+                fail_running_exes: false,
             }
         }
 
@@ -399,8 +412,14 @@ mod tests {
                 sent_at: Utc::now(),
             })
         }
-        fn running_exes(&mut self) -> Vec<PathBuf> {
-            self.running_exes.clone()
+        fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+            if self.fail_running_exes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unreadable /proc",
+                ));
+            }
+            Ok(self.running_exes.clone())
         }
         fn now(&self) -> Instant {
             self.start + self.elapsed
@@ -618,9 +637,20 @@ mod tests {
         std::os::unix::fs::symlink("/opt/orbit-agent/v9/bin/orbit-agent", dir.join("self/exe"))
             .unwrap();
         assert_eq!(
-            proc_exes(&dir),
+            proc_exes(&dir).unwrap(),
             vec![PathBuf::from("/opt/orbit-agent/v0/bin/orbit-agent")]
         );
+        assert!(proc_exes(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Fail closed: unreadable /proc skips pruning old agent versions.
+        let plan = plan();
+        seed_version(&plan.root, "v0-old");
+        let mut host = Fake::new(&plan, &["v2"]);
+        host.fail_running_exes = true;
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert!(plan.root.join("v0-old").is_dir());
+        clean(&plan);
     }
 }

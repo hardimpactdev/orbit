@@ -23,8 +23,8 @@ pub(super) struct StepCommand<'a> {
 const LAUNCH: &str = r#"
 exec >/dev/null 2>&1
 IFS= read -r -d '' script || :
-if [ -n "${COMPOSER_CACHE_DIR:-}" ] && [ ! -d /srv/orbit-cache ]; then
-    unset COMPOSER_CACHE_DIR NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PNPM_STORE_DIR
+if [ ! -d /srv/orbit-cache ]; then
+    unset COMPOSER_CACHE_DIR NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR pnpm_config_store_dir
 fi
 if [ "$#" -gt 0 ] && [ -r "$1" ]; then
     set -a
@@ -170,6 +170,18 @@ mod tests {
             let entry = format!("{key}={value}");
             assert!(command.argv.iter().any(|arg| arg == &entry), "{entry}");
         }
+        assert!(
+            command
+                .argv
+                .iter()
+                .any(|arg| arg == "pnpm_config_store_dir=/srv/orbit-cache/pnpm")
+        );
+        assert!(
+            command
+                .argv
+                .iter()
+                .all(|arg| !arg.contains("PNPM_STORE_DIR"))
+        );
         assert_eq!(command.argv.last().unwrap(), "/etc/orbit/instance.env");
 
         // Live production release steps must never export shared cache environment variables.
@@ -187,5 +199,53 @@ mod tests {
                 "live production step must not export {key}: {prod_argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn step_shell_unsets_pkg_cache_env_including_pnpm_config_store_dir_when_mount_absent() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        let checkout = tempfile::tempdir().unwrap();
+        let step = StepCommand {
+            id: 12,
+            instance_name: Some("default"),
+            application: checkout.path().to_str().unwrap(),
+            dev_env: None,
+            pkg_cache: true,
+        };
+        let argv = step.argv(30);
+        let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
+        let mut cmd = Command::new(&argv[bash]);
+        cmd.args(&argv[bash + 1..])
+            .current_dir(step.application)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in crate::executor::roles::instances::PKG_CACHE_ENV {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                b"printf '%s|%s|%s|%s' \"${COMPOSER_CACHE_DIR:-}\" \"${NPM_CONFIG_CACHE:-}\" \"${BUN_INSTALL_CACHE_DIR:-}\" \"${pnpm_config_store_dir:-}\" > env.out\n",
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let expected = if std::path::Path::new("/srv/orbit-cache").is_dir() {
+            "/srv/orbit-cache/composer|/srv/orbit-cache/npm|/srv/orbit-cache/bun|/srv/orbit-cache/pnpm"
+        } else {
+            "|||"
+        };
+        assert_eq!(
+            std::fs::read_to_string(checkout.path().join("env.out")).unwrap(),
+            expected
+        );
     }
 }

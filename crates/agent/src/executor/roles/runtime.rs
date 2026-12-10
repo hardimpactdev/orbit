@@ -306,23 +306,6 @@ impl RuntimeRefs {
     }
 }
 
-fn proc_exes(proc_root: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let pid = name.to_str()?;
-            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            fs::read_link(entry.path().join("exe")).ok()
-        })
-        .collect()
-}
-
 fn refs_from_exes(root: &Path, exes: &[PathBuf]) -> RuntimeRefs {
     let mut refs = RuntimeRefs::default();
     for exe in exes {
@@ -363,27 +346,24 @@ fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
     refs
 }
 
-fn refs_from_incus(root: &Path) -> RuntimeRefs {
-    if !Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
-        return RuntimeRefs::default();
+fn refs_from_incus_at(socket: &Path, root: &Path) -> Result<RuntimeRefs, String> {
+    if !socket.exists() {
+        return Ok(RuntimeRefs::default());
     }
+    let Some(socket_str) = socket.to_str() else {
+        return Err(format!(
+            "incus socket path {} is not UTF-8",
+            socket.display()
+        ));
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
-    match orbit_incus::Local::default()
+    let value = orbit_incus::Local::at(socket_str)
         .query::<Value>("/1.0/instances?all-projects=true&recursion=1", deadline)
-    {
-        Ok(value) => {
-            let instances = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
-            refs_from_instances_json(root, instances)
-        }
-        Err(error) => {
-            tracing::warn!(
-                code = error.code,
-                detail = %error.detail,
-                "cannot inspect incus instances before pruning runtime"
-            );
-            RuntimeRefs::default()
-        }
-    }
+        .map_err(|error| format!("{}: {}", error.code, error.detail))?;
+    let instances = value
+        .as_array()
+        .ok_or_else(|| "unexpected non-array instances response from Incus".to_owned())?;
+    Ok(refs_from_instances_json(root, instances))
 }
 
 fn linked_vp_home_id(version_dir: &Path) -> Option<String> {
@@ -421,7 +401,7 @@ fn prune_runtime_tree(
                     }
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name == "current" || name == "vite-plus" || name.starts_with('.') {
+                if !super::is_lower_hex_12(&name) {
                     continue;
                 }
                 let path = entry.path();
@@ -475,7 +455,7 @@ fn prune_runtime_tree(
                     }
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || keep_vp_ids.contains(&name) {
+                if !super::is_lower_hex_12(&name) || keep_vp_ids.contains(&name) {
                     continue;
                 }
                 let path = entry.path();
@@ -549,16 +529,60 @@ fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
     changed
 }
 
-/// Best-effort pruning of superseded runtime versions, unreferenced Vite+ homes, and stale cached downloads.
+/// Best-effort pruning of superseded runtime versions, unreferenced Vite+ homes, and stale cached
+/// downloads. Fails closed (skips pruning with a warning) if `/proc` or Incus instance references
+/// cannot be read so live versions are never deleted on inspection errors.
 pub(super) fn prune(
     root: &Path,
     current: &str,
     cache_dir: &Path,
     keep_cache_files: &[String],
 ) -> Result<bool, String> {
-    let mut refs = refs_from_exes(root, &proc_exes(Path::new("/proc")));
-    refs.extend(refs_from_incus(root));
-    let tree_changed = prune_runtime_tree(root, current, &vite_plus_home_id(), &refs);
+    prune_with(
+        root,
+        current,
+        &vite_plus_home_id(),
+        cache_dir,
+        keep_cache_files,
+        Path::new("/proc"),
+        Path::new(orbit_incus::DEFAULT_SOCKET),
+    )
+}
+
+fn prune_with(
+    root: &Path,
+    current: &str,
+    current_vp_home_id: &str,
+    cache_dir: &Path,
+    keep_cache_files: &[String],
+    proc_root: &Path,
+    incus_socket: &Path,
+) -> Result<bool, String> {
+    let exes = match super::proc_exes(proc_root) {
+        Ok(exes) => exes,
+        Err(error) => {
+            tracing::warn!(
+                proc_root = %proc_root.display(),
+                %error,
+                "skipping runtime prune: cannot read running processes"
+            );
+            return Ok(false);
+        }
+    };
+    let incus_refs = match refs_from_incus_at(incus_socket, root) {
+        Ok(refs) => refs,
+        Err(error) => {
+            tracing::warn!(
+                socket = %incus_socket.display(),
+                %error,
+                "skipping runtime prune: cannot inspect incus instances"
+            );
+            return Ok(false);
+        }
+    };
+    let mut refs = refs_from_exes(root, &exes);
+    refs.extend(incus_refs);
+    let tree_changed = prune_runtime_tree(root, current, current_vp_home_id, &refs);
     let keep: BTreeSet<String> = keep_cache_files.iter().cloned().collect();
     let cache_changed = prune_cache_dir(cache_dir, &keep);
     Ok(tree_changed || cache_changed)
@@ -924,43 +948,181 @@ esac
     }
 
     #[test]
-    fn prune_runtime_tree_keeps_current_referenced_and_linked_vp_homes() {
+    fn prune_runtime_tree_keeps_current_referenced_linked_vp_homes_and_unrelated_dirs() {
+        assert!(super::super::is_lower_hex_12(&version()));
+        assert!(super::super::is_lower_hex_12(&vite_plus_home_id()));
+
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("opt/orbit-runtime");
         let vp = root.join("vite-plus");
-        fs::create_dir_all(root.join("cur111")).unwrap();
-        fs::create_dir_all(root.join("ref222")).unwrap();
-        fs::create_dir_all(root.join("old333")).unwrap();
-        fs::create_dir_all(root.join(".stage")).unwrap();
-        fs::create_dir_all(vp.join("vpcur1")).unwrap();
-        fs::create_dir_all(vp.join("vpref2")).unwrap();
-        fs::create_dir_all(vp.join("vpold3")).unwrap();
-        fs::create_dir_all(vp.join("vpdirect4")).unwrap();
+        let cur_ver = "aaaaaaaaaaa1";
+        let ref_ver = "bbbbbbbbbbb2";
+        let old_ver = "ccccccccccc3";
+        let vp_cur = "11111111111a";
+        let vp_ref = "22222222222b";
+        let vp_old = "33333333333c";
+        let vp_direct = "44444444444d";
 
-        std::os::unix::fs::symlink("cur111", root.join("current")).unwrap();
-        std::os::unix::fs::symlink(vp.join("vpcur1"), root.join("cur111/vite-plus-home")).unwrap();
-        std::os::unix::fs::symlink("../vite-plus/vpref2", root.join("ref222/vite-plus-home"))
-            .unwrap();
-        std::os::unix::fs::symlink(vp.join("vpold3"), root.join("old333/vite-plus-home")).unwrap();
+        for d in [
+            cur_ver,
+            ref_ver,
+            old_ver,
+            ".stage",
+            "custom-notes",
+            "ABCDEF012345",
+            "short1",
+            "0123456789abcd",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for d in [
+            vp_cur,
+            vp_ref,
+            vp_old,
+            vp_direct,
+            "custom-vp",
+            "ABCDEF012345",
+            "short",
+        ] {
+            fs::create_dir_all(vp.join(d)).unwrap();
+        }
+
+        std::os::unix::fs::symlink(cur_ver, root.join("current")).unwrap();
+        std::os::unix::fs::symlink(
+            vp.join(vp_cur),
+            root.join(format!("{cur_ver}/vite-plus-home")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            format!("../vite-plus/{vp_ref}"),
+            root.join(format!("{ref_ver}/vite-plus-home")),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            vp.join(vp_old),
+            root.join(format!("{old_ver}/vite-plus-home")),
+        )
+        .unwrap();
 
         let mut refs = RuntimeRefs::default();
-        refs.versions.insert("ref222".into());
-        refs.vp_home_ids.insert("vpdirect4".into());
+        refs.versions.insert(ref_ver.into());
+        refs.vp_home_ids.insert(vp_direct.into());
 
-        assert!(prune_runtime_tree(&root, "cur111", "vpcur1", &refs));
-        assert!(root.join("cur111").is_dir());
-        assert!(root.join("ref222").is_dir());
+        assert!(prune_runtime_tree(&root, cur_ver, vp_cur, &refs));
+        assert!(root.join(cur_ver).is_dir());
+        assert!(root.join(ref_ver).is_dir());
         assert!(root.join(".stage").is_dir());
         assert!(root.join("current").is_symlink());
-        assert!(!root.join("old333").exists());
+        assert!(!root.join(old_ver).exists());
+        // Unrelated or non-12-lower-hex directories must never be deleted.
+        for unrelated in ["custom-notes", "ABCDEF012345", "short1", "0123456789abcd"] {
+            assert!(root.join(unrelated).is_dir(), "{unrelated} must stay");
+        }
 
-        assert!(vp.join("vpcur1").is_dir());
-        assert!(vp.join("vpref2").is_dir());
-        assert!(vp.join("vpdirect4").is_dir());
-        assert!(!vp.join("vpold3").exists());
+        assert!(vp.join(vp_cur).is_dir());
+        assert!(vp.join(vp_ref).is_dir());
+        assert!(vp.join(vp_direct).is_dir());
+        assert!(!vp.join(vp_old).exists());
+        for unrelated in ["custom-vp", "ABCDEF012345", "short"] {
+            assert!(vp.join(unrelated).is_dir(), "vp/{unrelated} must stay");
+        }
 
         // Second pass is a no-op.
-        assert!(!prune_runtime_tree(&root, "cur111", "vpcur1", &refs));
+        assert!(!prune_runtime_tree(&root, cur_ver, vp_cur, &refs));
+    }
+
+    #[test]
+    fn runtime_prune_fails_closed_when_proc_or_incus_inspection_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opt/orbit-runtime");
+        let cache_dir = dir.path().join("runtime-parts");
+        let cur_ver = "aaaaaaaaaaa1";
+        let old_ver = "ccccccccccc3";
+        fs::create_dir_all(root.join(cur_ver)).unwrap();
+        fs::create_dir_all(root.join(old_ver)).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("stale"), b"old").unwrap();
+
+        // 1. Unreadable/missing `/proc` skips pruning completely.
+        let missing_proc = dir.path().join("no-proc");
+        let absent_socket = dir.path().join("no-incus.sock");
+        assert_eq!(
+            prune_with(
+                &root,
+                cur_ver,
+                "11111111111a",
+                &cache_dir,
+                &[],
+                &missing_proc,
+                &absent_socket,
+            ),
+            Ok(false)
+        );
+        assert!(
+            root.join(old_ver).is_dir(),
+            "must not prune when /proc fails"
+        );
+        assert!(cache_dir.join("stale").is_file());
+
+        // 2. Incus socket present but query fails (404 / error) skips pruning completely.
+        let proc_dir = dir.path().join("proc");
+        fs::create_dir_all(&proc_dir).unwrap();
+        let fake = orbit_incus::fake::Fake::new();
+        assert_eq!(
+            prune_with(
+                &root,
+                cur_ver,
+                "11111111111a",
+                &cache_dir,
+                &[],
+                &proc_dir,
+                Path::new(&fake.socket()),
+            ),
+            Ok(false)
+        );
+        assert!(
+            root.join(old_ver).is_dir(),
+            "must not prune when incus query fails"
+        );
+
+        // 3. Incus returns malformed non-array JSON -> still fails closed.
+        fake.insert(
+            "/1.0/instances?all-projects=true&recursion=1",
+            serde_json::json!({"not": "an array"}),
+        );
+        assert_eq!(
+            prune_with(
+                &root,
+                cur_ver,
+                "11111111111a",
+                &cache_dir,
+                &[],
+                &proc_dir,
+                Path::new(&fake.socket()),
+            ),
+            Ok(false)
+        );
+        assert!(root.join(old_ver).is_dir());
+
+        // 4. Once both `/proc` and Incus succeed, unreferenced 12-hex old version is pruned.
+        fake.insert(
+            "/1.0/instances?all-projects=true&recursion=1",
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            prune_with(
+                &root,
+                cur_ver,
+                "11111111111a",
+                &cache_dir,
+                &[],
+                &proc_dir,
+                Path::new(&fake.socket()),
+            ),
+            Ok(true)
+        );
+        assert!(!root.join(old_ver).exists());
+        assert!(root.join(cur_ver).is_dir());
     }
 
     #[test]

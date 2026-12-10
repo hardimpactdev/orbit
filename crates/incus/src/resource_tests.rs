@@ -746,6 +746,39 @@ fn volume_present_without_a_source_makes_an_empty_filesystem_volume_once() {
 }
 
 #[test]
+fn volume_ensure_size_comparison_accepts_normalized_units_and_updates_differing_quotas() {
+    let mut input = volume(&Fake::new(vec![]), "absent");
+    input["state"] = json!("present");
+    input["config"] = json!({"size": "20GiB"});
+
+    // Equivalent normalized forms (`21474836480`, `21474836480B`, `20480MiB`) make zero writes.
+    for normalized in ["20GiB", "21474836480", "21474836480B", "20480MiB"] {
+        let fake = Fake::new(vec![
+            project("true"),
+            ok(empty_volume(&json!({"size": normalized}))),
+        ]);
+        input["socket"] = json!(fake.socket());
+        assert_eq!(
+            incus_fixture!(volume_ensure, &input),
+            Ok(0),
+            "normalized size {normalized} must not drift"
+        );
+        assert_eq!(fake.seen().len(), 2, "no PUT for {normalized}");
+    }
+
+    // A genuinely different size updates via PUT and accepts normalized readback.
+    let fake = Fake::new(vec![
+        project("true"),
+        ok(empty_volume(&json!({"size": "10GiB"}))),
+        ok(json!({})),
+        ok(empty_volume(&json!({"size": "21474836480"}))),
+    ]);
+    input["socket"] = json!(fake.socket());
+    assert_eq!(incus_fixture!(volume_ensure, &input), Ok(1));
+    assert_eq!(fake.seen()[2].method, "PUT");
+}
+
+#[test]
 fn root_growth_preserves_larger_or_incompatible_devices_and_requires_readback() {
     let root = |size| json!({"root": {"type": "disk", "pool": "pool1", "path": "/", "size": size}});
     let small = root("20GiB");

@@ -34,7 +34,8 @@ mod tests {
             panic!("the dev host")
         };
         assert_eq!(host.pkg_cache_volume, "orbit-pkg-cache");
-        let prof = instances::profile(host, Some("http://10.253.0.1:3128"));
+        // Idmapped-capable development node mounts pkg-cache and exports all 4 cache env vars.
+        let prof = instances::profile(host, Some("http://10.253.0.1:3128"), true);
         assert!(prof.devices.contains_key(instances::PKG_CACHE_DEVICE));
         for (key, value) in instances::PKG_CACHE_ENV {
             assert_eq!(
@@ -42,6 +43,26 @@ mod tests {
                     .get(&format!("environment.{key}"))
                     .map(String::as_str),
                 Some(value)
+            );
+        }
+        assert_eq!(
+            prof.config
+                .get("environment.pnpm_config_store_dir")
+                .map(String::as_str),
+            Some("/srv/orbit-cache/pnpm")
+        );
+        // Nested or non-idmapped development node omits pkg-cache and cache env vars.
+        let nested_prof = instances::profile(host, Some("http://10.253.0.1:3128"), false);
+        assert!(
+            !nested_prof
+                .devices
+                .contains_key(instances::PKG_CACHE_DEVICE)
+        );
+        for (key, _) in instances::PKG_CACHE_ENV {
+            assert!(
+                !nested_prof
+                    .config
+                    .contains_key(&format!("environment.{key}"))
             );
         }
     }

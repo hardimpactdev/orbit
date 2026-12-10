@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use orbit_host::{ProbeHeader, ProbeRequest, ProbeStatus};
 use orbit_incus::{
     AclRequest, ConfigRequest, DeviceRequest, FileKind, FilePath, InstanceQuery, InstanceRequest,
-    InstanceState, Local, SnapshotSource, Socket, State, VolumeRequest,
+    InstanceState, Local, ProfilesRequest, SnapshotSource, Socket, State, VolumeRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -168,15 +168,38 @@ fn config_ensure_pairs(
         .map_err(incus::incus_error)?)
 }
 
-/// Ensures the preparation container exists, holds its release identity keys (`boot.autostart`, `target`, `role`,
-/// `operation`), and mounts both the Instance's shared custom volume at `/srv/shared` and the node-level shared
-/// package cache volume at `/srv/orbit-cache`. Runs config and device ensure on every wake so a retry after a
-/// partial create never runs preparation without its role config or mounted volumes.
+/// Ensures the exact ordered profile list on `name` through [`orbit_incus::instance_profiles_ensure`].
+fn ensure_instance_profiles(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    profiles: &[&str],
+) -> Result<(), ActionError> {
+    let order = ProfilesRequest {
+        socket: socket.map(str::to_owned),
+        project: project.into(),
+        instance: name.into(),
+        profiles: profiles
+            .iter()
+            .map(|profile| (*profile).to_owned())
+            .collect(),
+        timeout_ms: 60_000,
+    };
+    Ok(orbit_incus::instance_profiles_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)?)
+}
+
+/// Ensures the preparation container exists, holds its release identity keys (`boot.autostart`,
+/// `target`, `role`, `operation`), attaches the `["default", "prepare"]` profiles (mounting the
+/// node-level shared package cache volume at `/srv/orbit-cache` via the dedicated `prepare`
+/// profile while removing any legacy local `pkg-cache` device), and mounts the Instance's shared
+/// custom volume at `/srv/shared`. Runs config, profile, and device ensure on every wake so a
+/// retry after a partial create never runs preparation without its role config or mounted volumes.
 fn ensure_preparation_container(
     socket: Option<&str>,
     project: &str,
     pool: &str,
-    pkg_cache_volume: &str,
     id: u64,
     op: &str,
     create_missing: impl FnOnce() -> Result<(), ActionError>,
@@ -202,8 +225,15 @@ fn ensure_preparation_container(
             (&format!("{KEY}operation"), op),
         ],
     )?;
-    attach_shared(socket, project, &prep, pool, &volume_name(id))?;
-    attach_pkg_cache(socket, project, &prep, pool, pkg_cache_volume)
+    // Migrate off any legacy container-local `pkg-cache` device; the `prepare` profile owns it.
+    detach_pkg_cache(socket, project, &prep)?;
+    ensure_instance_profiles(
+        socket,
+        project,
+        &prep,
+        &["default", instances::PREPARE_PROFILE],
+    )?;
+    attach_shared(socket, project, &prep, pool, &volume_name(id))
 }
 
 /// Attaches the Instance's shared custom volume at `/srv/shared` through [`orbit_incus::device_ensure`].
@@ -238,41 +268,7 @@ fn attach_shared(
         .map_err(incus::incus_error)?)
 }
 
-/// Attaches the node-level shared package cache custom volume at `/srv/orbit-cache` on a
-/// preparation container through [`orbit_incus::device_ensure`].
-fn attach_pkg_cache(
-    socket: Option<&str>,
-    project: &str,
-    name: &str,
-    pool: &str,
-    volume: &str,
-) -> Result<(), ActionError> {
-    let order = DeviceRequest {
-        project: project.into(),
-        instance: name.into(),
-        device: instances::PKG_CACHE_DEVICE.into(),
-        timeout_ms: 60_000,
-        socket: socket.map(str::to_owned),
-        config: Some(
-            [
-                ("type", "disk"),
-                ("pool", pool),
-                ("source", volume),
-                ("path", instances::PKG_CACHE_MOUNT),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect(),
-        ),
-        ..DeviceRequest::default()
-    };
-    Ok(orbit_incus::device_ensure(&order)
-        .map(drop)
-        .map_err(incus::incus_error)?)
-}
-
-/// Removes the shared package cache disk device from `name` so live serving release containers
-/// never carry a shared writable cache mount.
+/// Removes any container-local shared package cache disk device from `name`.
 fn detach_pkg_cache(socket: Option<&str>, project: &str, name: &str) -> Result<(), ActionError> {
     Ok(orbit_incus::device_ensure(&DeviceRequest {
         project: project.into(),
@@ -287,9 +283,59 @@ fn detach_pkg_cache(socket: Option<&str>, project: &str, name: &str) -> Result<(
     .map_err(incus::incus_error)?)
 }
 
+/// Enforces and verifies that live release container `name` carries ONLY the `["default"]` profile
+/// and neither its own `devices` nor its `expanded_devices` contain the shared `pkg-cache` device
+/// or any disk mounted at `/srv/orbit-cache`. Runs both after cloning and before starting on any
+/// retry path so a live serving release can never boot with `/srv/orbit-cache` mounted.
+fn ensure_release_isolated_from_pkg_cache(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+) -> Result<(), ActionError> {
+    ensure_instance_profiles(socket, project, name, &["default"])?;
+    detach_pkg_cache(socket, project, name)?;
+    let local = socket.map_or_else(Local::default, Local::at);
+    let path = format!("/1.0/instances/{name}?project={project}");
+    let doc: Value = local
+        .query(&path, Instant::now() + Duration::from_secs(30))
+        .map_err(incus::incus_error)?;
+    let profiles: Vec<&str> = doc
+        .get("profiles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if profiles != ["default"] {
+        return Err(ActionError::coded(
+            "deployment.isolation_violation",
+            format_args!(
+                "release container {name} has profiles {profiles:?}, expected [\"default\"]"
+            ),
+        ));
+    }
+    for field in ["devices", "expanded_devices"] {
+        if let Some(devices) = doc.get(field).and_then(Value::as_object) {
+            let leaks = devices.iter().any(|(dev_name, dev)| {
+                dev_name == instances::PKG_CACHE_DEVICE
+                    || dev.get("path").and_then(Value::as_str) == Some(instances::PKG_CACHE_MOUNT)
+            });
+            if leaks {
+                return Err(ActionError::coded(
+                    "deployment.isolation_violation",
+                    format_args!(
+                        "release container {name} still mounts shared package cache in {field}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Clones a stopped release container `name` from the sealed preparation snapshot `prep`/`seal`
-/// and strips the shared `pkg-cache` disk device before boot so live serving releases never mount
-/// `/srv/orbit-cache`.
+/// explicitly using ONLY `["default"]` (never `"prepare"`), then verifies no shared `pkg-cache`
+/// device or `/srv/orbit-cache` mount is present before boot.
 fn clone_release_from_snapshot(
     socket: Option<&str>,
     project: &str,
@@ -312,7 +358,7 @@ fn clone_release_from_snapshot(
             .map_err(incus::incus_error)?
     })
     .map_err(incus::incus_error)?;
-    detach_pkg_cache(socket, project, name)
+    ensure_release_isolated_from_pkg_cache(socket, project, name)
 }
 
 /// Reserves `ip` on the release's `eth0` ([`incus::pin_address`]). Refuses if a different IP is already
@@ -1329,15 +1375,22 @@ impl Releases for Node<'_> {
             _ => false,
         };
         let pkg_cache = instances::pkg_cache_volume(self.s());
-        instances::ensure_pkg_cache_volume(None, &self.project, &pool, &pkg_cache, false)?;
-        ensure_preparation_container(None, &self.project, &pool, &pkg_cache, self.id, op, || {
-            Ok(create_from_image(self.s(), FLAVOR, &prep).map(drop)?)
+        instances::ensure_pkg_cache_volume_for_pool(None, &self.project, &pool, &pkg_cache, false)?;
+        instances::ensure_prepare_profile(None, &self.project, &pool, &pkg_cache)?;
+        ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
+            Ok(create_from_image(
+                self.s(),
+                FLAVOR,
+                &prep,
+                Some(vec!["default".into(), instances::PREPARE_PROFILE.into()]),
+            )
+            .map(drop)?)
         })?;
         if !resumed {
             start_container(&self.project, &prep, None)?;
         }
         instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
-        instances::prepare_pkg_cache(&self.project, &prep)?;
+        instances::prepare_pkg_cache(&self.project, &prep);
         Ok(())
     }
 
@@ -1502,8 +1555,9 @@ impl Releases for Node<'_> {
             self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
         }
         if held.status != "Running" {
-            // Ensure the shared package cache mount is stripped even when retrying after a partial clone.
-            detach_pkg_cache(None, &self.project, &name)?;
+            // Structurally enforce and verify `["default"]` profile and zero `pkg-cache` mounts
+            // even when retrying after a partial clone.
+            ensure_release_isolated_from_pkg_cache(None, &self.project, &name)?;
             let first_start = !held.config.contains_key("volatile.last_state.power");
             if first_start {
                 own_machine_id(&self.project, &name)?;
@@ -2111,6 +2165,8 @@ mod tests {
     struct FakeIncusState {
         docs: BTreeMap<String, (Value, u64)>,
         profile_devices: BTreeMap<String, Value>,
+        /// Named profiles by `(project, profile_name)` -> devices object.
+        named_profiles: BTreeMap<(String, String), Value>,
         queries: BTreeMap<String, Value>,
         calls: Vec<RecordedCall>,
         refuse_graceful_stop: bool,
@@ -2225,6 +2281,14 @@ mod tests {
                 .insert(key, devices);
         }
 
+        fn set_named_profile(&self, project: &str, profile: &str, devices: Value) {
+            self.state
+                .lock()
+                .expect("state")
+                .named_profiles
+                .insert((project.to_owned(), profile.to_owned()), devices);
+        }
+
         fn insert_query(&self, path: &str, metadata: Value) {
             self.state
                 .lock()
@@ -2312,6 +2376,32 @@ mod tests {
         u32::from(ip) & mask == u32::from(net) & mask
     }
 
+    fn compute_expanded_devices(
+        state: &FakeIncusState,
+        target: &str,
+        profiles: &[Value],
+        own_devices: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let project = target.split_once("?project=").map_or("default", |(_, p)| p);
+        let mut expanded = state
+            .profile_devices
+            .get(target)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for prof in profiles.iter().filter_map(Value::as_str) {
+            if let Some(devs) = state
+                .named_profiles
+                .get(&(project.to_owned(), prof.to_owned()))
+                .and_then(Value::as_object)
+            {
+                expanded.extend(devs.clone());
+            }
+        }
+        expanded.extend(own_devices.clone());
+        expanded
+    }
+
     fn handle_incus(
         state: &mut FakeIncusState,
         method: &str,
@@ -2344,8 +2434,8 @@ mod tests {
                 let Some(name) = body["name"].as_str() else {
                     return err(400, "missing name");
                 };
-                // Simulate Incus snapshot copy: inherits the source instance's devices (including
-                // `shared` and `pkg-cache`) and merges the requested config into the new Stopped copy.
+                // Simulate Incus snapshot copy: inherits the source instance's own devices and
+                // applies the explicitly requested `profiles` (defaulting to `["default"]`).
                 let mut devices = serde_json::Map::new();
                 let mut config = serde_json::Map::new();
                 if body["source"]["type"] == "copy"
@@ -2373,19 +2463,19 @@ mod tests {
                         devices.insert(k.clone(), v.clone());
                     }
                 }
-                let key = format!("/1.0/instances/{name}?project={project}");
-                let mut expanded = state
-                    .profile_devices
-                    .get(&key)
-                    .and_then(Value::as_object)
+                let profiles = body
+                    .get("profiles")
+                    .and_then(Value::as_array)
                     .cloned()
-                    .unwrap_or_default();
-                expanded.extend(devices.clone());
+                    .unwrap_or_else(|| vec![json!("default")]);
+                let key = format!("/1.0/instances/{name}?project={project}");
+                let expanded = compute_expanded_devices(state, &key, &profiles, &devices);
                 let doc = json!({
                     "name": name,
                     "type": "container",
                     "status": "Stopped",
                     "ephemeral": false,
+                    "profiles": profiles,
                     "config": config,
                     "devices": devices,
                     "expanded_config": {},
@@ -2397,20 +2487,28 @@ mod tests {
             return err(404, "not found");
         }
         if method == "PATCH" {
-            let Some((doc, ver)) = state.docs.get_mut(target) else {
+            let Some((existing, ver)) = state.docs.get(target).cloned() else {
                 return err(404, "not found");
             };
             if if_match != Some(format!("\"t{ver}\"").as_str()) {
                 return err(412, "etag mismatch");
             }
+            let mut doc = existing;
             if let Some(patch) = body["config"].as_object() {
                 let cfg = doc["config"].as_object_mut().expect("config object");
                 for (k, v) in patch {
                     cfg.insert(k.clone(), v.clone());
                 }
             }
-            *ver += 1;
-            return (200, sync(doc.clone()), Some(format!("\"t{ver}\"")));
+            if let Some(profiles) = body.get("profiles").and_then(Value::as_array) {
+                doc["profiles"] = Value::Array(profiles.clone());
+                let own = doc["devices"].as_object().cloned().unwrap_or_default();
+                let expanded = compute_expanded_devices(state, target, profiles, &own);
+                doc["expanded_devices"] = Value::Object(expanded);
+            }
+            let new_ver = ver + 1;
+            state.docs.insert(target.to_owned(), (doc.clone(), new_ver));
+            return (200, sync(doc), Some(format!("\"t{new_ver}\"")));
         }
         if method == "PUT" {
             if target.contains("/state?") {
@@ -2428,25 +2526,27 @@ mod tests {
                 }
                 return err(400, "unsupported action");
             }
-            let profile = state.profile_devices.get(target).cloned();
-            let Some((doc, ver)) = state.docs.get_mut(target) else {
+            let Some((existing, ver)) = state.docs.get(target).cloned() else {
                 return err(404, "not found");
             };
             if if_match != Some(format!("\"t{ver}\"").as_str()) {
                 return err(412, "etag mismatch");
             }
+            let mut doc = existing;
             if let Some(devices) = body.get("devices") {
                 doc["devices"] = devices.clone();
-                let mut expanded = profile
-                    .and_then(|v| v.as_object().cloned())
+                let profiles = doc
+                    .get("profiles")
+                    .and_then(Value::as_array)
+                    .cloned()
                     .unwrap_or_default();
-                if let Some(own) = devices.as_object() {
-                    expanded.extend(own.clone());
-                }
+                let own = devices.as_object().cloned().unwrap_or_default();
+                let expanded = compute_expanded_devices(state, target, &profiles, &own);
                 doc["expanded_devices"] = Value::Object(expanded);
             }
-            *ver += 1;
-            return (200, sync(doc.clone()), Some(format!("\"t{ver}\"")));
+            let new_ver = ver + 1;
+            state.docs.insert(target.to_owned(), (doc.clone(), new_ver));
+            return (200, sync(doc), Some(format!("\"t{new_ver}\"")));
         }
         if method == "DELETE" {
             return match state.docs.remove(target) {
@@ -2661,27 +2761,45 @@ mod tests {
     }
 
     #[test]
-    fn wake_preparation_recovers_missing_role_config_and_shared_device_on_existing_container() {
+    fn wake_preparation_recovers_missing_role_config_profile_and_shared_device_and_strips_legacy_pkg_cache()
+     {
         let fake = FakeIncus::new();
         let socket = fake.socket();
-        // Simulate a partial create where create_from_image succeeded before an agent restart or failed device attach.
+        let pkg_cache = json!({
+            "type": "disk",
+            "pool": "orbit-releases",
+            "source": "orbit-pkg-cache",
+            "path": instances::PKG_CACHE_MOUNT,
+        });
+        fake.set_named_profile(
+            "orbit-releases",
+            "default",
+            json!({"root": {"type": "disk", "path": "/", "pool": "orbit-releases"}}),
+        );
+        fake.set_named_profile(
+            "orbit-releases",
+            instances::PREPARE_PROFILE,
+            json!({instances::PKG_CACHE_DEVICE: pkg_cache}),
+        );
+        // Simulate an existing preparation container created before the `prepare` profile existed,
+        // holding only `["default"]` and a legacy container-local `pkg-cache` device.
         fake.insert_instance(
             "orbit-releases",
             "prepare-instance-4",
             json!({
                 "name": "prepare-instance-4",
                 "status": "Stopped",
+                "profiles": ["default"],
                 "config": {"volatile.uuid": "keep"},
-                "devices": {},
+                "devices": {instances::PKG_CACHE_DEVICE: pkg_cache},
                 "expanded_config": {},
-                "expanded_devices": {},
+                "expanded_devices": {instances::PKG_CACHE_DEVICE: pkg_cache},
             }),
         );
         ensure_preparation_container(
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
-            "orbit-pkg-cache",
             4,
             "op-retry",
             || panic!("container already exists; must not recreate"),
@@ -2694,25 +2812,26 @@ mod tests {
         assert_eq!(doc["config"]["user.orbit.release.operation"], "op-retry");
         assert_eq!(doc["config"]["volatile.uuid"], "keep");
         assert_eq!(
+            doc["profiles"],
+            json!(["default", instances::PREPARE_PROFILE])
+        );
+        assert_eq!(
             doc["devices"]["shared"],
             json!({"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"})
         );
+        // Legacy local `pkg-cache` device is gone; it is inherited solely from the `prepare` profile.
+        assert!(doc["devices"].get(instances::PKG_CACHE_DEVICE).is_none());
         assert_eq!(
-            doc["devices"][instances::PKG_CACHE_DEVICE],
-            json!({
-                "type": "disk",
-                "pool": "orbit-releases",
-                "source": "orbit-pkg-cache",
-                "path": instances::PKG_CACHE_MOUNT,
-            })
+            doc["expanded_devices"][instances::PKG_CACHE_DEVICE],
+            pkg_cache
         );
+
         // Repeating with the same operation makes no writes.
         let writes_before = fake.calls().iter().filter(|c| c.method != "GET").count();
         ensure_preparation_container(
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
-            "orbit-pkg-cache",
             4,
             "op-retry",
             || panic!("must not recreate"),
@@ -2722,12 +2841,12 @@ mod tests {
             fake.calls().iter().filter(|c| c.method != "GET").count(),
             writes_before
         );
-        // A new operation only patches config; shared and pkg-cache devices stay untouched.
+        // A new operation only patches config; profiles and devices stay untouched.
+        let puts_before = fake.calls().iter().filter(|c| c.method == "PUT").count();
         ensure_preparation_container(
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
-            "orbit-pkg-cache",
             4,
             "op-2",
             || panic!("must not recreate"),
@@ -2735,8 +2854,8 @@ mod tests {
         .expect("next op");
         assert_eq!(
             fake.calls().iter().filter(|c| c.method == "PUT").count(),
-            2,
-            "shared and pkg-cache devices already attached"
+            puts_before,
+            "devices already converged"
         );
         assert_eq!(
             fake.doc("orbit-releases", "prepare-instance-4").unwrap()["config"]["user.orbit.release.operation"],
@@ -2745,7 +2864,7 @@ mod tests {
     }
 
     #[test]
-    fn cloned_release_container_strips_shared_pkg_cache_device() {
+    fn cloned_release_container_uses_default_profile_only_and_never_carries_pkg_cache() {
         let fake = FakeIncus::new();
         let socket = fake.socket();
         let shared = json!({
@@ -2760,6 +2879,17 @@ mod tests {
             "source": "orbit-pkg-cache",
             "path": instances::PKG_CACHE_MOUNT,
         });
+        fake.set_named_profile(
+            "orbit-releases",
+            "default",
+            json!({"root": {"type": "disk", "path": "/", "pool": "orbit-releases"}}),
+        );
+        fake.set_named_profile(
+            "orbit-releases",
+            instances::PREPARE_PROFILE,
+            json!({instances::PKG_CACHE_DEVICE: pkg_cache}),
+        );
+        // Preparation uses `["default", "prepare"]` so `pkg-cache` is only in `expanded_devices`.
         fake.insert_instance(
             "orbit-releases",
             "prepare-instance-4",
@@ -2768,6 +2898,7 @@ mod tests {
                 "type": "container",
                 "status": "Running",
                 "ephemeral": false,
+                "profiles": ["default", instances::PREPARE_PROFILE],
                 "config": {
                     "user.orbit.release.target": "instance-4",
                     "user.orbit.release.role": "prepare",
@@ -2775,10 +2906,10 @@ mod tests {
                 },
                 "devices": {
                     "shared": shared,
-                    "pkg-cache": pkg_cache,
                 },
                 "expanded_config": {},
                 "expanded_devices": {
+                    "root": {"type": "disk", "path": "/", "pool": "orbit-releases"},
                     "shared": shared,
                     "pkg-cache": pkg_cache,
                 },
@@ -2786,7 +2917,7 @@ mod tests {
         );
         fake.insert_query(
             "/1.0/instances/prepare-instance-4/snapshots/built-op-1?project=orbit-releases",
-            json!({"name": "built-op-1", "profiles": ["default"], "config": {}}),
+            json!({"name": "built-op-1", "profiles": ["default", "prepare"], "config": {}}),
         );
 
         clone_release_from_snapshot(
@@ -2798,11 +2929,13 @@ mod tests {
         )
         .expect("clone release without shared package cache");
 
-        // Live release keeps `shared` and has ZERO shared package cache mount.
+        // Live release explicitly carries ONLY `["default"]`, keeps `shared`, and has ZERO
+        // shared package cache mount anywhere.
         let release = fake
             .doc("orbit-releases", "instance-4-aaaaaaaaaaaa")
             .expect("cloned release container");
         assert_eq!(release["status"], "Stopped");
+        assert_eq!(release["profiles"], json!(["default"]));
         assert_eq!(release["devices"]["shared"], shared);
         assert!(
             release["devices"]
@@ -2819,16 +2952,115 @@ mod tests {
         assert!(!release.to_string().contains(instances::PKG_CACHE_MOUNT));
         assert!(!release.to_string().contains("orbit-pkg-cache"));
 
-        // Preparation container retains its shared package cache device for future builds.
+        // Preparation container retains `["default", "prepare"]` and its inherited `pkg-cache`.
         let prep = fake
             .doc("orbit-releases", "prepare-instance-4")
             .expect("preparation container");
-        assert_eq!(prep["devices"][instances::PKG_CACHE_DEVICE], pkg_cache);
+        assert_eq!(prep["profiles"], json!(["default", "prepare"]));
+        assert_eq!(
+            prep["expanded_devices"][instances::PKG_CACHE_DEVICE],
+            pkg_cache
+        );
 
-        // Deleting preparation detaches both `shared` and `pkg-cache` before removal.
+        // Deleting preparation detaches `shared` and removes the container cleanly even with
+        // the non-dependent `prepare` profile volume attached.
         delete_container(Some(&socket), "orbit-releases", "prepare-instance-4")
             .expect("delete preparation container");
         assert!(fake.doc("orbit-releases", "prepare-instance-4").is_none());
+    }
+
+    #[test]
+    fn retry_path_enforces_default_profile_strips_legacy_pkg_cache_and_refuses_poisoned_default() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        let pkg_cache = json!({
+            "type": "disk",
+            "pool": "orbit-releases",
+            "source": "orbit-pkg-cache",
+            "path": instances::PKG_CACHE_MOUNT,
+        });
+        fake.set_named_profile(
+            "orbit-releases",
+            "default",
+            json!({"root": {"type": "disk", "path": "/", "pool": "orbit-releases"}}),
+        );
+        fake.set_named_profile(
+            "orbit-releases",
+            instances::PREPARE_PROFILE,
+            json!({instances::PKG_CACHE_DEVICE: pkg_cache}),
+        );
+        // Simulate a stopped candidate left behind on a retry carrying BOTH `prepare` profile AND
+        // a legacy local `pkg-cache` device.
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-bbbbbbbbbbbb",
+            json!({
+                "name": "instance-4-bbbbbbbbbbbb",
+                "type": "container",
+                "status": "Stopped",
+                "profiles": ["default", instances::PREPARE_PROFILE],
+                "config": {},
+                "devices": {
+                    "shared": {"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"},
+                    "pkg-cache": pkg_cache,
+                },
+                "expanded_config": {},
+                "expanded_devices": {
+                    "root": {"type": "disk", "path": "/", "pool": "orbit-releases"},
+                    "shared": {"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"},
+                    "pkg-cache": pkg_cache,
+                },
+            }),
+        );
+
+        ensure_release_isolated_from_pkg_cache(
+            Some(&socket),
+            "orbit-releases",
+            "instance-4-bbbbbbbbbbbb",
+        )
+        .expect("retry path strips prepare profile and legacy local pkg-cache");
+
+        let release = fake
+            .doc("orbit-releases", "instance-4-bbbbbbbbbbbb")
+            .expect("candidate");
+        assert_eq!(release["profiles"], json!(["default"]));
+        assert!(
+            release["devices"]
+                .get(instances::PKG_CACHE_DEVICE)
+                .is_none()
+        );
+        assert!(
+            release["expanded_devices"]
+                .get(instances::PKG_CACHE_DEVICE)
+                .is_none()
+        );
+        assert!(!release.to_string().contains(instances::PKG_CACHE_MOUNT));
+
+        // If `default` itself is ever misconfigured to include `pkg-cache`, refuse to boot.
+        fake.insert_instance(
+            "orbit-releases",
+            "instance-4-cccccccccccc",
+            json!({
+                "name": "instance-4-cccccccccccc",
+                "type": "container",
+                "status": "Stopped",
+                "profiles": ["default"],
+                "config": {},
+                "devices": {},
+                "expanded_config": {},
+                "expanded_devices": {
+                    "root": {"type": "disk", "path": "/", "pool": "orbit-releases"},
+                    "pkg-cache": pkg_cache,
+                },
+            }),
+        );
+        let err = ensure_release_isolated_from_pkg_cache(
+            Some(&socket),
+            "orbit-releases",
+            "instance-4-cccccccccccc",
+        )
+        .expect_err("poisoned default profile must fail closed before boot");
+        assert_eq!(err.code(), "deployment.isolation_violation");
     }
 
     #[test]

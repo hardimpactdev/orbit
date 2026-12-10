@@ -41,7 +41,7 @@ echo 'proc /proc proc defaults,hidepid=invisible 0 0' >> /etc/fstab
 printf '# Managed by Orbit.\nuser.max_user_namespaces = 0\n' > /etc/sysctl.d/90-{{prefix}}-no-userns.conf
 mkdir -p /etc/systemd/system.conf.d
 printf '# Managed by Orbit.\n[Manager]\nDefaultEnvironment={{systemd_environment}}\n' > /etc/systemd/system.conf.d/90-{{prefix}}-runtime.conf
-printf '# Managed by Orbit.\nexport {{shell_environment}}\n' > /etc/profile.d/90-{{prefix}}-runtime.sh
+printf '# Managed by Orbit.\nexport {{shell_environment}}\n{{shell_pkg_cache}}' > /etc/profile.d/90-{{prefix}}-runtime.sh
 systemctl mask systemd-networkd-wait-online.service
 apt-get clean
 find /var/lib/apt/lists -mindepth 1 -delete

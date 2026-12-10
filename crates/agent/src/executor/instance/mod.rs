@@ -315,7 +315,12 @@ fn release_settings() -> std::collections::BTreeMap<String, String> {
 
 /// Makes the container from the Instance image in the flavor's project, with [`settings`] and `config`, and a 40 GiB root
 /// disk where the pool can bound it (a btrfs pool takes no size).
-fn create_from_image(s: &Settings, flavor: Flavor, name: &str) -> Result<&'static str, String> {
+fn create_from_image(
+    s: &Settings,
+    flavor: Flavor,
+    name: &str,
+    profiles: Option<Vec<String>>,
+) -> Result<&'static str, String> {
     let pool = instances::pool(s, flavor);
     let role = match flavor {
         Flavor::Development => "app-dev",
@@ -341,6 +346,7 @@ fn create_from_image(s: &Settings, flavor: Flavor, name: &str) -> Result<&'stati
         image: instances::image(s),
         timeout_seconds: 600,
         config,
+        profiles,
         socket: None,
         root: (driver == "zfs").then(|| orbit_incus::RootDisk {
             pool,

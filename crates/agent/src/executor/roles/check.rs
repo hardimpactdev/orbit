@@ -41,6 +41,15 @@ pub struct BridgeFact {
     pub dnsmasq_disabled: bool,
 }
 
+/// What the drift check reads from Incus for one Incus profile.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProfileFact {
+    /// Profile configuration keys and values.
+    pub config: BTreeMap<String, String>,
+    /// Profile devices by device name.
+    pub devices: BTreeMap<String, BTreeMap<String, String>>,
+}
+
 /// What the drift check reads once for all roles: installed packages, unit states, and Instance
 /// bridges.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -51,8 +60,12 @@ pub struct Facts {
     pub units: BTreeMap<String, Unit>,
     /// Instance bridges read from Incus, by bridge name.
     pub bridges: BTreeMap<String, BridgeFact>,
-    /// Project default profile configs read from Incus, by project name.
-    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
+    /// Project default profiles read from Incus, by project name.
+    pub profiles: BTreeMap<String, ProfileFact>,
+    /// Production project `prepare` profiles read from Incus, by project name.
+    pub prepare_profiles: BTreeMap<String, ProfileFact>,
+    /// Whether each development project's host/pool supports idmapped mounts for `<prefix>-pkg-cache`.
+    pub dev_pkg_cache_supported: BTreeMap<String, bool>,
     /// Development containers app-dev could not pin, with the problem, by project and container
     /// ([`super::instances::address_problems`]).
     pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
@@ -116,6 +129,8 @@ impl Facts {
         let mut units: BTreeSet<&str> = BTreeSet::new();
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
         let mut projects: BTreeSet<&str> = BTreeSet::new();
+        let mut prod_projects: BTreeSet<&str> = BTreeSet::new();
+        let mut dev_pools: BTreeMap<&str, &str> = BTreeMap::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
@@ -130,6 +145,11 @@ impl Facts {
                     units.insert(host.egress.unit.as_str());
                     bridge_names.insert(host.bridge.as_str());
                     projects.insert(host.project.as_str());
+                    if host.isolated {
+                        dev_pools.insert(host.project.as_str(), host.pool.as_str());
+                    } else {
+                        prod_projects.insert(host.project.as_str());
+                    }
                     address_problems.insert(
                         host.project.clone(),
                         super::instances::address_problems(&host.address_problems, &host.project),
@@ -145,7 +165,25 @@ impl Facts {
         let profiles = projects
             .into_iter()
             .filter_map(|project| {
-                read_default_profile(project).map(|cfg| (project.to_owned(), cfg))
+                read_profile(project, "default").map(|prof| (project.to_owned(), prof))
+            })
+            .collect();
+        let prepare_profiles = prod_projects
+            .into_iter()
+            .filter_map(|project| {
+                read_profile(project, super::instances::PREPARE_PROFILE)
+                    .map(|prof| (project.to_owned(), prof))
+            })
+            .collect();
+        let local = orbit_incus::Local::default();
+        let nested = super::instances::in_container();
+        let dev_pkg_cache_supported = dev_pools
+            .into_iter()
+            .map(|(project, pool)| {
+                (
+                    project.to_owned(),
+                    super::instances::dev_pkg_cache_supported(&local, nested, pool),
+                )
             })
             .collect();
         let mut database_servers = BTreeMap::new();
@@ -171,22 +209,26 @@ impl Facts {
             database_servers,
             bridges,
             profiles,
+            prepare_profiles,
+            dev_pkg_cache_supported,
             address_problems,
             clock: Clock::now(),
         }
     }
 }
 
-fn read_default_profile(project: &str) -> Option<BTreeMap<String, String>> {
+fn read_profile(project: &str, name: &str) -> Option<ProfileFact> {
     match orbit_incus::profile_read(&orbit_incus::ProfileQuery {
         project: project.into(),
-        name: "default".into(),
+        name: name.into(),
         timeout_ms: 5_000,
         socket: None,
     })
     .ok()?
     {
-        orbit_incus::ProfileRead::Present { config, .. } => Some(config),
+        orbit_incus::ProfileRead::Present {
+            config, devices, ..
+        } => Some(ProfileFact { config, devices }),
         _ => None,
     }
 }
@@ -397,13 +439,62 @@ fn instance_host_drift(
             drifted.push(format!("file {proxy_unit_path}"));
         }
         let want_no_proxy = super::egress::no_proxy(gateway);
-        let profile_ok = facts.profiles.get(&host.project).is_some_and(|cfg| {
-            cfg.get("environment.NO_PROXY").map(String::as_str) == Some(want_no_proxy.as_str())
-                && cfg.get("environment.no_proxy").map(String::as_str)
-                    == Some(want_no_proxy.as_str())
+        let want_dev_pkg_cache = host.isolated
+            && facts
+                .dev_pkg_cache_supported
+                .get(&host.project)
+                .copied()
+                .unwrap_or(false);
+        let expected_pkg_cache = BTreeMap::from([
+            ("type".to_owned(), "disk".to_owned()),
+            ("pool".to_owned(), host.pool.clone()),
+            ("source".to_owned(), host.pkg_cache_volume.clone()),
+            (
+                "path".to_owned(),
+                super::instances::PKG_CACHE_MOUNT.to_owned(),
+            ),
+        ]);
+        let profile_ok = facts.profiles.get(&host.project).is_some_and(|prof| {
+            let proxy_ok = prof.config.get("environment.NO_PROXY").map(String::as_str)
+                == Some(want_no_proxy.as_str())
+                && prof.config.get("environment.no_proxy").map(String::as_str)
+                    == Some(want_no_proxy.as_str());
+            let cache_ok = if want_dev_pkg_cache {
+                prof.devices.get(super::instances::PKG_CACHE_DEVICE) == Some(&expected_pkg_cache)
+                    && super::instances::PKG_CACHE_ENV.iter().all(|(key, value)| {
+                        prof.config
+                            .get(&format!("environment.{key}"))
+                            .map(String::as_str)
+                            == Some(*value)
+                    })
+            } else {
+                !prof
+                    .devices
+                    .contains_key(super::instances::PKG_CACHE_DEVICE)
+                    && super::instances::PKG_CACHE_ENV
+                        .iter()
+                        .all(|(key, _)| !prof.config.contains_key(&format!("environment.{key}")))
+            };
+            proxy_ok && cache_ok
         });
         if !profile_ok {
             drifted.push(format!("profile {}/default", host.project));
+        }
+        if !host.isolated {
+            let prepare_ok = facts
+                .prepare_profiles
+                .get(&host.project)
+                .is_some_and(|prof| {
+                    prof.devices.get(super::instances::PKG_CACHE_DEVICE)
+                        == Some(&expected_pkg_cache)
+                });
+            if !prepare_ok {
+                drifted.push(format!(
+                    "profile {}/{}",
+                    host.project,
+                    super::instances::PREPARE_PROFILE
+                ));
+            }
         }
     }
 
@@ -854,26 +945,120 @@ mod tests {
             .into(),
             profiles: [(
                 host.project.clone(),
-                [
-                    (
-                        "environment.NO_PROXY".to_owned(),
-                        "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod".to_owned(),
-                    ),
-                    (
-                        "environment.no_proxy".to_owned(),
-                        "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod".to_owned(),
-                    ),
-                ]
-                .into(),
+                ProfileFact {
+                    config: [
+                        (
+                            "environment.NO_PROXY".to_owned(),
+                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
+                                .to_owned(),
+                        ),
+                        (
+                            "environment.no_proxy".to_owned(),
+                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
+                                .to_owned(),
+                        ),
+                    ]
+                    .into(),
+                    devices: BTreeMap::new(),
+                },
+            )]
+            .into(),
+            dev_pkg_cache_supported: [(host.project.clone(), false)].into(),
+            clock,
+            ..Facts::default()
+        };
+        let unit_dir_str = unit_dir.display().to_string();
+        // Nested / non-idmapped dev node with no pkg-cache stays in sync.
+        assert_eq!(
+            instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
+        );
+
+        // Idmapped-capable dev node drifts if pkg-cache device or cache env vars are missing,
+        // and stays in sync once both are present.
+        let mut idmapped = healthy.clone();
+        idmapped
+            .dev_pkg_cache_supported
+            .insert(host.project.clone(), true);
+        assert_eq!(
+            instance_host_drift(&host, &idmapped, &unit_dir_str, &user, &group),
+            vec![format!("profile {}/default", host.project)]
+        );
+        let dev_prof = roles::instances::profile(&host, Some("http://10.253.2.1:3128"), true);
+        idmapped.profiles.insert(
+            host.project.clone(),
+            ProfileFact {
+                config: dev_prof.config,
+                devices: dev_prof.devices,
+            },
+        );
+        assert_eq!(
+            instance_host_drift(&host, &idmapped, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
+        );
+
+        // Nested dev node drifts if stale pkg-cache device/env is still attached to default.
+        let mut nested_with_stale_cache = idmapped.clone();
+        nested_with_stale_cache
+            .dev_pkg_cache_supported
+            .insert(host.project.clone(), false);
+        assert_eq!(
+            instance_host_drift(
+                &host,
+                &nested_with_stale_cache,
+                &unit_dir_str,
+                &user,
+                &group
+            ),
+            vec![format!("profile {}/default", host.project)]
+        );
+
+        // Production host stays in sync when default omits pkg-cache and `prepare` holds it;
+        // drifts when `prepare` is missing or `default` leaks pkg-cache.
+        let Some(Step::InstanceHost(prod_host)) =
+            roles::instances::install(&s, roles::runtime::Flavor::Production)
+                .into_iter()
+                .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no prod host step");
+        };
+        let prod_default =
+            roles::instances::profile(&prod_host, Some("http://10.253.2.1:3128"), false);
+        let prod_prepare = roles::instances::prepare_profile(&prod_host);
+        let mut prod_facts = Facts {
+            units: [(prod_host.egress.unit.clone(), running(later))].into(),
+            bridges: healthy.bridges.clone(),
+            profiles: [(
+                prod_host.project.clone(),
+                ProfileFact {
+                    config: prod_default.config,
+                    devices: prod_default.devices,
+                },
+            )]
+            .into(),
+            prepare_profiles: [(
+                prod_host.project.clone(),
+                ProfileFact {
+                    config: prod_prepare.config,
+                    devices: prod_prepare.devices,
+                },
             )]
             .into(),
             clock,
             ..Facts::default()
         };
-        let unit_dir_str = unit_dir.display().to_string();
         assert_eq!(
-            instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),
+            instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
             Vec::<String>::new()
+        );
+        prod_facts.prepare_profiles.remove(&prod_host.project);
+        assert_eq!(
+            instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
+            vec![format!(
+                "profile {}/{}",
+                prod_host.project,
+                roles::instances::PREPARE_PROFILE
+            )]
         );
 
         // A development container app-dev could not pin drifts the role, naming the Instance's container.
@@ -921,6 +1106,7 @@ mod tests {
             .profiles
             .get_mut(&host.project)
             .unwrap()
+            .config
             .insert(
                 "environment.NO_PROXY".into(),
                 "localhost,127.0.0.1,::1,10.253.2.1".into(),
