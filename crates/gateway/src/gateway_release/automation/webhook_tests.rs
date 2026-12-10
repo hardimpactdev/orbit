@@ -67,16 +67,16 @@ async fn production(s: &TestState, merge_check: Option<&str>) -> i64 {
         .await
         .unwrap();
     idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+    store_webhook_app(db::github::AUTO_DEPLOY_EVENTS).await;
+    id
+}
+
+async fn store_webhook_app(events: &[&str]) {
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
-    let events: Vec<_> = db::github::AUTO_DEPLOY_EVENTS
-        .iter()
-        .map(|event| (*event).to_owned())
-        .collect();
+    let events: Vec<_> = events.iter().map(|event| (*event).to_owned()).collect();
     db::github::observe_webhook_events(77, Some(&events))
         .await
         .unwrap();
-
-    id
 }
 
 async fn assert_admitted(id: i64) {
@@ -228,7 +228,7 @@ async fn dev_default_auto_deploy_webhooks_wait_for_checks_and_node_convergence(a
     idb::set_seed(id, &format!("seed-{LIVE}"), LIVE, Utc::now())
         .await
         .unwrap();
-    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    store_webhook_app(db::github::AUTO_DEPLOY_EVENTS).await;
     let checks = |status, conclusion| {
         json!({"total_count": 1, "check_runs": [{
             "id": 1, "name": GATE, "head_sha": HEAD, "app": {"slug": "github-actions"},
@@ -385,6 +385,7 @@ async fn signed_push_queues_only_a_matching_branch_and_repository(app: Applicati
     let duplicate = signed(&app, "main", "push", REPO, payload).await;
     assert_eq!(duplicate.0, StatusCode::OK);
     assert_eq!(duplicate.1["data"]["handled"], "duplicate");
+    // Keep Tokio's clock running so the SQLite acquisition deadline uses real time.
     assert!(wake.run_notified(&s).await);
     assert_admitted(id).await;
 }
@@ -488,7 +489,7 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
     let s = gateway_state(&app).await;
     let release = super::super::service().await.unwrap();
     let repo = "HardImpactDev/ORBIT";
-    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    store_webhook_app(db::github::RELEASE_EVENTS).await;
     let (status, _) = call(
         &s,
         Method::POST,
@@ -536,7 +537,6 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
         assert!(futures::poll!(&mut next).is_ready());
     }
 
-    time::pause();
     let op = tick_gateway(
         &s,
         || Some(LIVE.into()),
