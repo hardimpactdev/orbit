@@ -12,6 +12,10 @@
 //! The Gateway runs the flow: export on the source (the container stops; downtime starts), import on the destination,
 //! `instance.start` there (units with the destination's values), the Route moved to the destination, then
 //! `instance.destroy` on the source. A failure before the Route moved runs `instance.transfer_restore` on the source.
+//!
+//! An import that the agent's restart cut off runs again under the same order. It finds the container its first run
+//! made, discards it and imports the archive again ([`clear_destination`]); the archive stays in the in-bucket until
+//! the import answers.
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -70,6 +74,78 @@ fn archive(ctx: &Context, transfer: &str) -> Result<PathBuf, String> {
     let dir = Path::new(&ctx.roles.state).join("transfers");
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     Ok(dir.join(format!("{transfer}.tar.zst")))
+}
+
+/// `<state>/transfers/instance-<id>.import`: the transfer whose import is making this Instance's container on this
+/// node. It is written before the import makes anything, so a second run of the same transfer knows the container it
+/// finds as its own. It goes when the import ends: a finished import's container is the Instance's, and no later run
+/// may discard it.
+fn import_claim(ctx: &Context, instance_id: u64) -> Result<PathBuf, String> {
+    let dir = Path::new(&ctx.roles.state).join("transfers");
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(dir.join(format!("instance-{instance_id}.import")))
+}
+
+/// The transfer a claim names; none when no import claimed the Instance.
+fn claimed_by(claim: &Path) -> Option<String> {
+    fs::read_to_string(claim).ok()
+}
+
+/// Names `transfer` in the claim, replaced in one rename and synced: it must outlive the agent that wrote it.
+fn write_claim(claim: &Path, transfer: &str) -> Result<(), String> {
+    let next = claim.with_extension("import.tmp");
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&next)?;
+        file.write_all(transfer.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&next, claim)
+    })();
+    written.map_err(|e| format!("write {}: {e}", claim.display()))
+}
+
+/// Clears the destination for an import. A container under this transfer's own claim is what an earlier run of the
+/// same order left when the agent stopped during the import: it goes, and the import starts over. Any other container
+/// is not this transfer's, and the import refuses it.
+fn clear_destination(
+    name: &str,
+    exists: bool,
+    claimed_by: Option<&str>,
+    transfer: &str,
+    discard: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !exists {
+        return Ok(());
+    }
+    if claimed_by != Some(transfer) {
+        return Err(format!(
+            "instance.transfer_destination_exists: container {name} already exists"
+        ));
+    }
+    tracing::info!(
+        container = name,
+        transfer,
+        "discarding the container of an interrupted import"
+    );
+    discard()
+}
+
+/// Removes a container an import made.
+fn discard_container(project: &str, name: &str) -> Result<(), String> {
+    orbit_incus::instance_ensure(&orbit_incus::InstanceRequest {
+        project: project.to_string(),
+        name: name.to_string(),
+        timeout_seconds: 120,
+        state: orbit_incus::InstanceState::Absent,
+        force: true,
+        ..orbit_incus::InstanceRequest::default()
+    })
+    .map(drop)
+    .map_err(incus::incus_error)
 }
 
 fn create_archive(path: &Path) -> Result<File, String> {
@@ -171,11 +247,15 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         .ok_or("NATS is not available on this agent")?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
-    if incus::exists(&project, &name)? {
-        return Err(format!(
-            "instance.transfer_destination_exists: container {name} already exists"
-        ));
-    }
+    let claim = import_claim(ctx, p.instance_id)?;
+    clear_destination(
+        &name,
+        incus::exists(&project, &name)?,
+        claimed_by(&claim).as_deref(),
+        &p.transfer,
+        || discard_container(&project, &name),
+    )?;
+    write_claim(&claim, &p.transfer)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
     let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
@@ -231,14 +311,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             Err(e) => {
                 // What this import made goes, whichever step failed: the container (none existed before) and the
                 // Instance's ACL. The export stays in the in-bucket for a retry.
-                let _ = orbit_incus::instance_ensure(&orbit_incus::InstanceRequest {
-                    project: project.to_string(),
-                    name: name.to_string(),
-                    timeout_seconds: 120,
-                    state: orbit_incus::InstanceState::Absent,
-                    force: true,
-                    ..orbit_incus::InstanceRequest::default()
-                });
+                let _ = discard_container(&project, &name);
                 let _ = orbit_incus::acl_ensure(&orbit_incus::AclRequest {
                     project: "default".into(),
                     name: super::super::roles::access::instance_acl(&ctx.roles, p.instance_id),
@@ -251,6 +324,10 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     })();
     let _ = fs::remove_file(&file);
+    // The claim stays only while this import may have left a container behind.
+    if result.is_ok() || matches!(incus::exists(&project, &name), Ok(false)) {
+        let _ = fs::remove_file(&claim);
+    }
     result
 }
 
@@ -578,6 +655,66 @@ mod tests {
         assert!(
             parse::<RestoreParams>(&json!({"instance_id": 3, "transfer": "operation-1"})).is_err()
         );
+    }
+
+    /// An agent restart cuts an import off after Incus made the container. The same order runs again: it discards
+    /// that container and imports again. A container no import of this transfer made is refused untouched.
+    #[test]
+    fn a_rerun_import_discards_only_its_own_interrupted_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = dir.path().join("instance-3.import");
+        let discarded = std::cell::Cell::new(0);
+        let clear = |exists: bool, transfer: &str| {
+            clear_destination(
+                "instance-3",
+                exists,
+                claimed_by(&claim).as_deref(),
+                transfer,
+                || {
+                    discarded.set(discarded.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+
+        // No import claimed the Instance: its container is someone else's.
+        assert!(claimed_by(&claim).is_none());
+        let err = clear(true, "operation-1").unwrap_err();
+        assert!(
+            err.starts_with("instance.transfer_destination_exists"),
+            "{err}"
+        );
+        clear(false, "operation-1").unwrap();
+        assert_eq!(discarded.get(), 0);
+
+        // The first run claims the Instance, makes the container and stops. The rerun discards it.
+        write_claim(&claim, "operation-1").unwrap();
+        clear(true, "operation-1").unwrap();
+        assert_eq!(discarded.get(), 1);
+
+        // Another transfer finds the container of the first: refused, and left as it is.
+        let err = clear(true, "operation-2").unwrap_err();
+        assert!(
+            err.starts_with("instance.transfer_destination_exists"),
+            "{err}"
+        );
+        assert_eq!(discarded.get(), 1);
+
+        // A later import of the Instance takes the claim over.
+        write_claim(&claim, "operation-2").unwrap();
+        assert_eq!(claimed_by(&claim).as_deref(), Some("operation-2"));
+        assert!(!claim.with_extension("import.tmp").exists());
+
+        // A container that cannot be discarded fails the import before anything is received.
+        let err = clear_destination(
+            "instance-3",
+            true,
+            Some("operation-2"),
+            "operation-2",
+            || Err("incus.instance_delete_failed".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "incus.instance_delete_failed");
     }
 
     #[test]

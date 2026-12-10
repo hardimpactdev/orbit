@@ -356,7 +356,8 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
 
 /// Starts the swap in its transient unit, from the running version's binary. Runs after the
 /// action's answer is sent. A swap that cannot start leaves the running version and records why.
-pub fn start(node: &Node, plan: &swap::Plan) {
+/// Returns whether the swap started.
+pub fn start(node: &Node, plan: &swap::Plan) -> bool {
     let started = Command::new("systemd-run")
         .arg(format!("--unit={}", node.swap_unit))
         .args(["--collect", "--quiet", "--property=Type=exec"])
@@ -370,6 +371,7 @@ pub fn start(node: &Node, plan: &swap::Plan) {
     match started {
         Ok(status) if status.success() => {
             tracing::info!(id = %plan.id, version = %plan.version, unit = %node.swap_unit, "agent swap started");
+            true
         }
         other => {
             tracing::error!(?other, "agent swap did not start");
@@ -387,6 +389,7 @@ pub fn start(node: &Node, plan: &swap::Plan) {
                     at: Utc::now(),
                 },
             );
+            false
         }
     }
 }

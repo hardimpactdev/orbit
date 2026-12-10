@@ -8,6 +8,9 @@
 //! order to a node that is down waits in the stream until its agent pulls it, unless it expired
 //! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
 //!
+//! The agent Tool's swap restarts this agent. Before it starts, the agent takes no new order and
+//! waits until the orders in flight ended ([`Running::drain`]): the restart cuts off no action.
+//!
 //! Each order runs on its own task, at most [`SLOTS`] at once, so a long order (a database import of up to an hour)
 //! holds one slot and never holds up the others. The consumer lets [`stream::ORDER_ACK_PENDING`] orders wait for their
 //
@@ -41,6 +44,12 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running at once.
 const SLOTS: usize = stream::ORDER_SLOTS;
+/// When JetStream sends an order again that arrived while the agent waited to restart.
+const DRAIN_REDELIVERY: Duration = Duration::from_secs(5);
+/// How long a started swap may take to restart this agent. The swap flips `current` and restarts
+/// the unit at once, so an agent that still runs after this was not restarted: it takes orders
+/// again.
+const SWAP_RESTART_WAIT: Duration = Duration::from_secs(60);
 
 /// Runs one opened order: [`dispatch`] in the agent, a stand-in in tests.
 pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
@@ -69,25 +78,75 @@ pub struct Bus {
     pub seal: Arc<SealKey>,
 }
 
-/// The ids of the orders this agent runs now.
+/// The orders this agent runs now, and whether it takes new ones.
 #[derive(Clone, Debug, Default)]
-pub struct Running(Arc<Mutex<HashMap<String, Arc<OutputCancel>>>>);
+pub struct Running(Arc<Orders>);
+
+#[derive(Debug, Default)]
+struct Orders {
+    state: Mutex<State>,
+    /// Wakes [`Running::drain`] when the last running order ends.
+    idle: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The running orders, by id.
+    running: HashMap<String, Arc<OutputCancel>>,
+    /// Set while the agent waits to restart itself: no new order starts.
+    draining: bool,
+}
+
+/// Why an order does not start now.
+#[derive(Debug, PartialEq, Eq)]
+enum Busy {
+    /// The agent already runs the order.
+    Running,
+    /// The agent waits to restart itself.
+    Draining,
+}
 
 impl Running {
-    fn claim<'a>(&'a self, order: &'a str) -> Option<RunningOrder<'a>> {
-        use std::collections::hash_map::Entry;
-
-        let mut running = self.0.lock().expect("running orders");
-        let Entry::Vacant(slot) = running.entry(order.to_owned()) else {
-            return None;
-        };
-        let signal = Arc::clone(slot.insert(Arc::default()));
-        Some(RunningOrder {
+    fn claim<'a>(&'a self, order: &'a str) -> Result<RunningOrder<'a>, Busy> {
+        let mut state = self.0.state.lock().expect("running orders");
+        if state.running.contains_key(order) {
+            return Err(Busy::Running);
+        }
+        if state.draining {
+            return Err(Busy::Draining);
+        }
+        let signal = Arc::<OutputCancel>::default();
+        state.running.insert(order.to_owned(), Arc::clone(&signal));
+        Ok(RunningOrder {
             running: self,
             order,
             signal,
             resuming: false,
         })
+    }
+
+    /// Stops new orders and waits until the running ones ended. The agent's own restart waits here,
+    /// so it cuts off no action. New orders stay refused until [`Running::resume`].
+    async fn drain(&self) {
+        loop {
+            let idle = self.0.idle.notified();
+            tokio::pin!(idle);
+            // Registered before the check, so an order that ends in between still wakes the wait.
+            idle.as_mut().enable();
+            {
+                let mut state = self.0.state.lock().expect("running orders");
+                state.draining = true;
+                if state.running.is_empty() {
+                    return;
+                }
+            }
+            idle.await;
+        }
+    }
+
+    /// Takes orders again, after a restart that did not happen.
+    fn resume(&self) {
+        self.0.state.lock().expect("running orders").draining = false;
     }
 
     /// Signals work in flight or durably fences an order that has yet to start.
@@ -101,12 +160,12 @@ impl Running {
         if !orbit_proto::is_order_id(&call.id) {
             return Err("validation.failed: invalid order id".into());
         }
-        let running = self.0.lock().expect("running orders");
+        let state = self.0.state.lock().expect("running orders");
         let entry = journal.get(&call.id);
         if entry.as_ref().is_some_and(|entry| entry.result.is_some()) {
             return Ok(Finished);
         }
-        if let Some(signal) = running.get(&call.id) {
+        if let Some(signal) = state.running.get(&call.id) {
             signal.cancel();
             return Ok(Signaled);
         }
@@ -130,11 +189,12 @@ struct RunningOrder<'a> {
 
 impl Drop for RunningOrder<'_> {
     fn drop(&mut self) {
-        self.running
-            .0
-            .lock()
-            .expect("running orders")
-            .remove(self.order);
+        let orders = &self.running.0;
+        let mut state = orders.state.lock().expect("running orders");
+        state.running.remove(self.order);
+        if state.running.is_empty() {
+            orders.idle.notify_waiters();
+        }
     }
 }
 
@@ -208,10 +268,19 @@ async fn handle(
         let _ = message.ack_with(AckKind::Term).await;
         return;
     }
-    let Some(mut active) = bus.running.claim(&order.id) else {
-        // The run in progress sends the receipt. This copy can come back to the journal.
-        tracing::info!(id = %order.id, kind = %order.kind, "order already running");
-        return;
+    let mut active = match bus.running.claim(&order.id) {
+        Ok(active) => active,
+        Err(Busy::Running) => {
+            // The run in progress sends the receipt. This copy can come back to the journal.
+            tracing::info!(id = %order.id, kind = %order.kind, "order already running");
+            return;
+        }
+        Err(Busy::Draining) => {
+            // The restarted agent runs it, or answers it from the journal.
+            tracing::info!(id = %order.id, kind = %order.kind, "order left for after the agent's restart");
+            let _ = message.ack_with(AckKind::Nak(Some(DRAIN_REDELIVERY))).await;
+            return;
+        }
     };
     let stored = bus.journal.get(&order.id);
     active.resuming = stored.is_some();
@@ -290,8 +359,6 @@ fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
     kind == action::NODE_REMOVE && result.ok
 }
 
-/// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
-/// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
 /// The answer to an order the journal holds a result for: that result when the journal ran the same kind under the id;
 /// otherwise a refusal, so an id reused for another action never gets that action's result and nothing runs.
 fn journal_answer(order: &Order, stored: Entry) -> Option<ActionResult> {
@@ -311,15 +378,31 @@ fn journal_answer(order: &Order, stored: Entry) -> Option<ActionResult> {
     ))
 }
 
+/// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
+/// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
 async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::swap::Plan>) {
-    if let Some(plan) = swap {
-        let _ = bus.client.flush().await;
-        let ctx = Arc::clone(ctx);
-        let _ = tokio::task::spawn_blocking(move || {
-            agent_install::start(&super::tools::install_node(&ctx), &plan)
-        })
-        .await;
-    }
+    let Some(plan) = swap else {
+        return;
+    };
+    // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
+    // them journals its answer before it leaves `running`, so a receipt the restart loses is
+    // answered from the journal.
+    bus.running.drain().await;
+    let _ = bus.client.flush().await;
+    let ctx = Arc::clone(ctx);
+    let started = tokio::task::spawn_blocking(move || {
+        agent_install::start(&super::tools::install_node(&ctx), &plan)
+    })
+    .await
+    .unwrap_or(false);
+    let running = bus.running.clone();
+    tokio::spawn(async move {
+        if started {
+            tokio::time::sleep(SWAP_RESTART_WAIT).await;
+            tracing::warn!("the agent swap did not restart this agent; taking orders again");
+        }
+        running.resume();
+    });
 }
 
 /// Runs the action on a blocking thread and keeps the order alive with progress acknowledgements. Also returns the swap
@@ -600,12 +683,43 @@ mod tests {
         let running = Running::default();
         let active = running.claim("op.0").unwrap();
         assert!(
-            running.claim("op.0").is_none(),
+            matches!(running.claim("op.0"), Err(Busy::Running)),
             "a resent order waits for the run in progress"
         );
-        assert!(running.claim("op.1").is_some());
+        assert!(running.claim("op.1").is_ok());
         drop(active);
-        assert!(running.claim("op.0").is_some());
+        assert!(running.claim("op.0").is_ok());
+    }
+
+    /// The agent's own restart waits for the orders in flight and starts no new one meanwhile.
+    /// An agent that was not restarted takes orders again.
+    #[tokio::test]
+    async fn a_restart_waits_for_running_orders_and_starts_no_new_one() {
+        let running = Running::default();
+        let import = running.claim("op.database-import.0").unwrap();
+        // The agent Tool's own order ended before its swap starts.
+        drop(running.claim("op.tool-install.0").unwrap());
+
+        let mut drained = std::pin::pin!(running.drain());
+        assert!(
+            futures::poll!(&mut drained).is_pending(),
+            "the restart did not wait for the import"
+        );
+        assert!(matches!(running.claim("op.ping.0"), Err(Busy::Draining)));
+        assert!(matches!(
+            running.claim("op.database-import.0"),
+            Err(Busy::Running)
+        ));
+
+        drop(import);
+        assert!(futures::poll!(&mut drained).is_ready());
+        assert!(
+            matches!(running.claim("op.ping.0"), Err(Busy::Draining)),
+            "an order started between the drain and the restart"
+        );
+
+        running.resume();
+        assert!(running.claim("op.ping.0").is_ok());
     }
 
     #[test]
