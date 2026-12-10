@@ -248,6 +248,8 @@ async fn cluster_tools_dispatch_through_gateway_access_and_openapi(app: Applicat
                 Some(
                     "cluster-activate"
                         | "cluster-deactivate"
+                        | "cluster-node-add"
+                        | "cluster-node-remove"
                         | "cluster-router-set"
                         | "cluster-router-unset"
                 )
@@ -343,17 +345,43 @@ static FAIL_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 fn router_agent() -> Application {
     use crate::bus::{Bus, fake::Agent};
     use orbit_proto::action;
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     crate::app::testing_with(|state| {
-        let agent = Agent::new(|kind, _| match kind {
+        let fail_join = AtomicBool::new(true);
+        let fail_detach = AtomicBool::new(true);
+        let agent = Agent::new(move |kind, params| match kind {
+            action::VPN_CONVERGE
+                if params["dns"]["records"]["detach.prod"] == "10.44.0.12"
+                    && fail_detach.swap(false, Ordering::SeqCst) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "vpn.apply_failed",
+                    "test refused DNS",
+                ))
+            }
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": "a".repeat(64)}
             })),
-            action::CLUSTER_ROUTER_PROBE if FAIL_PROBE.swap(false, Ordering::SeqCst) => Err(
-                orbit_proto::ActionError::coded("route.probe_failed", "test refused TLS"),
-            ),
+            action::CLUSTER_ROUTER_PROBE => {
+                let probes = params["probes"].as_array().unwrap();
+                let probes_domain =
+                    |domain: &str| probes.iter().any(|probe| probe["domain"] == domain);
+                if (probes_domain("shop.prod") && FAIL_PROBE.swap(false, Ordering::SeqCst))
+                    || (probes_domain("join.orbit") && fail_join.swap(false, Ordering::SeqCst))
+                {
+                    Err(orbit_proto::ActionError::coded(
+                        "route.probe_failed",
+                        "test refused TLS",
+                    ))
+                } else {
+                    Ok(json!({}))
+                }
+            }
             action::INSTANCE_CREATE => Ok(json!({
                 "container": "instance-1", "address": "10.253.0.30", "branch": "main",
                 "commit": "0123456789abcdef0123456789abcdef01234567",
@@ -542,6 +570,474 @@ async fn router_operation(
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
     assert_eq!(reply["data"]["kind"], kind);
     crate::api::tests::finished(s, reply["data"]["id"].as_str().unwrap()).await
+}
+
+const ROUTER_MEMBER: &str = "/api/v1/clusters/1/nodes/router";
+const FRESH_MEMBER: &str = "/api/v1/clusters/1/nodes/fresh";
+const JOINING_MEMBER: &str = "/api/v1/clusters/1/nodes/joining";
+
+async fn live_cluster(s: &TestState) {
+    let now = Utc::now();
+    for (name, wg, lan, role) in [
+        ("vpn", "10.44.0.1", None, "vpn"),
+        ("router", "10.44.0.10", Some("192.168.6.10"), "ingress"),
+        ("existing", "10.44.0.11", Some("192.168.6.11"), "app-prod"),
+        ("joining", "10.44.0.12", Some("192.168.6.12"), "app-prod"),
+        ("fresh", "10.44.0.13", Some("192.168.6.13"), "app-prod"),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::set_role(name, role, "active", now).await.unwrap();
+        db::record_seal_key(name, &s.bus.agent().unwrap().seal_key(name))
+            .await
+            .unwrap();
+        if name != "fresh" {
+            crate::presence::test_seen(name, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        create(s, json!({"name": "Production", "tld": "prod"})).await["id"],
+        1
+    );
+    for member in ["router", "existing"] {
+        clusters::add_member(1, member, now).await.unwrap();
+    }
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let cert = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.key");
+    crate::pki::import(cert, key, false).await.unwrap();
+    for (method, url, kind) in [
+        (Method::POST, "/api/v1/vpn/converge", "vpn.converge"),
+        (
+            Method::PUT,
+            "/api/v1/clusters/1/router/router",
+            "cluster.router_set",
+        ),
+    ] {
+        let op = router_operation(s, method, url, None, kind).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    private_route(s, "existing", "existing.prod").await;
+    let op = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+}
+
+fn route_body(node: &str, domain: &str) -> Value {
+    json!({"node": node, "domain": domain, "upstream": "http://127.0.0.1:8080"})
+}
+
+async fn private_route(s: &TestState, node: &str, domain: &str) {
+    let op = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/routes",
+        Some(route_body(node, domain)),
+        "route.create",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["result"]["route"]["publication"], "private");
+}
+
+fn membership_steps(s: &TestState, before: usize) -> Vec<crate::bus::fake::Run> {
+    use orbit_proto::action;
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .skip(before)
+        .filter(|run| {
+            matches!(
+                run.kind.as_str(),
+                action::PKI_RENEW
+                    | action::CLUSTER_CADDY_CONFIGURE
+                    | action::CLUSTER_ROUTER_PROBE
+                    | action::VPN_CONVERGE
+            )
+        })
+        .collect()
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_changes_membership_live_for_a_fresh_offline_node(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let initial = membership_steps(&s, 0)
+        .into_iter()
+        .rev()
+        .find(|run| run.node == "router" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
+        .unwrap()
+        .params["config"]
+        .clone();
+
+    let force = json!({"force": true});
+    refuse(
+        &s,
+        Method::DELETE,
+        ROUTER_MEMBER,
+        Some(force.clone()),
+        StatusCode::CONFLICT,
+        "cluster.router_detach_forbidden",
+    )
+    .await;
+    crate::presence::test_seen(
+        "router",
+        "0.1.0",
+        Utc::now() - chrono::TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    refuse(
+        &s,
+        Method::PUT,
+        FRESH_MEMBER,
+        None,
+        StatusCode::CONFLICT,
+        "node.unreachable",
+    )
+    .await;
+    refuse(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/nodes/existing",
+        Some(force.clone()),
+        StatusCode::CONFLICT,
+        "node.unreachable",
+    )
+    .await;
+    crate::presence::test_seen("router", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+
+    let before = agent.runs().len();
+    let (status, reply) = keyed(&s, Method::PUT, FRESH_MEMBER, "join", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["kind"], "cluster.node_add");
+    assert_eq!(reply["data"]["node"], "router");
+    let id = reply["data"]["id"].as_str().unwrap();
+    let added = crate::api::tests::finished(&s, id).await;
+    assert_eq!(added["status"], "succeeded", "{added}");
+    assert_eq!(
+        added["result"],
+        json!({"cluster_id": 1, "node": "fresh", "router": "router"})
+    );
+    let (status, replay) = keyed(&s, Method::PUT, FRESH_MEMBER, "join", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay["data"]["id"], id);
+    let (status, conflict) = keyed(&s, Method::PUT, JOINING_MEMBER, "join", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "cluster.idempotency_conflict");
+    let (status, cluster) = call(&s, Method::PUT, FRESH_MEMBER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        cluster["data"]["nodes"],
+        json!(["existing", "fresh", "router"])
+    );
+
+    let steps = membership_steps(&s, before);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].kind, action::CLUSTER_CADDY_CONFIGURE);
+    assert_eq!(steps[0].params["config"]["proxies"], initial["proxies"]);
+    assert!(
+        steps[0].params["config"]["router_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("192.168.6.13"))
+    );
+    assert_eq!(steps[1].kind, action::VPN_CONVERGE);
+    assert_eq!(
+        steps[1].params["dns"]["overrides"]["fresh"]["prod"],
+        "192.168.6.10"
+    );
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].lan_members,
+        ["existing", "fresh", "router"]
+    );
+
+    let before = agent.runs().len();
+    let (status, reply) = keyed(
+        &s,
+        Method::DELETE,
+        FRESH_MEMBER,
+        "leave",
+        Some(force.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert_eq!(reply["data"]["kind"], "cluster.node_remove");
+    let id = reply["data"]["id"].as_str().unwrap();
+    let removed = crate::api::tests::finished(&s, id).await;
+    assert_eq!(removed["status"], "succeeded", "{removed}");
+    let (status, replay) = keyed(&s, Method::DELETE, FRESH_MEMBER, "leave", Some(force)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay["data"]["id"], id);
+    let steps = membership_steps(&s, before);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].params["config"], initial);
+    assert_eq!(steps[1].params["dns"]["suffixes"]["prod"], "10.44.0.10");
+    assert!(steps[1].params["dns"]["overrides"].get("fresh").is_none());
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.active_router(), Some("router"));
+    assert_eq!(cluster.nodes, ["existing", "router"]);
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_moves_live_private_routes_and_restores_the_router_on_probe_failure(
+    app: Application,
+) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    live_cluster(&s).await;
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::ROUTE_CADDY_CONVERGE);
+    let (status, pending) = call(
+        &s,
+        Method::POST,
+        "/api/v1/routes",
+        Some(route_body("joining", "join.orbit")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    agent.wait_for_held_receipt().await;
+    refuse(
+        &s,
+        Method::PUT,
+        JOINING_MEMBER,
+        None,
+        StatusCode::CONFLICT,
+        "cluster.router_busy",
+    )
+    .await;
+    s.bus.release_held();
+    let route = crate::api::tests::finished(&s, pending["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(route["status"], "succeeded", "{route}");
+    // Settle the direct Route's VPN publication before measuring the membership orders.
+    let vpn = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/vpn/converge",
+        None,
+        "vpn.converge",
+    )
+    .await;
+    assert_eq!(vpn["status"], "succeeded", "{vpn}");
+    let before = agent.runs().len();
+    let refused = router_operation(&s, Method::PUT, JOINING_MEMBER, None, "cluster.node_add").await;
+    assert_eq!(refused["error_code"], "route.probe_failed", "{refused}");
+    let steps = membership_steps(&s, before);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| run.kind.as_str())
+            .collect::<Vec<_>>(),
+        [
+            action::PKI_RENEW,
+            action::CLUSTER_CADDY_CONFIGURE,
+            action::CLUSTER_ROUTER_PROBE,
+            action::CLUSTER_CADDY_CONFIGURE,
+        ]
+    );
+    assert_eq!(steps[0].node, "joining");
+    assert_eq!(
+        steps[1].params["config"]["proxies"][1]["domain"],
+        "join.orbit"
+    );
+    assert_eq!(
+        steps[3].params["config"]["proxies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        steps[3].params["config"]["proxies"][0]["domain"],
+        "existing.prod"
+    );
+    assert_eq!(
+        clusters::membership("joining")
+            .await
+            .unwrap()
+            .unwrap()
+            .cluster_id,
+        None
+    );
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0].names,
+        ["existing.prod"]
+    );
+
+    let before = agent.runs().len();
+    agent.hold_kind(action::CLUSTER_ROUTER_PROBE);
+    let (status, accepted) = call(&s, Method::PUT, JOINING_MEMBER, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    agent.wait_for_held_receipt().await;
+    for node in ["existing", "joining"] {
+        refuse(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(route_body(node, "pending.orbit")),
+            StatusCode::CONFLICT,
+            "cluster.router_busy",
+        )
+        .await;
+    }
+    assert_eq!(
+        clusters::membership("joining")
+            .await
+            .unwrap()
+            .unwrap()
+            .cluster_id,
+        None
+    );
+    s.bus.release_held();
+    let op = crate::api::tests::finished(&s, accepted["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let steps = membership_steps(&s, before);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| run.kind.as_str())
+            .collect::<Vec<_>>(),
+        [
+            action::PKI_RENEW,
+            action::CLUSTER_CADDY_CONFIGURE,
+            action::CLUSTER_ROUTER_PROBE,
+            action::VPN_CONVERGE,
+            action::CLUSTER_CADDY_CONFIGURE,
+        ]
+    );
+    assert_eq!(
+        steps[3].params["dns"]["records"]["join.orbit"],
+        "10.44.0.10"
+    );
+    assert_eq!(steps[4].node, "joining");
+    assert_eq!(
+        steps[4].params["config"]["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+
+    private_route(&s, "joining", "detach.prod").await;
+    let force = json!({"force": true});
+    crate::presence::test_seen(
+        "joining",
+        "0.1.0",
+        Utc::now() - chrono::TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    refuse(
+        &s,
+        Method::DELETE,
+        JOINING_MEMBER,
+        Some(force.clone()),
+        StatusCode::CONFLICT,
+        "node.unreachable",
+    )
+    .await;
+    crate::presence::test_seen("joining", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let before = agent.runs().len();
+    let failed = router_operation(
+        &s,
+        Method::DELETE,
+        JOINING_MEMBER,
+        Some(force.clone()),
+        "cluster.node_remove",
+    )
+    .await;
+    assert_eq!(failed["error_code"], "vpn.apply_failed", "{failed}");
+    let failed_steps = membership_steps(&s, before);
+    assert_eq!(failed_steps.len(), 2);
+    assert_eq!(failed_steps[0].node, "joining");
+    assert_eq!(failed_steps[1].kind, action::VPN_CONVERGE);
+    assert!(
+        clusters::get(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .nodes
+            .contains(&"joining".into())
+    );
+    assert!(
+        db::vpn::cluster_answers().await.unwrap()[0]
+            .names
+            .contains(&"detach.prod".into())
+    );
+
+    let before = agent.runs().len();
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        JOINING_MEMBER,
+        Some(force),
+        "cluster.node_remove",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let steps = membership_steps(&s, before);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| (run.node.as_str(), run.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("joining", action::CLUSTER_CADDY_CONFIGURE),
+            ("vpn", action::VPN_CONVERGE),
+            ("router", action::CLUSTER_CADDY_CONFIGURE),
+        ]
+    );
+    assert!(steps[0].params["config"].is_null());
+    let dns = &steps[1].params["dns"];
+    assert_eq!(dns["records"]["join.orbit"], "10.44.0.12");
+    assert_eq!(dns["records"]["detach.prod"], "10.44.0.12");
+    assert_eq!(dns["suffixes"]["prod"], "10.44.0.10");
+    assert!(dns["overrides"].get("joining").is_none());
+    let config = &steps[2].params["config"];
+    assert_eq!(config["proxies"].as_array().unwrap().len(), 1);
+    assert_eq!(config["proxies"][0]["domain"], "existing.prod");
+    assert!(
+        !config["router_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("192.168.6.12"))
+    );
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.active_router(), Some("router"));
+    assert_eq!(cluster.nodes, ["existing", "router"]);
 }
 
 #[laravel::test(app = router_agent)]

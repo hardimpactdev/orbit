@@ -313,23 +313,51 @@ pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     .collect()
 }
 
-pub async fn routing_busy(id: i64) -> Result<bool> {
-    Ok(sql("SELECT 1 FROM cluster_nodes m
-         WHERE m.cluster_id = ?1 AND (
-           EXISTS (SELECT 1 FROM routes r WHERE r.node = m.node AND r.status = 'pending'
+/// The joining Node is checked alongside existing members before it has a membership row.
+pub async fn routing_busy(id: i64, candidate: Option<&str>) -> Result<bool> {
+    Ok(sql("WITH members(node) AS (
+           SELECT node FROM cluster_nodes WHERE cluster_id = ?1
+           UNION ALL SELECT ?2 WHERE ?2 IS NOT NULL
+         )
+         SELECT 1 FROM members m WHERE (
+           EXISTS (SELECT 1 FROM routes r WHERE r.node = m.node AND r.status IN ('pending', 'activating')
                    AND r.publication = 'private')
            OR EXISTS (SELECT 1 FROM operations o WHERE o.status = 'running' AND (
-                (o.node = m.node AND o.kind IN ('route.create', 'route.update', 'route.destroy', 'instance.destroy'))
+                (o.node = m.node AND o.kind IN ('route.create', 'route.update', 'route.destroy',
+                    'route.target_set', 'route.caddy_converge', 'instance.destroy'))
                 OR (o.kind = 'instance.transfer'
                     AND (o.node = m.node OR json_extract(o.params, '$.destination') = m.node))
            ))
          ) LIMIT 1")?
-        .bind(id).scalar::<i64>().await?.is_some())
+        .bind(id).bind(candidate).scalar::<i64>().await?.is_some())
+}
+
+pub async fn node_private_routes(node: &str) -> Result<Vec<(String, String)>> {
+    sql("SELECT domain, node FROM routes
+         WHERE node = ?1 AND status = 'active' AND publication = 'private' ORDER BY domain")?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+/// Covers the intervals before a joining Node and after a leaving Node has a membership row.
+pub async fn membership_busy(node: &str) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations WHERE status = 'running'
+         AND kind IN ('cluster.node_add', 'cluster.node_remove')
+         AND json_extract(params, '$.node') = ?1 LIMIT 1")?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
 }
 
 pub async fn router_busy(id: i64) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations WHERE status = 'running'
-         AND kind IN ('cluster.router_set', 'cluster.router_unset', 'cluster.activate', 'cluster.deactivate')
+         AND kind IN ('cluster.router_set', 'cluster.router_unset', 'cluster.activate', 'cluster.deactivate',
+                      'cluster.node_add', 'cluster.node_remove')
          AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1")?
         .bind(id).scalar::<i64>().await?.is_some())
 }

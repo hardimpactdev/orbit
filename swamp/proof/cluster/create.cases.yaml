@@ -67,7 +67,7 @@ cases:
             request: none
             json:
               - {path: data.name, equals: proof-cluster}
-              - {path: data.status, equals: inactive}
+              - {path: data.state, equals: inactive}
               - {path: data.nodes, equals: []}
       - api:
           method: GET
@@ -103,7 +103,7 @@ cases:
             status: 200
             request: none
             json:
-              - {path: meta.skipped, equals: true}
+              - {path: meta.skipped, equals: cluster.update_unchanged}
       - api:
           method: PUT
           path: "clusters/${cluster_id}/nodes/app-dev"
@@ -119,7 +119,7 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.status, equals: active}
+              - {path: data.state, equals: active}
       - api:
           method: POST
           path: "clusters/${cluster_id}/deactivate"
@@ -127,7 +127,7 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.status, equals: inactive}
+              - {path: data.state, equals: inactive}
       - api:
           method: DELETE
           path: "clusters/${cluster_id}/nodes/app-dev"

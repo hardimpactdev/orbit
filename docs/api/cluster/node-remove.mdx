@@ -5,13 +5,21 @@ openapi: "/openapi.json DELETE /api/v1/clusters/{cluster}/nodes/{node}"
 description: "Remove a node from a Cluster."
 ---
 
-Remove a fleet node from a Cluster.
+Remove a fleet node from a Cluster with `force: true`. You can remove a member while the Cluster is serving traffic.
 
 ```bash
-curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/nodes/beast"
+curl -s -X DELETE "$GATEWAY/api/v1/clusters/1/nodes/beast" \
+  -H 'Content-Type: application/json' \
+  -d '{"force": true}'
 ```
 
 ## Behavior
+
+An inactive Cluster or a Cluster without a Router returns `200 OK` with the updated Cluster.
+
+An active Cluster with a Router returns `202 Accepted` with a `cluster.node_remove` [Operation](/concepts/operations). If the departing Node serves private Routes, Orbit reopens direct access, restores direct private DNS answers, and waits for cached answers to expire before removing those Routes from the Router.
+
+A matching `Idempotency-Key` replays the original response or Operation.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-node-remove`.
@@ -22,5 +30,9 @@ curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/nodes/beast"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Cluster or node not found. |
-| `409` | `conflict` | Node is currently the Cluster Router. |
-| `422` | `validation.failed` | Invalid identifier. |
+| `409` | `node.unreachable` | The Router is offline, or the departing Node is offline and serves private Routes. |
+| `409` | `cluster.router_busy`, `operation.target_busy`, `node.busy` | A Cluster, Route, or Node change is in progress. |
+| `409` | `cluster.router_transition_conflict` | A Router transition is unfinished. |
+| `409` | `cluster.membership_missing`, `cluster.router_detach_forbidden` | The Node is outside the Cluster or is its Router. |
+| `409` | `cluster.idempotency_conflict` | The key was used with a different target or input. |
+| `422` | `validation.failed` | The body must contain `force: true`. |

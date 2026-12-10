@@ -637,8 +637,7 @@ pub async fn cluster_dns_ready() -> Result<(), JobError> {
     Ok(())
 }
 
-/// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.
-pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) -> JobResult {
+pub(crate) fn validate_cluster_dns(answer: &zone::ClusterAnswer) -> Result<(), JobError> {
     if answer
         .tld
         .iter()
@@ -650,6 +649,19 @@ pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) 
             "The Cluster has an invalid DNS name.",
         ));
     }
+    Ok(())
+}
+
+/// Publish the whole zone, including direct answers for detached Nodes.
+pub(crate) async fn publish_cluster_dns(state: &AppState) -> JobResult {
+    let _claim = claim(state).await;
+    cluster_dns_ready().await?;
+    publish_claimed(state, Push::Changed).await
+}
+
+/// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.
+pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) -> JobResult {
+    validate_cluster_dns(answer)?;
     let _claim = claim(state).await;
     cluster_dns_ready().await?;
     store::set_cluster_answer(answer, Utc::now())

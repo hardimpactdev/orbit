@@ -1,4 +1,4 @@
-//! Cluster records and node membership. Changes that need a Router are refused before writing.
+//! Cluster records, Router transitions, and Node membership.
 
 use std::net::Ipv4Addr;
 
@@ -511,7 +511,7 @@ async fn start_router(
                 ));
             }
         }
-        if clusters::routing_busy(id).await? {
+        if clusters::routing_busy(id, None).await? {
             return Err(ApiError::conflict(
                 "cluster.router_busy",
                 "A member's private Route publication is in progress.",
@@ -537,55 +537,73 @@ async fn start_router(
     Ok(super::accepted(op))
 }
 
+fn check_membership_transition(cluster: &Cluster) -> ApiResult<()> {
+    let status = cluster.router_status.as_deref();
+    if cluster.retiring_router.is_some()
+        || !matches!(status, None | Some("active"))
+        || (cluster.has_router() && status != Some("active"))
+    {
+        return Err(transition_conflict());
+    }
+    Ok(())
+}
+
 async fn node_add(
     state: Inject<AppState>,
     Path((id, node)): Path<(String, String)>,
     receipt: Option<Extension<ClusterKey>>,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let id = cluster_id(&id)?;
-    let _held = claim(&state, id, Some(&node))?;
-    mutate(receipt, async || {
-        let cluster = find(id).await?;
-        if cluster
-            .router_status
-            .as_deref()
-            .is_some_and(|status| status != "active")
-        {
-            return Err(transition_conflict());
+    let held = claim(&state, id, Some(&node))?;
+    let cluster = find(id).await?;
+    check_membership_transition(&cluster)?;
+    let member = find_node(&node).await?;
+    if let Some(other) = member.cluster_id {
+        if other == id {
+            let response = mutate(receipt, async || Ok(data(cluster))).await?;
+            return Ok(response.into_response());
         }
-        let member = find_node(&node).await?;
-        if let Some(other) = member.cluster_id {
-            if other == id {
-                return Ok(data(cluster));
-            }
-            return Err(ApiError::conflict(
-                "cluster.membership_conflict",
-                format!("The Node already belongs to Cluster {other}."),
-            ));
-        }
-        if db::node_removal::claimed(&node).await? {
-            return Err(ApiError::conflict(
-                "node.removing",
-                "The Node is being removed.",
-            ));
-        }
-        if let Some(ip) = member.lan_ip
-            && clusters::lan_ip_holder(id, &node, &ip).await?.is_some()
-        {
-            return Err(ApiError::conflict(
-                "cluster.lan_ip_conflict",
-                "Another member of the Cluster has the same LAN address.",
-            ));
-        }
+        return Err(ApiError::conflict(
+            "cluster.membership_conflict",
+            format!("The Node already belongs to Cluster {other}."),
+        ));
+    }
+    if db::node_removal::claimed(&node).await? {
+        return Err(ApiError::conflict(
+            "node.removing",
+            "The Node is being removed.",
+        ));
+    }
+    if let Some(ip) = member.lan_ip
+        && clusters::lan_ip_holder(id, &node, &ip).await?.is_some()
+    {
+        return Err(ApiError::conflict(
+            "cluster.lan_ip_conflict",
+            "Another member of the Cluster has the same LAN address.",
+        ));
+    }
+    if let Some(router) = cluster.active_router() {
+        return start_membership(
+            &state,
+            held,
+            id,
+            router,
+            node,
+            jobs::MembershipChange::Add,
+            receipt,
+        )
+        .await;
+    }
+    let response = mutate(receipt, async || {
         if cluster.state == State::Active {
-            refuse_router_change(&cluster)?;
             require_no_tld(cluster.tld.as_deref())?;
             require_no_private_routes(id, Some(&node)).await?;
         }
         clusters::add_member(id, &node, Utc::now()).await?;
         changed(id, ClusterChange::Updated).await
     })
-    .await
+    .await?;
+    Ok(response.into_response())
 }
 
 async fn node_remove(
@@ -593,45 +611,102 @@ async fn node_remove(
     Path((id, node)): Path<(String, String)>,
     receipt: Option<Extension<ClusterKey>>,
     body: Bytes,
-) -> ApiResult {
+) -> ApiResult<Response> {
     let id = cluster_id(&id)?;
-    let _held = claim(&state, id, Some(&node))?;
-    mutate(receipt, async || {
-        let cluster = find(id).await?;
-        if cluster
-            .router_status
-            .as_deref()
-            .is_some_and(|status| status != "active")
-        {
-            return Err(transition_conflict());
-        }
-        if object(&body, &["force"])?.get("force") != Some(&Value::Bool(true)) {
-            return Err(ApiError::validation(
-                "force",
-                "The force field must be true.",
-            ));
-        }
-        if find_node(&node).await?.cluster_id != Some(id) {
-            return Err(ApiError::conflict(
-                "cluster.membership_missing",
-                "The Node does not belong to this Cluster.",
-            ));
-        }
-        if cluster.router.as_deref() == Some(&node)
-            || cluster.retiring_router.as_deref() == Some(&node)
-        {
-            return Err(ApiError::conflict(
-                "cluster.router_detach_forbidden",
-                "Clear the Cluster Router before detaching its Node.",
-            ));
-        }
-        if cluster.state == State::Active {
-            refuse_router_change(&cluster)?;
-        }
+    let held = claim(&state, id, Some(&node))?;
+    let cluster = find(id).await?;
+    check_membership_transition(&cluster)?;
+    if object(&body, &["force"])?.get("force") != Some(&Value::Bool(true)) {
+        return Err(ApiError::validation(
+            "force",
+            "The force field must be true.",
+        ));
+    }
+    if find_node(&node).await?.cluster_id != Some(id) {
+        return Err(ApiError::conflict(
+            "cluster.membership_missing",
+            "The Node does not belong to this Cluster.",
+        ));
+    }
+    if cluster.router.as_deref() == Some(&node) || cluster.retiring_router.as_deref() == Some(&node)
+    {
+        return Err(ApiError::conflict(
+            "cluster.router_detach_forbidden",
+            "Clear the Cluster Router before detaching its Node.",
+        ));
+    }
+    if let Some(router) = cluster.active_router() {
+        return start_membership(
+            &state,
+            held,
+            id,
+            router,
+            node,
+            jobs::MembershipChange::Remove,
+            receipt,
+        )
+        .await;
+    }
+    let response = mutate(receipt, async || {
         clusters::remove_member(id, &node, Utc::now()).await?;
         changed(id, ClusterChange::Updated).await
     })
-    .await
+    .await?;
+    Ok(response.into_response())
+}
+
+async fn start_membership(
+    state: &AppState,
+    held: Claim,
+    id: i64,
+    router: &str,
+    node: String,
+    change: jobs::MembershipChange,
+    receipt: Option<Extension<ClusterKey>>,
+) -> ApiResult<Response> {
+    // The Cluster and member are already locked. Keep the Router locked through cutover too.
+    let router = router.to_owned();
+    let router_claim = super::nodes::claim_node_operation(state, std::slice::from_ref(&router))?;
+    let candidate = super::nodes::find_node(&router).await?;
+    super::require_online_at_request(state, &candidate, || {
+        ApiError::conflict("node.unreachable", "The Router Node is offline.")
+    })?;
+    let op = transaction(async || {
+        super::nodes::ensure_no_running_node_operation(&router).await?;
+        super::nodes::ensure_no_running_node_operation(&node).await?;
+        if clusters::routing_busy(id, Some(&node)).await? || clusters::router_busy(id).await? {
+            return Err(ApiError::conflict(
+                "cluster.router_busy",
+                "A Cluster or private Route change is in progress.",
+            ));
+        }
+        if !clusters::node_private_routes(&node).await?.is_empty() {
+            let member = super::nodes::find_node(&node).await?;
+            super::require_online_at_request(state, &member, || {
+                ApiError::conflict("node.unreachable", "The member Node is offline.")
+            })?;
+        }
+        let op = operations::record(
+            &router,
+            change.kind(),
+            json!({"cluster_id": id, "node": node}),
+        )
+        .await?;
+        if let Some(Extension(key)) = receipt {
+            key.save(&json!({"data": super::operations::view(op.clone())}))
+                .await?;
+        }
+        Ok(op)
+    })
+    .await?;
+    operations::run(state, op.clone(), move |state| async move {
+        let (_held, _router) = (held, router_claim);
+        match change {
+            jobs::MembershipChange::Add => jobs::node_add_job(state, id, router, node).await,
+            jobs::MembershipChange::Remove => jobs::node_remove_job(state, id, router, node).await,
+        }
+    });
+    Ok(super::accepted(op))
 }
 
 #[cfg(test)]

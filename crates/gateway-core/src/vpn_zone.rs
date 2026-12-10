@@ -1,8 +1,7 @@
 //! The complete private DNS zone built from Gateway records.
 //!
-//! Each name has one answer; a later source wins: imported records, node names, Routes, Cluster Router answers, then
-//! the platform names. A record or override that the most specific suffix already answers the same for every
-//! requester is left out (the agent picks the most specific suffix; Orbit's listener took the first).
+//! Explicit Routes take precedence over a parent Cluster suffix. Platform names take precedence over other records.
+//! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -150,15 +149,8 @@ pub fn build(facts: &Facts) -> Zone {
             zone.suffixes.insert(tld, address);
         }
     }
-    for (domain, node) in &facts.routes {
-        if let Some(a) = address_of(node) {
-            if let Some(tld) = domain.strip_prefix("*.") {
-                zone.suffixes.insert(normalize(tld), a);
-            } else {
-                zone.records.insert(normalize(domain), a);
-            }
-        }
-    }
+    let mut routed_names = BTreeSet::new();
+    let mut routed_suffixes = BTreeSet::new();
     for c in &facts.clusters {
         let tld = c.tld.as_deref().map(normalize);
         let (wildcards, exact): (Vec<_>, Vec<_>) =
@@ -195,6 +187,24 @@ pub fn build(facts: &Facts) -> Zone {
                 let answers = zone.overrides.entry(member.clone()).or_default();
                 for name in suffixes.iter().chain(&names) {
                     answers.insert(name.clone(), lan);
+                }
+            }
+        }
+        routed_names.extend(names);
+        routed_suffixes.extend(suffixes);
+    }
+    // A detached Node's explicit Route remains reachable under the Cluster's TLD.
+    for (domain, node) in &facts.routes {
+        if let Some(address) = address_of(node) {
+            if let Some(suffix) = domain.strip_prefix("*.") {
+                let suffix = normalize(suffix);
+                if !routed_suffixes.contains(&suffix) {
+                    zone.suffixes.insert(suffix, address);
+                }
+            } else {
+                let name = normalize(domain);
+                if !routed_names.contains(&name) {
+                    zone.records.insert(name, address);
                 }
             }
         }
@@ -347,7 +357,8 @@ mod tests {
     #[test]
     fn cluster_members_with_a_lan_address_get_the_router_lan_answer() {
         let mut f = facts();
-        f.routes.push(("router-site.test".into(), "router".into()));
+        f.routes.push(("detached.test".into(), "dev".into()));
+        f.routes.push(("*.direct.test".into(), "dev".into()));
         f.clusters.push(ClusterAnswer {
             cluster_id: 3,
             tld: Some("test".into()),
@@ -368,8 +379,8 @@ mod tests {
         );
         // An override for a name nobody resolves from is dropped (the agent refuses it).
         assert!(!z.overrides.contains_key("not-a-node"));
-        // A name under the Cluster TLD takes the Router answer and the member LAN override.
-        assert!(!z.records.contains_key("router-site.test"));
+        assert_eq!(z.records["detached.test"], ip("10.44.0.3"));
+        assert_eq!(z.suffixes["direct.test"], ip("10.44.0.3"));
     }
 
     #[test]

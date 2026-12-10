@@ -5,13 +5,19 @@ openapi: "/openapi.json PUT /api/v1/clusters/{cluster}/nodes/{node}"
 description: "Add a node to a Cluster."
 ---
 
-Add a fleet node to a Cluster.
+Add a fleet node to a Cluster. You can add nodes while the Cluster is serving traffic.
 
 ```bash
-curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/nodes/beast"
+curl -s -X PUT "$GATEWAY/api/v1/clusters/1/nodes/beast"
 ```
 
 ## Behavior
+
+An inactive Cluster or a Cluster without a Router returns `200 OK` with the updated Cluster. Adding an existing member returns `200 OK` with the current Cluster.
+
+An active Cluster with a Router returns `202 Accepted` with a `cluster.node_add` [Operation](/concepts/operations). If the joining Node serves private Routes, Orbit checks that the Router can serve them, switches private DNS, and waits for cached answers to expire before limiting direct access to the Node.
+
+A matching `Idempotency-Key` replays the original response or Operation.
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-node-add`.
@@ -22,5 +28,10 @@ curl -s -X PUT "$GATEWAY/api/v1/clusters/dev/nodes/beast"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Cluster or node not found. |
-| `409` | `conflict` | Node membership conflict. |
+| `409` | `node.unreachable` | The Router is offline, or the joining Node is offline and serves private Routes. |
+| `409` | `cluster.router_busy`, `operation.target_busy`, `node.busy` | A Cluster, Route, or Node change is in progress. |
+| `409` | `cluster.router_transition_conflict` | A Router transition is unfinished. |
+| `409` | `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `node.removing` | The Node belongs to another Cluster, shares a LAN address with a member, or is being removed. |
+| `409` | `cluster.router_required`, `route.router_required` | The active Cluster needs a Router for its TLD or private Routes. |
+| `409` | `cluster.idempotency_conflict` | The key was used with a different target or input. |
 | `422` | `validation.failed` | Invalid identifier. |
