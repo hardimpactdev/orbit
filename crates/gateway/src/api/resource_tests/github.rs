@@ -197,6 +197,107 @@ async fn activity_records_the_family_without_the_key(app: Application) {
 
 const WEBHOOK_CONFIG: &str = "/api/v1/github/app/webhook";
 
+async fn webhook_ingress() {
+    let now = chrono::Utc::now();
+    db::insert_node("edge", "192.0.2.1", &[], now)
+        .await
+        .unwrap();
+    db::set_role("edge", "ingress", "active", now)
+        .await
+        .unwrap();
+    crate::presence::test_seen("edge", "0.1.0", now)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn managed_webhook_targets_the_agentless_gateway_serving_node() {
+    use crate::api::tests::{SERVING_IP, SERVING_NODE};
+    use crate::bus::fake::Agent;
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|_, _| Ok(json!({})));
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, agent.clone());
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        store_app_with_secret(TEST_KEY, None).await;
+        webhook_ingress().await;
+        db::record_seal_key("edge", &agent.seal_key("edge"))
+            .await
+            .unwrap();
+        let gateway = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+        assert!(!gateway.agent && gateway.roles.is_empty());
+
+        let (status, body) = call(
+            &s,
+            Method::PUT,
+            WEBHOOK_CONFIG,
+            Some(json!({
+                "domain": "hooks.example.com", "sync_github": false, "webhook_secret": WEBHOOK_SECRET
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["webhook_configured"], true);
+
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].node, "edge");
+        assert_eq!(runs[0].kind, action::ROUTE_CADDY_CONVERGE);
+        let site = &runs[0].params["sites"][0];
+        assert_eq!(site["domain"], "hooks.example.com");
+        assert_eq!(site["upstream"], format!("https://{SERVING_IP}:443"));
+        assert_eq!(
+            site["restricted_proxy"],
+            json!({"paths": ["/api/v1/github/webhook"], "tls_server_name": "gateway.orbit"})
+        );
+    }));
+}
+
+const GATEWAY_WITHOUT_ADDRESS: &str = "gateway";
+
+fn gateway_without_address() -> Application {
+    crate::app::testing_with(|state| state.serving_node = Some(GATEWAY_WITHOUT_ADDRESS.into()))
+}
+
+#[laravel::test(app = gateway_without_address)]
+async fn managed_webhook_requires_a_gateway_wireguard_address(app: Application) {
+    use crate::api::tests::SERVING_NODE;
+
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, None).await;
+    webhook_ingress().await;
+    let now = chrono::Utc::now();
+    db::insert_node(GATEWAY_WITHOUT_ADDRESS, "192.0.2.2", &[], now)
+        .await
+        .unwrap();
+    db::access::add_grant(SERVING_NODE, GATEWAY_WITHOUT_ADDRESS, now)
+        .await
+        .unwrap();
+
+    let (status, body) = call(
+        &s,
+        Method::PUT,
+        WEBHOOK_CONFIG,
+        Some(json!({
+            "domain": "hooks.example.com", "sync_github": false, "webhook_secret": WEBHOOK_SECRET
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "github.gateway_unavailable");
+    assert!(
+        db::routes::by_domain("hooks.example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
     use crate::api::tests::{SERVING_IP, SERVING_NODE, assert_operations_hold_none_of};
@@ -261,16 +362,8 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         db::set_role(SERVING_NODE, "gateway", "active", now)
             .await
             .unwrap();
-        db::insert_node("edge", "192.0.2.1", &[], now)
-            .await
-            .unwrap();
-        db::set_role("edge", "ingress", "active", now)
-            .await
-            .unwrap();
+        webhook_ingress().await;
         db::record_seal_key("edge", &agent.seal_key("edge"))
-            .await
-            .unwrap();
-        crate::presence::test_seen("edge", "0.1.0", now)
             .await
             .unwrap();
 

@@ -71,7 +71,7 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
     let app = stored_app().await?.ok_or_else(app_missing)?;
     validate_domain(state, &body.domain).await?;
     let node = ingress_node(state, body.node).await?;
-    let gateway = gateway_address().await?;
+    let gateway = gateway_address(state).await?;
     let secret = match body.webhook_secret {
         Some(secret) if valid_webhook_secret(&secret) => secret,
         Some(_) => {
@@ -238,8 +238,8 @@ async fn ingress_node(state: &AppState, named: Option<String>) -> ApiResult<Stri
     Err(unavailable())
 }
 
-async fn gateway_address() -> ApiResult<IpAddr> {
-    let node = db::access::gateway_node().await?;
+async fn gateway_address(state: &AppState) -> ApiResult<IpAddr> {
+    let node = access::gateway_node(state).await?;
     if let Some(node) = node
         && let Some(gateway) = db::get_node(&node).await?
         && let Some(ip) = gateway.wireguard_ip.as_deref()
