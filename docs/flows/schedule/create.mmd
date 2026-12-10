@@ -9,40 +9,59 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Instance container<br/>systemd · /etc/orbit/schedules
+  participant N as Schedule target<br/>Instance container or node · systemd
   C->>GW: schedule:create<br/>POST /api/v1/schedules
   %%> Request:
-  %%> - `POST /api/v1/schedules` with `target_type` (`instance`), `target_id` (Instance ID), `name`, `calendar`, and `command`
+  %%> - `POST /api/v1/schedules` with `target_type`, `name`, `calendar`, and `command`
+  %%> - an Instance Schedule: `target_type: instance` and `target_id` (Instance ID); it takes no `node`, `working_directory`, or `user`
+  %%> - a Node Schedule: `target_type: node` and `node` (a managed Linux node's name), with optional `working_directory` (absolute path, default `/`) and `user` (a Linux user other than `root`, default `orbit`); it takes no `target_id`
   %%> - optional: `timeout_seconds` (`1` to `86400`, default `3600`), `start` (default `true`)
   %%> - MCP: `tools/call schedule-create`
   Note over GW: Validate and record<br/>Schedule: provisioning · schedule.create
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and known JSON fields only (`422 validation_failed`)
-  %%> - valid `target_type`/`target_id` (`422 schedule.target_invalid`), `name` (`schedule.name_invalid`), systemd `calendar` without cron syntax (`schedule.calendar_invalid`), `command` (`schedule.command_invalid`), and `timeout_seconds` (`schedule.timeout_invalid`)
-  %%> - Instance exists (`404 not_found`), is `active` (`409 schedule.target_unavailable`), and is awake (`409 schedule.target_inactive`)
-  %%> - same `(target_id, name)` with identical `calendar`, `command`, and `timeout_seconds` retries install unless `removing` (`409 schedule.state_invalid`) or busy (`409 operation.target_busy`); other values refuse (`409 schedule.retry_conflict`)
+  %%> - one target, with only its own fields (`422 schedule.target_invalid`); a Node Schedule's `working_directory` and `user` are valid (`422 validation_failed`)
+  %%> - valid `name` (`schedule.name_invalid`), systemd `calendar` without cron syntax (`schedule.calendar_invalid`), `command` (`schedule.command_invalid`), and `timeout_seconds` (`schedule.timeout_invalid`)
+  %%> - an Instance Schedule: waits up to 30 seconds for an Instance Operation to end (`409 operation.target_busy`); the Instance exists (`404 not_found`), is `active` (`409 schedule.target_unavailable`), and is awake (`409 schedule.target_inactive`)
+  %%> - a Node Schedule: the node exists (`404 not_found`), is a managed Linux node (`422 operation.kind_unavailable`), and is online (`503 schedule.node_unreachable`)
+  %%> - the same target and `name` with identical `calendar`, `command`, `timeout_seconds`, `working_directory`, and `user` retries the install unless `removing` (`409 schedule.state_invalid`) or busy (`409 operation.target_busy`); other values refuse (`409 schedule.retry_conflict`)
   %%> Result:
   %%> - encrypts `command` at rest, sets status `provisioning`, and records a `schedule.create` Operation without `command` in its input
   alt refused
-    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    %% path: refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500 · 503
     %%> Failure:
     %%> - records nothing and changes no node
+  else production Instance without a live release
+    %% path: pending
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    Note over GW: Record active Schedule<br/>release: pending · no order
+    %%> What it does:
+    %%> - a production Instance's Schedules run in its live release container; before the first release there is none
+    %%> Result:
+    %%> - sends no order, marks the Schedule `active`, and finishes `schedule.create` with `result.timer.release: pending`
+    %%> - the first deploy installs the Instance's Schedules in its release and starts the enabled timers at the switch
   else admitted
+    %% path: install
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once; follow with `operation:show`
     GW->>A: Publish schedule.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - checks the node is online, resolves `working_directory` (application folder for Laravel Projects, else `/srv/workspace`), seals order params to the node's key, and publishes one `schedule.create` order on NATS JetStream (5-minute timeout)
+    %%> - checks the node is online and resolves `working_directory`: an Instance Schedule runs in the application folder for Laravel Projects, else `/srv/workspace`; a Node Schedule runs in the directory it names
+    %%> - seals order params to the node's key, and publishes one `schedule.create` order on NATS JetStream (5-minute timeout); a production Instance's order names its live release container
     %%> - agent checks its results journal first so a resent order never runs twice
-    Note over A: Check container, directory, calendar<br/>incus exec · systemd-analyze calendar
-    %%> Checks:
+    Note over A: Check target, directory, calendar<br/>container or host account · systemd-analyze calendar
+    %%> Checks, Instance Schedule:
     %%> - container exists and runs (`schedule.target_inactive` if frozen or stopped) and `www-data` can enter `working_directory` (`schedule.target_unavailable`)
+    %%> Checks, Node Schedule:
+    %%> - `user` is an account on the node with a nonzero UID (`schedule.target_unavailable`); the command runs as that user with `/bin/sh` on the host
+    %%> Checks, both:
     %%> - existing files carry `X-Orbit-Schedule-ID={id}` (`schedule.artifact_conflict`)
     %%> - `systemd-analyze calendar` accepts the calendar (`schedule.calendar_invalid`)
     A->>N: Stage script and candidate units<br/>0750 script · systemd-analyze verify
     %%> What it does:
-    %%> - disables any prior timer, writes `/etc/orbit/schedules/{id}.sh` (`root:www-data`, mode `0750`), writes candidate `.service` and `.timer` files, and runs `systemd-analyze verify`
+    %%> - disables any prior timer, writes `/etc/orbit/schedules/{id}.sh` (mode `0750`; `root:www-data` in an Instance container), writes candidate `.service` and `.timer` files, and runs `systemd-analyze verify`
     A->>N: Install units, reload, set timer<br/>daemon-reload · enable or disable --now
     %%> What it does:
     %%> - renames candidates into `/etc/systemd/system`, runs `systemctl daemon-reload`, and sets the timer to `desired_timer_state`; on failure restores previous files and timer state (`schedule.rollback_failed` if restore fails)
@@ -54,9 +73,10 @@ sequenceDiagram
       %%> Result:
       %%> - marks the Schedule `active`, clears `failed_step` and `error_code`, and finishes `schedule.create` as `succeeded`
     else node offline, agent error, or timeout
+      %% path: failed
       N--xA: Step failed
       %%> When:
-      %%> - container or directory unavailable (`schedule.target_unavailable`), invalid calendar (`schedule.calendar_invalid`), foreign file (`schedule.artifact_conflict`), rollback error (`schedule.rollback_failed`), or container step failure (`schedule.failed`)
+      %%> - container, account, or directory unavailable (`schedule.target_unavailable`), invalid calendar (`schedule.calendar_invalid`), foreign file (`schedule.artifact_conflict`), rollback error (`schedule.rollback_failed`), or container step failure (`schedule.failed`)
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
       Note over GW: Mark Schedule failed<br/>status: failed · failed_step · error_code
       %%> Result:

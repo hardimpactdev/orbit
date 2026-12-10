@@ -2,10 +2,10 @@
 title: "schedule:create"
 sidebarTitle: "schedule:create"
 openapi: "/openapi.json POST /api/v1/schedules"
-description: "Install a Schedule in an Instance."
+description: "Install a Schedule in an Instance or on a managed Linux node."
 ---
 
-Use `schedule:create` to install one shell command on a systemd calendar inside an Instance's container. Orbit renders the command into a restricted script, checks the candidate service and timer units with `systemd-analyze verify`, installs them, and sets the timer to its desired state.
+Use `schedule:create` to install one shell command on a systemd calendar inside an Instance's container, or on a managed Linux node itself. Orbit renders the command into a restricted script, checks the candidate service and timer units with `systemd-analyze verify`, installs them, and sets the timer to its desired state.
 
 ## Behavior
 
@@ -13,11 +13,15 @@ Use `schedule:create` to install one shell command on a systemd calendar inside 
 - **Execution**: Records the Schedule as `provisioning` and starts a `schedule.create` Operation (5-minute agent action timeout; a Gateway stop ends it `failed` with `operation.interrupted`). The Gateway sends a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` writes the script, service, and timer in the Instance's container, sets the timer, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. On success the Schedule becomes `active`; on failure it becomes `failed` with `failed_step` and `error_code`.
 - **Production Instances**: The Schedule lives in the live release container. Every deploy and rollback installs the Instance's Schedules in the new release with `Persistent=false`, `DeferReactivation=true`, and their timers off; the switch turns off the previous release's timers first, then turns on the enabled ones in the new release, so only the serving release fires timers and rollbacks never fire catch-up runs. A run that already started finishes on its own. Before the first release a change is only recorded (`release: pending`). While a deploy, rollback, destroy, or another Instance lifecycle Operation runs, Schedule changes wait up to 30 seconds and then refuse with `409 operation.target_busy`; Schedule Operations hold the Instance against concurrent deploys, rollbacks, and automatic deploys. [`instance:clone`](/api/instance/clone) records the Project schedules whose `environments` include `production`.
 - **Working directory**: The command runs as `www-data` in a login Bash shell inside the Instance container: in the application folder for Laravel Projects, and in `/srv/workspace` for other Projects.
-- **Retries**: Sending the same Schedule again (same `target_id`, `name`, `calendar`, `command`, and `timeout_seconds`) starts its install again, keeping its existing ID and `desired_timer_state`. Sending different values under a taken name is refused (`409 schedule.retry_conflict`).
+- **Node Schedules**: With `target_type: "node"`, the Schedule runs on the node's host as `user` (default `orbit`) with `/bin/sh` in `working_directory` (default `/`). The node must be a managed Linux node (`422 operation.kind_unavailable`) and online (`503 schedule.node_unreachable`), and `user` must be an account on the node with a nonzero UID (`schedule.target_unavailable`).
+- **Retries**: Sending the same Schedule again (same target, `name`, `calendar`, `command`, `timeout_seconds`, `working_directory`, and `user`) starts its install again, keeping its existing ID and `desired_timer_state`. Sending different values under a taken name is refused (`409 schedule.retry_conflict`).
 - **Validation** (unknown JSON fields are refused with `422 validation_failed`):
-  - `target_type`: required, `instance`.
-  - `target_id`: required numeric Instance ID (`>= 1`). The Instance must be `active`.
-  - `name`: required, 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique per Instance.
+  - `target_type`: required, `instance` or `node`. A request that mixes the two targets' fields is refused (`422 schedule.target_invalid`).
+  - `target_id`: required for an Instance Schedule: numeric Instance ID (`>= 1`). The Instance must be `active`.
+  - `node`: required for a Node Schedule: the name of a managed Linux node.
+  - `working_directory`: optional for a Node Schedule: an absolute path (default `/`).
+  - `user`: optional for a Node Schedule: a Linux user name other than `root` (default `orbit`).
+  - `name`: required, 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique per Instance or node.
   - `calendar`: required systemd calendar such as `minutely`, `daily`, or `*:0/5`, 1 to 255 printable ASCII characters. Cron expressions such as `*/5 * * * *` are refused; systemd in the container validates the calendar expression.
   - `command`: required, 1 to 4,096 bytes, no NUL, CR, or LF.
   - `timeout_seconds`: optional integer from `1` to `86400` (default `3600`).
@@ -32,7 +36,7 @@ Use `schedule:create` to install one shell command on a systemd calendar inside 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
 - Replaced Swamp workflows, SSH, and `cfgmgmt` steps with a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
-- Schedules target Instances only (`target_type: "instance"`) and run exclusively as systemd timers inside the Instance container; cron expressions are refused at admission (`422 schedule.calendar_invalid`).
+- Schedules target an Instance (`target_type: "instance"`) or a managed Linux node (`target_type: "node"`) and run exclusively as systemd timers; cron expressions are refused at admission (`422 schedule.calendar_invalid`).
 - Project-level schedules are managed through [`project:schedule:create`](/api/project-schedule/create) rather than `--project` flags on `schedule:create`.
 </Accordion>
 

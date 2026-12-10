@@ -6,8 +6,7 @@ sequenceDiagram
   %% deviation: NATS JetStream whole-action orders (instance.rollback, instance.release_read) and journaled receipts replace Swamp workflows over ssh
   %% deviation: wake runs Laravel config:cache when cached config exists, checks PHP extensions (pcov/php_data_bridge), and probes exact HTTP 200
   %% deviation: pre-verification failure runs release_unused to restore live and stop old again; unconditional readback records verified state
-  %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
-  %% not built yet: rollback superseding a queued deploy
+  %% not built yet: guest-loopback SQL listeners
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -25,13 +24,19 @@ sequenceDiagram
   Note over G: Authenticate, hold Instance, confirm old<br/>WireGuard peer · production · active · retained
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
+  %%> - waits up to 30 seconds for a Process or Schedule Operation on the Instance to end
   %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.rollback_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and has a retained `old` release (`409 rollback.release_not_retained`)
-  opt Not built yet (queued deploy)
-    %% not built yet: rollback superseding a queued deploy
-    Note over G: Supersede unclaimed queued deploy<br/>not built yet
-  end
+  %%> - a deploy that is still queued does not hold the Instance: the rollback takes its place
   alt allowed
-    G->>D: Record Operation<br/>instance.rollback
+    G->>D: Record Operation and history<br/>instance.rollback · Deployment row · block
+    %%> Result, in one transaction:
+    %%> - records the `instance.rollback` Operation
+    %%> - opens the rollback's Deployment history row (`kind: rollback`, `origin: manual`, from the live commit to the retained one) and blocks the commit rolled away from, so automatic deployment does not deploy it again
+    opt a deploy is queued for the Instance
+      G->>D: Cancel the queued deploy<br/>cancelled · operation.superseded
+      %%> Result:
+      %%> - the queued deploy ends `cancelled` with `error_code: operation.superseded` and `result.superseded_by` naming the rollback; it can no longer claim its job
+    end
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
@@ -45,16 +50,17 @@ sequenceDiagram
     Note over A: Confirm live and old, then wake old<br/>record check · start old · .env · config:cache · units
     %%> What it does:
     %%> - recovers any abandoned prior journal first (`recover`), then verifies `live` link and `inventory.json` match the admitted live and retained `old` (`rollback.release_not_retained`, `deployment.selection_invalid`)
-    %%> - `wake`: verifies `old`'s artifact matches `<container>.json`, starts `old`, writes the current `.env`, runs `php artisan config:cache` if `bootstrap/cache/config.php` exists, and installs current production Process units disabled
+    %%> - `wake`: verifies `old`'s artifact matches `<container>.json`, starts or resumes `old`, writes the current `.env`, installs the current production Process units and the Instance's Schedule timers disabled, and runs `php artisan config:cache` if `bootstrap/cache/config.php` exists
     Note over A: Check readiness<br/>HEAD · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per active Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
     Note over A: Switch Routes and hand over work<br/>upstream file · live link · no reload
     %%> What it does:
-    %%> - `switch`: replaces `/var/lib/orbit/production/{id}/upstream`, which Caddy reads on each request, so it reloads nothing and drops no request; then updates the `live` link, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true`
+    %%> - `switch`: replaces `/var/lib/orbit/production/{id}/upstream`, which Caddy reads on each request, so it reloads nothing and drops no request; then updates the `live` link, clears the current live's `boot.autostart`, disables its Schedule timers and stops its Processes, and enables and starts the rollback container's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
+    %%> - any failure during switch reverts the upstream, `live`, and the previous live's units (`deployment.switch_failed`)
     opt Not built yet (production rollback switch)
-      %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
-      Note over A: Schedule handover · guest-loopback SQL listeners<br/>not built yet
+      %% not built yet: guest-loopback SQL listeners
+      Note over A: guest-loopback SQL listeners<br/>not built yet
     end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
@@ -62,7 +68,7 @@ sequenceDiagram
     alt public check passes
       Note over A: Drain and stop rolled-away live<br/>becomes the new old · second rollback goes forward
       %%> What it does:
-      %%> - `retire`: stops the rolled-away live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, and stops it as the new `old`
+      %%> - `retire`: stops the rolled-away live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, and stops it as the new `old`; the final records of its Schedule runs move to the node's queue
       A-->>N: Publish receipt<br/>commit · artifact · address · phases
     else any phase fails before verification
       Note over A: Switch back and stop old again<br/>live keeps serving · old stays retained
@@ -71,16 +77,18 @@ sequenceDiagram
       A--xN: Publish failure receipt<br/>error code
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    %%> When:
+    %%> - as each phase starts and ends, while the order runs; the Operation shows the phase in `progress`
     N--)G: Record Operation progress
     N-->>G: Deliver receipt
     G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
     N->>A: Verify inventory, live link, upstream, and artifact
     A-->>N: Publish receipt<br/>live · old · address · artifact
     N-->>G: Deliver receipt
-    G->>D: Record release state, Deployment row, and finish Operation<br/>release_live · release_old · Processes
+    G->>D: Record release state, close Deployment row, and finish Operation<br/>release_live · release_old · Processes
     %%> Result:
     %%> - records the verified `live`, `old`, `container`, `address`, `artifact`, and Process records in one transaction (`deployment.selection_unconfirmed` if readback fails): when `old` serves, planned Processes become `active` with their new specs and removed Project processes are deleted; when the previous live still serves, existing Process records stay as they were and only new `creating` rows inserted for this rollback are deleted
-    %%> - records the rollback Deployment history row, pausing automatic deployment until re-enabled and blocking the commit rolled away from, and finishes `instance.rollback`
+    %%> - closes the rollback's Deployment history row with its phases, or with `failed_step` and `error_code`, and finishes `instance.rollback`; the row pauses automatic deployment until it is enabled again
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed

@@ -2,7 +2,7 @@
 title: "github:webhook"
 sidebarTitle: "github:webhook"
 openapi: "/openapi.json POST /api/v1/github/webhook"
-description: "Receive signed GitHub App webhook deliveries to answer pings and re-sync installations on installation events."
+description: "Receive signed GitHub App webhook deliveries: answer pings, re-sync installations, and schedule task merges and deployments."
 ---
 
 Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery is verified with `X-Hub-Signature-256` against the stored encrypted webhook secret.
@@ -10,17 +10,21 @@ Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery 
 ## Behavior
 
 - **Authentication**: No WireGuard peer check. Guarded by `X-Hub-Signature-256: sha256=<hex>` computed as HMAC-SHA256 over the raw request body using the App's stored `webhook_secret` (verified in constant time). No MCP tool.
-- **Activity**: Not recorded in Activity (webhook route). Makes no node contact and starts no Operation.
+- **Activity**: Not recorded in Activity (webhook route). The handler makes no node contact and starts no Operation itself; it wakes the workers that do.
 - **Headers**:
   - `X-Hub-Signature-256` (required): `sha256=<hex>` HMAC-SHA256 digest of the raw request body.
   - `X-GitHub-Event`: GitHub event name (`ping`, `installation`, `installation_repositories`, `installation_target`, or any other event).
+  - `X-GitHub-Delivery`: the delivery's GUID. The Gateway handles one delivery per GUID at a time and records each GUID it handled (at most 2,000 from the last 30 days). A recorded GUID returns `200 OK` with `"handled": "duplicate"` and runs nothing again. A `ping` and a failed delivery are not recorded, and a delivery without the header is handled without this check.
 - **Signature checks**:
   - If the Gateway has no App or no stored `webhook_secret` (`webhook_configured: false` in [`github:app:show`](/api/github/app-show)), returns `404 github.webhook_unconfigured`.
   - If `X-Hub-Signature-256` is missing, malformed, or does not match the raw body, returns `401 github.signature_invalid` without contacting GitHub.
 - **Event handling**:
   - **`ping`**: Returns `200 OK` with `{ "data": { "event": "ping", "handled": "pong" } }`.
   - **`installation`, `installation_repositories`, `installation_target`**: Re-reads all App installations from GitHub (`GET /app/installations`) using the same logic as [`github:app:sync`](/api/github/app-sync), stores the updated list, and returns `200 OK` with `{ "data": { "event": "<event>", "handled": "synced", "installations": <count> } }`. If GitHub cannot be read, keeps the previous list and returns `503 github.unavailable` so GitHub records the delivery as failed and lets you redeliver it.
-  - **All other events**: Returns `202 Accepted` with `{ "data": { "event": "<event>", "handled": "ignored" } }` without calling GitHub, because the Gateway reads commits and checks on demand when it needs them.
+  - **Task pull request events**: `check_suite` and `check_run` (`completed` with `success`, `neutral`, or `skipped`), `status` (`success`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, or `closed` when merged), and `merge_group` (`checks_requested`) go to the task merge queue of each Project that uses the App for that repository. A `pull_request_review` that requests changes, or a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request, can start a fix-up.
+  - **Deployment events**: `push`, `check_suite`, `check_run`, and `status` wake automatic deployment for the Instances that deploy that repository. A successful check on the release branch, or a published release with the build tag, wakes Gateway release automation when the repository is the release source.
+  - When an event scheduled work, the reply is `202 Accepted` with `{ "data": { "event": "<event>", "handled": "scheduled" } }`.
+  - **All other events**: Returns `202 Accepted` with `{ "data": { "event": "<event>", "handled": "ignored" } }` without calling GitHub.
 
 ## Flow
 
@@ -28,7 +32,7 @@ Webhook endpoint that GitHub calls for the Gateway's GitHub App. Every delivery 
 
 <Accordion title="Changes from Orbit">
 - New endpoint (Orbit previously registered no webhooks for its GitHub App), reusing `github:app:sync`'s GitHub installation list sync on `installation`, `installation_repositories`, and `installation_target` events.
-- Verifies `X-Hub-Signature-256` against the App's encrypted `webhook_secret` (`404 github.webhook_unconfigured`, `401 github.signature_invalid`), answers `ping` with `200`, and returns `202` for all other events.
+- Verifies `X-Hub-Signature-256` against the App's encrypted `webhook_secret` (`404 github.webhook_unconfigured`, `401 github.signature_invalid`), answers `ping` with `200`, and returns `202` for all other events (`scheduled` when the event started task merge or deployment work, else `ignored`).
 </Accordion>
 
 ## Error codes

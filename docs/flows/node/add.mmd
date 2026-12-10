@@ -8,6 +8,7 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no CLI flags, existing-node convergence, Orbit CLI publication, or macOS SSH branch) — Orbit has no CLI
+  %% deviation: every node is registered with its WireGuard address (`wireguard_ip`); an operator device (`agent: false`) is recorded with `201 Created` and no Operation
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-gateway and NATS JetStream orders/receipts replace Laravel API, Swamp runs, Ansible phases, and vault run folders — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
@@ -15,22 +16,42 @@ sequenceDiagram
   participant N as Target node<br/>orbit-agent
   C->>GW: node:add<br/>POST /api/v1/nodes
   %%> Request:
-  %%> - `POST /api/v1/nodes` with `name`, `host`, `ssh_host_fingerprint`, and optional `ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, `settings`, and `roles`
+  %%> - `POST /api/v1/nodes` with `name` and `wireguard_ip`
+  %%> - a managed Linux node (`agent: true`, the default) also needs `host` and `ssh_host_fingerprint`, and takes optional `lan_ip`, `ssh_port`, `ssh_user`, `ssh_key`, `login_user`, `http_port`, `https_port`, `harden_ssh`, `instance_proxy`, `settings`, and `roles`
+  %%> - an operator device (`agent: false`) takes optional `platform` and `lan_ip`, and no roles or SSH fields
   %%> What it does:
-  %%> - registers the node, bootstraps `orbit-agent` over pinned SSH, runs `node.setup`, and applies its initial roles
-  Note over GW: Validate, record the node<br/>SQLite · roles pending
+  %%> - a managed Linux node: registers the node, bootstraps `orbit-agent` over pinned SSH, runs `node.setup`, and applies its initial roles
+  %%> - an operator device: records the node and its WireGuard address; nothing is installed and no Operation starts
+  Note over GW: Validate the request<br/>name · WireGuard address · agent or device
   %%> Requirements:
   %%> - requires a valid WireGuard peer identity (`403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
-  %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
+  %%> - every node: `name` (1–63 ASCII letters/digits/`-`/`_`) and `wireguard_ip` (a host address inside `ORBIT_WIREGUARD_CIDR` that no other node, staged VPN peer, or hub holds, else `409 node.wireguard_ip_taken`); optional `lan_ip` (a private IPv4 host address)
+  %%> - a managed Linux node: `platform` is `linux` when sent; required `host` (DNS name or IP) and `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `settings` (`caddy_http_port`, `caddy_https_port`, `instance_project`, `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`, `mailpit_smtp_port`, `mailpit_ui_port`), `roles`; unknown fields refused (`422 validation.failed` with message `The request data is invalid.` and per-field `details`)
   %%> - incompatible requested roles or a singleton role (`gateway`, `vpn`, `websocket`) already held by another node (not counting a `failed` role on a node that never checked in) return `422` (`node.role_conflict`); `vpn` can be assigned here (`vpn` is protected from generic mutation after enrollment); a node that never checked in is enrolled again in place under the same `name`; `409 node.exists` only once a node of that name has checked in; database errors return `500` (`internal`)
-  %%> Result:
-  %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` starts as `null`) with each role set to `pending`
-  %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a check-in deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)
+  %%> - the serving host keeps the address the Gateway is configured with (`409 node.serving_host`); a node that is being removed is refused (`409 node.removing`)
   alt refused
-    GW--xC: Error reply<br/>403 · 409 · 422
+    %% path: refused
+    GW--xC: Error reply<br/>403 · 409 · 422 · 502
     %%> Errors:
-    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `409` (`node.exists`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
-  else admitted
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `409` (`node.exists`, `node.wireguard_ip_taken`, `node.serving_host`, `node.removing`, `operation.target_busy` while another node Operation holds the name, or `operation.idempotency_conflict`), or `422` (`node.role_conflict` or `validation.failed` with message `The request data is invalid.` and per-field `details`); no Operation starts
+    %%> - `502 node_access.revoke_failed` when a node enrolled again under a new address still holds its old identity; retry the request
+  else operator device (agent: false)
+    %% path: agentless
+    Note over GW: Record the operator device<br/>SQLite · platform · VPN peer
+    %%> Requirements:
+    %%> - no `roles` (`422 validation.failed`); a `host`, when sent, is the same address as `wireguard_ip`; `platform` is `linux` (default), `macos`, or `ipados`
+    %%> Result:
+    %%> - inserts the node without an agent (`409 node.exists` when the name is taken), stores `lan_ip`, adopts it as a VPN peer, and refreshes the hub's peer list
+    %%> - no SSH, no `orbit-agent`, and no Operation
+    GW-->>C: 201 Created<br/>the node record
+    %%> What you get:
+    %%> - the node record at once; Orbit identifies the device's API and MCP calls by its WireGuard address
+  else managed Linux node (agent: true)
+    %% path: admitted
+    Note over GW: Record the node and the Operation<br/>SQLite · roles pending · node.add
+    %%> Result:
+    %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` starts as `null`) with its WireGuard address and each role set to `pending`
+    %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a check-in deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
@@ -113,6 +134,9 @@ sequenceDiagram
     end
     opt VPN hub is converged
       Note over GW,B: Converge VPN and private DNS
+      %%> What it does:
+      %%> - adopts the node as a VPN peer, sends its WireGuard peer configuration with `node.wireguard_converge`, and updates the hub's peer list and private DNS with `vpn.converge`
+      %%> - without a converged hub the step is skipped and `result.vpn` is `{"skipped": "vpn.inactive"}`
     end
     alt every step passes
       opt Linux node has WireGuard and either an enabled host selection or a ready Metrics stack with no selection
