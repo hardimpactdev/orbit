@@ -329,7 +329,6 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         reboot_required: false,
         wireguard_peer: None,
         instance_power: Default::default(),
-        metrics: None,
         node: "beast".into(),
         observed_at: Utc::now(),
         roles: std::collections::BTreeMap::from([(
@@ -414,7 +413,6 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         reboot_required: true,
         wireguard_peer: None,
         instance_power: Default::default(),
-        metrics: None,
         node: "beast".into(),
         observed_at: Utc::now(),
         roles: std::collections::BTreeMap::from([(

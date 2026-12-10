@@ -460,7 +460,6 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([(
@@ -572,7 +571,6 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: "beast-clear".into(),
             observed_at: Utc::now(),
             roles: std::collections::BTreeMap::from([

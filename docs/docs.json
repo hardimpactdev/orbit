@@ -161,7 +161,6 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
-              "api/node/metrics",
               "api/node/update",
               "api/node/credentials",
               "api/node/remove",
@@ -475,8 +474,7 @@
               "api/metrics/credentials",
               "api/metrics/credentials-reset",
               "api/metrics/grafana-authorize",
-              "api/metrics/discovery",
-              "api/metrics/scrape"
+              "api/metrics/discovery"
             ]
           },
           {

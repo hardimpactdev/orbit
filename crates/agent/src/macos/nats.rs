@@ -49,12 +49,11 @@ impl MacContext {
             firewall: None,
             wireguard_peer: None,
             instance_power: BTreeMap::new(),
-            metrics: Some(host::node_metrics()),
         }
     }
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.metrics`, `node.doctor`, `tool.scan`).
+/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
 }
@@ -66,15 +65,6 @@ impl MacRpcHandler {
 }
 
 impl rpc::Handler for MacRpcHandler {
-    async fn node_metrics(
-        &self,
-        _: rpc::SampleNodeMetrics,
-    ) -> Result<orbit_proto::metrics::NodeMetrics, String> {
-        tokio::task::spawn_blocking(host::node_metrics)
-            .await
-            .map_err(|_| "rpc.failed: metrics task panicked".to_owned())
-    }
-
     fn node_doctor(&self, _: rpc::NodeDoctor) -> Result<NodeState, String> {
         Ok(self.ctx.build_node_state())
     }

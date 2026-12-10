@@ -106,7 +106,6 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface()),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
-        metrics: None,
         instance_power: match instance_power(s) {
             Ok(power) => power,
             Err(error) => {
@@ -249,7 +248,6 @@ pub async fn run(
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
-    metrics: Arc<orbit_agent::node_metrics::Sampler>,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
@@ -273,7 +271,7 @@ pub async fn run(
             continue;
         }
         let (s, n, k) = (settings.clone(), node.clone(), key.clone());
-        let mut state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
+        let state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
@@ -292,13 +290,6 @@ pub async fn run(
         if !sender.due(&state, read_at) {
             continue;
         }
-        state.metrics = match super::node_metrics(&metrics, &settings).await {
-            Ok(sample) => Some(sample),
-            Err(error) => {
-                tracing::warn!(%error, "read node metrics");
-                None
-            }
-        };
         let payload = match serde_json::to_vec(&state) {
             Ok(payload) => payload,
             Err(err) => {

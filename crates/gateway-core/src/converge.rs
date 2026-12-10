@@ -567,7 +567,6 @@ mod tests {
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::from([

@@ -1,4 +1,4 @@
-//! Orbit node metrics and the Prometheus and Grafana stack.
+//! Orbit’s Prometheus and Grafana stack and exporter discovery.
 
 mod api;
 mod exporters;
@@ -17,7 +17,6 @@ use orbit_extension::{
 
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
-const SCRAPE_PATH: &str = "/metrics/scrape";
 const TASK_INSIGHTS_PATH: &str = "/metrics/task-insights";
 const AUTHORIZE_PATH: &str = "/metrics/grafana/authorize";
 
@@ -31,11 +30,10 @@ impl Extension for Metrics {
     }
 
     fn description(&self) -> &'static str {
-        "Metrics reports node resource usage and manages Prometheus and Grafana."
+        "Metrics manages Prometheus, Grafana, and exporter discovery."
     }
 
     fn routes(&self, route: &mut Api<'_>) {
-        route.get("node:metrics", "/nodes/{node}/metrics", api::node_metrics);
         route.post("metrics:enable", "/metrics", api::enable);
         route.delete("metrics:disable", "/metrics", api::disable);
         route.put(
@@ -50,11 +48,6 @@ impl Extension for Metrics {
         );
         route.get("metrics:status", "/metrics/status", api::status);
         route.peer_get("metrics:discovery", DISCOVERY_PATH, api::discovery);
-        route.peer_get(
-            "metrics:scrape",
-            "/metrics/scrape/{node}/{source}",
-            api::scrape,
-        );
         route.peer_get(
             "metrics:task-insights",
             TASK_INSIGHTS_PATH,

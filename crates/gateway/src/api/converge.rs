@@ -245,7 +245,6 @@ mod tests {
                 reboot_required: false,
                 wireguard_peer: None,
                 instance_power: Default::default(),
-                metrics: None,
                 node: name.into(),
                 observed_at: Utc::now(),
                 roles,

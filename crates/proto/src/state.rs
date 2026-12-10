@@ -17,7 +17,7 @@ pub const STATE_INTERVAL_SECS: u64 = 30;
 /// The Gateway trusts a state younger than this to skip work: two intervals and some slack.
 pub const STATE_FRESH_SECS: i64 = 75;
 
-/// What the agent observed on its node.
+/// What the agent observed on its node. Older reports may contain extra fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeState {
     /// Whether Linux unattended upgrade units are disabled and inactive.
@@ -60,9 +60,6 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
-    /// Resource usage recorded when the observer published this report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics: Option<crate::metrics::NodeMetrics>,
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -174,8 +171,15 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
-            metrics: None,
         }
+    }
+
+    #[test]
+    fn node_state_accepts_a_legacy_metrics_field() {
+        let state = state();
+        let mut report = serde_json::to_value(&state).unwrap();
+        report["metrics"] = serde_json::json!({"uptime_seconds": 3600, "cores": [0.25]});
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
     }
 
     #[test]

@@ -20,15 +20,11 @@ use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
     InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
-    RenameContainerOptionsBuilder, StatsOptionsBuilder, UploadToContainerOptionsBuilder,
-    WaitContainerOptionsBuilder,
+    RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _, TryFutureExt as _, TryStreamExt as _};
-use orbit_proto::{
-    docker::{HOST_ROOT, HostInspection},
-    metrics::{ContainerRuntime, ContainerUsage},
-};
+use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
+use orbit_proto::docker::{HOST_ROOT, HostInspection};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 
@@ -506,63 +502,6 @@ impl Client {
                 })
             })
             .collect())
-    }
-
-    /// Reads one stats sample for running Linux containers matching both the labels and name prefix.
-    ///
-    /// Containers that cannot be sampled within the budget are omitted.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the daemon cannot list containers.
-    pub async fn running_usage(
-        &self,
-        labels: &BTreeMap<String, String>,
-        name_prefix: &str,
-        budget: Duration,
-    ) -> Result<Vec<ContainerUsage>> {
-        let deadline = tokio::time::Instant::now() + budget;
-        let options = ListContainersOptionsBuilder::default()
-            .filters(&label_filter(labels))
-            .build();
-        let containers = tokio::time::timeout_at(deadline, self.0.list_containers(Some(options)))
-            .await
-            .map_err(|_| Failure::new("docker.stats_timeout"))??;
-        let running = containers.into_iter().filter_map(|container| {
-            let name = container
-                .names?
-                .into_iter()
-                .map(|name| name.trim_start_matches('/').to_owned())
-                .find(|name| name.starts_with(name_prefix) && !name.contains('/'))?;
-            Some((container.id?, name))
-        });
-        let options = StatsOptionsBuilder::default()
-            .stream(false)
-            .one_shot(true)
-            .build();
-        Ok(futures::stream::iter(running)
-            .map(|(id, name)| {
-                let options = options.clone();
-                async move {
-                    let stats = self.0.stats(&id, Some(options)).try_next().await.ok()??;
-                    Some(ContainerUsage {
-                        runtime: ContainerRuntime::Docker,
-                        name,
-                        project: None,
-                        cpu_usage_ns: stats
-                            .cpu_stats
-                            .and_then(|cpu| cpu.cpu_usage)
-                            .and_then(|cpu| cpu.total_usage),
-                        memory_used_bytes: stats.memory_stats.and_then(|memory| memory.usage),
-                        disk_used_bytes: None,
-                    })
-                }
-            })
-            .buffer_unordered(16)
-            .take_until(tokio::time::sleep_until(deadline))
-            .filter_map(std::future::ready)
-            .collect()
-            .await)
     }
 
     /// Creates a named volume or verifies that the existing volume carries its owner's labels.
