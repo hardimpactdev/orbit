@@ -8,7 +8,6 @@ parallel: 1
 cases:
   - id: missing-project-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: A valid source request for a missing Project returns 404 before starting an Operation.
     act:

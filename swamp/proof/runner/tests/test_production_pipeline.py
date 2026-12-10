@@ -51,7 +51,7 @@ class ProductionStepsTest(unittest.TestCase):
             'live_link': f'instance-7-{c1[:12]}',
             'upstream': 'reverse_proxy http://10.253.0.44:8080\n',
             'containers': {
-                'prepare-instance-7': {'status': 'Stopped', 'autostart': 'false', 'snapshots': []},
+                'prepare-instance-7': {'status': 'Frozen', 'autostart': 'false', 'snapshots': []},
                 f'instance-7-{c1[:12]}': {'status': 'Running', 'autostart': 'true', 'ipv4': '10.253.0.44', 'snapshots': []},
                 f'instance-7-{c0[:12]}': {'status': 'Stopped', 'autostart': 'false', 'ipv4': '10.253.0.43', 'snapshots': []},
             },
@@ -69,7 +69,7 @@ class ProductionStepsTest(unittest.TestCase):
                 'old': c0,
                 'absent_commits': [c2],
                 'operation_retired': True,
-                'prep_stopped': True,
+                'prep_frozen': True,
                 'no_seals': True,
                 'active_units': ['prod-worker'],
             })
@@ -101,7 +101,7 @@ class ProductionStepsTest(unittest.TestCase):
                 'live': c0,
                 'absent_commits': [c1],
                 'operation_cleaned': True,
-                'prep_stopped': True,
+                'prep_frozen': True,
                 'no_seals': True,
             })
             joined = '\n'.join(failures)

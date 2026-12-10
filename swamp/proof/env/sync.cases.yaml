@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: missing-instance-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: env:sync on a nonexistent Instance returns 404 and starts no Operation.
     act:

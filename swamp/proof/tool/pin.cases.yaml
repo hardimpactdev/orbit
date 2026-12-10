@@ -9,7 +9,6 @@ parallel: 1
 cases:
   - id: unknown-tool-and-invalid-body-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, validation, not-found]
     summary: PATCH /api/v1/tools/{tool} refuses invalid bodies with 422 validation.failed and unknown tools with 404 not_found.
     act:

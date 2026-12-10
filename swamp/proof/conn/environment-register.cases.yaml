@@ -101,7 +101,6 @@ cases:
 
   - id: register-refuses-foreign-host-url
     batch: fresh-fleet
-    read_only: true
     covers:
       - "POST /api/v1/conn/environments refuses a URL whose host does not match the calling node's registered address"
     summary: Registering a Conn environment pointing to another host fails validation without contacting the host.
@@ -122,7 +121,6 @@ cases:
 
   - id: unregister-unknown-environment-is-idempotent
     batch: fresh-fleet
-    read_only: true
     covers:
       - "DELETE /api/v1/conn/environments/{environment} answers removed: false when no host environment matches"
     summary: Unregistering a non-existent host Conn environment succeeds idempotently with removed false.

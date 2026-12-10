@@ -128,7 +128,6 @@ cases:
 
   - id: invalid-specification-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, validation]
     variants:
       - name: node-target-refused
@@ -161,7 +160,6 @@ cases:
 
   - id: unknown-instance-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Creating a Schedule for a nonexistent Instance returns 404 not_found with no Operation.
     act:

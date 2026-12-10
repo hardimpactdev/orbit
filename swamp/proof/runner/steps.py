@@ -441,7 +441,7 @@ def mcp(run, args):
 
 
 @registry.step('mcp_list', ('act', 'expect'), set(),
-               {'has', 'none', 'min_count', 'schema_valid', 'required_inputs', 'as'}, lock='read')
+               {'has', 'none', 'min_count', 'schema_valid', 'required_inputs', 'as'})
 def mcp_list(run, args):
     """Call `tools/list` on POST /mcp and verify present/absent tool names and schemas."""
     request = {

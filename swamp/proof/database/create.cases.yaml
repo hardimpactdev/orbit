@@ -47,7 +47,6 @@ cases:
 
   - id: missing-server-and-unknown-connection-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: Unknown connection show returns 404 not_found; create against an unknown server returns 404 database.server_missing.
     act:
@@ -65,7 +64,6 @@ cases:
 
   - id: invalid-slug-locale-system-and-reserved-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: Bad slug, bad locale, test_processes without instance_id, system database name (postgres), and reserved username (public) are refused with 422.
     act:
@@ -99,7 +97,6 @@ cases:
 
   - id: slug-conflict-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: Creating a database with a slug already recorded on the server returns 409 database.slug_conflict.
     act:

@@ -9,7 +9,6 @@ parallel: 1
 cases:
   - id: linux-peer-self-enroll-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: POST /api/v1/nodes/whoami/enroll from a Linux node is refused with 422 validation.failed and no Operation.
     act:

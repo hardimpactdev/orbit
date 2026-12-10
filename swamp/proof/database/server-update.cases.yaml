@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: missing-require-password-and-unknown-field-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: PATCH /api/v1/database-servers/{slug} refuses missing or false require_password and unknown fields with validation.failed.
     act:
@@ -46,7 +45,6 @@ cases:
 
   - id: missing-server-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: PATCH /api/v1/database-servers/{slug} with require_password=true for an unknown server returns 404 not_found.
     act:
@@ -60,7 +58,6 @@ cases:
 
   - id: pgsql-driver-unsupported
     batch: standing-fixture
-    read_only: true
     covers: [refused, driver]
     summary: Requiring a password on a PostgreSQL server returns 422 database.driver_unsupported with no Operation.
     act:

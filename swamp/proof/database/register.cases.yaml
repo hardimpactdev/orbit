@@ -10,7 +10,6 @@ parallel: 1
 cases:
   - id: missing-server-and-invalid-inputs-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation, not-found]
     summary: Registering against an unknown server returns 404 database.server_missing; bad slug, system database, reserved login, and missing password return 422.
     act:
@@ -69,7 +68,6 @@ cases:
 
   - id: slug-conflict-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: Registering with a slug already recorded returns 409 database.slug_conflict.
     act:

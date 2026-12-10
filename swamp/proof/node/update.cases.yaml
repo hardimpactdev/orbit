@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unchanged-value-reports-skipped-without-operation
     batch: enrolled-nodes
-    read_only: true
     covers: [main, unchanged]
     summary: Sending a node's current platform returns 200 with meta.skipped = node.unchanged and starts no Operation.
     act:
@@ -32,7 +31,6 @@ cases:
 
   - id: managed-node-guards-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, managed]
     variants:
       - {name: platform-managed, body: {platform: macos}, code: node.platform_managed}
@@ -52,7 +50,6 @@ cases:
 
   - id: invalid-input-and-dropped-fields-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - {name: empty-body, body: {}}
@@ -72,7 +69,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Updating a nonexistent node returns 404 not_found with no Operation.
     act:

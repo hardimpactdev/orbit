@@ -13,7 +13,6 @@ parallel: 1
 cases:
   - id: list-registered-extensions
     batch: fresh-fleet
-    read_only: true
     covers:
       - "GET /api/v1/extensions lists every compiled extension with name, description, dependencies, and enabled switch"
       - "MCP extension-list answers the same extension catalog"
@@ -123,7 +122,6 @@ cases:
 
   - id: unknown-extension-refused
     batch: fresh-fleet
-    read_only: true
     covers:
       - "POST /api/v1/extensions/{extension}/enable and /disable refuse unknown extension slugs with 422 validation.failed"
     summary: Enabling or disabling an unknown extension slug returns 422 validation.failed.

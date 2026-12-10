@@ -51,7 +51,6 @@ cases:
 
   - id: rename-validates-body-and-missing-instance
     batch: enrolled-nodes
-    read_only: true
     covers:
       - "POST /api/v1/instances/{instance}/rename refuses an empty body with 422 validation.failed"
       - "POST /api/v1/instances/{instance}/rename returns 404 not_found for an unknown Instance"

@@ -164,7 +164,7 @@ cases:
           live: "${cand.commit0}"
           old: "${cand.commit1}"
           operation_retired: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
           active_units: ["prod-worker"]
       - api:

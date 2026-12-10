@@ -144,7 +144,7 @@ cases:
           live: "${cand.commit1}"
           old: "${cand.commit0}"
           operation_retired: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
           active_units: ["prod-worker"]
 
@@ -155,7 +155,7 @@ cases:
     timeout: 900
     summary: >-
       When the Gateway's capacity check refuses a deploy (deployment.node_capacity), live continues
-      serving untouched, no candidate container or seal snapshot is created, and preparation stays stopped.
+      serving untouched, no candidate container or seal snapshot is created, and preparation stays frozen.
     setup:
       - prod_candidate_fixture: {as: cand}
       - api:
@@ -203,7 +203,7 @@ cases:
           live: "${cand.commit0}"
           old_absent: true
           absent_commits: ["${cand.commit1}"]
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
 
   - id: deploy-before-step-failure-runs-release-unused
@@ -271,7 +271,7 @@ cases:
           old_absent: true
           absent_commits: ["${cand.commit1}"]
           operation_cleaned: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
 
   - id: deploy-readiness-failure-runs-release-unused
@@ -330,7 +330,7 @@ cases:
           old_absent: true
           absent_commits: ["${cand.commit1}"]
           operation_cleaned: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
 
   - id: deploy-switch-failure-restores-live-and-runs-release-unused
@@ -399,7 +399,7 @@ cases:
           old_absent: true
           absent_commits: ["${cand.commit1}"]
           operation_cleaned: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true
 
   - id: deploy-public-check-failure-switches-back-and-runs-release-unused
@@ -459,5 +459,5 @@ cases:
           old_absent: true
           absent_commits: ["${cand.commit1}"]
           operation_cleaned: true
-          prep_stopped: true
+          prep_frozen: true
           no_seals: true

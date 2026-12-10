@@ -205,6 +205,20 @@ class CasesValidationTest(unittest.TestCase):
                 'expect': {'status': 200, 'json': [{'path': '', 'type': 'array', 'len': 0}]},
             }), [])
 
+    def test_read_only_rejects_writes_even_when_no_operation_is_expected(self):
+        for method in ('POST', 'put', 'PATCH', 'DELETE'):
+            step = spec_module.Step('api', {'method': method, 'path': 'github/app',
+                                            'expect': {'request': 'none'}}, 'step')
+            for stage in (spec_module.Stage([step], []), spec_module.Stage([], [step])):
+                with self.subTest(method=method, stage=stage), self.assertRaisesRegex(spec_module.SpecError, 'read_only'):
+                    spec_module.check_read_only('case', [], [stage], None)
+
+    def test_read_only_rejects_mcp_steps_that_use_http_post(self):
+        for name in ('mcp', 'mcp_list'):
+            step = spec_module.Step(name, {'expect': {'request': 'none'}} if name == 'mcp' else {})
+            with self.subTest(step=name), self.assertRaisesRegex(spec_module.SpecError, 'read_only'):
+                spec_module.check_read_only('case', [], [spec_module.Stage([step], [])], None)
+
     def test_read_only_mode_skips_mutating_cases_and_never_resets(self):
         class GuardedFleet(FakeFleet):
             def reset(self, *a, **kw):
@@ -229,6 +243,15 @@ class CasesValidationTest(unittest.TestCase):
             self.assertTrue(verdict['ok'], verdict)
             self.assertTrue(verdict['read_only'])
             self.assertEqual(verdict['summary']['passed'], 1)
+
+    def test_read_only_github_job_only_sends_the_status_request(self):
+        fleet = FakeFleet([{'status': 404, 'body': {'error': {'code': 'github.app_missing'}}}])
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict, _ = runner.run_job('github:app:show', PROOF_ROOT / 'github' / 'app.cases.yaml',
+                                        runner.BATCHES, read_only=True, evidence=tmp, fleet=fleet)
+        self.assertTrue(verdict['ok'], verdict)
+        self.assertEqual([(call['method'], call['path']) for call in fleet.api_calls],
+                         [('GET', '/api/v1/github/app')])
 
     def test_yaml_12_on_key_not_boolean(self):
         data = spec_module.read_yaml(PROOF_ROOT / 'env' / 'sync.cases.yaml')
@@ -380,6 +403,20 @@ class RunnerExecutionTest(unittest.TestCase):
             '/api/v1/instances/3', '/api/v1/instances/2', '/api/v1/instances/1',
             f'/api/v1/projects/{slug}',
         ])
+
+    def test_failed_act_precondition_stops_writes_in_this_and_later_stages(self):
+        suite = spec_module.load(PROOF_ROOT / 'github' / 'app.cases.yaml', runner.BATCHES)
+        case = suite.case('show-sync-destroy-and-webhook-refuse-when-unconfigured')
+        for staged in (False, True):
+            with self.subTest(staged=staged), tempfile.TemporaryDirectory() as tmp:
+                if staged:
+                    act = case.stages[0].act
+                    case.stages = [spec_module.Stage(act[:2], []), spec_module.Stage(act[2:], [])]
+                fleet = FakeFleet()  # The initial GET succeeds: an App already exists.
+                result, _ = runner.execute(case, fleet, suite, Path(tmp))
+                self.assertEqual((result['verdict'], result['cause']), ('failed', 'assertion'))
+                self.assertIn('HTTP 200, expected 404', result['failed'][0])
+                self.assertEqual([call['method'] for call in fleet.api_calls], ['GET'])
 
     def test_mcp_and_api_case_execution(self):
         fake = FakeFleet(responses=[

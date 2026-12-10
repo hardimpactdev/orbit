@@ -47,6 +47,8 @@ python3 swamp/proof/runner/runner.py family gateway --clone <fixture-clone> --re
 python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,database,websocket,route,process,instance --clone <fixture-clone> --read-only
 ```
 
+A read-only API step uses GET, HEAD, or OPTIONS and expects `request: none`. Run write methods and MCP proofs on a disposable clone. A failed assertion in `act` stops the case before it sends another request.
+
 Cases whose live topology prerequisites cannot be met inside the 3-guest inner clone carry `pending: <reason>` and are
 reported in plans and verdict JSON without failing a run.
 

@@ -42,7 +42,6 @@ cases:
 
   - id: remove-core-agent-tool-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, core-agent]
     summary: Deleting the core orbit-agent Tool returns 409 tool.core and starts no Operation.
     act:
@@ -61,7 +60,6 @@ cases:
 
   - id: unknown-tool-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Deleting a nonexistent Tool returns 404 not_found with no Operation.
     act:

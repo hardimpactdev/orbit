@@ -60,7 +60,6 @@ cases:
 
   - id: invalid-reserved-and-taken-names-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: Invalid slug, reserved name `gateway`, unknown field, and already-taken name return 422 validation.failed.
     act:

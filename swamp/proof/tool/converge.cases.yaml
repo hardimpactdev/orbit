@@ -58,7 +58,6 @@ cases:
 
   - id: validation-and-unknown-node-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     summary: Empty or unknown tool_ids return 422 validation.failed and an unknown node returns 404 not_found.
     act:

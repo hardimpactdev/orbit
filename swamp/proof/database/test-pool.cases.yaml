@@ -14,7 +14,6 @@ parallel: 1
 cases:
   - id: missing-pool-and-invalid-lease-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation, conflict]
     summary: Requesting a test pool on a connection without one returns 409 database.test_pool_missing; bad TTL returns 422 validation.failed.
     act:

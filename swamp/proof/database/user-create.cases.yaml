@@ -14,7 +14,6 @@ parallel: 1
 cases:
   - id: list-users-and-unknown-database-refused
     batch: standing-fixture
-    read_only: true
     covers: [read, refused, not-found]
     summary: GET /api/v1/database-connections/{database}/users lists users; unknown database returns 404 not_found.
     act:
@@ -36,7 +35,6 @@ cases:
 
   - id: invalid-and-reserved-username-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: Bad username syntax, empty password, unknown fields, and reserved usernames (postgres, root) return 422.
     act:
@@ -60,7 +58,6 @@ cases:
 
   - id: owner-username-conflict-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: Creating a user with the database owner's own username returns 409 database.name_conflict.
     act:

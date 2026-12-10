@@ -54,7 +54,6 @@ cases:
 
   - id: validation-guards-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - {name: missing-force, node: app-prod, role: websocket, body: {}}
@@ -75,7 +74,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Relocating a role onto a nonexistent node returns 404 not_found with no Operation.
     act:

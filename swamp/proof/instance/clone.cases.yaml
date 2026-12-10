@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: missing-candidate-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: POST /api/v1/instances/999999/clone returns 404 and starts no Operation.
     act:
@@ -26,7 +25,6 @@ cases:
 
   - id: invalid-name-and-missing-domain-refused
     batch: prod-fleet
-    read_only: true
     covers: [refused, validation]
     summary: Cloning with reserved name `default` or without `domain` returns 422 and starts no Operation.
     act:

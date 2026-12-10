@@ -171,7 +171,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Converging an unknown node (single or multi-node) returns 404 not_found with no Operation.
     act:
@@ -190,7 +189,6 @@ cases:
 
   - id: invalid-scope-and-removed-options-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - {name: unknown-role, body: {roles: [not-a-role]}}

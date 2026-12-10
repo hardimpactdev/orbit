@@ -9,7 +9,6 @@ parallel: 1
 cases:
   - id: unknown-node-and-invalid-settings-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, not-found, validation]
     summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields.
     act:
