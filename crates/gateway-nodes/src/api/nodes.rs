@@ -55,6 +55,7 @@ pub(super) fn view(
     tools: &[db::tools::Tool],
     conn: Option<&db::conn::NodeEnvironmentSummary>,
     detail: bool,
+    fleet_root_ca: Option<&str>,
 ) -> Value {
     let now = Utc::now();
     let liveness = state.presence.of(&n);
@@ -64,7 +65,7 @@ pub(super) fn view(
         .filter(|(_, at)| converge::is_fresh(*at, now));
     let heartbeat = state.presence.online_heartbeat(&n.name);
     let items = converge::items(
-        &converge::desired(&n, tools),
+        &converge::desired(&n, tools, fleet_root_ca),
         fresh.map(|(s, _)| s),
         heartbeat.as_ref(),
     );
@@ -629,7 +630,7 @@ async fn add_without_agent(
     crate::vpn::refresh(state).await;
     Ok((
         StatusCode::CREATED,
-        data(view(state, node, &[], None, false)),
+        data(view(state, node, &[], None, false, None)),
     )
         .into_response())
 }
@@ -673,9 +674,17 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     state.presence.forget(&node);
     let tools = db::tools::list(&updated.name).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
+    let fleet_root_ca = db::pki::root_certificate().await?;
     Ok(with_credentials(
         StatusCode::OK,
-        view(&state, updated, &tools, conn.as_ref(), false),
+        view(
+            &state,
+            updated,
+            &tools,
+            conn.as_ref(),
+            false,
+            fleet_root_ca.as_deref(),
+        ),
         &nats_seed,
     ))
 }
@@ -784,6 +793,7 @@ async fn list(
             .into_iter()
             .map(|env| (env.node.clone(), env))
             .collect();
+    let fleet_root_ca = db::pki::root_certificate().await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let detail = access
@@ -796,7 +806,14 @@ async fn list(
         } else {
             None
         };
-        views.push(view(&state, n, &tools, conn, detail));
+        views.push(view(
+            &state,
+            n,
+            &tools,
+            conn,
+            detail,
+            fleet_root_ca.as_deref(),
+        ));
     }
     Ok(page(views, next))
 }
@@ -817,7 +834,15 @@ async fn show(
     } else {
         None
     };
-    let mut node = view(&state, n, &tools, conn.as_ref(), true);
+    let fleet_root_ca = db::pki::root_certificate().await?;
+    let mut node = view(
+        &state,
+        n,
+        &tools,
+        conn.as_ref(),
+        true,
+        fleet_root_ca.as_deref(),
+    );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
     Ok(data(node))
 }

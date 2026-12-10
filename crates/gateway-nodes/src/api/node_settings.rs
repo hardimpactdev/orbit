@@ -495,7 +495,9 @@ async fn update_node(
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let conn = db::conn::node_env_summary(&n.name).await?;
-    let mut reply = json!({"data": view(state, n, &tools, conn.as_ref(), false)});
+    let fleet_root_ca = crate::db::pki::root_certificate().await?;
+    let mut reply =
+        json!({"data": view(state, n, &tools, conn.as_ref(), false, fleet_root_ca.as_deref())});
     if unchanged {
         // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
         reply["meta"] = json!({"skipped": "node.unchanged"});

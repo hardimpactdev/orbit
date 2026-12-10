@@ -162,6 +162,7 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
+              "api/node/doctor",
               "api/node/update",
               "api/node/credentials",
               "api/node/remove",

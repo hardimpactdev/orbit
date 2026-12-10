@@ -98,7 +98,7 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Re-enrolling app-prod after offline removal verifies the agent version from SSH bootstrap and the first NATS heartbeat.
+    summary: Re-enrolling app-prod after offline removal verifies the agent version, its first NATS heartbeat, and the Fleet Root CA in the host trust store.
     setup:
       - node_enroll: {nodes: [app-prod]}
       - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
@@ -135,6 +135,13 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.bootstrap.agent_version, not_null: true}
     expect:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            ca=/usr/local/share/ca-certificates/orbit-fleet-root.crt;
+            test ! -L "$ca" &&
+            test "$(stat -c '%U:%G:%a' "$ca")" = root:root:644 &&
+            openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"
       - api:
           method: GET
           path: nodes/app-prod

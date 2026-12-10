@@ -214,6 +214,8 @@ pub struct Desired {
     /// The [`orbit_proto::pki::NodePki::digest`] the node should report, for a node that serves sites. A node whose
     /// reported `pki` differs needs its roles converged. `None` compares nothing.
     pub pki: Option<String>,
+    /// The public Fleet Root CA PEM Linux nodes should trust.
+    pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
 }
@@ -225,6 +227,7 @@ impl Default for Desired {
             tools: Vec::new(),
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
+            fleet_root_ca: None,
             transport_ports: None,
         }
     }
@@ -236,11 +239,20 @@ impl Desired {
         s.role_settings.as_deref() == Some(self.role_settings.as_str())
             && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
     }
+
+    fn fleet_root_ca_hashes<'a>(
+        &self,
+        observed: Option<&'a NodeState>,
+    ) -> Option<(String, &'a str)> {
+        let actual = observed?.fleet_root_ca_sha256.as_deref()?;
+        let expected = orbit_proto::pki::sha256_hex(self.fleet_root_ca.as_ref()?.as_bytes());
+        Some((expected, actual))
+    }
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
 /// it records. The PKI is compared only by a converge, which can issue it.
-pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
+pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option<&str>) -> Desired {
     Desired {
         roles: node
             .roles
@@ -251,6 +263,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
         tools: desired_tools(tools),
         role_settings: node.settings.digest(),
         pki: None,
+        fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
     }
 }
@@ -370,6 +383,17 @@ fn compare_items(
             drift: Vec::new(),
         });
     }
+    if let Some((expected, observed)) = desired.fleet_root_ca_hashes(observed) {
+        out.push(Item {
+            family: "host",
+            resource: "fleet_root_ca".into(),
+            matches: observed == expected,
+            expected,
+            observed: Some(observed.into()),
+            unverifiable: false,
+            drift: Vec::new(),
+        });
+    }
     for wanted in &desired.tools {
         let tool = &wanted.spec;
         let actual = wanted.observe(observed, heartbeat);
@@ -463,6 +487,9 @@ pub struct Plan {
     /// Whether the unattended apt units need to be disabled.
     #[serde(default)]
     pub unattended_apt: bool,
+    /// The public Fleet Root CA PEM to install in the host trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_root_ca: Option<String>,
     /// Items that match and get no work (`role:<name>`, `tool:<manager>/<package>`).
     pub unchanged: Vec<String>,
     /// Owned Tools already at an accepted version, to settle from the observation.
@@ -486,7 +513,15 @@ pub struct MetTool {
 
 impl Plan {
     pub fn is_empty(&self) -> bool {
-        self.roles.is_empty() && self.tools.is_empty() && !self.firewall && !self.unattended_apt
+        !self.has_node_work() && self.tools.is_empty()
+    }
+
+    /// Whether this plan needs a `node.converge` order, independent of Tools.
+    pub fn has_node_work(&self) -> bool {
+        !self.roles.is_empty()
+            || self.firewall
+            || self.unattended_apt
+            || self.fleet_root_ca.is_some()
     }
 }
 
@@ -498,6 +533,11 @@ pub fn plan(
     heartbeat: Option<&Heartbeat>,
     full: bool,
 ) -> Plan {
+    let fleet_root_ca = desired
+        .fleet_root_ca_hashes(observed)
+        .filter(|(expected, actual)| full || expected != actual)
+        .and(desired.fleet_root_ca.as_ref())
+        .cloned();
     let observed = observed.filter(|_| !full);
     let heartbeat = heartbeat.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
@@ -511,6 +551,7 @@ pub fn plan(
     });
     let mut out = Plan {
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
+        fleet_root_ca,
         firewall,
         ..Plan::default()
     };
@@ -572,6 +613,7 @@ mod tests {
     fn observed() -> NodeState {
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
@@ -655,6 +697,47 @@ mod tests {
         let work = plan(&desired, Some(&state), None, false);
         assert!(work.firewall);
         assert!(work.roles.is_empty());
+    }
+
+    #[test]
+    fn fleet_root_ca_plans_work_without_roles_only_when_the_agent_reports_it() {
+        let pem = "Fleet Root CA PEM";
+        let expected = orbit_proto::pki::sha256_hex(pem.as_bytes());
+        let desired = Desired {
+            fleet_root_ca: Some(pem.into()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles.clear();
+
+        assert!(items(&desired, Some(&state)).is_empty());
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        assert!(plan(&desired, Some(&state), None, true).is_empty());
+        assert!(plan(&desired, None, None, true).is_empty());
+
+        for actual in ["missing", "old certificate digest", &expected] {
+            state.fleet_root_ca_sha256 = Some(actual.into());
+            let item = &items(&desired, Some(&state))[0];
+            assert_eq!(item.family, "host");
+            assert_eq!(item.resource, "fleet_root_ca");
+            assert_eq!(item.expected, expected);
+            assert_eq!(item.observed.as_deref(), Some(actual));
+            assert_eq!(item.matches, actual == expected);
+            assert!(!item.unverifiable);
+
+            let work = plan(&desired, Some(&state), None, false);
+            assert!(work.roles.is_empty());
+            assert_eq!(work.is_empty(), item.matches);
+            assert_eq!(
+                work.fleet_root_ca.as_deref(),
+                (!item.matches).then_some(pem)
+            );
+            let full = plan(&desired, Some(&state), None, true);
+            assert_eq!(full.fleet_root_ca.as_deref(), Some(pem));
+        }
+
+        assert!(items(&Desired::default(), Some(&state)).is_empty());
+        assert!(plan(&Desired::default(), Some(&state), None, true).is_empty());
     }
 
     #[test]

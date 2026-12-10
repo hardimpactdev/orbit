@@ -50,6 +50,7 @@ impl MacContext {
         let tool_names = host::tool_names_for_node_state(&items);
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             node: self.node.clone(),
             observed_at: Utc::now(),

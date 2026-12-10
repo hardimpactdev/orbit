@@ -27,7 +27,11 @@ use orbit_proto::{
 use sha2::{Digest, Sha256};
 
 use crate::executor::roles::{self, Settings, check};
-use crate::executor::{firewall, role};
+use crate::executor::{
+    firewall,
+    node_setup::{Files, fleet_root_ca},
+    role,
+};
 use orbit_agent_tools::agent_install::runtime;
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
@@ -87,6 +91,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         .collect();
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
+        fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
         reboot_required: crate::host_maintenance::reboot_required(
             std::env::consts::OS,
             Path::new("/var/run/reboot-required"),

@@ -301,6 +301,7 @@ async fn prepare(
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
+        fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     let heartbeat = state.presence.online_heartbeat(&target.node);
@@ -388,8 +389,15 @@ async fn apply(
     let mut rebind = rebind;
     out["status"] = json!("converged");
     let mut role_outcomes = None;
-    if !work.roles.is_empty() || work.firewall || work.unattended_apt {
-        let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
+    if work.has_node_work() {
+        let params = role_params(
+            target,
+            &work.roles,
+            full,
+            &state.domain_suffix,
+            work.fleet_root_ca.as_deref(),
+        )
+        .await?;
         let res = send_order(
             state,
             &target.node,
@@ -479,11 +487,15 @@ pub(crate) async fn role_params(
     roles: &[String],
     full: bool,
     domain: &str,
+    fleet_root_ca: Option<&str>,
 ) -> Result<Value, String> {
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
     };
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    if let Some(pem) = fleet_root_ca {
+        params["fleet_root_ca"] = json!(pem);
+    }
     if let Some(pki) = node_pki(&node, domain).await? {
         params["pki"] = json!(pki);
     }

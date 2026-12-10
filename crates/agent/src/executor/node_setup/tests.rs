@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -14,8 +14,14 @@ use serde_json::json;
 
 use super::{
     BASE_PACKAGES, CommandOutput, DEFAULT_RELEASES, DnsPolicy, Files, Host, Input, Invocation,
-    SetupConfig, SetupError, account, packages, run_setup, sshd,
+    SetupConfig, SetupError, account, fleet_root_ca, packages, run_setup, sshd,
 };
+
+const FLEET_ROOT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../gateway-core/src/pki_fixtures/throwaway-root.crt"
+));
+const REFRESH_TRUST: &str = "/usr/sbin/update-ca-certificates";
 
 #[derive(Default)]
 struct State {
@@ -32,6 +38,8 @@ struct State {
     uris: String,
     fail: String,
     interface: String,
+    certificate: PathBuf,
+    bundle: PathBuf,
 }
 
 #[derive(Clone)]
@@ -97,6 +105,14 @@ impl Host for FakeHost {
                     } else {
                         s.domain = a[3].into();
                     }
+                }
+            }
+            REFRESH_TRUST => {
+                if s.fail == "trust" {
+                    code = 1;
+                } else {
+                    fs::create_dir_all(s.bundle.parent().unwrap()).unwrap();
+                    fs::copy(&s.certificate, &s.bundle).unwrap();
                 }
             }
             "/usr/sbin/useradd" => {
@@ -185,6 +201,10 @@ fn fixture(prefix: &str) -> (tempfile::TempDir, Files, FakeHost, SetupConfig, In
         domain: "~.".into(),
         uris: "'https://archive.example.test/path' metadata 0\n".into(),
         interface: prefix.into(),
+        certificate: files.path(&format!(
+            "/usr/local/share/ca-certificates/{prefix}-fleet-root.crt"
+        )),
+        bundle: files.path("/etc/ssl/certs/ca-certificates.crt"),
         ..Default::default()
     })));
     let cfg = SetupConfig {
@@ -223,6 +243,166 @@ fn mutations(s: &State) -> Vec<&Vec<String>> {
         .iter()
         .filter(|a| a[0] != "/usr/bin/getent" && !(a[0] == "/usr/bin/resolvectl" && a.len() == 3))
         .collect()
+}
+
+#[test]
+fn setup_installs_the_fleet_root_after_packages_and_refreshes_only_when_needed() {
+    let (_dir, files, mut host, cfg, _) = fixture("orbit-test");
+    let input = |pem| {
+        Input::from_params(&json!({
+            "login_user": "orbit",
+            "public_key": "ssh-ed25519 GATEWAY",
+            "harden_ssh": false,
+            "fleet_root_ca": pem,
+        }))
+        .unwrap()
+    };
+    let (path, bundle) = {
+        let state = host.0.borrow();
+        (state.certificate.clone(), state.bundle.clone())
+    };
+    let refreshes = |host: &FakeHost| {
+        host.0
+            .borrow()
+            .events
+            .iter()
+            .filter(|args| args[0] == REFRESH_TRUST)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        fleet_root_ca::observed_sha256(&files, &cfg.prefix),
+        "missing"
+    );
+    assert!(apply(&files, &mut host, &cfg, &input(FLEET_ROOT)).is_ok());
+    let metadata = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o644);
+    assert_eq!((metadata.uid(), metadata.gid()), (files.uid, files.gid));
+    assert_eq!(fs::read_to_string(&path).unwrap(), FLEET_ROOT);
+    assert_eq!(
+        fleet_root_ca::observed_sha256(&files, &cfg.prefix),
+        orbit_proto::pki::sha256_hex(FLEET_ROOT.as_bytes())
+    );
+    let events = host.0.borrow().events.clone();
+    let installed = events
+        .iter()
+        .position(|a| a[0] == "/usr/bin/apt-get" && a.iter().any(|arg| arg == "install"))
+        .unwrap();
+    let refreshed = events.iter().position(|a| a[0] == REFRESH_TRUST).unwrap();
+    assert!(installed < refreshed, "{events:?}");
+
+    apply(&files, &mut host, &cfg, &input(FLEET_ROOT)).unwrap();
+    assert_eq!(refreshes(&host), [[REFRESH_TRUST]]);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), metadata.ino());
+
+    fs::remove_file(&bundle).unwrap();
+    apply(&files, &mut host, &cfg, &input(FLEET_ROOT)).unwrap();
+    assert_eq!(refreshes(&host), [[REFRESH_TRUST], [REFRESH_TRUST]]);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), metadata.ino());
+
+    let changed = format!("{FLEET_ROOT}\n");
+    host.0.borrow_mut().fail = "trust".into();
+    assert!(apply(&files, &mut host, &cfg, &input(&changed)).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), FLEET_ROOT);
+    host.0.borrow_mut().fail.clear();
+    apply(&files, &mut host, &cfg, &input(&changed)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    assert_eq!(
+        refreshes(&host).last().unwrap(),
+        &[REFRESH_TRUST, "--fresh"]
+    );
+}
+
+#[test]
+fn setup_refuses_invalid_fleet_roots_and_symlinks_before_package_changes() {
+    let (dir, files, mut host, cfg, _) = fixture("orbit");
+    let params = |pem| {
+        json!({
+            "login_user": "orbit",
+            "public_key": "ssh-ed25519 GATEWAY",
+            "harden_ssh": false,
+            "fleet_root_ca": pem,
+        })
+    };
+    let too_large = format!("{}{}", FLEET_ROOT, " ".repeat(16384));
+    let nul = format!("{FLEET_ROOT}\0");
+    for invalid in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----",
+        &nul,
+        &too_large,
+    ] {
+        assert!(
+            Input::from_params(&params(invalid))
+                .unwrap_err()
+                .contains("fleet_root_ca")
+        );
+    }
+    let mut omitted = params(FLEET_ROOT);
+    omitted["fleet_root_ca"] = serde_json::Value::Null;
+    assert!(
+        Input::from_params(&omitted)
+            .unwrap()
+            .fleet_root_ca
+            .is_none()
+    );
+    let input = Input::from_params(&params(FLEET_ROOT)).unwrap();
+    let path = host.0.borrow().certificate.clone();
+    let trust_dir = path.parent().unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(trust_dir.parent().unwrap())
+        .unwrap();
+
+    let other_dir = dir.path().join("elsewhere");
+    fs::create_dir(&other_dir).unwrap();
+    symlink(&other_dir, trust_dir).unwrap();
+    assert!(matches!(
+        apply(&files, &mut host, &cfg, &input),
+        Err(SetupError::Unsafe { path }) if path == trust_dir.to_string_lossy()
+    ));
+    assert_eq!(fs::read_dir(&other_dir).unwrap().count(), 0);
+
+    fs::remove_file(trust_dir).unwrap();
+    fs::DirBuilder::new().mode(0o755).create(trust_dir).unwrap();
+    let other_file = other_dir.join("some.crt");
+    fs::write(&other_file, b"keep").unwrap();
+    symlink(&other_file, &path).unwrap();
+    assert!(matches!(
+        apply(&files, &mut host, &cfg, &input),
+        Err(SetupError::Unsafe { path: rejected }) if rejected == path.to_string_lossy()
+    ));
+    assert_eq!(fs::read(other_file).unwrap(), b"keep");
+    assert_eq!(
+        fleet_root_ca::observed_sha256(&files, &cfg.prefix),
+        "missing"
+    );
+    assert!(mutations(&host.0.borrow()).is_empty());
+}
+
+#[test]
+fn converge_installs_the_fleet_root_on_a_node_with_no_roles() {
+    let (_dir, files, mut host, cfg, _) = fixture("orbit-ci");
+    let mut ctx = crate::executor::tests::ctx();
+    ctx.roles.state = cfg.state_dir.to_str().unwrap().into();
+    ctx.roles.prefix = cfg.prefix;
+    let out = crate::executor::converge::converge_with(
+        &ctx,
+        &json!({"roles": [], "fleet_root_ca": FLEET_ROOT}),
+        || Ok(()),
+        |ca, prefix| ca.install(&files, &mut host, prefix),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(out["roles"], json!({}));
+    assert_eq!(
+        fleet_root_ca::observed_sha256(&files, &ctx.roles.prefix),
+        orbit_proto::pki::sha256_hex(FLEET_ROOT.as_bytes())
+    );
+    let events = &host.0.borrow().events;
+    assert_eq!(events.as_slice(), [[REFRESH_TRUST]]);
 }
 
 #[test]
