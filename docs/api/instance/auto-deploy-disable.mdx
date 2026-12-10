@@ -2,10 +2,10 @@
 title: "instance:auto-deploy:disable"
 sidebarTitle: "instance:auto-deploy:disable"
 openapi: "/openapi.json POST /api/v1/instances/{instance}/auto-deploy/disable"
-description: "Turn automatic deployment off for a production Instance."
+description: "Turn automatic deployment off for a production or development default Instance."
 ---
 
-Turns automatic deployment off for a production Instance so the Gateway's per-minute tick no longer deploys new commits until [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) is called again. Contacts no node and starts no Operation.
+Turns automatic deployment off for a production or development default Instance. To resume, call [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable).
 
 ```sh
 curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
@@ -13,16 +13,16 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
-- **Execution**: Sets `auto_deploy.enabled` to `false` while keeping `merge_check` and `resumed_after` unchanged, and returns HTTP `200 OK` with the Instance. Repeating the call on an already disabled Instance is a safe no-op.
+- **Authentication**. Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Eligibility**. The Instance must be a production or development default Instance in `creating` or `active` status with a deployment branch (`409 deployment_config.unavailable`).
+- **Execution**. Sets `auto_deploy.enabled` to `false` while keeping `merge_check` and `resumed_after` unchanged, and returns HTTP `200 OK` with the Instance. Repeating the call on an already disabled Instance is a safe no-op.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/auto-deploy-disable"></div>
 
 <Accordion title="Changes from Orbit">
-- Checks that the production Instance is cloning or active with a branch (`409 deployment_config.unavailable`) and clears `auto_deploy.enabled` in `orbit-gateway` without touching any node or Swamp schedule; removed the PHP/Rust proxy contrast from the chart notes.
+- Clears `auto_deploy.enabled` in the Gateway.
 </Accordion>
 
 ## Error codes
@@ -31,5 +31,5 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/disable
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
-| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `409` | `deployment_config.unavailable` | This endpoint requires a production or development default Instance in `creating` or `active` status with a deployment branch. |
 | `500` | `internal` | Internal database error. |

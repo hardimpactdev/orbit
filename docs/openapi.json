@@ -17315,7 +17315,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Resumes after the newest history row, so a pause ends; rolled-away commits stay blocked. Deploys nothing now.",
+        "description": "Enables automatic deployment for an active production or development default Instance with a deployment branch. Resumes after the newest deployment history row. Rolled-away commits stay blocked.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -17366,7 +17366,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "No tick deploys the Instance until it is enabled again.",
+        "description": "Disables automatic deployment for a production or development default Instance in creating or active status with a deployment branch.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -17392,7 +17392,7 @@
             }
           },
           "409": {
-            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "description": "The Instance must be a production or development default Instance in creating or active status with a deployment branch (`deployment_config.unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -17417,7 +17417,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "`merge_check` names the check run whose success lets a commit deploy; `null` deploys every new head.",
+        "description": "Sets the merge check for a production or development default Instance in creating or active status with a deployment branch. A named check must pass for a commit to deploy. Use `null` to deploy without a check.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -23700,7 +23700,7 @@
               "object",
               "null"
             ],
-            "description": "Automatic deployment state on production Instances; null on development Instances.",
+            "description": "Automatic deployment state on production and development default Instances. Null on other development Instances.",
             "properties": {
               "enabled": {
                 "type": "boolean"

@@ -1,7 +1,7 @@
-//! Automatic deployment of a production Instance (`instance:auto-deploy:{enable,disable,policy:update}`). The Gateway's
+//! Automatic deployment of production and development default Instances (`instance:auto-deploy:{enable,disable,policy:update}`). The Gateway's
 //! tick ([`crate::operations::auto_deploy`]) deploys each new commit of the deployment branch that passed the
 //! `merge_check`; these routes turn it on (resuming after the newest history row, which clears a pause), off, and set
-//! the gate. None of them touches a node or deploys anything now.
+//! the gate. The worker evaluates enabled Instances after the policy commits.
 
 use axum::{
     Json,
@@ -47,7 +47,7 @@ pub(super) fn view(i: &Instance) -> Value {
     })
 }
 
-/// An active production Instance whose Project's gate, when it has one, the Gateway can read.
+/// An active Instance eligible for automatic deployment.
 fn active(i: &Instance) -> Result<(), ApiError> {
     deployable(i)?;
     if i.status != status::ACTIVE {

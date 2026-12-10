@@ -778,35 +778,52 @@ async fn conn_url(id: i64) -> Result<Option<String>, String> {
         .map(|c| c.url))
 }
 
-/// instance.deploy: the default's whole `instance.deploy`. The Process plan travels with the order; on success the seed
-/// and the Processes are recorded in one transaction, also when the default stayed at its commit and only the Processes
-/// converged. A failure changes no record but the Operation, so clones keep the last seed.
-///
-/// Each run is one row of the Instance's deployment history; `origin` names who started it.
+const DEFAULT_AUTOMATIC_ORIGIN: &str = "auto";
+
+/// The Operation input identifies automatic development deploys as `auto`.
+pub(super) fn automatic_deploy_origin(i: &Instance) -> &'static str {
+    if i.is_default() {
+        DEFAULT_AUTOMATIC_ORIGIN
+    } else {
+        crate::db::deployments::origin::AUTOMATIC
+    }
+}
+
+/// Records an admitted deploy. Production deploys can be superseded until their runner claims them.
+pub(crate) async fn record_deploy(
+    i: &Instance,
+    commit: Option<&str>,
+    origin: &str,
+) -> crate::db::Result<crate::db::Operation> {
+    let input = json!({"instance_id": i.id, "commit": commit, "origin": origin});
+    if i.is_production() {
+        super::record_queued_deploy(&i.node, input).await
+    } else {
+        super::record(&i.node, DEPLOY, input).await
+    }
+}
+
+/// Runs the production release or the default's whole deploy action and records deployment history.
 pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: String) -> JobResult {
     let (i, p) = load(id).await?;
     let run = super::deployments::Run {
         instance_id: i.id,
         node: &i.node,
         kind: crate::db::deployments::kind::DEPLOY,
-        origin: &origin,
-        branch: if i.is_production() {
-            i.deployment_branch()
+        origin: if origin == DEFAULT_AUTOMATIC_ORIGIN {
+            crate::db::deployments::origin::AUTOMATIC
         } else {
-            i.branch.as_deref()
+            &origin
         },
+        branch: i.deployment_branch(),
         commit: commit.as_deref(),
-        from_commit: if i.is_production() {
-            i.release_live.as_deref()
-        } else {
-            i.seed_commit.as_deref()
-        },
+        from_commit: i.deployed_commit(),
     };
     let job = async {
         if i.is_production() {
             super::production::deploy(&state, &i, &p, commit.clone()).await
         } else {
-            deploy_default(&state, &i, &p, commit.clone()).await
+            deploy_default(&state, &i, &p, commit.clone(), &origin).await
         }
     };
     super::deployments::tracked(run, job).await
@@ -822,6 +839,7 @@ async fn deploy_default(
     i: &Instance,
     p: &Project,
     commit: Option<String>,
+    origin: &str,
 ) -> JobResult {
     let started = Instant::now();
     let id = i.id;
@@ -856,6 +874,7 @@ async fn deploy_default(
                 "source_token": source_token,
                 "branch": branch,
                 "commit": commit,
+                "origin": origin,
                 "application": application(&i, &p),
                 "php_index": php_index_policy(&i, &p),
                 "steps": steps,

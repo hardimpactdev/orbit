@@ -7,7 +7,7 @@ use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{deploy_steps::deployable, find, project_of, valid_commit};
+use super::{deploy_steps::production_deployable, find, project_of, valid_commit};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, data},
@@ -43,7 +43,7 @@ fn source_error(e: SourceError) -> ApiError {
 
 async fn production(id: &str) -> ApiResult<(Instance, String)> {
     let i = find(id).await?;
-    deployable(&i)?;
+    production_deployable(&i)?;
     let branch = i.deployment_branch().expect("deployable").to_owned();
     Ok((i, branch))
 }
