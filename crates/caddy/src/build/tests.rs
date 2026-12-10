@@ -431,6 +431,10 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
         json!({"method": "GET", "uri": "/api/v1/example/authorize"})
     );
     assert_eq!(
+        check["headers"]["request"]["set"]["Host"],
+        json!(["10.44.0.7:8080"])
+    );
+    assert_eq!(
         check["headers"]["request"]["set"]["X-Orbit-Forwarded-Peer"],
         json!(["{http.vars.client_ip}"])
     );

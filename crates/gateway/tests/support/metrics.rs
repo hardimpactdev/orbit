@@ -988,6 +988,15 @@ async fn metrics_grafana_authorization_requires_a_registered_peer_with_gateway_a
         .await
         .unwrap();
     forward(operator).await.assert_status(204);
+    forward(operator)
+        .header("Host", format!("{SERVING_IP}:8080"))
+        .await
+        .assert_status(204);
+    forward(operator)
+        .header("Host", "metrics.orbit")
+        .await
+        .assert_status(403)
+        .assert_json_path("error.code", "peer.origin_forbidden");
 
     let reply = app
         .post("/mcp")

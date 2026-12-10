@@ -29,8 +29,8 @@ pub fn console_uid() -> Option<u32> {
     std::fs::metadata("/dev/console").ok().map(|m| m.uid())
 }
 
-/// The uid of the local account `name`, or `None` when the Mac has none.
-pub fn user_uid(name: &str) -> Option<u32> {
+/// The `(uid, gid)` of the local account `name`, or `None` when the Mac has none.
+pub fn user_ids(name: &str) -> Option<(u32, u32)> {
     let name = CString::new(name).ok()?;
     let mut record = MaybeUninit::<libc::passwd>::uninit();
     let mut buffer: Vec<libc::c_char> = vec![0; 4096];
@@ -49,7 +49,12 @@ pub fn user_uid(name: &str) -> Option<u32> {
         return None;
     }
     // SAFETY: a non-null `found` points at `record`, which `getpwnam_r` filled.
-    Some(unsafe { (*found).pw_uid })
+    Some(unsafe { ((*found).pw_uid, (*found).pw_gid) })
+}
+
+/// The uid of the local account `name`, or `None` when the Mac has none.
+pub fn user_uid(name: &str) -> Option<u32> {
+    user_ids(name).map(|(uid, _)| uid)
 }
 
 /// Resolves a user's `PATH`, placing user-level package manager bin dirs ahead of `BREW_PATH`.
