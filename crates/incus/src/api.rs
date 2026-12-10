@@ -18,7 +18,7 @@ pub(crate) const API_FAILED: &str = "incus.api_failed";
 /// The code for a background operation that did not finish within the order's budget.
 pub(crate) const TIMEOUT: &str = "incus.operation_timeout";
 /// The largest answer read from Incus.
-const MAX_ANSWER: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ANSWER: usize = 4 * 1024 * 1024;
 /// How often the ready wait asks again, as `incus admin waitready` does.
 const READY_POLL: Duration = Duration::from_millis(500);
 
@@ -377,7 +377,7 @@ fn connect_in_root(
 }
 
 /// The status code of one HTTP answer's status line, such as 200 in `HTTP/1.0 200 OK`.
-fn status(raw: &[u8]) -> Option<u16> {
+pub(crate) fn status(raw: &[u8]) -> Option<u16> {
     let line = raw.split(|byte| *byte == b'\n').next()?;
     let line = std::str::from_utf8(line).ok()?;
     let mut parts = line.trim_end_matches('\r').split(' ');
@@ -388,7 +388,7 @@ fn status(raw: &[u8]) -> Option<u16> {
 }
 
 /// Parses one HTTP answer that holds an Incus envelope, and its `ETag`.
-fn parse(raw: &[u8]) -> Result<(Answer, Option<String>), String> {
+pub(crate) fn parse(raw: &[u8]) -> Result<(Answer, Option<String>), String> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

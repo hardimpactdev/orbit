@@ -114,7 +114,10 @@ pub use read::{Input as InstanceQuery, Readiness};
 pub use snapshot::snapshot_ensure;
 pub use snapshot::Input as SnapshotRequest;
 pub use volume::volume_ensure;
-pub use volume::Input as VolumeRequest;
+pub use volume::{
+    Input as VolumeRequest, PeerTls, VolumeCopyScope, VolumePushRefresh,
+    TLS_PIN_MISMATCH as VOLUME_TLS_PIN_MISMATCH,
+};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

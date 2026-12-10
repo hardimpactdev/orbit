@@ -294,23 +294,82 @@ fn fetch(
     }
 }
 
-/// Orbit's container settings: an isolated ID map, 4 CPUs, 8 GiB and 4,096 processes, for a create and a copy alike.
-fn settings() -> std::collections::BTreeMap<String, String> {
-    let mut config = release_settings();
-    config.insert("security.idmap.isolated".into(), "true".into());
-    config
-}
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const MAX_RELEASE_MEMORY_BYTES: u64 = 8 * GIB;
+const MIN_RELEASE_MEMORY_BYTES: u64 = 512 * MIB;
+const MAX_RELEASE_CPUS: usize = 4;
 
-/// The resource limits that apply to every release of an Instance.
-fn release_settings() -> std::collections::BTreeMap<String, String> {
+/// Orbit's development container settings: an isolated ID map, 4 CPUs, 8 GiB and 4,096 processes, for a create and a copy alike.
+fn settings() -> std::collections::BTreeMap<String, String> {
     [
         ("limits.cpu", "4"),
         ("limits.memory", "8GiB"),
         ("limits.processes", "4096"),
+        ("security.idmap.isolated", "true"),
     ]
     .into_iter()
     .map(|(key, value)| (key.into(), value.into()))
     .collect()
+}
+
+/// Computes production release container resource limits proportional to the host:
+/// - `limits.memory`: `min(8 GiB, floor(host_mem_bytes * 75 / 100))` floored at `512 MiB` when host RAM is known,
+///   falling back to `8GiB` only when host RAM detection is unavailable.
+/// - `limits.cpu`: `min(4, host_cpus).max(1)` when host CPU count is known, falling back to `4` otherwise.
+/// - `limits.processes`: `4096`.
+pub(crate) fn release_settings_for_host(
+    host_mem_bytes: Option<u64>,
+    host_cpus: Option<usize>,
+) -> std::collections::BTreeMap<String, String> {
+    let memory = match host_mem_bytes {
+        Some(bytes) => {
+            let scaled = u64::try_from(u128::from(bytes) * 75 / 100).unwrap_or(u64::MAX);
+            let capped_mib = scaled.clamp(MIN_RELEASE_MEMORY_BYTES, MAX_RELEASE_MEMORY_BYTES) / MIB;
+            if capped_mib.is_multiple_of(1024) {
+                format!("{}GiB", capped_mib / 1024)
+            } else {
+                format!("{capped_mib}MiB")
+            }
+        }
+        None => "8GiB".to_owned(),
+    };
+    let cpu = match host_cpus {
+        Some(cpus) => cpus.clamp(1, MAX_RELEASE_CPUS).to_string(),
+        None => MAX_RELEASE_CPUS.to_string(),
+    };
+    [
+        ("limits.cpu".to_owned(), cpu),
+        ("limits.memory".to_owned(), memory),
+        ("limits.processes".to_owned(), "4096".to_owned()),
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn parse_mem_total_bytes(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|raw| raw.parse().ok())?;
+    kib.checked_mul(1024).filter(|&bytes| bytes > 0)
+}
+
+fn host_mem_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_mem_total_bytes(&meminfo)
+}
+
+fn host_cpus() -> Option<usize> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get)
+}
+
+/// The resource limits that apply to every production release container of an Instance.
+fn release_settings() -> std::collections::BTreeMap<String, String> {
+    release_settings_for_host(host_mem_bytes(), host_cpus())
 }
 
 /// Makes the container from the Instance image in the flavor's project, with [`settings`] and `config`, and a 40 GiB root
@@ -1349,5 +1408,62 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&fail.stderr)
         );
+    }
+
+    #[test]
+    fn release_settings_cap_memory_and_cpu_proportionally_to_host() {
+        // 1.8 GiB (1843 MiB) / 2 CPU small web host: floor(1843 MiB * 75%) = 1382 MiB, 2 CPU.
+        let small = release_settings_for_host(Some(1843 * MIB), Some(2));
+        assert_eq!(
+            small.get("limits.memory").map(String::as_str),
+            Some("1382MiB")
+        );
+        assert_eq!(small.get("limits.cpu").map(String::as_str), Some("2"));
+        assert_eq!(
+            small.get("limits.processes").map(String::as_str),
+            Some("4096")
+        );
+
+        // 7.7 GiB (7884 MiB) / 4 CPU mid host: floor(7884 MiB * 75%) = 5913 MiB, 4 CPU.
+        let mid = release_settings_for_host(Some(7884 * MIB), Some(4));
+        assert_eq!(
+            mid.get("limits.memory").map(String::as_str),
+            Some("5913MiB")
+        );
+        assert_eq!(mid.get("limits.cpu").map(String::as_str), Some("4"));
+
+        // 32 GiB / 16 CPU large host: capped at 8GiB and 4 CPU.
+        let large = release_settings_for_host(Some(32 * GIB), Some(16));
+        assert_eq!(large.get("limits.memory").map(String::as_str), Some("8GiB"));
+        assert_eq!(large.get("limits.cpu").map(String::as_str), Some("4"));
+
+        // Tiny host (400 MiB / 1 CPU, and 512 MiB / 0 CPU): memory floored at 512MiB, CPU floored at 1.
+        let tiny = release_settings_for_host(Some(400 * MIB), Some(1));
+        assert_eq!(
+            tiny.get("limits.memory").map(String::as_str),
+            Some("512MiB")
+        );
+        assert_eq!(tiny.get("limits.cpu").map(String::as_str), Some("1"));
+        let zero_cpu = release_settings_for_host(Some(512 * MIB), Some(0));
+        assert_eq!(
+            zero_cpu.get("limits.memory").map(String::as_str),
+            Some("512MiB")
+        );
+        assert_eq!(zero_cpu.get("limits.cpu").map(String::as_str), Some("1"));
+
+        // Unknown host detection falls back to existing 8GiB / 4 CPU defaults.
+        let unknown = release_settings_for_host(None, None);
+        assert_eq!(
+            unknown.get("limits.memory").map(String::as_str),
+            Some("8GiB")
+        );
+        assert_eq!(unknown.get("limits.cpu").map(String::as_str), Some("4"));
+
+        // `/proc/meminfo` parsing extracts MemTotal in bytes.
+        assert_eq!(
+            parse_mem_total_bytes("MemTotal:        1887436 kB\nMemFree: 500000 kB\n"),
+            Some(1_887_436 * 1024)
+        );
+        assert_eq!(parse_mem_total_bytes("MemFree: 500000 kB\n"), None);
     }
 }

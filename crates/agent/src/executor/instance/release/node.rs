@@ -2030,11 +2030,43 @@ fn mirror_holds(
     ))
 }
 
+/// Stamp written at the root of a stripped production workspace (when `.git` is absent)
+/// so readiness verification can confirm the deployed commit.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "written by split-deploy workspace staging in the next slice"
+    )
+)]
+pub(crate) const ORBIT_RELEASE_STAMP_FILE: &str = ".orbit-release";
+
+/// Formats the `.orbit-release` stamp written into a stripped production workspace.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "written by split-deploy workspace staging in the next slice"
+    )
+)]
+pub(crate) fn format_release_stamp(commit: &str, instance_id: u64) -> String {
+    format!("commit={commit}\ninstance_id={instance_id}\n")
+}
+
 /// Starts the web server and checks revision, storage link, PHP extensions, and web unit active state in one exec.
-const READY_CHECK_SCRIPT: &str = r#"sha=$1; app=$2; check_links=$3; web=$4
+/// When `/srv/workspace/.git` exists, revision comes from `git rev-parse HEAD`; when `.git` is absent
+/// (stripped split-deploy web workspace), revision comes from `/srv/workspace/.orbit-release`.
+const READY_CHECK_SCRIPT: &str = r#"sha=$1; app=$2; check_links=$3; web=$4; ws=${5:-/srv/workspace}
 systemctl start -- "$web"
-head=$(runuser -u agent -- git -C /srv/workspace --no-replace-objects rev-parse HEAD)
-if [ "$head" != "$sha" ]; then echo "READY_ERR:revision" >&2; exit 11; fi
+if [ -d "$ws/.git" ]; then
+  head=$(runuser -u agent -- git -C "$ws" --no-replace-objects rev-parse HEAD)
+  if [ "$head" != "$sha" ]; then echo "READY_ERR:revision" >&2; exit 11; fi
+elif [ -f "$ws/.orbit-release" ] && [ ! -L "$ws/.orbit-release" ]; then
+  head=$(awk 'substr($0, 1, 7) == "commit=" { print substr($0, 8); exit }' "$ws/.orbit-release")
+  if [ -z "$head" ] || [ "$head" != "$sha" ]; then echo "READY_ERR:revision:stamp_mismatch" >&2; exit 11; fi
+else
+  echo "READY_ERR:revision:missing_stamp" >&2; exit 11
+fi
 if [ "$check_links" = "1" ]; then
   l="$app/public/storage"
   if [ -L "$l" ] && [ ! -e "$l" ]; then echo "READY_ERR:storage_link" >&2; exit 12; fi
@@ -3764,5 +3796,121 @@ mod tests {
         assert!(ws.join("apps/web/node_modules/pkg/a.js").exists());
         assert!(ws.join("apps/web/bootstrap/cache/packages.php").exists());
         assert!(!ws.join("apps/web/untracked.tmp").exists());
+    }
+
+    #[test]
+    fn ready_check_script_verifies_git_head_and_orbit_release_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_stub("systemctl", "#!/bin/sh\nexit 0\n");
+        write_stub("php", "#!/bin/sh\nexit 0\n");
+        write_stub(
+            "runuser",
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+        );
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_ready = |ws: &Path, expected_sha: &str| {
+            std::process::Command::new("bash")
+                .env("PATH", &path_env)
+                .args([
+                    "-euc",
+                    READY_CHECK_SCRIPT,
+                    "bash",
+                    expected_sha,
+                    ws.to_str().unwrap(),
+                    "0",
+                    "orbit-web.service",
+                    ws.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run READY_CHECK_SCRIPT")
+        };
+
+        // 1) Workspace with `.git`: matching HEAD passes, mismatched HEAD exits 11 with READY_ERR:revision.
+        let git_ws = dir.path().join("git-ws");
+        fs::create_dir_all(&git_ws).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&git_ws)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@orbit.test"]);
+        git(&["config", "user.name", "Orbit Test"]);
+        fs::write(git_ws.join("index.php"), "<?php\n").unwrap();
+        git(&["add", "index.php"]);
+        git(&["commit", "-q", "-m", "init"]);
+        let head_sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+        let wrong_sha = "f".repeat(40);
+        assert_ne!(head_sha, wrong_sha);
+
+        let ok_git = run_ready(&git_ws, &head_sha);
+        assert!(
+            ok_git.status.success(),
+            "expected .git match to pass: {}",
+            String::from_utf8_lossy(&ok_git.stderr)
+        );
+
+        let bad_git = run_ready(&git_ws, &wrong_sha);
+        assert_eq!(bad_git.status.code(), Some(11));
+        assert!(
+            String::from_utf8_lossy(&bad_git.stderr).contains("READY_ERR:revision"),
+            "{}",
+            String::from_utf8_lossy(&bad_git.stderr)
+        );
+
+        // 2) Stripped workspace (no `.git`) with valid `.orbit-release` stamp passes.
+        let stamped_ws = dir.path().join("stamped-ws");
+        fs::create_dir_all(&stamped_ws).unwrap();
+        let stamp = format_release_stamp(&head_sha, 42);
+        assert_eq!(stamp, format!("commit={head_sha}\ninstance_id=42\n"));
+        fs::write(stamped_ws.join(ORBIT_RELEASE_STAMP_FILE), &stamp).unwrap();
+
+        let ok_stamp = run_ready(&stamped_ws, &head_sha);
+        assert!(
+            ok_stamp.status.success(),
+            "expected valid .orbit-release to pass: {}",
+            String::from_utf8_lossy(&ok_stamp.stderr)
+        );
+
+        // 3) Stripped workspace with mismatched `.orbit-release` fails cleanly.
+        let bad_stamp = run_ready(&stamped_ws, &wrong_sha);
+        assert_eq!(bad_stamp.status.code(), Some(11));
+        let stderr = String::from_utf8_lossy(&bad_stamp.stderr);
+        assert!(
+            stderr.contains("READY_ERR:revision:stamp_mismatch"),
+            "{stderr}"
+        );
+
+        // 4) Stripped workspace with missing `.orbit-release` fails cleanly.
+        let empty_ws = dir.path().join("empty-ws");
+        fs::create_dir_all(&empty_ws).unwrap();
+        let missing_stamp = run_ready(&empty_ws, &head_sha);
+        assert_eq!(missing_stamp.status.code(), Some(11));
+        let stderr = String::from_utf8_lossy(&missing_stamp.stderr);
+        assert!(
+            stderr.contains("READY_ERR:revision:missing_stamp"),
+            "{stderr}"
+        );
     }
 }

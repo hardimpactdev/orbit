@@ -779,6 +779,17 @@ mod tests {
             "DROP TABLE gateway_releases".to_owned(),
             "DROP TABLE gateway_fleet_rollout".to_owned(),
             "DROP TABLE gateway_release_automation".to_owned(),
+            "DROP TABLE capacity_reservations".to_owned(),
+            "CREATE TABLE capacity_reservations (
+                operation_id TEXT PRIMARY KEY,
+                node TEXT NOT NULL,
+                instance_id INTEGER NOT NULL,
+                ram INTEGER NOT NULL,
+                pool INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )"
+            .to_owned(),
+            "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
@@ -893,12 +904,30 @@ mod tests {
             .statement()
             .await
             .unwrap();
+            crate::db::sql(
+                "INSERT INTO capacity_reservations (operation_id, node, instance_id, ram, pool, created_at)
+                 VALUES ('op-legacy', 'n1', 7, 1024, 2048, 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
             assert_ne!(schema().await, fresh);
 
             migrate().await.unwrap();
             let adopted = schema().await;
             assert!(!adopted.contains("caddy_backups"));
             assert_eq!(adopted, fresh);
+            let preserved = crate::db::capacity::of_node("op-legacy", "n1")
+                .await
+                .unwrap();
+            assert_eq!(
+                preserved,
+                Some(crate::db::capacity::Held {
+                    ram: 1024,
+                    pool: 2048,
+                })
+            );
             let ran: Vec<String> = crate::db::sql("SELECT migration FROM migrations ORDER BY migration")
                 .unwrap()
                 .select()
