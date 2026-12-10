@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify};
 pub use build::Base;
 pub use client::Admin;
 pub use site::{Dial, Site};
-pub use state::{Authority, Listener, State};
+pub use state::{Authority, Listener, MetricsListener, State};
 
 /// How a change reached Caddy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -376,6 +376,17 @@ impl Caddy {
         };
         let touched = state.sites_of(instance_id);
         held.commit(state, &touched).await
+    }
+
+    /// Applies or removes the read-only metrics listener under the Caddy state lock.
+    pub async fn set_metrics_listener(
+        &self,
+        listener: Option<MetricsListener>,
+    ) -> Result<Applied, String> {
+        let mut held = self.hold().await?;
+        let mut state = held.state().clone();
+        state.metrics_listener = listener;
+        held.commit(state, &[]).await
     }
 
     /// Sets Reverb's listener for Instances (`None` once the websocket role goes).

@@ -15,6 +15,7 @@ pub(crate) mod instance;
 mod instance_lock;
 pub mod journal;
 pub mod logs;
+mod metrics;
 pub mod node_remove;
 mod node_setup;
 mod ping;
@@ -99,6 +100,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CLUSTER_ROUTER_PROBE => {
             route::probe_cluster(ctx, &req.params).map_err(ActionError::from)
         }
+        action::METRICS_EXPORTER_CONVERGE => metrics::converge(ctx, &req.params),
+        action::METRICS_EXPORTER_REMOVE => metrics::remove(ctx).map_err(ActionError::from),
+        action::METRICS_CADDY_CONFIGURE => metrics::configure_caddy(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => {
             route::converge(ctx, &req.params).map_err(ActionError::from)
         }

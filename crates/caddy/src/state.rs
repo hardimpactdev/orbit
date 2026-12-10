@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
+pub use orbit_proto::metrics::{
+    CADDY_METRICS_PORT as METRICS_PORT, CaddyMetricsListener as MetricsListener,
+};
+
 use serde::{Deserialize, Serialize};
 
 use super::config::KeyPair;
@@ -33,6 +37,8 @@ pub struct State {
     pub wake_at: BTreeMap<u64, chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub websocket: Websocket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_listener: Option<MetricsListener>,
 }
 
 /// The websocket role's servers.
@@ -97,6 +103,26 @@ impl State {
             .collect()
     }
 
+    /// The IPv4 upstreams of routed, awake web Instances, keyed by Instance id.
+    pub fn metrics_instances(&self) -> BTreeMap<u64, Ipv4Addr> {
+        self.sites
+            .values()
+            .filter_map(|site| {
+                let id = site.instance()?;
+                if self.sleeping.contains_key(&id) {
+                    return None;
+                }
+                let address = self.idle_address(site)?;
+                let ip = if site.release.is_some() {
+                    address.rsplit_once(':')?.0
+                } else {
+                    address
+                };
+                Some((id, ip.parse().ok()?))
+            })
+            .collect()
+    }
+
     /// A routed site's current container address, before any sleep swap.
     pub fn idle_address<'a>(&'a self, site: &'a Site) -> Option<&'a str> {
         let id = site.instance()?;
@@ -120,6 +146,10 @@ mod tests {
         let mut state = State::default();
         state.releases.insert(12, Dial::http("10.0.0.5:8080"));
         state.sleeping.insert(7, Dial::unix("/run/orbit/wake.sock"));
+        state.metrics_listener = Some(MetricsListener {
+            scraper: Ipv4Addr::new(10, 0, 0, 2),
+            port: METRICS_PORT,
+        });
         state.write(&path).unwrap();
         assert_eq!(State::read(&path).unwrap(), state);
         use std::os::unix::fs::PermissionsExt as _;

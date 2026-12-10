@@ -114,6 +114,13 @@ sequenceDiagram
       Note over GW,B: Converge VPN and private DNS
     end
     alt every step passes
+      opt Metrics stack is ready and the Linux node has a WireGuard address
+        GW->>B: Metrics post-converge hook · metrics.exporter_converge
+        B->>N: Converge the native exporter
+        N-->>B: Journaled exporter receipt
+        B-->>GW: Deliver receipt
+        %%> - automatically enrolls the node in host mode, preserves an external selection, and logs hook failures without failing enrollment
+      end
       Note over GW: Finish node.add<br/>succeeded · version · roles_added
       %%> Result:
       %%> - marks `node.add` as `succeeded` with `result` containing `version`, `bootstrap`, `setup`, `roles_added`, `vpn`, and `timings_ms`

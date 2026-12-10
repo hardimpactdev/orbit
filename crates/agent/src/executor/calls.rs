@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan,
-    DockerProcessState, FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply,
-    QueryRows, SampleNodeMetrics, ScheduleLogs, ScheduleLogsReply, SchemaTables, TableNames,
-    TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebMetrics,
-    WebsocketHealth,
+    CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
+    DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
+    ProcessLogs, ProcessLogsReply, QueryRows, SampleNodeMetrics, ScheduleLogs, ScheduleLogsReply,
+    SchemaTables, TableNames, TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan,
+    ToolScanReply, WebMetrics, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -49,6 +49,13 @@ impl Handler for Calls {
 
     async fn web_metrics(&self, call: WebMetrics) -> Result<String, String> {
         super::web_metrics::read(&self.0, call).await
+    }
+
+    async fn caddy_metrics_discovery(
+        &self,
+        _: CaddyMetricsDiscovery,
+    ) -> Result<Option<orbit_proto::metrics::CaddyMetricsTargets>, String> {
+        super::metrics::caddy_targets(&self.0).await
     }
 
     fn cancel_order(&self, call: CancelOrder) -> Result<CancelOrderReply, String> {

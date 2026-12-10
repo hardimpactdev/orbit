@@ -12,7 +12,7 @@ commands:
   - metrics:grafana:authorize
   - metrics:scrape
   - metrics:task-insights
-chart: metrics/manage
+chart: metrics/exporter-enable
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]
@@ -148,4 +148,168 @@ cases:
             operation:
               - {path: kind, equals: metrics.exporter_disable}
               - {path: status, equals: succeeded}
+    expect: []
+
+  - id: native-and-external-exporters-with-direct-discovery
+    batch: service-fleet
+    exclusive: true
+    timeout: 1800
+    covers:
+      - "PUT /api/v1/metrics/exporters/{node} defaults to host mode with a native exporter and cAdvisor on Docker nodes"
+      - "PUT /api/v1/metrics/exporters/{node} probes an independently managed external exporter"
+      - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
+      - "DELETE /api/v1/metrics clears the Caddy metrics listener"
+    summary: Verify native and external exporters, direct scraping, and hibernation-safe discovery.
+    setup:
+      - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          save: {data.wireguard_ip: dev_ip}
+          expect: {status: 200}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save: {data.wireguard_ip: prod_ip}
+          expect: {status: 200}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: "."}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - node_sh:
+          on: app-dev
+          cmd: "printf '%s' '${inst.id}'"
+          save_stdout: instance_label
+    act:
+      - api:
+          method: PUT
+          path: metrics/exporters/app-dev
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: metrics
+          body: {node: app-dev}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/converge
+          body: {roles: [app-prod]}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: metrics/status
+          expect:
+            status: 200
+            json:
+              - {path: data.exporters.0.node, equals: app-dev}
+              - {path: data.exporters.0.mode, equals: host}
+              - {path: data.exporters.0.port, equals: 9100}
+              - {path: data.exporters.0.node_exporter, equals: running}
+              - {path: data.exporters.0.cadvisor, equals: running}
+              - {path: data.exporters.1.node, equals: app-prod}
+              - {path: data.exporters.1.mode, equals: host}
+              - {path: data.exporters.1.node_exporter, equals: running}
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                contains: {targets: ["${dev_ip}:9100"], labels: {job: node_exporter, node: app-dev}}
+              - path: ""
+                contains: {targets: ["${dev_ip}:19102"], labels: {job: cadvisor, node: app-dev}}
+              - path: ""
+                contains: {targets: ["${dev_ip}:19101"], labels: {job: caddy, node: app-dev, __metrics_path__: /metrics}}
+              - path: ""
+                contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            set -eo pipefail;
+            curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19101/metrics | grep '^# HELP ' >/dev/null;
+            curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19101/frankenphp/${inst.id} | grep '^# HELP ' >/dev/null;
+            test "$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 5 http://${dev_ip}:19101/config/)" = 404
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            if curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19101/metrics; then exit 1; fi
+      - api:
+          method: POST
+          path: "instances/${inst.id}/sleep"
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                not_contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
+      - api:
+          method: DELETE
+          path: metrics/exporters/app-prod
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemd-run --unit=orbit-proof-external-exporter
+            /usr/bin/prometheus-node-exporter --web.listen-address=${prod_ip}:19103 &&
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused --retry-delay 1
+            --max-time 2 http://${prod_ip}:19103/metrics -o /dev/null
+      - api:
+          method: PUT
+          path: metrics/exporters/app-prod
+          body: {mode: external, port: 19103}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                contains: {targets: ["${prod_ip}:19103"], labels: {job: node_exporter, node: app-prod}}
+      - api:
+          method: DELETE
+          path: metrics/exporters/app-prod
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-prod
+          cmd: systemctl is-active --quiet orbit-proof-external-exporter.service && systemctl stop orbit-proof-external-exporter.service
+      - api:
+          method: DELETE
+          path: metrics
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            if curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:19101/metrics; then exit 1; fi;
+            curl --noproxy '*' -fsS --max-time 5 http://${dev_ip}:9100/metrics | grep '^# HELP ' >/dev/null
+      - api:
+          method: DELETE
+          path: metrics/exporters/app-dev
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
     expect: []

@@ -48,6 +48,30 @@ pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) 
     }
 }
 
+/// Dispatches post-converge hooks without changing the node Operation's outcome.
+pub async fn node_converged(node: &str) {
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!(
+                node,
+                "could not read enabled extensions after node convergence"
+            );
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.node_converged(node).await {
+            tracing::warn!(
+                node,
+                extension = extension.slug(),
+                code = error.code,
+                "node converge hook failed"
+            );
+        }
+    }
+}
+
 /// Reconciles runtime state of enabled extensions after node roles change.
 pub async fn reconcile_enabled_runtimes() {
     let enabled = match crate::db::extensions::enabled().await {

@@ -5,7 +5,13 @@ openapi: "/openapi.json GET /api/v1/metrics/discovery"
 description: "Discover active Prometheus HTTP Service Discovery scrape targets."
 ---
 
-Return active Prometheus HTTP Service Discovery scrape targets for the fleet, including enabled node exporters, Caddy, FrankenPHP, and task delivery insights.
+Return Prometheus HTTP Service Discovery target groups to the Metrics node's WireGuard identity.
+
+Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when its Process is registered and active. Online host nodes with the Caddy metrics listener publish direct targets on port `19101`. The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance. FrankenPHP groups also carry `orbit_instance`.
+
+External exporters appear while their WireGuard address matches, even when the agent is offline. Docker and external selections keep their existing web scrape relay targets. Task insights are served by the Gateway.
+
+<div className="flow-at" data-chart="metrics/discovery"></div>
 
 ```bash
 curl -s "$GATEWAY/api/v1/metrics/discovery"
@@ -21,5 +27,5 @@ curl -s "$GATEWAY/api/v1/metrics/discovery"
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`, `metrics.scraper_required` | The request fails peer authentication or comes from a different node than the Metrics stack. |
 | `409` | `extension.disabled` | The `metrics` switch is off. |

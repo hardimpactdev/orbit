@@ -8,8 +8,12 @@ mod store;
 mod task_insights;
 mod workload;
 
+use std::{future::Future, pin::Pin};
+
 use laravel::db::Migrations;
-use orbit_extension::{Api, EncryptedColumn, EncryptedTable, Extension, Registry};
+use orbit_extension::{
+    Api, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
+};
 
 const SLUG: &str = "metrics";
 const DISCOVERY_PATH: &str = "/metrics/discovery";
@@ -72,6 +76,22 @@ impl Extension for Metrics {
             AUTHORIZE_PATH,
             api::authorize,
         );
+    }
+
+    fn node_converged<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> Pin<Box<dyn Future<Output = HostResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let host = laravel::resolve::<dyn Host>().await.map_err(|_| {
+                Refusal::new(
+                    500,
+                    "metrics.host_unavailable",
+                    "The Metrics host is unavailable.",
+                )
+            })?;
+            exporters::auto_enroll(&*host, node).await
+        })
     }
 
     fn reserved_route_labels(&self) -> &'static [&'static str] {

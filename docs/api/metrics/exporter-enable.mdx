@@ -5,7 +5,7 @@ openapi: "/openapi.json PUT /api/v1/metrics/exporters/{node}"
 description: "Enable Metrics exporters on a fleet node."
 ---
 
-Enable Docker exporters or register an existing `node_exporter` for Prometheus service discovery. Both modes use the node's WireGuard address.
+Install the native `node_exporter` on an online Linux node. Orbit also runs cAdvisor when Docker is reachable. Exporters use the node's WireGuard address.
 
 ```bash
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
@@ -21,10 +21,14 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `mode` | string | Defaults to `docker`, which starts `node_exporter` on port `19100` and cAdvisor on port `19102`. Docker mode requires an online Linux node with Docker. Use `external` for an existing exporter on any node with a WireGuard address, including agentless nodes. |
-| `port` | integer | Optional in external mode. Accepts `1` through `65535` and defaults to `9100`. |
+| `mode` | string | `host` (default) manages the native service and optional cAdvisor. `external` registers an existing exporter. `docker` manages the legacy `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
+| `port` | integer | Defaults to `9100` for `host` and `external`. Host mode reserves `19100`, `19101`, and `19102` for other Metrics listeners. Docker mode uses its fixed ports. |
 
-The Gateway probes the external exporter's `/metrics` endpoint before saving the selection or removing previous Docker exporters. The endpoint must respond with HTTP `200` and a `text/plain` or `application/openmetrics-text` content type. If the probe fails, the Operation fails with `metrics.exporter_not_running`.
+The Gateway probes the external exporter's `/metrics` endpoint before saving the selection. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
+
+Switching a Docker selection to host mode removes the legacy Docker `node_exporter` after the native service converges. Orbit keeps a running cAdvisor on Docker nodes. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
+
+<div className="flow-at" data-chart="metrics/exporter-enable"></div>
 
 ## Behavior
 
@@ -40,5 +44,5 @@ The Gateway probes the external exporter's `/metrics` endpoint before saving the
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Node not found. |
 | `409` | `extension.disabled` or `operation.target_busy` | The `metrics` switch is off, or another Operation holds the node. |
-| `409` | `metrics.node_unavailable` | The node has no WireGuard address or fails Docker mode's online Linux requirement. |
-| `422` | `validation.failed` | Malformed JSON, an unknown field or mode, an invalid port, or a port supplied in Docker mode. |
+| `409` | `metrics.node_unavailable` | The node has no WireGuard address or fails the online Linux requirement for a managed exporter. |
+| `422` | `validation.failed` | Malformed JSON, an unknown field or mode, an invalid port, a reserved host port, or a port supplied in Docker mode. |

@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% command: metrics:exporter:enable
+  %% kind: metrics.exporter_enable
+  autonumber
+  participant C as HTTP / MCP
+  participant G as Gateway · Metrics
+  participant N as Target node
+  participant D as Docker Engine
+  C->>G: Enable exporters for node
+  G-->>C: 202 Accepted · Operation ID
+  alt host (default)
+    G->>N: Sealed metrics.exporter_converge order
+    Note over N: Install prometheus-node-exporter without recommends<br/>Enable the systemd service on WireGuard port 9100
+    opt Metrics stack ready and node serves Routes
+      Note over N: Load orbit_metrics in Caddy via its admin socket<br/>Allow only the scraper's WireGuard IP on port 19101
+    end
+    N->>D: Ping Docker socket
+    N-->>G: Journaled receipt · Docker and Caddy availability
+    opt Docker is reachable
+      G->>N: Reconcile Docker Processes through sealed orders
+      N->>D: Keep or create cAdvisor on port 19102
+      N->>D: Remove the legacy Docker node_exporter if present
+    end
+  else external
+    G->>N: Probe HTTP /metrics on the registered WireGuard address
+    N-->>G: Prometheus or OpenMetrics text
+  else docker
+    G->>N: Converge legacy node_exporter and cAdvisor Processes
+    N->>D: Reconcile both containers
+  end
+  Note over G: Record the exporter selection and settle the Operation

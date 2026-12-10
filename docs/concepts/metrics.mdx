@@ -1,26 +1,29 @@
 ---
 title: "Metrics"
-description: "Gateway extension running Prometheus and Grafana as managed Docker Processes with HTTP Service Discovery, Caddy and FrankenPHP scraping, WireGuard Grafana auth, and NATS node metrics."
+description: "Prometheus and Grafana with native node exporters, HTTP Service Discovery, and WireGuard scrapes."
 ---
 
-**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) with its own runtime switch, independent of [`analytics`](/concepts/analytics). It deploys Prometheus and Grafana as managed Docker [Processes](/concepts/processes) (via `bollard`)—never as a core node role—and scrapes fleet nodes, Caddy, FrankenPHP, and task delivery insights through the Gateway.
-
-## Architecture
-
-- **Managed Docker Processes:** [`metrics:enable`](/api/metrics/enable) deploys Prometheus and Grafana as Docker Processes on the target node. [`metrics:disable`](/api/metrics/disable) removes the stack cleanly.
-- **Prometheus HTTP Service Discovery:** Prometheus discovers active scrape targets dynamically from [`metrics:discovery`](/api/metrics/discovery) (`GET /api/v1/metrics/discovery`).
-- **Caddy and FrankenPHP scraping:** [`metrics:scrape`](/api/metrics/scrape) scrapes managed Caddy and FrankenPHP web servers through the Gateway over NATS.
-- **Per-node exporters:** Enable or disable node exporters per fleet node with [`metrics:exporter:enable`](/api/metrics/exporter-enable) and [`metrics:exporter:disable`](/api/metrics/exporter-disable).
-- **WireGuard Grafana auth:** [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) verifies a WireGuard peer's Grafana access (`204` or `403`). Inspect or rotate the Grafana administrator password with [`metrics:credentials`](/api/metrics/credentials) and [`metrics:credentials:reset`](/api/metrics/credentials-reset) (covered by `APP_KEY` rotation while disabled).
-- **Node resource metrics:** [`node:metrics`](/api/node/metrics) (`GET /api/v1/nodes/{node}/metrics`) reads live node CPU, memory, disk, and network usage over NATS KV and Core NATS Request/Reply.
+**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) that runs Prometheus and Grafana as managed Docker [Processes](/concepts/processes). Prometheus uses the Gateway's HTTP Service Discovery feed to find exporters on the fleet.
 
 ## Node exporter modes
 
-Docker mode deploys `node_exporter` on port `19100` and cAdvisor on port `19102` on an online Linux node with Docker. External mode registers an existing `node_exporter` on the node's WireGuard address. Set `"mode": "external"` and supply `port` if the exporter listens on a port other than `9100`.
+| Mode | Exporters |
+| --- | --- |
+| `host` (default) | Native `prometheus-node-exporter` on WireGuard port `9100`. Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. Requires an online Linux agent. |
+| `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
+| `docker` | Legacy Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
-Prometheus discovers external exporters whose registered WireGuard address still matches, even when the node has no online Orbit agent. Online nodes can also expose Caddy and FrankenPHP metrics through the Gateway in either mode.
+When the Metrics stack is ready, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Existing external selections stay in place. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To move a legacy Docker selection to host mode, enable it again after upgrading the agent.
 
-Disabling an external exporter removes it from service discovery. The exporter keeps running on the node.
+<div className="flow-at" data-chart="metrics/exporter-enable"></div>
+
+## Scrape paths
+
+Prometheus scrapes host exporters over WireGuard. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. It serves Caddy at `/metrics` and each awake routed Instance at `/frankenphp/<id>`. Scrapes stay off the application's public routes and exclude hibernating Instances. The Gateway's [scrape relay](/api/metrics/scrape) remains available for legacy Docker and external selections during rollout.
+
+Enabling the stack refreshes its scraper address on host nodes that serve Routes. Disabling the stack clears the Caddy metrics listeners and keeps the selected node exporters. [`node:metrics`](/api/node/metrics) continues to serve the node's own resource samples.
+
+<div className="flow-at" data-chart="metrics/discovery"></div>
 
 ## Endpoints
 

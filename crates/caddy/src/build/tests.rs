@@ -516,3 +516,87 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
             .is_none()
     );
 }
+
+#[test]
+fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_instances() {
+    let mut state = state(&[
+        json!({"id": 1, "domain": "dev.orbit", "publication": "private",
+            "instance_id": 7, "upstream": "http://10.0.0.7:8080"}),
+        json!({"id": 2, "domain": "alias.orbit", "publication": "private",
+            "instance_id": 7, "upstream": "http://10.0.0.7:8080"}),
+        json!({"id": 3, "domain": "sleeping.orbit", "publication": "private",
+            "instance_id": 8, "upstream": "http://10.0.0.8:8080"}),
+        json!({"id": 4, "domain": "live.prod", "publication": "private", "release": 9}),
+        json!({"id": 5, "domain": "sleeping.prod", "publication": "private", "release": 10}),
+        json!({"id": 6, "domain": "pending.prod", "publication": "private", "release": 11}),
+        json!({"id": 7, "domain": "proxy.orbit", "publication": "private",
+            "upstream": "http://10.0.0.13:8080"}),
+    ]);
+    for id in [9, 10, 12] {
+        state
+            .releases
+            .insert(id, Dial::http(format!("10.0.0.{id}:8080")));
+    }
+    for id in [8, 10] {
+        state
+            .sleeping
+            .insert(id, Dial::unix("/run/orbit/wake.sock"));
+    }
+    let base = base(80, 443);
+    assert!(
+        !config(&base, &state)
+            .apps
+            .http
+            .servers
+            .contains_key(METRICS)
+    );
+    state.metrics_listener = Some(MetricsListener {
+        scraper: "10.44.0.12".parse().unwrap(),
+        port: crate::state::METRICS_PORT,
+    });
+    let config = json_of(&config(&base, &state));
+    let servers = &config["apps"]["http"]["servers"];
+    assert_eq!(
+        servers[METRICS],
+        json!({
+            "listen": [":19101"],
+            "automatic_https": {"disable": true},
+            "routes": [
+                {
+                    "match": [{"not": [{"remote_ip": {"ranges": ["10.44.0.12/32"]}}]}],
+                    "handle": [{"handler": "static_response", "abort": true}]
+                },
+                {
+                    "match": [{"path": ["/metrics"]}],
+                    "handle": [{"handler": "metrics"}],
+                    "terminal": true
+                },
+                {
+                    "match": [{"path": ["/frankenphp/7"]}],
+                    "handle": [
+                        {"handler": "rewrite", "uri": "/metrics"},
+                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.7:19180"}]}
+                    ],
+                    "terminal": true
+                },
+                {
+                    "match": [{"path": ["/frankenphp/9"]}],
+                    "handle": [
+                        {"handler": "rewrite", "uri": "/metrics"},
+                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.9:19180"}]}
+                    ],
+                    "terminal": true
+                },
+                {
+                    "handle": [{"handler": "static_response", "status_code": 404}],
+                    "terminal": true
+                }
+            ]
+        })
+    );
+    assert!(servers[SITES]["automatic_https"].is_null());
+    assert_eq!(
+        config["admin"]["listen"],
+        "unix//run/orbit-caddy/admin.sock"
+    );
+}

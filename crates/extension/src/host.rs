@@ -14,7 +14,10 @@ use orbit_proto::{
 };
 use uuid::Uuid;
 
-use crate::{Refusal, live::PendingEvent};
+use crate::{
+    CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged, Refusal,
+    live::PendingEvent,
+};
 
 /// The result of a Host call, including the core family's refusal.
 pub type HostResult<T> = Result<T, Refusal>;
@@ -689,6 +692,25 @@ pub trait Host: Send + Sync + 'static {
         &'a self,
         process: &'a ProcessFacts,
     ) -> BoxFuture<'a, HostResult<Option<String>>>;
+    /// Applies the node's native host exporter and optional Caddy listener.
+    fn metrics_exporter_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: ExporterConverge,
+    ) -> BoxFuture<'a, HostResult<ExporterConverged>>;
+    /// Removes the node's native exporter configuration and Caddy listener.
+    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>>;
+    /// Updates the Caddy listener for a different scraper or removes it.
+    fn metrics_caddy_configure<'a>(
+        &'a self,
+        node: &'a str,
+        listener: Option<CaddyMetricsListener>,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+    /// Reads the listener and paths that the node's Caddy currently serves.
+    fn metrics_caddy_targets<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
     /// Awake, active web Instances whose metrics can be scraped on a node.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// Reads the resource sample recorded in node state or takes a new sample from the agent.

@@ -7,7 +7,7 @@ use orbit_extension::{
 };
 
 use crate::{
-    SLUG, grafana, store,
+    SLUG, exporters, grafana, store,
     store::{Readiness, Stack},
     workload::Workload,
 };
@@ -97,13 +97,16 @@ pub(super) async fn enable(
         store::record_route(db, id).await?;
         settled(host, operation).await?;
     }
-    grafana::initialize(host, db, &placement).await
+    grafana::initialize(host, db, &placement).await?;
+    exporters::refresh_listeners(host, db, exporters::scraper(host, db).await?).await
 }
 
 pub(super) async fn disable(host: &dyn Host, db: &Connection) -> HostResult<()> {
     let Some(placement) = store::stack(db).await? else {
         return Ok(());
     };
+    store::set_readiness(db, Readiness::Initializing).await?;
+    exporters::refresh_listeners(host, db, None).await?;
     if let Some(route) = host.route(&placement.domain).await?
         && Some(route.id) == placement.route_id
     {

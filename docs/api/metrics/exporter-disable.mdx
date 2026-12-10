@@ -5,7 +5,7 @@ openapi: "/openapi.json DELETE /api/v1/metrics/exporters/{node}"
 description: "Disable Metrics exporters on a fleet node."
 ---
 
-Disable Metrics exporters on a fleet node.
+Remove the node's exporter selection from discovery. In host mode, Orbit stops and disables the native service, removes its systemd drop-in, and clears the Caddy metrics listener. It keeps the Debian package installed and removes any managed exporter Processes. External exporters keep running under their existing management.
 
 ```bash
 curl -s -X DELETE "$GATEWAY/api/v1/metrics/exporters/beast"

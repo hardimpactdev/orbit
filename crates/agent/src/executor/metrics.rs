@@ -1,0 +1,200 @@
+//! Sealed orders for the node's native exporter and managed Caddy listener.
+
+use std::{path::Path, sync::Mutex, time::Duration};
+
+use orbit_host::{NodeSystem, UnitEnsure, UnitState};
+use orbit_proto::{
+    ActionError,
+    metrics::{CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge, ExporterConverged},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Context, roles};
+
+const PACKAGE: &str = "prometheus-node-exporter";
+const UNIT: &str = "prometheus-node-exporter.service";
+static EXPORTER: Mutex<()> = Mutex::new(());
+
+#[derive(Deserialize)]
+struct ConfigureCaddy {
+    caddy_metrics: Option<CaddyMetricsListener>,
+}
+
+pub(super) fn converge(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let input = ExporterConverge::deserialize(params).map_err(invalid)?;
+    if input.port == 0 || input.wireguard_ip.is_unspecified() {
+        return Err(invalid(
+            "provide a WireGuard IPv4 address and a nonzero port",
+        ));
+    }
+    validate_listener(input.caddy_metrics)?;
+    let settings = ctx.roles.effective();
+    let iface = settings.wireguard_interface();
+    if !(1..=15).contains(&iface.len())
+        || !iface
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(invalid("invalid WireGuard interface"));
+    }
+    let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    let dropin = dropin(&settings);
+    // Write the binding first so the Debian package's post-install start also uses it.
+    roles::run(&[
+        roles::Step::Dir(roles::Owned::root(
+            format!("/etc/systemd/system/{UNIT}.d"),
+            0o755,
+        )),
+        roles::Step::File {
+            owned: roles::Owned::root(dropin.clone(), 0o644),
+            content: dropin_content(&input, iface),
+            check: None,
+        },
+        roles::Step::Packages(vec![PACKAGE.into()]),
+        roles::Step::Service {
+            unit: UNIT.into(),
+            restart_when: vec![dropin],
+            reload_when: vec![],
+        },
+    ])?;
+    let caddy_metrics_configured = set_caddy(&settings, input.caddy_metrics)?;
+    let docker_available = orbit_docker::Client::new(orbit_docker::SOCKET, Duration::from_secs(3))
+        .ok()
+        .and_then(|client| orbit_caddy::block_on(async { client.reachable().await }).ok())
+        .unwrap_or(false);
+    Ok(json!(ExporterConverged {
+        docker_available,
+        caddy_metrics_configured,
+    }))
+}
+
+pub(super) fn remove(ctx: &Context) -> Result<Value, String> {
+    let settings = ctx.roles.effective();
+    let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    let path = dropin(&settings);
+    if Path::new(&path)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        orbit_host::unit_ensure(
+            &NodeSystem::new(),
+            &UnitEnsure {
+                unit: UNIT.into(),
+                enabled: false,
+                state: UnitState::Stopped,
+                budget_ms: 60_000,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        roles::run(&[roles::Step::Remove { path }])?;
+    }
+    set_caddy(&settings, None)?;
+    Ok(json!({}))
+}
+
+pub(super) fn configure_caddy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let input = ConfigureCaddy::deserialize(params).map_err(invalid)?;
+    validate_listener(input.caddy_metrics)?;
+    let _guard = EXPORTER.lock().expect("metrics exporter lock");
+    let configured = set_caddy(&ctx.roles.effective(), input.caddy_metrics)?;
+    Ok(json!({"caddy_metrics_configured": configured}))
+}
+
+fn invalid(error: impl std::fmt::Display) -> ActionError {
+    ActionError::coded("metrics.input_invalid", error)
+}
+
+fn validate_listener(listener: Option<CaddyMetricsListener>) -> Result<(), ActionError> {
+    if listener.is_some_and(|listener| listener.scraper.is_unspecified() || listener.port == 0) {
+        return Err(invalid("provide a scraper IPv4 address and a nonzero port"));
+    }
+    Ok(())
+}
+
+fn set_caddy(
+    settings: &roles::Settings,
+    listener: Option<CaddyMetricsListener>,
+) -> Result<bool, String> {
+    let unit = format!("/etc/systemd/system/{}", roles::caddy::unit(settings));
+    if !Path::new(&unit)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    let caddy = roles::caddy::node(settings);
+    orbit_caddy::block_on(caddy.set_metrics_listener(listener))??;
+    Ok(listener.is_some())
+}
+
+pub(super) async fn caddy_targets(ctx: &Context) -> Result<Option<CaddyMetricsTargets>, String> {
+    let caddy = roles::caddy::node(&ctx.roles);
+    let held = caddy.hold().await?;
+    let state = held.state();
+    Ok(state.metrics_listener.map(|listener| CaddyMetricsTargets {
+        listener,
+        instances: state.metrics_instances().into_keys().collect(),
+    }))
+}
+
+fn dropin(settings: &roles::Settings) -> String {
+    format!("/etc/systemd/system/{UNIT}.d/{}.conf", settings.prefix)
+}
+
+fn dropin_content(input: &ExporterConverge, iface: &str) -> String {
+    let ExporterConverge {
+        wireguard_ip, port, ..
+    } = input;
+    format!(
+        "[Unit]\nAfter=wg-quick@{iface}.service\nWants=wg-quick@{iface}.service\n\n\
+         [Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n\
+         ExecStart=/usr/bin/{PACKAGE} --web.listen-address={wireguard_ip}:{port}\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbit_proto::{ActionRequest, action};
+
+    #[test]
+    fn native_exporter_uses_its_wireguard_address_and_namespaced_dropin() {
+        let mut settings = super::super::tests::ctx().roles;
+        settings.prefix = "omega".into();
+        settings.wireguard_interface = Some("wg-test".into());
+        let input = ExporterConverge::deserialize(json!({"wireguard_ip": "10.6.0.8"})).unwrap();
+        assert_eq!(
+            dropin(&settings),
+            "/etc/systemd/system/prometheus-node-exporter.service.d/omega.conf"
+        );
+        assert_eq!(
+            dropin_content(&input, settings.wireguard_interface()),
+            concat!(
+                "[Unit]\nAfter=wg-quick@wg-test.service\nWants=wg-quick@wg-test.service\n\n",
+                "[Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n",
+                "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10.6.0.8:9100\n"
+            )
+        );
+    }
+
+    #[test]
+    fn exporter_order_checks_inputs_before_touching_the_host() {
+        let context = super::super::tests::ctx();
+        for params in [
+            json!({"port": 9100}),
+            json!({"wireguard_ip": "10.6.0.8", "port": 0}),
+            json!({"wireguard_ip": "10.6.0.8", "caddy_metrics": {"scraper": "0.0.0.0", "port": 19101}}),
+        ] {
+            let result = super::super::dispatch(
+                &context,
+                &ActionRequest {
+                    id: uuid::Uuid::new_v4(),
+                    kind: action::METRICS_EXPORTER_CONVERGE.into(),
+                    params,
+                },
+            );
+            assert_eq!(result.error_code.as_deref(), Some("metrics.input_invalid"));
+        }
+    }
+}
