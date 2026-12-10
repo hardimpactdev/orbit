@@ -50,7 +50,6 @@ pub fn meta_subject(bucket: &str, name: &str) -> String {
 /// A node's request for the next chunk of object `name` in its own in-bucket: the first chunk stored after stream
 /// sequence `after` (0 for the first chunk).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReadRequest {
     pub name: String,
     pub after: u64,

@@ -6,11 +6,18 @@ use serde::{
 use serde_json::{Map, Value};
 use std::fmt;
 
-/// Validates a `health_check` member against the shared [`orbit_proto::HealthCheck`] rule.
+/// Validates a `health_check` member against the shared [`orbit_proto::HealthCheck`] rule. The API
+/// refuses a member it does not know; the stored and sent type ignores one, so versions can differ.
 pub fn check_health_check(e: &mut Errors, field: &str, h: &Value) {
-    let valid = serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
-        .ok()
-        .is_some_and(|hc| hc.validate().is_ok());
+    let known = h.as_object().is_some_and(|members| {
+        members
+            .keys()
+            .all(|name| matches!(name.as_str(), "command" | "timeout_seconds"))
+    });
+    let valid = known
+        && serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
+            .ok()
+            .is_some_and(|hc| hc.validate().is_ok());
     if !valid {
         e.add(
             field,

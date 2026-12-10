@@ -29,6 +29,10 @@ impl PolicyMode {
 }
 
 /// The input of `firewall.allow` and `firewall.deny`.
+///
+/// The firewall types refuse a member they do not know, unlike the other wire types. A member a
+/// newer Gateway adds to a rule narrows it (an interface, a destination); an agent that ignored it
+/// would open more than the operator asked for. Such a rule fails until the agent knows the member.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleInput {

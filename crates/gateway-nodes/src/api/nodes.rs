@@ -1139,12 +1139,23 @@ async fn role_remove(
     Ok(accepted(op))
 }
 
+/// The body of a pool expansion. The API refuses a field it does not know; the action's params
+/// ([`orbit_proto::storage::PoolExpandRequest`]) ignore one, so Gateway and agent versions can differ.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolExpandBody {
+    #[serde(default)]
+    pool: Option<String>,
+    size: u64,
+}
+
 async fn pool_expand(
     state: Inject<AppState>,
     Path(node): Path<String>,
-    body: Result<Json<orbit_proto::storage::PoolExpandRequest>, JsonRejection>,
+    body: Result<Json<PoolExpandBody>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let Json(body) = body?;
+    let Json(PoolExpandBody { pool, size }) = body?;
+    let body = orbit_proto::storage::PoolExpandRequest { pool, size };
     if let Err(err) = body.validate() {
         return Err(ApiError::validation(err.field, err.message));
     }

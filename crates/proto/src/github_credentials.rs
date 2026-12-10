@@ -9,7 +9,6 @@ pub const VERSION: &str = "1";
 
 /// A repository credential request. The node identity comes from the NATS subject.
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Request {
     /// The Instance identified by the host agent.
     pub instance_id: u64,
