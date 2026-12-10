@@ -327,7 +327,11 @@ mod tests {
         assert!(php.supports("8.5") && !php.supports("8.4"));
         let bun = super::bun();
         assert!(bun.supports(bun.default));
-        assert!(bun.minors[bun.default].url.ends_with("/bun-linux-x64.zip"));
+        assert!(
+            bun.minors[bun.default]
+                .url
+                .ends_with("/bun-linux-x64-baseline.zip")
+        );
         assert!(
             bun.minors
                 .iter()

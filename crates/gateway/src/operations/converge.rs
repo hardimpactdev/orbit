@@ -85,10 +85,12 @@ pub fn converge_runtimes<'a>(
             return Ok(json!({"runtimes": "unchanged"}));
         };
         if let Some(arriving) = arriving {
-            runtimes.php.extend(arriving.php.clone());
-            runtimes.bun.extend(arriving.bun.clone());
+            runtimes.add(arriving);
         }
         let digest = runtimes.digest();
+        if !needs_runtime_converge(state.node_states.fresh(node, Utc::now()).as_ref(), &digest) {
+            return Ok(json!({"runtimes": "unchanged"}));
+        }
         let roles: Vec<String> = n
             .roles
             .iter()
@@ -97,21 +99,6 @@ pub fn converge_runtimes<'a>(
             })
             .map(|r| r.role.clone())
             .collect();
-        // The node serves the set once it reports it and its app roles are in sync: an agent upgrade that changed the
-        // runtime folder's layout converges the roles before an Instance names a path in it. Without a fresh report
-        // there is nothing to compare (the node's own online check refuses the order), and an agent that reports no
-        // set predates versioned runtimes.
-        let Some(report) = state.node_states.fresh(node, Utc::now()) else {
-            return Ok(json!({"runtimes": "unchanged"}));
-        };
-        if report.runtimes.is_none()
-            || (report.runtimes.as_deref() == Some(digest.as_str())
-                && roles
-                    .iter()
-                    .all(|role| report.roles.get(role).is_some_and(|r| r.in_sync())))
-        {
-            return Ok(json!({"runtimes": "unchanged"}));
-        }
         let scope = roles.clone();
         let target = Target::of(&n, Some(&scope));
         let mut params = role_params(&target, &roles, false, &state.domain_suffix).await?;
@@ -137,6 +124,16 @@ pub fn converge_runtimes<'a>(
         }
         Ok(json!({"runtimes": "converged", "roles": res["roles"]}))
     })
+}
+
+/// Whether a node must converge its runtime set before an Instance names a minor: only when it reports a runtime set
+/// digest and that digest differs from `digest`. Other role drift never triggers it (a layout change after an agent
+/// upgrade runs with a deliberate `node:converge`, and the agent refuses a selection it does not serve). A node without a
+/// fresh report, or whose agent reports no set (it predates versioned runtimes), is left alone.
+fn needs_runtime_converge(report: Option<&NodeState>, digest: &str) -> bool {
+    report
+        .and_then(|r| r.runtimes.as_deref())
+        .is_some_and(|reported| reported != digest)
 }
 
 /// Whether a node's work changes its agent Tool.
@@ -809,4 +806,39 @@ async fn record_roles(
         set_role_status(&target.node, role, before, status).await?;
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_runtime_converge;
+    use orbit_proto::state::NodeState;
+    use serde_json::json;
+
+    fn report(runtimes: Option<&str>, app_dev_in_sync: bool) -> NodeState {
+        let applied = if app_dev_in_sync { "p" } else { "q" };
+        serde_json::from_value(json!({
+            "node": "n1", "observed_at": chrono::Utc::now(), "tools": {}, "settings": "s",
+            "roles": {"app-dev": {"planned": "p", "applied": applied, "drift": ["service orbit-proxy.service"]}},
+            "runtimes": runtimes,
+        }))
+        .unwrap()
+    }
+
+    /// Only a differing runtime set converges before an Instance create, deploy or transfer: unrelated role drift, such
+    /// as the layout change after an agent upgrade, waits for a deliberate `node:converge`.
+    #[test]
+    fn only_a_differing_runtime_set_converges_before_an_instance_order() {
+        assert!(!needs_runtime_converge(
+            Some(&report(Some("d"), false)),
+            "d"
+        ));
+        assert!(!needs_runtime_converge(Some(&report(Some("d"), true)), "d"));
+        assert!(needs_runtime_converge(
+            Some(&report(Some("old"), true)),
+            "d"
+        ));
+        // An agent that reports no set predates versioned runtimes, and a node without a fresh report is left alone.
+        assert!(!needs_runtime_converge(Some(&report(None, false)), "d"));
+        assert!(!needs_runtime_converge(None, "d"));
+    }
 }

@@ -18,8 +18,10 @@ fail() {
 rm -rf "$stage"
 mkdir -p "$stage/bin" "$stage/.unzip"
 unzip -q "$zip" -d "$stage/.unzip"
-[ -f "$stage/.unzip/bun-linux-x64/bun" ] || fail "the Bun $patch archive has no bun-linux-x64/bun"
-install -m 0755 "$stage/.unzip/bun-linux-x64/bun" "$stage/bin/bun"
+# The release's one folder (bun-linux-x64 or bun-linux-x64-baseline) holds the binary.
+set -- "$stage"/.unzip/bun-linux-x64*/bun
+[ "$#" -eq 1 ] && [ -f "$1" ] || fail "the Bun $patch archive has no bun-linux-x64*/bun"
+install -m 0755 "$1" "$stage/bin/bun"
 rm -rf "$stage/.unzip"
 # bunx is bun under another name.
 ln -s bun "$stage/bin/bunx"

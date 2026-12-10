@@ -57,8 +57,8 @@ pub fn field(
 
 /// The PHP and Bun minors one Instance runs with: its own override, else its Project's. `php: None` means the
 /// Instance needs no PHP on its `PATH` (FrankenPHP still serves it from the default minor); `bun: None` means no Bun.
+/// A wire type between the Gateway and agents: unknown fields are ignored, so either side can add one first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Selection {
     #[serde(default)]
     pub php: Option<String>,
@@ -103,9 +103,9 @@ impl Selection {
     }
 }
 
-/// The PHP and Bun minors a node's app roles install. Always holds the default PHP minor.
+/// The PHP and Bun minors a node's app roles install. Always holds the default PHP minor. A wire type between the
+/// Gateway and agents: unknown fields are ignored, so either side can add one first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeRuntimes {
     pub php: BTreeSet<String>,
     #[serde(default)]
@@ -123,14 +123,44 @@ impl Default for NodeRuntimes {
 }
 
 impl NodeRuntimes {
-    /// The set that serves `selections`: the default PHP minor and every selected minor.
+    /// The set that serves `selections`: the default PHP minor and every selected minor Core YAML pins ([`Self::add`]).
     pub fn serving<'a>(selections: impl IntoIterator<Item = &'a Selection>) -> Self {
         let mut out = Self::default();
         for selection in selections {
-            out.php.extend(selection.php.clone());
-            out.bun.extend(selection.bun.clone());
+            out.add(selection);
         }
         out
+    }
+
+    /// Adds the minors `selection` runs that Core YAML pins. A minor stored before its pin was retired is left out, so
+    /// it never refuses a node's converge; the Instance that names it fails on its own create or deploy instead.
+    pub fn add(&mut self, selection: &Selection) {
+        self.php
+            .extend(selection.php.iter().filter(|m| php().supports(m)).cloned());
+        self.bun
+            .extend(selection.bun.iter().filter(|m| bun().supports(m)).cloned());
+    }
+
+    /// Drops every minor Core YAML does not pin and adds the default PHP minor. Answers the minors it dropped, as
+    /// `php <minor>` or `bun <minor>`: a newer Gateway may send a minor this build does not pin yet.
+    pub fn retain_pinned(&mut self) -> Vec<String> {
+        let mut dropped = Vec::new();
+        self.php.retain(|m| {
+            let keep = php().supports(m);
+            if !keep {
+                dropped.push(format!("php {m}"));
+            }
+            keep
+        });
+        self.bun.retain(|m| {
+            let keep = bun().supports(m);
+            if !keep {
+                dropped.push(format!("bun {m}"));
+            }
+            keep
+        });
+        self.php.insert(php().default.to_owned());
+        dropped
     }
 
     /// Checks every minor against the pinned catalogs and that the default PHP minor is present.
@@ -241,8 +271,31 @@ mod tests {
         let mut node = NodeRuntimes::default();
         node.php.clear();
         assert!(node.validate().is_err());
-        let node: Result<NodeRuntimes, _> =
-            serde_json::from_value(serde_json::json!({"php": ["8.5"], "extra": 1}));
-        assert!(node.is_err());
+    }
+
+    #[test]
+    fn wire_types_ignore_unknown_fields_and_sets_hold_only_pinned_minors() {
+        let node: NodeRuntimes =
+            serde_json::from_value(serde_json::json!({"php": ["8.5"], "later": 1})).unwrap();
+        assert_eq!(node, NodeRuntimes::default());
+        let selection: Selection =
+            serde_json::from_value(serde_json::json!({"php": "8.5", "later": true})).unwrap();
+        assert_eq!(selection.php.as_deref(), Some("8.5"));
+
+        // A retired minor stored on an Instance never enters a node's set.
+        let retired = Selection {
+            php: Some("7.4".into()),
+            bun: Some("0.1".into()),
+        };
+        assert_eq!(NodeRuntimes::serving([&retired]), NodeRuntimes::default());
+        // A set from a newer Gateway keeps what this build pins and always the default PHP minor.
+        let mut sent = NodeRuntimes {
+            php: BTreeSet::from(["9.9".to_owned()]),
+            bun: BTreeSet::from([bun().default.to_owned(), "9.9".to_owned()]),
+        };
+        assert_eq!(sent.retain_pinned(), ["php 9.9", "bun 9.9"]);
+        assert_eq!(sent.php, BTreeSet::from([php().default.to_owned()]));
+        assert_eq!(sent.bun, BTreeSet::from([bun().default.to_owned()]));
+        assert_eq!(sent.validate(), Ok(()));
     }
 }

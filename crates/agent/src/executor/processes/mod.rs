@@ -269,16 +269,16 @@ struct Placed {
 }
 
 /// The PHP and Bun minors of the container a `process.*` call acts in; the node's own Processes run none.
-fn selection_at(ctx: &Context, at: Where) -> Result<instances::Selection, ActionError> {
+fn selection_at(ctx: &Context, at: Where) -> Result<instances::Runtime, ActionError> {
     Ok(match at {
-        Where::Node => instances::Selection::default(),
-        Where::Instance(id) => instance::selection(
+        Where::Node => instances::Runtime::Legacy,
+        Where::Instance(id) => instance::runtime(
             &instance::project(&ctx.roles),
             &instance::container_name(id),
         )?,
         Where::Release(id) => {
             let live = instance::live(ctx, id)?.ok_or(ProcessError::TargetUnavailable {})?;
-            instance::selection(&live.project, &live.name)?
+            instance::runtime(&live.project, &live.name)?
         }
     })
 }
@@ -292,7 +292,7 @@ fn place(
     ctx: &Context,
     input: CreateInput,
     production: bool,
-    selection: &instances::Selection,
+    selection: &instances::Runtime,
 ) -> Result<Placed, ActionError> {
     let s = &ctx.roles;
     let instance_env = (input.instance_id.is_some() && !production)
@@ -768,7 +768,7 @@ pub fn install_release_definitions(
     instance_id: u64,
     processes: &[Value],
 ) -> Result<Value, ActionError> {
-    let selection = instance::selection(&container.project, &container.name)?;
+    let selection = instance::runtime(&container.project, &container.name)?;
     let mut placed = Vec::new();
     for p in processes {
         let mut input: CreateInput = parse(p)?;
@@ -1017,7 +1017,7 @@ mod tests {
             &crate::executor::tests::ctx(),
             serde_json::from_value(params).unwrap(),
             false,
-            &instances::legacy_selection(),
+            &instances::Runtime::Legacy,
         )
         .unwrap()
     }
@@ -1385,7 +1385,7 @@ mod tests {
             "command": ["/bin/true"], "start": false
         }))
         .unwrap();
-        let err = place(&ctx, input, false, &instances::legacy_selection())
+        let err = place(&ctx, input, false, &instances::Runtime::Legacy)
             .err()
             .unwrap();
         assert!(err.message().starts_with("process.invalid"), "{err}");
@@ -1401,10 +1401,10 @@ mod tests {
             "start": true
         }))
         .unwrap();
-        let selection = instances::Selection {
+        let selection = instances::Runtime::Selected(instances::Selection {
             php: Some("8.5".into()),
             bun: Some("1.4".into()),
-        };
+        });
         let p = place(&ctx, input, true, &selection).unwrap();
         assert_eq!(p.spec.instance_env, None);
         let path = instances::path_for(&ctx.roles, &selection);
@@ -1681,7 +1681,7 @@ mod tests {
                 &crate::executor::tests::ctx(),
                 input,
                 false,
-                &instances::legacy_selection(),
+                &instances::Runtime::Legacy,
             )
             .unwrap()
             .spec;

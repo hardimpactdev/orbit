@@ -41,7 +41,11 @@ fn one_runtime_folder_follows_orbit_names() {
         phpactor(&s),
         "/opt/orbit-omega-runtime/phpactor/current/phpactor.phar"
     );
-    assert!(super::super::is_lower_hex_12(&view()));
+    let one = view(["8.5"], "24.24.0");
+    assert!(super::super::is_lower_hex_12(&one));
+    // A view names what it holds: another served PHP minor or Node release is another view.
+    assert_ne!(one, view(["8.5", "8.6"], "24.24.0"));
+    assert_ne!(one, view(["8.5"], "24.25.0"));
     assert!(super::super::is_lower_hex_12(&vite_plus_home_id()));
 }
 
@@ -109,8 +113,26 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         "../node/current/bin/node"
     );
     // The earlier layout's paths resolve through the view `current` points at.
-    let view = view();
+    let view = Layout::of(&NodeRuntimes::default()).view;
     assert_eq!(links[format!("{r}/current").as_str()], view.as_str());
+    assert_eq!(
+        links[format!("{r}/{view}/node/node-v{}-linux-x64", pins::NODE_VERSION).as_str()],
+        format!("../../node/{}", pins::NODE_VERSION)
+    );
+    assert_eq!(
+        links[format!("{r}/{view}/vite-plus/vp").as_str()],
+        "../../vp/current/vp"
+    );
+    // Every served PHP minor is in the view, not only the default.
+    let php_links: Vec<&str> = links
+        .keys()
+        .filter(|p| p.starts_with(&format!("{r}/{view}/php/")))
+        .copied()
+        .collect();
+    assert_eq!(
+        php_links.len(),
+        Layout::of(&NodeRuntimes::default()).php.len()
+    );
     assert_eq!(
         links[format!("{r}/{view}/php/{}", pins::PHP_DEFAULT).as_str()],
         format!("../../php/{}", pins::PHP_DEFAULT)
@@ -446,7 +468,7 @@ fn runtime_bun_unpacks_bun_and_bunx_and_proves_the_version() {
     let zip = |name: &str, version: &str| {
         let path = dir.join(name);
         let script = format!(
-            "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\ni=zipfile.ZipInfo('bun-linux-x64/bun')\ni.external_attr=0o755<<16\nz.writestr(i,'#!/bin/sh\\necho {version}\\n')\nz.close()\n"
+            "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\ni=zipfile.ZipInfo('bun-linux-x64-baseline/bun')\ni.external_attr=0o755<<16\nz.writestr(i,'#!/bin/sh\\necho {version}\\n')\nz.close()\n"
         );
         assert!(
             Command::new("python3")
@@ -662,54 +684,124 @@ fn runtime_prune_fails_closed_when_proc_or_incus_inspection_fails() {
     // 1. Unreadable/missing `/proc` skips pruning completely.
     let missing_proc = dir.path().join("no-proc");
     let absent_socket = dir.path().join("no-incus.sock");
+    let no_incus = dir.path().join("no-incus");
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &missing_proc, &absent_socket),
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &missing_proc,
+            &absent_socket,
+            &no_incus
+        ),
         Ok(false)
     );
     untouched("must not prune when /proc fails");
 
-    // 2. Incus socket present but query fails skips pruning completely.
+    // 2. A process whose `/proc` entry cannot be read (not one that exited mid-scan) skips pruning completely.
     let proc_dir = dir.path().join("proc");
-    fs::create_dir_all(&proc_dir).unwrap();
+    fs::create_dir_all(proc_dir.join("41")).unwrap();
+    fs::write(proc_dir.join("41/exe"), b"not a link").unwrap();
+    assert_eq!(
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            &absent_socket,
+            &no_incus
+        ),
+        Ok(false)
+    );
+    untouched("must not prune when a process cannot be read");
+    fs::remove_dir_all(proc_dir.join("41")).unwrap();
+    // A process that exited during the scan leaves only an empty folder: it uses nothing.
+    fs::create_dir_all(proc_dir.join("42")).unwrap();
+
+    // 3. Incus installed with its daemon down (its folder, no socket) skips pruning completely.
+    let incus_dir = dir.path().join("var-lib-incus");
+    fs::create_dir_all(&incus_dir).unwrap();
+    assert_eq!(
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            &absent_socket,
+            &incus_dir
+        ),
+        Ok(false)
+    );
+    untouched("must not prune when the incus socket is missing");
+
+    // 4. Incus socket present but query fails skips pruning completely.
     let fake = orbit_incus::fake::Fake::new();
     let socket = fake.socket();
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &proc_dir, Path::new(&socket)),
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            Path::new(&socket),
+            &no_incus
+        ),
         Ok(false)
     );
     untouched("must not prune when the incus query fails");
 
-    // 3. Incus returns malformed non-array JSON: still fails closed.
+    // 5. Incus returns malformed non-array JSON: still fails closed.
     fake.insert(
         "/1.0/instances?all-projects=true&recursion=1",
         serde_json::json!({"not": "an array"}),
     );
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &proc_dir, Path::new(&socket)),
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            Path::new(&socket),
+            &no_incus
+        ),
         Ok(false)
     );
     untouched("must not prune on a malformed incus answer");
 
-    // 4. A container that records PHP 8.4 keeps it.
+    // 6. A container that records PHP 8.4 keeps it.
     fake.insert(
         "/1.0/instances?all-projects=true&recursion=1",
         serde_json::json!([{"config": {"user.orbit.runtime.php": "8.4"}}]),
     );
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &proc_dir, Path::new(&socket)),
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            Path::new(&socket),
+            &no_incus
+        ),
         Ok(true)
     );
     assert!(root.join("php/8.4").is_symlink() && root.join("php/8.4.10").is_dir());
     assert!(!root.join("ccccccccccc3").exists());
     assert!(!cache_dir.join("stale").exists());
 
-    // 5. Once nothing names PHP 8.4, it goes.
+    // 7. Once nothing names PHP 8.4, it goes.
     fake.insert(
         "/1.0/instances?all-projects=true&recursion=1",
         serde_json::json!([]),
     );
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &proc_dir, Path::new(&socket)),
+        prune_with(
+            &root,
+            &cache_dir,
+            &keep,
+            &proc_dir,
+            Path::new(&socket),
+            &no_incus
+        ),
         Ok(true)
     );
     assert!(!root.join("php/8.4").exists() && !root.join("php/8.4.10").exists());
@@ -732,18 +824,93 @@ fn prune_cache_dir_removes_stale_files_and_keeps_directory_and_pins() {
     assert!(!prune_cache_dir(&cache_dir, &keep));
 }
 
+/// A `vp dev` server runs the shared Node (its executable lies under `node/`), yet loads its Vite+ home: its command
+/// line, environment, mapped files or open files keep that home, so a `vp` or Node pin bump never prunes it under it.
 #[test]
-fn refs_from_exes_and_instances_name_minors_patches_views_and_vp_homes() {
-    let root = Path::new("/opt/orbit-runtime");
-    let exes = vec![
-        PathBuf::from("/opt/orbit-runtime/ver111ver111/php/8.4/bin/frankenphp"),
-        PathBuf::from("/opt/orbit-runtime/php/8.5.13/bin/frankenphp"),
-        PathBuf::from("/opt/orbit-runtime/vite-plus/vp111/1.10.0/bin/vp (deleted)"),
-        PathBuf::from("/opt/orbit-runtime/current/bin/node"),
-        PathBuf::from("/opt/orbit-runtime/bin/bun"),
-        PathBuf::from("/usr/bin/systemd"),
+fn a_process_loading_an_older_vite_plus_home_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("opt/orbit-runtime");
+    let proc_dir = tmp.path().join("proc");
+    let cache_dir = tmp.path().join("runtime-parts");
+    let homes = [
+        "22222222222b",
+        "33333333333c",
+        "44444444444d",
+        "55555555555e",
+        "66666666666f",
     ];
-    let exe_refs = refs_from_exes(root, &exes);
+    dirs(&root, &["node/24.24.0", "vite-plus/11111111111a"]);
+    for id in homes {
+        fs::create_dir_all(root.join("vite-plus").join(id)).unwrap();
+    }
+    let at = |rel: &str| format!("{}/{rel}", root.display());
+    let pid = proc_dir.join("700");
+    fs::create_dir_all(pid.join("fd")).unwrap();
+    symlink(at("node/24.24.0/bin/node"), pid.join("exe")).unwrap();
+    symlink(at("vite-plus/66666666666f"), pid.join("cwd")).unwrap();
+    fs::write(
+        pid.join("cmdline"),
+        format!(
+            "node\0{}\0dev\0",
+            at("vite-plus/22222222222b/1.10.0/bin/vp")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pid.join("environ"),
+        format!(
+            "HOME=/var/www\0NODE_PATH=/usr/lib:{}\0",
+            at("vite-plus/33333333333c/1.10.0/node_modules")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pid.join("maps"),
+        format!(
+            "7f00-7f01 r-xp 00000000 103:02 9 {}\n7f02-7f03 rw-p 00000000 00:00 0\n",
+            at("vite-plus/44444444444d/1.10.0/node_modules/lightningcss.node")
+        ),
+    )
+    .unwrap();
+    symlink(
+        at("vite-plus/55555555555e/1.10.0/node_modules/vite/index.js"),
+        pid.join("fd/21"),
+    )
+    .unwrap();
+    symlink("socket:[123]", pid.join("fd/22")).unwrap();
+
+    let keep = layout(&[], &[]);
+    let no_incus = tmp.path().join("no-incus");
+    let socket = tmp.path().join("no-incus.sock");
+    prune_with(&root, &cache_dir, &keep, &proc_dir, &socket, &no_incus).unwrap();
+    for id in homes {
+        assert!(root.join("vite-plus").join(id).is_dir(), "{id} must stay");
+    }
+    // Once the process is gone, the homes nothing uses go.
+    fs::remove_dir_all(&pid).unwrap();
+    assert_eq!(
+        prune_with(&root, &cache_dir, &keep, &proc_dir, &socket, &no_incus),
+        Ok(true)
+    );
+    for id in homes {
+        assert!(!root.join("vite-plus").join(id).exists(), "{id} must go");
+    }
+    assert!(root.join("vite-plus/11111111111a").is_dir());
+}
+
+#[test]
+fn refs_from_processes_and_instances_name_minors_patches_views_and_vp_homes() {
+    let root = Path::new("/opt/orbit-runtime");
+    let paths = [
+        "/opt/orbit-runtime/ver111ver111/php/8.4/bin/frankenphp",
+        "/opt/orbit-runtime/php/8.5.13/bin/frankenphp",
+        "/opt/orbit-runtime/vite-plus/vp111/1.10.0/bin/vp (deleted)",
+        "/opt/orbit-runtime/current/bin/node",
+        "/opt/orbit-runtime/bin/bun",
+        "/usr/bin/systemd",
+    ]
+    .map(str::to_owned);
+    let exe_refs = refs_from_processes(root, &paths);
     assert_eq!(
         exe_refs.views,
         BTreeSet::new(),

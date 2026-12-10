@@ -257,7 +257,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
-    m.runtime = Some(p.runtime.unwrap_or_else(instances::legacy_selection));
+    m.runtime = Some(p.runtime.unwrap_or_else(instances::default_selection));
     let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
@@ -1245,9 +1245,9 @@ impl Machine for Container<'_> {
     fn start_units(&mut self) -> Result<Value, ActionError> {
         let s = &self.ctx.roles;
         let (project, name) = (&self.project, &self.name);
-        let selection = super::selection(project, name)?;
-        let path = instances::path_for(s, &selection);
-        let php_bin = instances::web_bin(s, &selection);
+        let rt = super::runtime(project, name)?;
+        let path = instances::path_for(s, &rt);
+        let php_bin = instances::web_bin(s, &rt);
         let n = Names {
             prefix: &s.prefix,
             path: &path,

@@ -47,11 +47,11 @@ pub(super) fn index(
         application,
     };
     // The index is built with the PHP minor the container runs; a container without PHP has none.
-    let selection = super::selection(project, name)?;
-    let Some(minor) = selection.php.as_deref() else {
+    let rt = super::runtime(project, name)?;
+    let Some((minor, bin)) = rt.php(&runtime::root(settings)) else {
         return Ok(None);
     };
-    let php = format!("{}/php", runtime::php_bin(&runtime::root(settings), minor));
+    let php = format!("{bin}/php");
     let build = pins::php(minor).map_or(minor, |m| m.version);
     let phpactor = runtime::phpactor(settings);
     ensure(
@@ -63,7 +63,7 @@ pub(super) fn index(
             build,
         },
         &phpactor,
-        &instances::path_for(settings, &selection),
+        &instances::path_for(settings, &rt),
     )
 }
 

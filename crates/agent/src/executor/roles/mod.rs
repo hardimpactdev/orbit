@@ -227,16 +227,23 @@ impl Settings {
         self.runtimes.clone().unwrap_or_default()
     }
 
-    /// Records `runtimes` as the node's runtime set (validated against the pinned minors), or keeps the recorded set
-    /// when the Gateway sent none.
+    /// Records `runtimes` as the node's runtime set, or keeps the recorded set when the Gateway sent none. A minor this
+    /// build does not pin (a newer Gateway's) is dropped with a warning rather than refusing the converge: the node then
+    /// reports a set the Gateway sees as drift, and an Instance naming that minor fails on its own.
     pub fn with_runtimes(
         &self,
         runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     ) -> Result<Self, String> {
-        let Some(runtimes) = runtimes else {
+        let Some(mut runtimes) = runtimes else {
             return Ok(self.effective());
         };
-        runtimes.validate()?;
+        let dropped = runtimes.retain_pinned();
+        if !dropped.is_empty() {
+            tracing::warn!(
+                ?dropped,
+                "the Gateway sent runtime minors this agent does not pin"
+            );
+        }
         let bytes =
             serde_json::to_vec(&runtimes).map_err(|e| format!("encode the runtimes: {e}"))?;
         write_private(&self.state, &self.runtimes_path(), &bytes)?;
@@ -661,29 +668,95 @@ pub(crate) fn is_lower_hex_12(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Reads `/proc/<pid>/exe` links under `proc_root`.
-/// Returns `Err` when `proc_root` itself cannot be read so callers fail closed instead of treating
-/// an unreadable `/proc` as "no running processes". Individual vanished or inaccessible PID entries
-/// are skipped.
-pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-    let entries = std::fs::read_dir(proc_root)?;
-    let mut exes = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
+/// Whether an error reading a `/proc/<pid>/...` entry means the process exited during the scan.
+fn vanished(error: &std::io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+}
+
+/// The `/proc/<pid>` folders under `proc_root`. Fails when `proc_root` or one of its entries cannot be read.
+fn proc_pids(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(proc_root)? {
+        let entry = entry?;
         let name = entry.file_name();
-        let Some(pid) = name.to_str() else {
-            continue;
-        };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
-            exes.push(exe);
+        if name
+            .to_str()
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        {
+            pids.push(entry.path());
         }
     }
+    Ok(pids)
+}
+
+/// Reads one `/proc/<pid>/...` entry with `read`: `None` when the process exited during the scan, an error naming the
+/// entry for anything else, so a caller fails closed instead of taking an unreadable process as one that uses nothing.
+fn proc_entry<T>(
+    path: std::path::PathBuf,
+    read: impl FnOnce(std::path::PathBuf) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    match read(path.clone()) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if vanished(&error) => Ok(None),
+        Err(error) => Err(std::io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        )),
+    }
+}
+
+/// Reads `/proc/<pid>/exe` links under `proc_root`. Returns `Err` when `proc_root` or a process's link cannot be read,
+/// so callers fail closed instead of treating an unreadable `/proc` as "no running processes". A process that exits
+/// during the scan, or has no executable (a kernel thread), is skipped.
+pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut exes = Vec::new();
+    for pid in proc_pids(proc_root)? {
+        exes.extend(proc_entry(pid.join("exe"), std::fs::read_link)?);
+    }
     Ok(exes)
+}
+
+/// Every path a process under `proc_root` names: its executable and working folder, its command-line arguments, each
+/// value of its environment (split at `:`), its memory-mapped files and its open files. A process loading files through
+/// a link (a Vite+ home's bundled Node) names them here though its executable lies elsewhere. Fails like [`proc_exes`].
+pub(crate) fn proc_paths(proc_root: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let lossy = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+    let mut paths = Vec::new();
+    for pid in proc_pids(proc_root)? {
+        for link in ["exe", "cwd"] {
+            paths.extend(proc_entry(pid.join(link), std::fs::read_link)?.map(lossy));
+        }
+        if let Some(cmdline) = proc_entry(pid.join("cmdline"), std::fs::read)? {
+            paths.extend(
+                cmdline
+                    .split(|b| *b == 0)
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned()),
+            );
+        }
+        if let Some(environ) = proc_entry(pid.join("environ"), std::fs::read)? {
+            for var in environ.split(|b| *b == 0) {
+                let var = String::from_utf8_lossy(var);
+                if let Some((_, value)) = var.split_once('=') {
+                    paths.extend(value.split(':').map(str::to_owned));
+                }
+            }
+        }
+        if let Some(maps) = proc_entry(pid.join("maps"), std::fs::read_to_string)? {
+            paths.extend(
+                maps.lines()
+                    .filter_map(|line| line.find(" /").map(|at| line[at + 1..].to_owned())),
+            );
+        }
+        if let Some(fds) = proc_entry(pid.join("fd"), |dir| {
+            std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()
+        })? {
+            for fd in fds {
+                paths.extend(proc_entry(fd.path(), std::fs::read_link)?.map(lossy));
+            }
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -829,7 +902,7 @@ pub(crate) mod tests {
         let steps = install("app-dev", &s);
         assert!(steps.contains(&Step::Link {
             path: "/opt/orbit-runtime/current".into(),
-            target: runtime::view(),
+            target: runtime::Layout::of(&orbit_proto::runtimes::NodeRuntimes::default()).view,
         }));
     }
 

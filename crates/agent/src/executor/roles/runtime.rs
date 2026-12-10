@@ -8,9 +8,9 @@
 //! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`, each with `current`
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
-//! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<default minor>`, `bin`,
-//!   `composer`, `phpactor`, `vite-plus-home`; and `current -> <view>`, so a unit or script that still names
-//!   `/opt/<prefix>-runtime/current/...` keeps working.
+//! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
+//!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
+//!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
 //!
 //! The node serves the minors the Gateway sends ([`orbit_proto::runtimes::NodeRuntimes`]): the default PHP minor and
 //! each minor an Instance selects. Every container, development and production, mounts the folder read-only at the
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use orbit_host::System;
@@ -92,10 +92,12 @@ fn short_digest(parts: &[&str]) -> String {
     digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The view `current` points at: 12 hex characters naming the links it holds. Its links follow the live layout, so a
-/// new view comes only with a new default PHP minor.
-pub fn view() -> String {
-    short_digest(&["view-v1", pins::PHP_DEFAULT])
+/// The name of the view `current` points at: 12 hex characters of what it holds, the PHP minors the node serves and
+/// the Node.js release. A changed set builds a new view beside the old one, and `current` flips to it at once.
+pub fn view<'a>(php_minors: impl IntoIterator<Item = &'a str>, node: &'a str) -> String {
+    let mut parts = vec!["view-v2", node];
+    parts.extend(php_minors);
+    short_digest(&parts)
 }
 
 /// The Phpactor PHAR inside a container's read-only runtime mount.
@@ -176,7 +178,7 @@ impl Layout {
             phpactor: PHPACTOR_VERSION.to_owned(),
             vp: pins::VITE_PLUS_VERSION.to_owned(),
             vp_home_id: vite_plus_home_id(),
-            view: view(),
+            view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
         }
     }
@@ -288,10 +290,22 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps.extend([
         Step::Dir(Owned::root(view_dir.clone(), 0o755)),
         Step::Dir(Owned::root(format!("{view_dir}/php"), 0o755)),
+        Step::Dir(Owned::root(format!("{view_dir}/node"), 0o755)),
+        Step::Dir(Owned::root(format!("{view_dir}/vite-plus"), 0o755)),
+    ]);
+    // Every served PHP minor, so a later default minor never takes `current/php/<minor>` from a unit that names it.
+    for minor in layout.php.keys() {
+        steps.push(link(
+            format!("{view_dir}/php/{minor}"),
+            format!("../../php/{minor}"),
+        ));
+    }
+    steps.extend([
         link(
-            format!("{view_dir}/php/{}", pins::PHP_DEFAULT),
-            format!("../../php/{}", pins::PHP_DEFAULT),
+            format!("{view_dir}/node/node-v{}-linux-x64", pins::NODE_VERSION),
+            format!("../../node/{}", pins::NODE_VERSION),
         ),
+        link(format!("{view_dir}/vite-plus/vp"), "../../vp/current/vp"),
         link(format!("{view_dir}/bin"), "../bin"),
         link(format!("{view_dir}/composer"), "../composer/current"),
         link(format!("{view_dir}/phpactor"), "../phpactor/current"),
@@ -485,12 +499,11 @@ impl RuntimeRefs {
     }
 }
 
-fn refs_from_exes(root: &Path, exes: &[PathBuf]) -> RuntimeRefs {
+/// What running processes use: every path they name ([`super::proc_paths`]).
+fn refs_from_processes(root: &Path, paths: &[String]) -> RuntimeRefs {
     let mut refs = RuntimeRefs::default();
-    for exe in exes {
-        if let Some(raw) = exe.to_str() {
-            refs.record_path(root, raw);
-        }
+    for path in paths {
+        refs.record_path(root, path);
     }
     refs
 }
@@ -529,8 +542,17 @@ fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
     refs
 }
 
-fn refs_from_incus_at(socket: &Path, root: &Path) -> Result<RuntimeRefs, String> {
+/// What Incus containers name. A node without Incus has none; one whose Incus folder exists without its socket (the
+/// daemon is down) cannot be read, so it fails closed.
+fn refs_from_incus_at(socket: &Path, incus_dir: &Path, root: &Path) -> Result<RuntimeRefs, String> {
     if !socket.exists() {
+        if incus_dir.exists() {
+            return Err(format!(
+                "{} exists but the incus socket {} does not",
+                incus_dir.display(),
+                socket.display()
+            ));
+        }
         return Ok(RuntimeRefs::default());
     }
     let Some(socket_str) = socket.to_str() else {
@@ -859,6 +881,7 @@ pub(super) fn prune(root: &Path, cache_dir: &Path, keep: &Layout) -> Result<bool
         keep,
         Path::new("/proc"),
         Path::new(orbit_incus::DEFAULT_SOCKET),
+        Path::new("/var/lib/incus"),
     )
 }
 
@@ -868,9 +891,10 @@ fn prune_with(
     keep: &Layout,
     proc_root: &Path,
     incus_socket: &Path,
+    incus_dir: &Path,
 ) -> Result<bool, String> {
-    let exes = match super::proc_exes(proc_root) {
-        Ok(exes) => exes,
+    let paths = match super::proc_paths(proc_root) {
+        Ok(paths) => paths,
         Err(error) => {
             tracing::warn!(
                 proc_root = %proc_root.display(),
@@ -880,7 +904,7 @@ fn prune_with(
             return Ok(false);
         }
     };
-    let incus_refs = match refs_from_incus_at(incus_socket, root) {
+    let incus_refs = match refs_from_incus_at(incus_socket, incus_dir, root) {
         Ok(refs) => refs,
         Err(error) => {
             tracing::warn!(
@@ -891,7 +915,7 @@ fn prune_with(
             return Ok(false);
         }
     };
-    let mut refs = refs_from_exes(root, &exes);
+    let mut refs = refs_from_processes(root, &paths);
     refs.extend(incus_refs);
     let tree_changed = prune_runtime_tree(root, keep, &refs);
     let cache_changed = prune_cache_dir(cache_dir, &keep.cache_files);

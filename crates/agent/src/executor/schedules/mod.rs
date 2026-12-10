@@ -691,10 +691,10 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
         )
     };
     let target = running_target(ctx, project, name)?;
-    let selection = instance::selection(&target.guest.project, &target.guest.name)?;
+    let rt = instance::runtime(&target.guest.project, &target.guest.name)?;
     Ok(Held {
         target,
-        path: instances::path_for(&ctx.roles, &selection),
+        path: instances::path_for(&ctx.roles, &rt),
         _live: live,
     })
 }

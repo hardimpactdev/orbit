@@ -88,11 +88,6 @@ pub(super) fn converge_with(
     }
     let _lock = role::lock(&ctx.roles)?;
     configure_apt()?;
-    if let Some(runtimes) = &p.runtimes {
-        runtimes
-            .validate()
-            .map_err(|e| format!("invalid runtimes: {e}"))?;
-    }
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?;
@@ -334,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn converge_records_the_runtime_set_reports_its_digest_and_refuses_unpinned_minors() {
+    fn converge_records_the_runtime_set_reports_its_digest_and_drops_unpinned_minors() {
         use orbit_proto::runtimes::NodeRuntimes;
         let ctx = ctx();
         // Before a Gateway sends a set, the node serves the default PHP minor alone.
@@ -352,16 +347,15 @@ mod tests {
         let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
         assert_eq!(out["state"]["runtimes"], held.digest());
 
-        // An unpinned minor, or a set without the default PHP minor, is refused before anything changes.
-        for bad in [
-            json!({"php": ["8.5", "7.0"], "bun": []}),
-            json!({"php": [], "bun": [bun]}),
-        ] {
-            let error = converge_for_test(&ctx, &json!({"roles": ["gateway"], "runtimes": bad}))
-                .unwrap_err();
-            assert!(error.contains("invalid runtimes"), "{error}");
-        }
+        // A minor this build does not pin is dropped and the default PHP minor kept, without refusing the converge.
+        let out = converge_for_test(
+            &ctx,
+            &json!({"roles": ["gateway"], "runtimes": {"php": ["7.0"], "bun": [bun, "9.9"]}}),
+        )
+        .unwrap();
+        assert_ne!(out["roles"]["gateway"]["status"], "failed");
         assert_eq!(ctx.roles.effective().runtimes(), held);
+        assert_eq!(out["state"]["runtimes"], held.digest());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 

@@ -168,26 +168,82 @@ pub use orbit_proto::runtimes::Selection;
 /// The system part of every container's `PATH`, after the runtime folder's.
 const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The selection of a container that records none: one made before containers recorded their minors, which ran the
-/// default PHP minor and no Bun.
-pub fn legacy_selection() -> Selection {
+/// The minors a new container records unless its Instance names others: the default PHP minor and no Bun.
+pub fn default_selection() -> Selection {
     Selection {
         php: Some(pins::PHP_DEFAULT.to_owned()),
         bun: None,
     }
 }
 
-/// The PHP and Bun minors a container runs with, from its Incus configuration ([`selection_config`]).
-pub fn selection_of(config: &BTreeMap<String, String>) -> Selection {
-    let minor = |key: &str| match config.get(key).map(String::as_str) {
-        None => None,
-        Some("off") => Some(None),
-        Some(minor) => Some(Some(minor.to_owned())),
-    };
-    let legacy = legacy_selection();
-    Selection {
-        php: minor(runtime::SELECTION_PHP_KEY).unwrap_or(legacy.php),
-        bun: minor(runtime::SELECTION_BUN_KEY).unwrap_or(legacy.bun),
+/// The runtime a container runs, as its Incus configuration records it ([`selection_config`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Runtime {
+    /// A container that records no selection: one made before containers recorded their minors, or the project's
+    /// default profile and image before a container records its own. It runs the default PHP minor through the runtime
+    /// folder's `current/...` paths, which both the earlier whole-version layout and the view of the versioned layout
+    /// serve, so it keeps working between an agent upgrade and the converge that builds the new layout.
+    Legacy,
+    /// A container that records its PHP and Bun minors.
+    Selected(Selection),
+}
+
+impl Runtime {
+    /// The runtime `config` records: [`Runtime::Legacy`] when it holds neither selection key.
+    pub fn of(config: &BTreeMap<String, String>) -> Self {
+        let php = config.get(runtime::SELECTION_PHP_KEY);
+        let bun = config.get(runtime::SELECTION_BUN_KEY);
+        if php.is_none() && bun.is_none() {
+            return Self::Legacy;
+        }
+        let minor = |value: Option<&String>| value.filter(|v| *v != "off").cloned();
+        Self::Selected(Selection {
+            php: minor(php),
+            bun: minor(bun),
+        })
+    }
+
+    /// The runtime folder's part of the container's `PATH`, under `root`: the PHP minor, the Bun minor, then the shared
+    /// programs.
+    pub fn dirs(&self, root: &str) -> Vec<String> {
+        match self {
+            Self::Legacy => vec![
+                format!("{root}/current/php/{}/bin", pins::PHP_DEFAULT),
+                format!("{root}/current/bin"),
+            ],
+            Self::Selected(selection) => selection
+                .php
+                .iter()
+                .map(|minor| runtime::php_bin(root, minor))
+                .chain(
+                    selection
+                        .bun
+                        .iter()
+                        .map(|minor| runtime::bun_bin(root, minor)),
+                )
+                .chain([runtime::shared_bin(root)])
+                .collect(),
+        }
+    }
+
+    /// The folder holding the FrankenPHP the container serves with: its PHP minor's, else the default minor's, which
+    /// the node always serves.
+    pub fn web_bin(&self, root: &str) -> String {
+        match self {
+            Self::Legacy => format!("{root}/current/php/{}/bin", pins::PHP_DEFAULT),
+            Self::Selected(selection) => runtime::php_bin(root, selection.web_php()),
+        }
+    }
+
+    /// The PHP minor on the container's `PATH` and the folder of its binaries, when it runs PHP.
+    pub fn php(&self, root: &str) -> Option<(&str, String)> {
+        match self {
+            Self::Legacy => Some((pins::PHP_DEFAULT, self.web_bin(root))),
+            Self::Selected(selection) => selection
+                .php
+                .as_deref()
+                .map(|minor| (minor, runtime::php_bin(root, minor))),
+        }
     }
 }
 
@@ -198,42 +254,31 @@ pub fn selection_config(s: &Settings, selection: &Selection) -> BTreeMap<String,
     BTreeMap::from([
         (runtime::SELECTION_PHP_KEY.to_owned(), minor(&selection.php)),
         (runtime::SELECTION_BUN_KEY.to_owned(), minor(&selection.bun)),
-        ("environment.PATH".to_owned(), path_for(s, selection)),
+        (
+            "environment.PATH".to_owned(),
+            path_for(s, &Runtime::Selected(selection.clone())),
+        ),
     ])
 }
 
-/// The runtime folder's part of a container's `PATH`: the selected PHP minor, the selected Bun minor, then the shared
-/// programs.
-pub fn runtime_dirs(s: &Settings, selection: &Selection) -> Vec<String> {
-    let root = runtime::root(s);
-    selection
-        .php
-        .iter()
-        .map(|minor| runtime::php_bin(&root, minor))
-        .chain(
-            selection
-                .bun
-                .iter()
-                .map(|minor| runtime::bun_bin(&root, minor)),
-        )
-        .chain([runtime::shared_bin(&root)])
-        .collect()
+/// The runtime folder's part of a container's `PATH` ([`Runtime::dirs`]).
+pub fn runtime_dirs(s: &Settings, rt: &Runtime) -> Vec<String> {
+    rt.dirs(&runtime::root(s))
 }
 
-/// The `PATH` of every process in a container that runs `selection`: its runtime folder parts first.
-pub fn path_for(s: &Settings, selection: &Selection) -> String {
-    format!("{}:{SYSTEM_PATH}", runtime_dirs(s, selection).join(":"))
+/// The `PATH` of every process in a container that runs `rt`: its runtime folder parts first.
+pub fn path_for(s: &Settings, rt: &Runtime) -> String {
+    format!("{}:{SYSTEM_PATH}", runtime_dirs(s, rt).join(":"))
 }
 
-/// The folder holding the FrankenPHP a container that runs `selection` serves with: its PHP minor's, else the default
-/// minor's, which the node always serves.
-pub fn web_bin(s: &Settings, selection: &Selection) -> String {
-    runtime::php_bin(&runtime::root(s), selection.web_php())
+/// The folder holding the FrankenPHP a container that runs `rt` serves with ([`Runtime::web_bin`]).
+pub fn web_bin(s: &Settings, rt: &Runtime) -> String {
+    rt.web_bin(&runtime::root(s))
 }
 
 /// The `PATH` the project's default profile and the image give a container until it records its own selection.
 pub fn path(s: &Settings) -> String {
-    path_for(s, &legacy_selection())
+    path_for(s, &Runtime::Legacy)
 }
 
 fn incus_deb(s: &Settings, name: &str) -> String {
@@ -355,13 +400,13 @@ fn runtime_env_files(
 /// them for the destination node, whose bridge gateway may differ.
 pub fn node_bound_files(
     s: &Settings,
-    selection: &Selection,
+    rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
 ) -> Vec<(String, String)> {
     let mut files = runtime_env_files(
         &s.prefix,
-        &runtime_dirs(s, selection).join(":"),
+        &runtime_dirs(s, rt).join(":"),
         &vp_home(s),
         Some(proxy),
         pkg_cache,
@@ -480,7 +525,7 @@ pub struct ImageBuild {
     pub flavor: Flavor,
     /// The runtime folder's live Vite+ home, which the image's writable home links into.
     pub shared_vp_home: String,
-    /// The runtime folder's part of the image's default `PATH` ([`legacy_selection`]).
+    /// The runtime folder's part of the image's default `PATH` ([`Runtime::Legacy`]).
     pub runtime_dirs: String,
     pub vp_home: String,
     pub apt_egress_conf: String,
@@ -501,8 +546,8 @@ impl ImageBuild {
             stock: STOCK_IMAGE.to_owned(),
             prefix: s.prefix.clone(),
             flavor,
-            shared_vp_home: runtime::vite_plus_home(s),
-            runtime_dirs: runtime_dirs(s, &legacy_selection()).join(":"),
+            shared_vp_home: format!("{}/current/vite-plus-home", runtime::root(s)),
+            runtime_dirs: runtime_dirs(s, &Runtime::Legacy).join(":"),
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
             fleet_root: s.effective().pki.map(|p| p.root),
@@ -1202,9 +1247,9 @@ fn mounted(folder: &Path) -> Result<bool, String> {
     Ok(mount_point_in(&info, folder))
 }
 
-/// Whether `mountinfo` names `folder` as a mount point. The kernel writes a space, tab, newline or backslash in a path
-/// as its octal escape.
-fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
+/// The mount points in `mountinfo`, each with its per-mount options. The kernel writes a space, tab, newline or
+/// backslash in a path as its octal escape.
+fn mount_points(mountinfo: &str) -> impl Iterator<Item = (String, &str)> {
     let unescape = |field: &str| {
         field
             .replace("\\040", " ")
@@ -1212,10 +1257,82 @@ fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
             .replace("\\012", "\n")
             .replace("\\134", "\\")
     };
-    mountinfo
-        .lines()
-        .filter_map(|line| line.split(' ').nth(4))
-        .any(|point| Path::new(&unescape(point)) == folder)
+    mountinfo.lines().filter_map(move |line| {
+        let mut fields = line.split(' ').skip(4);
+        Some((unescape(fields.next()?), fields.next()?))
+    })
+}
+
+/// Whether `mountinfo` names `folder` as a mount point.
+fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
+    mount_points(mountinfo).any(|(point, _)| Path::new(&point) == folder)
+}
+
+/// Whether `mountinfo` (a container's init process's `/proc/<pid>/mountinfo`, read from the node) mounts `folder`
+/// read-only.
+pub(crate) fn read_only_mount_in(mountinfo: &str, folder: &Path) -> bool {
+    mount_points(mountinfo).any(|(point, options)| {
+        Path::new(&point) == folder && options.split(',').any(|option| option == "ro")
+    })
+}
+
+/// Each running or frozen container in `items` that does not mount `runtime` read-only, as a problem naming it. Incus
+/// saves a profile even when hot-plugging its new disk into one running container fails, so a later converge finds the
+/// profile in place while that container lacks the mount. `mountinfo` reads a container's init process's
+/// `/proc/<pid>/mountinfo` from the node, which needs no exec into a frozen container; `None` means the container has
+/// no init process any more.
+fn runtime_mount_problems(
+    items: &[Value],
+    project: &str,
+    runtime: &str,
+    mut mountinfo: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("Running" | "Frozen")
+        ) {
+            continue;
+        }
+        match mountinfo(name) {
+            Ok(Some(info)) if read_only_mount_in(&info, Path::new(runtime)) => {}
+            Ok(Some(_)) => problems.push(format!(
+                "{project}/{name}: instance.runtime_unmounted: the runtime folder {runtime} is not mounted read-only; restart the container to mount it"
+            )),
+            Ok(None) => {}
+            Err(error) => problems.push(format!(
+                "{project}/{name}: read the runtime folder's mount: {error}"
+            )),
+        }
+    }
+    problems
+}
+
+/// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
+fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let state = local
+        .query::<Value>(
+            &format!("/1.0/instances/{name}/state?project={project}"),
+            deadline,
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+    let Some(pid) = state
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+    else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
+    }
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -1875,7 +1992,7 @@ fn converge_existing_instances(
         converge_vp_home(&host.egress.prefix, &host.project, name)
     });
     let runtime_env = if host.isolated {
-        let selections: BTreeMap<&str, Selection> = items
+        let runtimes: BTreeMap<&str, Runtime> = items
             .iter()
             .filter_map(|item| {
                 let name = item.get("name").and_then(Value::as_str)?;
@@ -1889,7 +2006,7 @@ fn converge_existing_instances(
                             .collect()
                     })
                     .unwrap_or_default();
-                Some((name, selection_of(&config)))
+                Some((name, Runtime::of(&config)))
             })
             .collect();
         converge_existing_containers(
@@ -1897,18 +2014,8 @@ fn converge_existing_instances(
             &host.project,
             "runtime environment",
             |name, running| {
-                let selection = selections
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(legacy_selection);
-                converge_container_runtime_env(
-                    host,
-                    &selection,
-                    proxy,
-                    dev_pkg_cache,
-                    name,
-                    running,
-                )
+                let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
+                converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)
             },
         )
     } else {
@@ -1923,6 +2030,13 @@ fn converge_existing_instances(
     {
         prepare_pkg_cache(&host.project, running);
     }
+    // Every running or frozen container got the read-only runtime folder from the profile.
+    let mount_problems = runtime_mount_problems(items, &host.project, &host.runtime, |name| {
+        container_mountinfo(&local, &host.project, name)
+    });
+    for problem in &mount_problems {
+        tracing::warn!(%problem, "container without the runtime folder");
+    }
     let reporters = converge_existing_containers(
         items,
         &host.project,
@@ -1936,7 +2050,7 @@ fn converge_existing_instances(
     );
     let Some(recorded) = dev_addresses else {
         let changed = no_dns? | vp_homes? | runtime_env?;
-        return reporters.map(|reported| (changed || reported, Vec::new()));
+        return reporters.map(|reported| (changed || reported, mount_problems));
     };
     use crate::executor::instance::incus;
     let pins = pin_running_addresses(
@@ -1970,10 +2084,9 @@ fn converge_existing_instances(
             )
         },
     )?;
-    Ok((
-        changed || credentials || pins.pinned,
-        pins.problems.into_values().collect(),
-    ))
+    let mut problems: Vec<String> = pins.problems.into_values().collect();
+    problems.extend(mount_problems);
+    Ok((changed || credentials || pins.pinned, problems))
 }
 
 /// What [`pin_running_addresses`] found.
@@ -2133,10 +2246,10 @@ fn converge_container_no_dns(
     Ok(changed)
 }
 
-/// Writes a development container's runtime environment for the selection it records ([`selection_of`]).
+/// Writes a development container's runtime environment for the runtime it records ([`Runtime::of`]).
 fn converge_container_runtime_env(
     host: &Host,
-    selection: &Selection,
+    rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
     name: &str,
@@ -2148,7 +2261,7 @@ fn converge_container_runtime_env(
     let mut systemd_changed = false;
     for (path, content) in runtime_env_files(
         &host.egress.prefix,
-        &host_runtime_dirs(host, selection),
+        &rt.dirs(&host.runtime).join(":"),
         &host.vp_home,
         Some(proxy),
         pkg_cache,
@@ -2164,23 +2277,6 @@ fn converge_container_runtime_env(
         let _ = incus::exec(&host.project, name, 30, &["systemctl", "daemon-reload"]);
     }
     Ok(changed)
-}
-
-/// [`runtime_dirs`] from a host's runtime folder.
-fn host_runtime_dirs(host: &Host, selection: &Selection) -> String {
-    selection
-        .php
-        .iter()
-        .map(|minor| runtime::php_bin(&host.runtime, minor))
-        .chain(
-            selection
-                .bun
-                .iter()
-                .map(|minor| runtime::bun_bin(&host.runtime, minor)),
-        )
-        .chain([runtime::shared_bin(&host.runtime)])
-        .collect::<Vec<_>>()
-        .join(":")
 }
 
 fn converge_existing_instances_no_dns(
@@ -2322,8 +2418,18 @@ fn converge_vp_home_in(
 ) -> Result<bool, String> {
     let lib = format!("/var/lib/{prefix}");
     let home = format!("{lib}/vite-plus-home");
-    let shared_home = format!("/opt/{prefix}-runtime/vite-plus-home");
+    // Through `current/`, which both the earlier whole-version layout and the versioned layout's view serve.
+    let shared_home = format!("/opt/{prefix}-runtime/current/vite-plus-home");
     let shared_node_dir = format!("{shared_home}/js_runtime/node");
+    // Links this agent manages, under either the `current/` path or the versioned layout's live link.
+    let managed = |target: &str, part: &str| {
+        [
+            format!("/opt/{prefix}-runtime/current/vite-plus-home/{part}"),
+            format!("/opt/{prefix}-runtime/vite-plus-home/{part}"),
+        ]
+        .iter()
+        .any(|prefix| target.starts_with(prefix.as_str()))
+    };
 
     let vp_version = if fs.kind(&format!("{shared_home}/current"))? == Some(FileKind::Symlink) {
         fs.read_symlink(&format!("{shared_home}/current"))?
@@ -2375,7 +2481,6 @@ fn converge_vp_home_in(
     changed |= ensure_dir_entry(fs, &js_runtime, writable_dir, true)?;
     changed |= ensure_dir_entry(fs, &node_dir, writable_dir, true)?;
 
-    let shared_prefix = format!("{shared_home}/");
     let wanted_top = ["bin", "current", vp_version.as_str(), "config.json"];
     for entry in fs.list(&home)? {
         if wanted_top.contains(&entry.as_str())
@@ -2387,7 +2492,7 @@ fn converge_vp_home_in(
         if fs.kind(&path)? == Some(FileKind::Symlink)
             && fs
                 .read_symlink(&path)?
-                .is_some_and(|target| target.starts_with(&shared_prefix))
+                .is_some_and(|target| managed(&target, ""))
         {
             fs.delete_file(&path)?;
             changed = true;
@@ -2408,7 +2513,7 @@ fn converge_vp_home_in(
         if fs.kind(&path)? == Some(FileKind::Symlink)
             && fs
                 .read_symlink(&path)?
-                .is_some_and(|target| target.starts_with(&shared_node_prefix))
+                .is_some_and(|target| managed(&target, "js_runtime/node/"))
         {
             fs.delete_file(&path)?;
             changed = true;
@@ -2689,16 +2794,17 @@ mod tests {
     #[test]
     fn containers_find_the_runtime_php_first() {
         let s = settings("orbit-omega");
+        // Until a container records its own selection it runs the default PHP minor through `current/...`.
         assert_eq!(
             path(&s),
-            "/opt/orbit-omega-runtime/php/8.5/bin:/opt/orbit-omega-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            "/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         );
         let p = prepare(&s, Flavor::Development);
         assert!(p.contains(
-            "DefaultEnvironment=PATH=/opt/orbit-omega-runtime/php/8.5/bin:/opt/orbit-omega-runtime/bin:"
+            "DefaultEnvironment=PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:"
         ));
         assert!(p.contains(
-            "export PATH=/opt/orbit-omega-runtime/php/8.5/bin:/opt/orbit-omega-runtime/bin:$PATH"
+            "export PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:$PATH"
         ));
         assert!(p.contains("install -d -o agent -g www-data -m 2770 /srv/workspace"));
         assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
@@ -2708,11 +2814,11 @@ mod tests {
         ));
         assert!(p.contains("install -d -o agent -g www-data -m 2770 /var/lib/orbit-omega/vite-plus-home/js_runtime/node"));
         assert!(p.contains(&format!(
-            "ln -s /opt/orbit-omega-runtime/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-omega/vite-plus-home/js_runtime/node/{0}",
+            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-omega/vite-plus-home/js_runtime/node/{0}",
             pins::NODE_VERSION
         )));
         assert!(p.contains(
-            "ln -s /opt/orbit-omega-runtime/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
+            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
         ));
         // The parts vp reads; `cache`, `package_manager`, and `js_runtime/node` stay writable in the container.
         assert!(p.contains(&format!(
@@ -2784,7 +2890,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let build = ImageBuild::from_settings(&s, Flavor::Development);
             let script = build.render_prepare(proxy, pkg_cache);
-            let files = node_bound_files(&s, &legacy_selection(), proxy, pkg_cache);
+            let files = node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache);
             assert_eq!(files.len(), 3);
             for (path, content) in &files {
                 let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
@@ -3375,7 +3481,10 @@ exit 0
             let args = image_args(&build, "prepare".into());
             assert_eq!(args.len(), 5);
             assert_eq!(args[4], "");
-            assert_eq!(build.shared_vp_home, "/opt/orbit-runtime/vite-plus-home");
+            assert_eq!(
+                build.shared_vp_home,
+                "/opt/orbit-runtime/current/vite-plus-home"
+            );
         }
         assert!(IMAGE.contains(r#""$stock" "$prepare" "$fleet_root""#));
         assert!(!IMAGE.contains("tar -C /"));
@@ -3396,8 +3505,9 @@ exit 0
             config["environment.PATH"],
             "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bun/1.4/bin:/opt/orbit-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         );
-        assert_eq!(selection_of(&config), sel);
-        assert_eq!(web_bin(&s, &sel), "/opt/orbit-runtime/php/8.5/bin");
+        let rt = Runtime::of(&config);
+        assert_eq!(rt, Runtime::Selected(sel.clone()));
+        assert_eq!(web_bin(&s, &rt), "/opt/orbit-runtime/php/8.5/bin");
 
         // PHP off: no PHP on the PATH, and FrankenPHP still serves from the default minor.
         let off = Selection {
@@ -3407,9 +3517,11 @@ exit 0
         let config = selection_config(&s, &off);
         assert_eq!(config["user.orbit.runtime.php"], "off");
         assert!(!config["environment.PATH"].contains("/php/"));
-        assert_eq!(selection_of(&config), off);
+        let rt = Runtime::of(&config);
+        assert_eq!(rt, Runtime::Selected(off.clone()));
+        assert_eq!(rt.php("/opt/orbit-runtime"), None);
         assert_eq!(
-            web_bin(&s, &off),
+            web_bin(&s, &rt),
             format!("/opt/orbit-runtime/php/{}/bin", pins::PHP_DEFAULT)
         );
         // Every key passes the Incus client's closed list.
@@ -3417,9 +3529,125 @@ exit 0
             assert!(orbit_incus::config_admitted(key, value), "{key}={value}");
         }
 
-        // A container from before containers recorded a selection ran the default PHP minor and no Bun.
-        assert_eq!(selection_of(&BTreeMap::new()), legacy_selection());
-        assert_eq!(path(&s), path_for(&s, &legacy_selection()));
+        // A container from before containers recorded a selection runs the default PHP minor through `current/...`.
+        assert_eq!(Runtime::of(&BTreeMap::new()), Runtime::Legacy);
+        assert_eq!(path(&s), path_for(&s, &Runtime::Legacy));
+        assert_eq!(
+            web_bin(&s, &Runtime::Legacy),
+            format!("/opt/orbit-runtime/current/php/{}/bin", pins::PHP_DEFAULT)
+        );
+    }
+
+    /// The node reads each running or frozen container's mount table from its init process and names one whose runtime
+    /// folder is missing or writable; a stopped container mounts it at its next start.
+    #[test]
+    fn a_live_container_without_the_read_only_runtime_mount_is_a_problem() {
+        let mounted = concat!(
+            "1460 1300 0:52 / / rw,relatime shared:1 - zfs fast/orbit-instances/containers/instance-1 rw\n",
+            "1461 1460 259:2 /opt/orbit-runtime /opt/orbit-runtime ro,relatime shared:2 - ext4 /dev/nvme0n1p2 rw\n",
+            "1462 1460 0:60 / /var/lib/orbit-schedule-reports ro,relatime - tmpfs tmpfs rw\n",
+        );
+        let writable = mounted.replace(
+            "/opt/orbit-runtime ro,relatime",
+            "/opt/orbit-runtime rw,relatime",
+        );
+        let absent = "1460 1300 0:52 / / rw,relatime shared:1 - zfs pool rw\n";
+        let runtime = Path::new("/opt/orbit-runtime");
+        assert!(read_only_mount_in(mounted, runtime));
+        assert!(!read_only_mount_in(&writable, runtime));
+        assert!(!read_only_mount_in(absent, runtime));
+        assert!(!read_only_mount_in(
+            mounted,
+            Path::new("/opt/orbit-runtime/php")
+        ));
+
+        let items = vec![
+            json!({"name": "instance-1", "status": "Running"}),
+            json!({"name": "instance-2", "status": "Frozen"}),
+            json!({"name": "instance-3", "status": "Stopped"}),
+            json!({"name": "instance-4", "status": "Running"}),
+            json!({"name": "instance-5", "status": "Running"}),
+        ];
+        let mut read = Vec::new();
+        let problems =
+            runtime_mount_problems(&items, "orbit-releases", "/opt/orbit-runtime", |name| {
+                read.push(name.to_owned());
+                match name {
+                    "instance-1" => Ok(Some(mounted.to_owned())),
+                    "instance-2" => Ok(Some(absent.to_owned())),
+                    "instance-4" => Ok(None),
+                    _ => Err("incus.api_failed: gone".to_owned()),
+                }
+            });
+        assert_eq!(
+            read,
+            ["instance-1", "instance-2", "instance-4", "instance-5"]
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("orbit-releases/instance-2: instance.runtime_unmounted"));
+        assert!(
+            problems[1].starts_with("orbit-releases/instance-5: read the runtime folder's mount")
+        );
+    }
+
+    /// A container that records no selection keeps working between an agent upgrade and the converge that builds the
+    /// versioned layout: its `current/...` paths resolve on the earlier whole-version layout and on the new layout's
+    /// view alike, while a recorded selection's paths exist only on the new layout.
+    #[test]
+    fn a_container_without_a_selection_resolves_on_the_old_and_the_new_layout() {
+        use std::os::unix::fs::symlink;
+        let php = pins::PHP_DEFAULT;
+        let make = |root: &Path, file: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        // The earlier layout: one whole version and `current` pointing at it.
+        let old = tempfile::tempdir().unwrap();
+        let old = old.path();
+        for file in [
+            format!("aaaaaaaaaaa1/php/{php}/bin/php"),
+            format!("aaaaaaaaaaa1/php/{php}/bin/frankenphp"),
+            "aaaaaaaaaaa1/bin/node".to_owned(),
+        ] {
+            make(old, &file);
+        }
+        symlink("aaaaaaaaaaa1", old.join("current")).unwrap();
+        // The versioned layout: a patch, its minor link, `bin`, and the view `current` points at.
+        let new = tempfile::tempdir().unwrap();
+        let new = new.path();
+        for file in [
+            format!("{php}.99/bin/php"),
+            format!("{php}.99/bin/frankenphp"),
+        ] {
+            make(&new.join("php"), &file);
+        }
+        make(new, "bin/node");
+        symlink(format!("{php}.99"), new.join(format!("php/{php}"))).unwrap();
+        std::fs::create_dir_all(new.join("bbbbbbbbbbb2/php")).unwrap();
+        symlink(
+            format!("../../php/{php}"),
+            new.join(format!("bbbbbbbbbbb2/php/{php}")),
+        )
+        .unwrap();
+        symlink("../bin", new.join("bbbbbbbbbbb2/bin")).unwrap();
+        symlink("bbbbbbbbbbb2", new.join("current")).unwrap();
+
+        for root in [old, new] {
+            let root = root.to_str().unwrap();
+            for dir in Runtime::Legacy.dirs(root) {
+                assert!(Path::new(&dir).is_dir(), "{dir}");
+            }
+            assert!(
+                Path::new(&Runtime::Legacy.web_bin(root))
+                    .join("frankenphp")
+                    .is_file()
+            );
+        }
+        let selected = Runtime::Selected(default_selection());
+        let old_root = old.to_str().unwrap();
+        assert!(!Path::new(&selected.web_bin(old_root)).is_dir());
+        assert!(Path::new(&selected.web_bin(new.to_str().unwrap())).is_dir());
     }
 
     #[test]
@@ -4250,7 +4478,7 @@ exit 0
         for part in ["bin", "current", "1.10.0", "js_runtime", "config.json"] {
             fs.insert_symlink(
                 &format!("/var/lib/orbit/vite-plus-home/{part}"),
-                &format!("/opt/orbit-runtime/vite-plus-home/{part}"),
+                &format!("/opt/orbit-runtime/current/vite-plus-home/{part}"),
             );
         }
 
@@ -4273,7 +4501,7 @@ exit 0
             fs.entries
                 .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.24.0"),
             Some(&FakeEntry::Symlink(
-                "/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.24.0".into()
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.24.0".into()
             ))
         );
         assert!(!converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
@@ -4308,14 +4536,54 @@ exit 0
             fs.entries
                 .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.25.0"),
             Some(&FakeEntry::Symlink(
-                "/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.25.0".into()
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.25.0".into()
             ))
         );
         assert_eq!(
             fs.entries.get("/var/lib/orbit/vite-plus-home/1.11.0"),
             Some(&FakeEntry::Symlink(
-                "/opt/orbit-runtime/vite-plus-home/1.11.0".into()
+                "/opt/orbit-runtime/current/vite-plus-home/1.11.0".into()
             ))
+        );
+    }
+
+    /// Links an earlier agent made under the versioned layout's live `vite-plus-home` link are as much Orbit's as those
+    /// under `current/`: superseded ones go and the wanted ones move to `current/`.
+    #[test]
+    fn converge_vp_home_cleans_links_under_either_shared_home_path() {
+        let mut fs = FakeVpHomeFs::default();
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/1.9.0",
+            "/opt/orbit-runtime/vite-plus-home/1.9.0",
+        );
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/js_runtime/node/24.23.0",
+            "/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.23.0",
+        );
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/bin",
+            "/opt/orbit-runtime/vite-plus-home/bin",
+        );
+        fs.insert_symlink("/var/lib/orbit/vite-plus-home/mine", "/srv/workspace/tool");
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        for gone in ["1.9.0", "js_runtime/node/24.23.0"] {
+            assert!(
+                !fs.entries
+                    .contains_key(&format!("/var/lib/orbit/vite-plus-home/{gone}")),
+                "{gone}"
+            );
+        }
+        assert_eq!(
+            fs.entries.get("/var/lib/orbit/vite-plus-home/bin"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/bin".into()
+            ))
+        );
+        // A link the container's user made stays.
+        assert!(
+            fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/mine")
         );
     }
 
@@ -4323,18 +4591,18 @@ exit 0
     fn converge_vp_home_prefers_baked_runtime_versions_inside_production_containers() {
         let mut fs = FakeVpHomeFs::default();
         fs.insert_symlink(
-            "/opt/orbit-runtime/vite-plus-home/current",
-            "/opt/orbit-runtime/vite-plus-home/1.9.0",
+            "/opt/orbit-runtime/current/vite-plus-home/current",
+            "/opt/orbit-runtime/current/vite-plus-home/1.9.0",
         );
-        fs.insert_dir("/opt/orbit-runtime/vite-plus-home/js_runtime/node");
-        fs.insert_dir("/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.22.1");
+        fs.insert_dir("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node");
+        fs.insert_dir("/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1");
 
         assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
         assert_eq!(
             fs.entries
                 .get("/var/lib/orbit/vite-plus-home/js_runtime/node/24.22.1"),
             Some(&FakeEntry::Symlink(
-                "/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.22.1".into()
+                "/opt/orbit-runtime/current/vite-plus-home/js_runtime/node/24.22.1".into()
             ))
         );
         assert!(
@@ -4344,7 +4612,7 @@ exit 0
         assert_eq!(
             fs.entries.get("/var/lib/orbit/vite-plus-home/1.9.0"),
             Some(&FakeEntry::Symlink(
-                "/opt/orbit-runtime/vite-plus-home/1.9.0".into()
+                "/opt/orbit-runtime/current/vite-plus-home/1.9.0".into()
             ))
         );
     }

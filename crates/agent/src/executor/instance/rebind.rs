@@ -98,14 +98,14 @@ pub struct File {
 /// whether shared package cache variables are emitted (true only on idmapped-capable development hosts).
 pub fn files(
     s: &Settings,
-    selection: &instances::Selection,
+    rt: &instances::Runtime,
     gateway: &str,
     smtp_port: u16,
     web: Option<&Web>,
     pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
     let mut files: Vec<File> =
-        instances::node_bound_files(s, selection, &egress::origin(gateway), pkg_cache)
+        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache)
             .into_iter()
             .map(|(path, content)| File {
                 path,
@@ -179,15 +179,8 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
         instances::in_container(),
         &instances::pool(&s, super::FLAVOR),
     )?;
-    let selection = super::selection(project, name)?;
-    for file in files(
-        &s,
-        &selection,
-        &gateway,
-        s.mailpit_smtp_port,
-        web,
-        pkg_cache,
-    )? {
+    let rt = super::runtime(project, name)?;
+    for file in files(&s, &rt, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
@@ -222,7 +215,7 @@ mod tests {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
         };
-        let sel = instances::legacy_selection();
+        let sel = instances::Runtime::Legacy;
         let a = files(&s, &sel, "10.10.0.1", 1025, Some(&web), true).unwrap();
         let b = files(&s, &sel, "10.20.0.1", 2025, Some(&web), true).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
@@ -293,10 +286,10 @@ mod tests {
         // Nested / non-idmapped nodes emit no package cache env vars in runtime files.
         let nested = files(&s, &sel, "10.20.0.1", 2025, None, false).unwrap();
         // The runtime environment names the container's own minors.
-        let bun = instances::Selection {
+        let bun = instances::Runtime::Selected(instances::Selection {
             php: None,
             bun: Some("1.4".into()),
-        };
+        });
         let shell = files(&s, &bun, "10.20.0.1", 2025, None, false)
             .unwrap()
             .into_iter()

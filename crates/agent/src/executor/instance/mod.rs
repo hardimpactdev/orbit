@@ -706,12 +706,11 @@ fn bridge_gateway(s: &Settings) -> Result<String, String> {
     incus::bridge_address(&bridge)?.ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
 }
 
-/// The PHP and Bun minors container `name` runs with, as its Incus configuration records them
-/// ([`instances::selection_of`]).
-pub(crate) fn selection(project: &str, name: &str) -> Result<instances::Selection, String> {
+/// The runtime container `name` runs, as its Incus configuration records it ([`instances::Runtime::of`]).
+pub(crate) fn runtime(project: &str, name: &str) -> Result<instances::Runtime, String> {
     let present =
         incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    Ok(instances::selection_of(&present.config))
+    Ok(instances::Runtime::of(&present.config))
 }
 
 /// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Gateway converges the
@@ -773,7 +772,7 @@ pub(crate) fn record_selection(
     let mut systemd = false;
     for (path, content) in instances::node_bound_files(
         s,
-        selection,
+        &instances::Runtime::Selected(selection.clone()),
         &super::roles::egress::origin(&gateway),
         pkg_cache,
     ) {
