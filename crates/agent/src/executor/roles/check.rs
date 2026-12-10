@@ -170,6 +170,7 @@ impl Facts {
                 read_profile(project, "default").map(|prof| (project.to_owned(), prof))
             })
             .collect();
+        let has_prod = !prod_projects.is_empty();
         let prepare_profiles = prod_projects
             .into_iter()
             .filter_map(|project| {
@@ -208,8 +209,12 @@ impl Facts {
                 });
             database_servers.insert(prefix.to_owned(), running);
         }
-        let swap_active = (!nested && !prod_projects.is_empty())
-            .then(|| super::instances::has_active_swap(Path::new("/proc/swaps")));
+        let swap_active = super::instances::swap_check_state_with(
+            nested,
+            has_prod,
+            || super::instances::has_active_swap(Path::new("/proc/swaps")),
+            super::instances::zram_module_available,
+        );
         Self {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),

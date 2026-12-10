@@ -1,5 +1,6 @@
 //! `node.pool_expand`: online expansion of an Incus-managed file-backed Btrfs storage pool.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,18 +15,27 @@ use serde_json::Value;
 use super::{Context, role, roles};
 
 /// Free space safety buffer required on the host filesystem holding the loop image (512 MiB), so
-/// expanding a pool can never accidentally fill host `/`.
+/// creating or expanding a pool can never accidentally fill host `/`.
 pub const HOST_FS_SAFETY_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default directory where Incus stores managed file-backed loop storage images.
+pub const INCUS_DISKS_DIR: &str = "/var/lib/incus/disks";
+
+/// Whether `source` matches Incus's managed loop-image path convention (`.../disks/<pool>.img`).
+#[must_use]
+pub fn is_incus_managed_loop_source(pool: &str, source: &str) -> bool {
+    source.starts_with('/') && source.ends_with(&format!("/disks/{pool}.img"))
+}
 
 /// Whether `pool` is an Incus-managed file-backed Btrfs loop pool (e.g.
 /// `/var/lib/incus/disks/orbit-releases.img` with a configured `size`).
 #[must_use]
-pub fn is_file_backed_btrfs(pool: &PoolRead) -> bool {
+pub fn is_file_backed_btrfs(pool_name: &str, pool: &PoolRead) -> bool {
     pool.driver == "btrfs"
         && pool
             .config
             .get("source")
-            .is_some_and(|src| src.starts_with('/') && src.ends_with(".img"))
+            .is_some_and(|src| is_incus_managed_loop_source(pool_name, src))
         && pool
             .config
             .get("size")
@@ -61,20 +71,64 @@ pub fn host_available_bytes(path: &Path) -> Result<u64, String> {
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
+/// Returns actual disk bytes currently allocated to `path` (`st_blocks * 512`), accounting for
+/// sparse holes in loop image files. Returns `0` if `path` does not exist yet (which conservatively
+/// requires the full target size on the host filesystem).
+pub fn file_allocated_bytes(path: &Path) -> Result<u64, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.blocks().saturating_mul(512)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(format!("stat {}: {err}", path.display())),
+    }
+}
+
+/// Verifies the host filesystem holding `image_path` has enough available space to back a
+/// file-backed Btrfs image of `target_bytes` (accounting for `allocated_bytes` already committed
+/// on disk for a sparse file) plus [`HOST_FS_SAFETY_BUFFER_BYTES`].
+pub fn ensure_host_space_for_pool(
+    pool: &str,
+    image_path: &Path,
+    target_bytes: u64,
+    allocated_bytes: u64,
+    host_free: impl Fn(&Path) -> Result<u64, String>,
+) -> Result<(), ActionError> {
+    let additional = target_bytes.saturating_sub(allocated_bytes);
+    let required = additional.saturating_add(HOST_FS_SAFETY_BUFFER_BYTES);
+    let host_dir = existing_ancestor_dir(image_path);
+    let available = host_free(host_dir)
+        .map_err(|err| ActionError::coded("storage.host_space_unreadable", err))?;
+    if available < required {
+        return Err(ActionError::coded(
+            "storage.insufficient_host_space",
+            format!(
+                "pool {pool} target size {target_bytes} bytes ({allocated_bytes} bytes currently \
+                 allocated on disk) requires {required} bytes free (including \
+                 {HOST_FS_SAFETY_BUFFER_BYTES} bytes safety buffer) on {}, but only {available} \
+                 bytes are available",
+                host_dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates and expands an Incus-managed file-backed Btrfs storage pool online via the Incus API.
 ///
 /// Enforces:
-/// - pool exists, uses the `btrfs` driver, and is file-backed (`.img` loop image with `size`)
+/// - pool exists, uses the `btrfs` driver, and is backed by an Incus-managed loop image
+///   (`.../disks/<pool>.img` with configured `size`)
 /// - `target_bytes` is at least [`MIN_RELEASE_POOL_SIZE_BYTES`] and strictly greater than the
 ///   current pool size (shrinking is never attempted)
-/// - the host filesystem holding the loop image has at least `(delta + HOST_FS_SAFETY_BUFFER_BYTES)`
-///   available bytes
+/// - the host filesystem holding the loop image has at least
+///   `(target_bytes - allocated_bytes) + HOST_FS_SAFETY_BUFFER_BYTES` available bytes (accounting
+///   for sparse `.img` allocation so overcommit cannot exhaust host `/`)
 /// - `/1.0/storage-pools/<pool>/resources` reports increased total space after `PATCH`
 pub fn expand_btrfs_pool_with(
     socket: Option<&str>,
     pool: &str,
     target_bytes: u64,
     host_free: impl Fn(&Path) -> Result<u64, String>,
+    file_allocated: impl Fn(&Path) -> Result<u64, String>,
 ) -> Result<PoolExpandResult, ActionError> {
     if target_bytes < MIN_RELEASE_POOL_SIZE_BYTES {
         return Err(ActionError::coded(
@@ -112,7 +166,7 @@ pub fn expand_btrfs_pool_with(
     let source = existing
         .config
         .get("source")
-        .filter(|src| src.starts_with('/') && src.ends_with(".img"))
+        .filter(|src| is_incus_managed_loop_source(pool, src))
         .ok_or_else(|| {
             ActionError::coded(
                 "storage.pool_not_file_backed",
@@ -151,22 +205,10 @@ pub fn expand_btrfs_pool_with(
         ));
     }
 
-    let delta = target_bytes.saturating_sub(configured_bytes);
-    let required = delta.saturating_add(HOST_FS_SAFETY_BUFFER_BYTES);
-    let host_dir = existing_ancestor_dir(Path::new(source));
-    let available = host_free(host_dir)
+    let source_path = Path::new(source);
+    let allocated_bytes = file_allocated(source_path)
         .map_err(|err| ActionError::coded("storage.host_space_unreadable", err))?;
-    if available < required {
-        return Err(ActionError::coded(
-            "storage.insufficient_host_space",
-            format!(
-                "expanding pool {pool} by {delta} bytes requires {required} bytes free \
-                 (including {HOST_FS_SAFETY_BUFFER_BYTES} bytes safety buffer) on {}, \
-                 but only {available} bytes are available",
-                host_dir.display()
-            ),
-        ));
-    }
+    ensure_host_space_for_pool(pool, source_path, target_bytes, allocated_bytes, host_free)?;
 
     let size_str = orbit_incus::format_pool_size(target_bytes);
     orbit_incus::pool_resize(&PoolResizeRequest {
@@ -246,7 +288,13 @@ pub fn expand_pool(ctx: &Context, params: &Value) -> Result<Value, ActionError> 
     let release_pool = roles::instances::pool(&effective, roles::runtime::Flavor::Production);
     let pool = req.pool.unwrap_or_else(|| release_pool.clone());
 
-    let result = expand_btrfs_pool_with(None, &pool, req.size, host_available_bytes)?;
+    let result = expand_btrfs_pool_with(
+        None,
+        &pool,
+        req.size,
+        host_available_bytes,
+        file_allocated_bytes,
+    )?;
     if result.pool == release_pool {
         sync_release_pool_size_setting(&ctx.roles, &effective, result.new_size_bytes)?;
     }
@@ -286,11 +334,14 @@ mod tests {
         let fake = Fake::new();
         seed_file_backed_btrfs(&fake, "orbit-releases", 5, 800 * 1024 * 1024);
 
-        let result =
-            expand_btrfs_pool_with(Some(&fake.socket()), "orbit-releases", 10 * GIB, |_| {
-                Ok(20 * GIB)
-            })
-            .expect("expand succeeds");
+        let result = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(GIB),
+        )
+        .expect("expand succeeds");
 
         assert_eq!(result.pool, "orbit-releases");
         assert_eq!(result.driver, "btrfs");
@@ -304,11 +355,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_non_btrfs_and_non_file_backed_pools() {
+    fn rejects_missing_non_btrfs_and_non_incus_managed_pools() {
         let fake = Fake::new();
-        let err = expand_btrfs_pool_with(Some(&fake.socket()), "orbit-releases", 10 * GIB, |_| {
-            Ok(20 * GIB)
-        })
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(0),
+        )
         .unwrap_err();
         assert_eq!(err.code(), "storage.pool_missing");
 
@@ -321,9 +376,14 @@ mod tests {
                 "config": {"source": "fast/orbit-releases"}
             }),
         );
-        let err =
-            expand_btrfs_pool_with(Some(&fake.socket()), "zfs-pool", 10 * GIB, |_| Ok(20 * GIB))
-                .unwrap_err();
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "zfs-pool",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(0),
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "storage.pool_driver_unsupported");
 
         // Directory-backed btrfs (nested host) rejected.
@@ -335,44 +395,144 @@ mod tests {
                 "config": {"source": "/var/lib/orbit/releases-pool/pool"}
             }),
         );
-        let err =
-            expand_btrfs_pool_with(
-                Some(&fake.socket()),
-                "dir-btrfs",
-                10 * GIB,
-                |_| Ok(20 * GIB),
-            )
-            .unwrap_err();
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "dir-btrfs",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "storage.pool_not_file_backed");
+
+        // Unmanaged .img file outside Incus's `/disks/<pool>.img` convention is rejected.
+        fake.insert(
+            "/1.0/storage-pools/custom-img",
+            json!({
+                "name": "custom-img",
+                "driver": "btrfs",
+                "config": {
+                    "source": "/srv/custom/custom-img.img",
+                    "size": "5GiB",
+                }
+            }),
+        );
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "custom-img",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(0),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "storage.pool_not_file_backed");
+
+        // Mismatched pool filename under `/disks/` is rejected.
+        fake.insert(
+            "/1.0/storage-pools/wrong-name",
+            json!({
+                "name": "wrong-name",
+                "driver": "btrfs",
+                "config": {
+                    "source": "/var/lib/incus/disks/other-pool.img",
+                    "size": "5GiB",
+                }
+            }),
+        );
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "wrong-name",
+            10 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(0),
+        )
+        .unwrap_err();
         assert_eq!(err.code(), "storage.pool_not_file_backed");
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
     }
 
     #[test]
-    fn rejects_shrink_same_size_and_insufficient_host_space() {
+    fn rejects_shrink_same_size_and_sparse_overcommit_insufficient_host_space() {
         let fake = Fake::new();
         seed_file_backed_btrfs(&fake, "orbit-releases", 5, 512 * 1024 * 1024);
 
         // Same size rejected.
-        let err = expand_btrfs_pool_with(Some(&fake.socket()), "orbit-releases", 5 * GIB, |_| {
-            Ok(20 * GIB)
-        })
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            5 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(GIB),
+        )
         .unwrap_err();
         assert_eq!(err.code(), "storage.pool_shrink_unsupported");
 
         // Smaller size rejected.
-        let err = expand_btrfs_pool_with(Some(&fake.socket()), "orbit-releases", 2 * GIB, |_| {
-            Ok(20 * GIB)
-        })
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            2 * GIB,
+            |_| Ok(20 * GIB),
+            |_| Ok(GIB),
+        )
         .unwrap_err();
         assert_eq!(err.code(), "storage.pool_shrink_unsupported");
 
-        // Delta is 5 GiB, requires 5 GiB + 512 MiB buffer; 5 GiB free must be rejected.
-        let err = expand_btrfs_pool_with(Some(&fake.socket()), "orbit-releases", 10 * GIB, |_| {
-            Ok(5 * GIB + HOST_FS_SAFETY_BUFFER_BYTES - 1)
-        })
+        // Sparse-file overcommit: 5 GiB pool with only 1 GiB actually allocated on disk, expanding
+        // to 10 GiB needs (10 - 1) GiB + 512 MiB = 9.5 GiB free. 6 GiB free (which would pass a
+        // naive `target - configured` check) MUST be rejected before any PATCH.
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            10 * GIB,
+            |_| Ok(6 * GIB),
+            |_| Ok(GIB),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "storage.insufficient_host_space");
+
+        // One byte short of 9 GiB + 512 MiB buffer is also rejected.
+        let err = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            10 * GIB,
+            |_| Ok(9 * GIB + HOST_FS_SAFETY_BUFFER_BYTES - 1),
+            |_| Ok(GIB),
+        )
         .unwrap_err();
         assert_eq!(err.code(), "storage.insufficient_host_space");
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
+
+        // Exactly 9 GiB + 512 MiB free succeeds.
+        let expanded = expand_btrfs_pool_with(
+            Some(&fake.socket()),
+            "orbit-releases",
+            10 * GIB,
+            |_| Ok(9 * GIB + HOST_FS_SAFETY_BUFFER_BYTES),
+            |_| Ok(GIB),
+        )
+        .expect("exact required space succeeds");
+        assert_eq!(expanded.new_size_bytes, 10 * GIB);
+    }
+
+    #[test]
+    fn file_allocated_bytes_distinguishes_sparse_holes_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.img");
+        assert_eq!(file_allocated_bytes(&missing), Ok(0));
+
+        let sparse = dir.path().join("sparse.img");
+        let file = std::fs::File::create(&sparse).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        drop(file);
+        assert_eq!(file_allocated_bytes(&sparse), Ok(0));
+
+        std::fs::write(&sparse, vec![0xAB_u8; 64 * 1024]).unwrap();
+        let allocated = file_allocated_bytes(&sparse).unwrap();
+        assert!(
+            allocated > 0,
+            "expected nonzero allocated blocks after writing sparse file, got {allocated}"
+        );
     }
 
     #[test]

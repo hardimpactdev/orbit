@@ -22,9 +22,9 @@ curl -X POST https://gateway.example/api/v1/nodes/app-prod/pools/expand \
 
 1. The Gateway validates `size` (at least 1 GiB) and optional `pool`, confirms the node is a managed Linux node, claims the node lock, and records a `node.pool_expand` Operation.
 2. `orbit-agent` inspects `/1.0/storage-pools/<pool>` and `/1.0/storage-pools/<pool>/resources` over Incus's unix socket and verifies:
-   - the pool exists, uses the `btrfs` driver, and is backed by an Incus-managed `.img` loop file with a configured `size`;
+   - the pool exists, uses the `btrfs` driver, and is backed by an Incus-managed `.../disks/<pool>.img` loop file with a configured `size`;
    - the target `size` is strictly greater than the current size (shrinking Btrfs pools is refused);
-   - the host filesystem holding the loop image has enough free space for the expansion delta plus a 512 MiB safety buffer.
+   - the host filesystem holding the sparse loop image has enough free space for the remaining unallocated capacity up to the target size (`target - allocated_on_disk`) plus a 512 MiB safety buffer.
 3. `orbit-agent` patches `config.size` via `PATCH /1.0/storage-pools/<pool>`, verifies that `/1.0/storage-pools/<pool>/resources` reports increased total space, and returns `pool`, `driver`, `previous_size_bytes`, `new_size_bytes`, `used_bytes`, and `total_bytes`.
 4. When the expanded pool is `<prefix>-releases`, the Gateway updates the node's stored `settings.release_pool_size`.
 

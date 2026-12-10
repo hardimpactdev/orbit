@@ -2451,7 +2451,7 @@ pub fn render_zram_swap_unit(size_bytes: u64) -> String {
          [Service]\n\
          Type=oneshot\n\
          RemainAfterExit=yes\n\
-         ExecStart=/bin/sh -eu -c 'modprobe zram; if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi; if [ \"$(cat /sys/block/zram0/disksize)\" != \"0\" ]; then exit 0; fi; echo lz4 > /sys/block/zram0/comp_algorithm; echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; swapon -p 100 /dev/zram0'\n\
+         ExecStart=/bin/sh -eu -c 'modprobe zram; if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi; if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then echo lz4 > /sys/block/zram0/comp_algorithm; echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; fi; if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi; swapon -p 100 /dev/zram0 || {{ mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }}'\n\
          ExecStop=/bin/sh -eu -c 'swapoff /dev/zram0 || true; echo 1 > /sys/block/zram0/reset || true'\n\
          \n\
          [Install]\n\
@@ -2473,14 +2473,78 @@ pub fn has_active_swap(swaps_path: &Path) -> bool {
         .is_some_and(|content| parse_active_swaps(&content))
 }
 
+/// Read-only check for whether the host kernel provides `zram` (already loaded or present for
+/// `modprobe -n -q zram`). Used by drift checks so hosts without a `zram` module do not report
+/// permanent unfixable `"zram swap"` drift.
+#[must_use]
+pub fn zram_module_available() -> bool {
+    if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
+        return true;
+    }
+    std::process::Command::new("modprobe")
+        .args(["-n", "-q", "zram"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Loads `zram` if not already present, returning `false` when the kernel does not ship `zram`
+/// so `app-prod` converge skips swap provisioning gracefully.
+fn probe_zram_module() -> bool {
+    if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
+        return true;
+    }
+    std::process::Command::new("modprobe")
+        .arg("zram")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Determines `Facts::swap_active` for `app-prod` drift detection:
+/// - `None` when nested, no `app-prod` role is planned, or the kernel has no `zram` module;
+/// - `Some(true)` when host swap is active;
+/// - `Some(false)` when host swap is inactive on a `zram`-capable `app-prod` host.
+#[must_use]
+pub fn swap_check_state_with(
+    nested: bool,
+    has_prod: bool,
+    swap_active: impl FnOnce() -> bool,
+    zram_available: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if nested || !has_prod {
+        return None;
+    }
+    if swap_active() {
+        return Some(true);
+    }
+    zram_available().then_some(false)
+}
+
+/// Paths inspected and written by [`converge_zram_swap_with`].
+pub struct ZramSwapPaths<'a> {
+    pub unit: &'a Path,
+    pub meminfo: &'a Path,
+    pub swaps: &'a Path,
+}
+
 /// Ensures `zram` swap is provisioned and active on a non-nested `app-prod` host without
-/// disrupting live swap on an already-configured node. Skips cleanly inside nested containers.
+/// disrupting live swap on an already-configured node. Skips cleanly inside nested containers or
+/// on kernels without the `zram` module.
 pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
+    let paths = ZramSwapPaths {
+        unit: Path::new(ZRAM_SWAP_UNIT_PATH),
+        meminfo: Path::new("/proc/meminfo"),
+        swaps: Path::new("/proc/swaps"),
+    };
     converge_zram_swap_with(
-        Path::new(ZRAM_SWAP_UNIT_PATH),
-        Path::new("/proc/meminfo"),
-        Path::new("/proc/swaps"),
+        &paths,
         nested,
+        probe_zram_module,
         |unit| {
             std::process::Command::new("systemctl")
                 .args(["is-enabled", "--quiet", unit])
@@ -2495,7 +2559,8 @@ pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
             if reload {
                 run_systemctl(&["daemon-reload"])?;
             }
-            run_systemctl(&["enable", "--now", unit])
+            run_systemctl(&["enable", unit])?;
+            run_systemctl(&["restart", unit])
         },
     )
 }
@@ -2519,19 +2584,18 @@ fn run_systemctl(args: &[&str]) -> Result<(), String> {
 
 /// Testable core of [`converge_zram_swap`].
 pub fn converge_zram_swap_with(
-    unit_path: &Path,
-    meminfo_path: &Path,
-    swaps_path: &Path,
+    paths: &ZramSwapPaths<'_>,
     nested: bool,
+    zram_available: impl Fn() -> bool,
     is_enabled: impl Fn(&str) -> bool,
     enable_unit: impl Fn(&str) -> Result<(), String>,
-    start_unit: impl Fn(&str, bool) -> Result<(), String>,
+    activate_unit: impl Fn(&str, bool) -> Result<(), String>,
 ) -> Result<bool, String> {
     if nested {
         return Ok(false);
     }
-    let unit_exists = unit_path.exists();
-    let swap_active = has_active_swap(swaps_path);
+    let unit_exists = paths.unit.exists();
+    let swap_active = has_active_swap(paths.swaps);
     match (unit_exists, swap_active) {
         (true, true) => {
             // Existing unit + active swap (for example live app-prod): never overwrite or restart
@@ -2547,21 +2611,33 @@ pub fn converge_zram_swap_with(
             Ok(false)
         }
         (true, false) => {
-            start_unit(ZRAM_SWAP_UNIT, false)?;
+            if !zram_available() {
+                tracing::warn!(
+                    "skipping zram-swap.service activation: zram kernel module is unavailable"
+                );
+                return Ok(false);
+            }
+            activate_unit(ZRAM_SWAP_UNIT, false)?;
             Ok(true)
         }
         (false, false) => {
-            let meminfo = std::fs::read_to_string(meminfo_path)
-                .map_err(|e| format!("read {}: {e}", meminfo_path.display()))?;
+            if !zram_available() {
+                tracing::warn!(
+                    "skipping zram-swap.service provisioning: zram kernel module is unavailable"
+                );
+                return Ok(false);
+            }
+            let meminfo = std::fs::read_to_string(paths.meminfo)
+                .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
             let size_bytes = zram_swap_size_bytes(&meminfo)?;
             let unit_content = render_zram_swap_unit(size_bytes);
-            if let Some(parent) = unit_path.parent() {
+            if let Some(parent) = paths.unit.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            let tmp = unit_path.with_extension("service.new");
+            let tmp = paths.unit.with_extension("service.new");
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -2569,9 +2645,9 @@ pub fn converge_zram_swap_with(
                 .mode(0o644)
                 .open(&tmp)
                 .and_then(|mut f| f.write_all(unit_content.as_bytes()))
-                .and_then(|()| std::fs::rename(&tmp, unit_path))
-                .map_err(|e| format!("write {}: {e}", unit_path.display()))?;
-            start_unit(ZRAM_SWAP_UNIT, true)?;
+                .and_then(|()| std::fs::rename(&tmp, paths.unit))
+                .map_err(|e| format!("write {}: {e}", paths.unit.display()))?;
+            activate_unit(ZRAM_SWAP_UNIT, true)?;
             Ok(true)
         }
     }
@@ -2614,6 +2690,15 @@ fn ensure_btrfs_available() -> Result<(), String> {
     ))
 }
 
+/// Injectable host probes for [`converge_pool_with`].
+pub struct PoolProbes<Fs, Zfs, Btrfs, Free, Alloc> {
+    pub filesystem: Fs,
+    pub zfs_exists: Zfs,
+    pub btrfs_ready: Btrfs,
+    pub host_free: Free,
+    pub file_allocated: Alloc,
+}
+
 /// Reads the pool, enforces [`pool_order`] (including the pre-existing ZFS dataset guard), converges
 /// the pool through `orbit-incus`, and reads back the resulting pool.
 pub fn converge_pool(
@@ -2627,23 +2712,30 @@ pub fn converge_pool(
         host,
         socket,
         nested,
-        filesystem,
-        zfs_exists,
-        ensure_btrfs_available,
-        crate::executor::storage::host_available_bytes,
+        PoolProbes {
+            filesystem,
+            zfs_exists,
+            btrfs_ready: ensure_btrfs_available,
+            host_free: crate::executor::storage::host_available_bytes,
+            file_allocated: crate::executor::storage::file_allocated_bytes,
+        },
     )
 }
 
-/// Testable core of [`converge_pool`] with injectable Btrfs kernel check and host free-space reader.
-pub fn converge_pool_with(
+/// Testable core of [`converge_pool`] with injectable host probes.
+pub fn converge_pool_with<Fs, Zfs, Btrfs, Free, Alloc>(
     host: &Host,
     socket: Option<&str>,
     nested: bool,
-    filesystem: impl Fn(&str) -> Option<String>,
-    zfs_exists: impl Fn(&str) -> Result<bool, String>,
-    btrfs_ready: impl Fn() -> Result<(), String>,
-    host_free: impl Fn(&Path) -> Result<u64, String>,
-) -> Result<(u32, orbit_incus::PoolRead), String> {
+    probes: PoolProbes<Fs, Zfs, Btrfs, Free, Alloc>,
+) -> Result<(u32, orbit_incus::PoolRead), String>
+where
+    Fs: Fn(&str) -> Option<String>,
+    Zfs: Fn(&str) -> Result<bool, String>,
+    Btrfs: Fn() -> Result<(), String>,
+    Free: Fn(&Path) -> Result<u64, String>,
+    Alloc: Fn(&Path) -> Result<u64, String>,
+{
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let read_req = PoolQuery {
         pool: host.pool.clone(),
@@ -2655,9 +2747,28 @@ pub fn converge_pool_with(
         Err(f) if f.code == "incus.pool_missing" => None,
         Err(f) => return Err(incus(f)),
     };
-    let mut order = pool_order(host, existing.as_ref(), nested, filesystem, zfs_exists)?;
+    let mut order = pool_order(
+        host,
+        existing.as_ref(),
+        nested,
+        probes.filesystem,
+        probes.zfs_exists,
+    )?;
     if existing.is_none() && !nested && order.driver == "btrfs" {
-        btrfs_ready()?;
+        (probes.btrfs_ready)()?;
+        let target_bytes = host
+            .release_pool_size
+            .unwrap_or(orbit_proto::role_settings::DEFAULT_RELEASE_POOL_SIZE_BYTES);
+        let image_path =
+            Path::new(crate::executor::storage::INCUS_DISKS_DIR).join(format!("{}.img", host.pool));
+        crate::executor::storage::ensure_host_space_for_pool(
+            &host.pool,
+            &image_path,
+            target_bytes,
+            0,
+            &probes.host_free,
+        )
+        .map_err(|err| err.to_string())?;
     }
     order.socket = socket.map(str::to_owned);
     let mut changes = orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
@@ -2672,7 +2783,7 @@ pub fn converge_pool_with(
         && !nested
         && host.zfs_parent_dataset.is_none()
         && let Some(target_bytes) = host.release_pool_size
-        && crate::executor::storage::is_file_backed_btrfs(pool)
+        && crate::executor::storage::is_file_backed_btrfs(&host.pool, pool)
         && let Some(current_bytes) = pool
             .config
             .get("size")
@@ -2683,7 +2794,8 @@ pub fn converge_pool_with(
                 socket,
                 &host.pool,
                 target_bytes,
-                host_free,
+                &probes.host_free,
+                probes.file_allocated,
             )
             .map_err(|err| err.to_string())?;
             changes += 1;
@@ -4112,10 +4224,13 @@ exit 0
             &host,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(50 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(50 * GIB),
+                file_allocated: |_| Ok(0),
+            },
         )
         .expect("default 5 GiB btrfs pool created");
         assert_eq!(changes, 1);
@@ -4137,10 +4252,13 @@ exit 0
             &host,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(50 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(50 * GIB),
+                file_allocated: |_| Ok(0),
+            },
         )
         .expect("repeat converge");
         assert_eq!(changes, 0);
@@ -4152,14 +4270,38 @@ exit 0
             &small,
             Some(&small_fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(10 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(10 * GIB),
+                file_allocated: |_| Ok(0),
+            },
         )
         .expect("1 GiB btrfs pool created");
         assert_eq!(changes, 1);
         assert_eq!(pool.config.get("size").map(String::as_str), Some("1GiB"));
+
+        // Creating a 5 GiB sparse pool on a host with only 5 GiB free (missing 512 MiB buffer)
+        // refuses before any Incus write.
+        let full_fake = orbit_incus::fake::Fake::new();
+        let err = converge_pool_with(
+            &host,
+            Some(&full_fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| {
+                    Ok(5 * GIB + crate::executor::storage::HOST_FS_SAFETY_BUFFER_BYTES - 1)
+                },
+                file_allocated: |_| Ok(0),
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("storage.insufficient_host_space:"), "{err}");
+        assert!(full_fake.calls().iter().all(|c| c.method == "GET"));
 
         // Missing btrfs kernel support refuses before any Incus write.
         let err_fake = orbit_incus::fake::Fake::new();
@@ -4167,10 +4309,15 @@ exit 0
             &host,
             Some(&err_fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Err("instance.host_unavailable: btrfs kernel support is unavailable".into()),
-            |_| Ok(50 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || {
+                    Err("instance.host_unavailable: btrfs kernel support is unavailable".into())
+                },
+                host_free: |_| Ok(50 * GIB),
+                file_allocated: |_| Ok(0),
+            },
         )
         .unwrap_err();
         assert!(err.contains("btrfs kernel support"), "{err}");
@@ -4204,26 +4351,50 @@ exit 0
             &smaller,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(50 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(50 * GIB),
+                file_allocated: |_| Ok(GIB),
+            },
         )
         .expect("smaller target stays non-destructive");
         assert_eq!(changes, 0);
         assert_eq!(pool.config.get("size").map(String::as_str), Some("5GiB"));
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
 
-        // Larger target (12 GiB > 5 GiB): expands online via PATCH.
+        // Sparse overcommit during converge: 12 GiB target with 1 GiB allocated needs 11.5 GiB,
+        // so 8 GiB free refuses before any PATCH.
         let larger = prod_host(Some(12 * GIB), None);
+        let err = converge_pool_with(
+            &larger,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(8 * GIB),
+                file_allocated: |_| Ok(GIB),
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("storage.insufficient_host_space:"), "{err}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+
+        // Larger target (12 GiB > 5 GiB) with enough host free space: expands online via PATCH.
         let (changes, pool) = converge_pool_with(
             &larger,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(50 * GIB),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(50 * GIB),
+                file_allocated: |_| Ok(GIB),
+            },
         )
         .expect("larger target expands pool");
         assert_eq!(changes, 1);
@@ -4253,10 +4424,13 @@ exit 0
             &pre_migration,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |ds| Ok(ds == "fast" || ds == "fast/orbit-releases"),
-            || Ok(()),
-            |_| Ok(0),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |ds| Ok(ds == "fast" || ds == "fast/orbit-releases"),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(0),
+                file_allocated: |_| Ok(0),
+            },
         )
         .expect("pre-migration zfs pool stays healthy");
         assert_eq!(changes, 0);
@@ -4268,10 +4442,13 @@ exit 0
             &cleared,
             Some(&fake.socket()),
             false,
-            |_| None,
-            |_| Ok(false),
-            || Ok(()),
-            |_| Ok(0),
+            PoolProbes {
+                filesystem: |_| None,
+                zfs_exists: |_| Ok(false),
+                btrfs_ready: || Ok(()),
+                host_free: |_| Ok(0),
+                file_allocated: |_| Ok(0),
+            },
         )
         .unwrap_err();
         assert!(
@@ -4298,8 +4475,11 @@ exit 0
         assert!(unit.contains("modprobe zram"));
         assert!(unit.contains("echo lz4 > /sys/block/zram0/comp_algorithm"));
         assert!(unit.contains(&format!("echo {} > /sys/block/zram0/disksize", 2 * GIB)));
-        assert!(unit.contains("mkswap /dev/zram0"));
-        assert!(unit.contains("swapon -p 100 /dev/zram0"));
+        assert!(unit.contains("grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps"));
+        assert!(unit.contains(
+            "swapon -p 100 /dev/zram0 || { mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }"
+        ));
+        assert!(!unit.contains("!= \"0\" ]; then exit 0"));
 
         assert!(!parse_active_swaps(
             "Filename\tType\tSize\tUsed\tPriority\n"
@@ -4308,51 +4488,86 @@ exit 0
             "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n"
         ));
 
+        // Drift helper: skips when nested, non-prod, or kernel lacks zram; flags when zram exists
+        // and swap is inactive.
+        assert_eq!(swap_check_state_with(true, true, || false, || true), None);
+        assert_eq!(swap_check_state_with(false, false, || false, || true), None);
+        assert_eq!(
+            swap_check_state_with(false, true, || true, || false),
+            Some(true)
+        );
+        assert_eq!(
+            swap_check_state_with(false, true, || false, || true),
+            Some(false)
+        );
+        assert_eq!(swap_check_state_with(false, true, || false, || false), None);
+
         let dir = tempfile::tempdir().unwrap();
         let unit_path = dir.path().join("zram-swap.service");
         let meminfo_path = dir.path().join("meminfo");
         let swaps_path = dir.path().join("swaps");
         std::fs::write(&meminfo_path, "MemTotal:        4194304 kB\n").unwrap();
         std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
+        let paths = ZramSwapPaths {
+            unit: &unit_path,
+            meminfo: &meminfo_path,
+            swaps: &swaps_path,
+        };
 
         // 1. Nested host skips cleanly.
-        let started = std::cell::Cell::new(0_u32);
+        let activated = std::cell::Cell::new(0_u32);
         let enabled = std::cell::Cell::new(0_u32);
         assert_eq!(
             converge_zram_swap_with(
-                &unit_path,
-                &meminfo_path,
-                &swaps_path,
+                &paths,
                 true,
+                || true,
                 |_| false,
                 |_| {
                     enabled.set(enabled.get() + 1);
                     Ok(())
                 },
                 |_, _| {
-                    started.set(started.get() + 1);
+                    activated.set(activated.get() + 1);
                     Ok(())
                 },
             ),
             Ok(false)
         );
         assert!(!unit_path.exists());
-        assert_eq!(started.get(), 0);
+        assert_eq!(activated.get(), 0);
 
-        // 2. Fresh non-nested host writes unit and starts it with daemon-reload.
+        // 2. Host without zram kernel module skips gracefully without failing converge.
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || false,
+                |_| false,
+                |_| Ok(()),
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert!(!unit_path.exists());
+        assert_eq!(activated.get(), 0);
+
+        // 3. Fresh non-nested host with zram writes unit and activates it with daemon-reload.
         let saw_reload = std::cell::Cell::new(false);
         assert_eq!(
             converge_zram_swap_with(
-                &unit_path,
-                &meminfo_path,
-                &swaps_path,
+                &paths,
                 false,
+                || true,
                 |_| false,
                 |_| Ok(()),
                 |name, reload| {
                     assert_eq!(name, ZRAM_SWAP_UNIT);
                     saw_reload.set(reload);
-                    started.set(started.get() + 1);
+                    activated.set(activated.get() + 1);
                     Ok(())
                 },
             ),
@@ -4360,11 +4575,11 @@ exit 0
         );
         assert!(unit_path.exists());
         assert!(saw_reload.get());
-        assert_eq!(started.get(), 1);
+        assert_eq!(activated.get(), 1);
         let written = std::fs::read_to_string(&unit_path).unwrap();
         assert_eq!(written, unit);
 
-        // 3. Existing custom unit + active swap (e.g. live app-prod): never overwrites or restarts.
+        // 4. Existing custom unit + active swap (e.g. live app-prod): never overwrites or restarts.
         let custom = "[Unit]\nDescription=Live custom zram\n";
         std::fs::write(&unit_path, custom).unwrap();
         std::fs::write(
@@ -4374,67 +4589,81 @@ exit 0
         .unwrap();
         assert_eq!(
             converge_zram_swap_with(
-                &unit_path,
-                &meminfo_path,
-                &swaps_path,
+                &paths,
                 false,
+                || true,
                 |_| true,
                 |_| {
                     enabled.set(enabled.get() + 1);
                     Ok(())
                 },
                 |_, _| {
-                    started.set(started.get() + 1);
+                    activated.set(activated.get() + 1);
                     Ok(())
                 },
             ),
             Ok(false)
         );
         assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(started.get(), 1);
+        assert_eq!(activated.get(), 1);
         assert_eq!(enabled.get(), 0);
 
-        // 4. Active swap without unit file: leaves existing swap untouched.
+        // 5. Active swap without unit file: leaves existing swap untouched.
         std::fs::remove_file(&unit_path).unwrap();
         assert_eq!(
             converge_zram_swap_with(
-                &unit_path,
-                &meminfo_path,
-                &swaps_path,
+                &paths,
                 false,
+                || true,
                 |_| false,
                 |_| Ok(()),
                 |_, _| {
-                    started.set(started.get() + 1);
+                    activated.set(activated.get() + 1);
                     Ok(())
                 },
             ),
             Ok(false)
         );
         assert!(!unit_path.exists());
-        assert_eq!(started.get(), 1);
+        assert_eq!(activated.get(), 1);
 
-        // 5. Unit exists but swap inactive: enables and starts without overwriting.
+        // 6. Unit exists, swap inactive, zram missing: skips without failing.
         std::fs::write(&unit_path, custom).unwrap();
         std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
         assert_eq!(
             converge_zram_swap_with(
-                &unit_path,
-                &meminfo_path,
-                &swaps_path,
+                &paths,
                 false,
+                || false,
+                |_| false,
+                |_| Ok(()),
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert_eq!(activated.get(), 1);
+
+        // 7. Unit exists, swap inactive, zram available: enables and restarts without overwriting.
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || true,
                 |_| false,
                 |_| Ok(()),
                 |_, reload| {
                     assert!(!reload);
-                    started.set(started.get() + 1);
+                    activated.set(activated.get() + 1);
                     Ok(())
                 },
             ),
             Ok(true)
         );
         assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(started.get(), 2);
+        assert_eq!(activated.get(), 2);
     }
 
     #[test]
