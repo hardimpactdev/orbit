@@ -31,7 +31,6 @@ cases:
 
   - id: wireguard-key-requires-gateway-authority
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, auth]
     summary: PATCH /api/v1/nodes/app-dev with wireguard_public_key from app-prod without Gateway authority returns 403 node_access.required and starts no Operation.
     act:
