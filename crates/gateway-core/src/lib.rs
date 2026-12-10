@@ -33,7 +33,6 @@ pub mod locks;
 pub mod logs;
 pub mod nats_auth;
 pub mod nats_config;
-pub mod node_metrics;
 pub mod objects;
 pub mod pki;
 pub mod power_notices;

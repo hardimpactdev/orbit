@@ -433,7 +433,6 @@ fn testing_exporters() -> Application {
                     Ok(json!("exited"))
                 }
                 rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
-                rpc::kind::WEB_METRICS => Ok(json!(METRICS_TEXT)),
                 _ => Ok(json!({})),
             }
         });
@@ -543,31 +542,12 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
         .assert_json_path("data.grafana", "running")
         .assert_json_path("data.exporters.0.cadvisor", "running");
 
-    let caddy = "/api/v1/metrics/scrape/app-dev/caddy";
-    let guest = "/api/v1/metrics/scrape/app-dev/57";
     let mut groups = before.as_array().unwrap().clone();
     groups.extend([
         json!({"targets": ["10.44.0.11:19100"], "labels": {"job": "node_exporter", "node": EXPORTER}}),
         json!({"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
-        json!({"targets": ["10.44.0.7:8080"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": caddy}}),
-        json!({"targets": ["10.44.0.7:8080"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": guest, "orbit_instance": "57"}}),
     ]);
     discover().await.assert_exact_json(json!(groups));
-    for path in [caddy, guest] {
-        app.get(path).await.assert_forbidden();
-        let response = app.get(path).with_ip(NODE_IP).await;
-        response
-            .assert_ok()
-            .assert_header("content-type", "text/plain; version=0.0.4; charset=utf-8");
-        assert_eq!(response.text(), METRICS_TEXT);
-    }
-    db::instances::set_power(57, "asleep", Utc::now())
-        .await
-        .unwrap();
-    app.get(guest).with_ip(NODE_IP).await.assert_status(404);
-    groups.pop();
-    discover().await.assert_exact_json(json!(groups));
-
     let delete = || {
         app.request(Method::DELETE, EXPORTERS)
             .header("Idempotency-Key", "deselect-node")
@@ -577,7 +557,6 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     let disable = first.json();
     settled(&app, &disable["data"], "metrics.exporter_disable").await;
     assert_eq!(delete().await.json()["data"]["id"], disable["data"]["id"]);
-    app.get(caddy).with_ip(NODE_IP).await.assert_status(404);
     discover().await.assert_exact_json(before);
     app.get(METRICS_STATUS)
         .await
@@ -709,7 +688,7 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
 }
 
 #[laravel::test(app = testing_exporters)]
-async fn metrics_switches_exporter_modes_and_keeps_relayed_metrics(app: Application) {
+async fn metrics_switches_between_docker_and_external_exporters(app: Application) {
     let _grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
     seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
@@ -792,8 +771,7 @@ async fn metrics_switches_exporter_modes_and_keeps_relayed_metrics(app: Applicat
     assert_eq!(
         json!(node_groups),
         json!([
-            {"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}},
-            {"targets": ["10.44.0.7:8080"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/api/v1/metrics/scrape/app-dev/caddy"}}
+            {"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}}
         ])
     );
     app.get(METRICS_STATUS).await.assert_json_path(
@@ -1227,22 +1205,13 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
 
     let stack = deploy().await;
     settled(&app, &stack.json()["data"], "metrics.enable").await;
-    let relayed = discover().await.json();
-    let relay_paths: Vec<_> = relayed
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|group| group["labels"]["node"] == EXPORTER)
-        .filter_map(|group| group["labels"]["__metrics_path__"].as_str())
-        .collect();
-    assert_eq!(
-        relay_paths,
-        [
-            "/api/v1/metrics/scrape/app-dev/caddy",
-            "/api/v1/metrics/scrape/app-dev/57",
-            "/api/v1/metrics/scrape/app-dev/59",
-        ]
-    );
+    let mut without_web_targets = groups.as_array().unwrap().clone();
+    without_web_targets.retain(|group| {
+        group["labels"]["orbit_instance"].is_null() && group["labels"]["job"] != "caddy"
+    });
+    discover()
+        .await
+        .assert_exact_json(json!(without_web_targets));
     orbit_gateway_core::extensions::node_converged(EXPORTER).await;
     discover().await.assert_exact_json(&groups);
     let disable = app.request(Method::DELETE, EXPORTERS).await;

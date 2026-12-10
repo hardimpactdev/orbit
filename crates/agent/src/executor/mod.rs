@@ -28,7 +28,6 @@ mod route;
 pub mod schedules;
 pub mod tools;
 pub mod vpn;
-mod web_metrics;
 mod websocket;
 
 use chrono::{DateTime, Utc};

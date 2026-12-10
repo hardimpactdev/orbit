@@ -99,7 +99,7 @@ class CasesValidationTest(unittest.TestCase):
             'conn:me', 'conn:profile:create', 'extension:list', 'extension:enable',
             'activity:list', 'activity:show', 'cluster:create', 'cluster:activate',
             'gateway:status', 'gateway:trust', 'gateway:openapi', 'gateway:release:deploy',
-            'node:add', 'node:action', 'node:credentials', 'node:maintenance:run', 'node:metrics',
+            'node:add', 'node:action', 'node:credentials', 'node:maintenance:run',
             'node:settings', 'realtime:show', 'realtime:auth',
             'project:create', 'project:source', 'project:process:create',
             'instance:create', 'instance:transfer', 'instance:rename', 'instance:logs',

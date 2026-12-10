@@ -306,18 +306,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_sysctl_loadavg_boottime_and_df() {
-        let load = host::parse_loadavg("{ 1.25 2.50 3.75 }\n").unwrap();
-        assert_eq!((load.one, load.five, load.fifteen), (1.25, 2.50, 3.75));
+    fn parses_sysctl_boottime() {
         let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
         assert_eq!(boot, 1_765_350_000);
-        let df = host::parse_df_k(
-            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000 790 140 86% /System/Volumes/Data\n",
-            "/",
-        )
-        .unwrap();
-        assert_eq!(df.space.total, 1000 * 1024);
-        assert_eq!(df.space.used, 860 * 1024);
     }
 
     #[test]

@@ -361,7 +361,6 @@ async fn report(state: &TestState, installed: &[&str]) {
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: "n".into(),
             observed_at: Utc::now(),
             roles: ["app-dev", "database", "websocket", "vpn"]

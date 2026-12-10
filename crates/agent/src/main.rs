@@ -344,7 +344,6 @@ async fn serve() -> anyhow::Result<()> {
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let metrics = std::sync::Arc::new(orbit_agent::node_metrics::Sampler::new());
     tokio::spawn(observer::state::run(
         js,
         orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
@@ -352,7 +351,6 @@ async fn serve() -> anyhow::Result<()> {
         config.node.clone(),
         session_key.clone(),
         changed.clone(),
-        metrics.clone(),
     ));
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::path::PathBuf::from(
@@ -415,9 +413,8 @@ async fn serve() -> anyhow::Result<()> {
             journal.clone(),
         );
         tokio::spawn(async move {
-            let handler = std::sync::Arc::new(executor::calls::Calls(
-                ctx, running, journal, conn_relay, metrics,
-            ));
+            let handler =
+                std::sync::Arc::new(executor::calls::Calls(ctx, running, journal, conn_relay));
             orbit_proto::rpc::serve(client, &prefix, &node, seal, handler).await?;
             Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
         })

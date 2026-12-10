@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::process::{Command, Output};
 
 use chrono::Utc;
-use orbit_proto::metrics::{ByteUsage, DiskUsage, Load, NodeMetrics, Pressure, Stall};
 use serde::{Deserialize, Serialize};
 
 /// Standard `PATH` including Apple Silicon and Intel Homebrew prefixes.
@@ -102,58 +101,17 @@ pub fn os_version() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+struct ByteUsage {
+    used: u64,
+    total: u64,
+}
+
 pub fn host_metrics_summary() -> HostMetricsSummary {
     HostMetricsSummary {
         cpu_pct: cpu_usage_pct().unwrap_or(0),
         mem_pct: mem_usage().map_or(0, |m| pct(m.used, m.total)),
-        disk_pct: root_disk_usage().map_or(0, |d| pct(d.space.used, d.space.total)),
+        disk_pct: root_disk_usage().map_or(0, |d| pct(d.used, d.total)),
     }
-}
-
-pub fn node_metrics() -> NodeMetrics {
-    let memory = mem_usage().unwrap_or(ByteUsage { used: 0, total: 0 });
-    let disks = root_disk_usage().into_iter().collect();
-    let cpu = cpu_usage_pct().map(|p| f64::from(p) / 100.0);
-    let load = load_averages().unwrap_or(Load {
-        one: 0.0,
-        five: 0.0,
-        fifteen: 0.0,
-    });
-    NodeMetrics {
-        observed_at: Utc::now(),
-        cores: vec![cpu],
-        memory,
-        swap: ByteUsage { used: 0, total: 0 },
-        load,
-        uptime_seconds: system_uptime_secs().unwrap_or(0),
-        pressure: Pressure {
-            cpu: Stall { some_avg10: None },
-            memory: Stall { some_avg10: None },
-            io: Stall { some_avg10: None },
-        },
-        disks,
-        storage_pools: Vec::new(),
-        containers: Vec::new(),
-    }
-}
-
-pub fn load_averages() -> Option<Load> {
-    let mut cmd = Command::new("sysctl");
-    cmd.args(["-n", "vm.loadavg"]);
-    let raw = run_output(cmd).ok()?;
-    parse_loadavg(&raw)
-}
-
-pub fn parse_loadavg(raw: &str) -> Option<Load> {
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    let mut nums = trimmed
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f64>().ok());
-    Some(Load {
-        one: nums.next()?,
-        five: nums.next()?,
-        fifteen: nums.next()?,
-    })
 }
 
 pub fn system_uptime_secs() -> Option<u64> {
@@ -178,7 +136,7 @@ fn pct(used: u64, total: u64) -> u8 {
     (((used as f64 / total as f64) * 100.0).round() as u8).min(100)
 }
 
-fn root_disk_usage() -> Option<DiskUsage> {
+fn root_disk_usage() -> Option<ByteUsage> {
     // On macOS APFS, user data lives on `/System/Volumes/Data` while `/` is the sealed OS snapshot.
     let target = if std::path::Path::new("/System/Volumes/Data").exists() {
         "/System/Volumes/Data"
@@ -188,10 +146,10 @@ fn root_disk_usage() -> Option<DiskUsage> {
     let mut cmd = Command::new("df");
     cmd.args(["-k", target]);
     let out = run_output(cmd).ok()?;
-    parse_df_k(&out, "/")
+    parse_df_k(&out)
 }
 
-pub fn parse_df_k(output: &str, mount: &str) -> Option<DiskUsage> {
+fn parse_df_k(output: &str) -> Option<ByteUsage> {
     let line = output.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 5 {
@@ -200,11 +158,7 @@ pub fn parse_df_k(output: &str, mount: &str) -> Option<DiskUsage> {
     let total = cols[1].parse::<u64>().ok()?.saturating_mul(1024);
     let avail = cols[3].parse::<u64>().ok()?.saturating_mul(1024);
     let used = total.saturating_sub(avail);
-    Some(DiskUsage {
-        mount: mount.into(),
-        filesystem: cols[0].into(),
-        space: ByteUsage { used, total },
-    })
+    Some(ByteUsage { used, total })
 }
 
 fn mem_usage() -> Option<ByteUsage> {
@@ -515,4 +469,19 @@ pub fn local_hostname() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "mac".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_df_k;
+
+    #[test]
+    fn parses_root_disk_usage() {
+        let df = parse_df_k(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000 790 140 86% /System/Volumes/Data\n",
+        )
+        .unwrap();
+        assert_eq!(df.total, 1000 * 1024);
+        assert_eq!(df.used, 860 * 1024);
+    }
 }

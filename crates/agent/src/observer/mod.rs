@@ -39,35 +39,6 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
 use crate::executor::roles;
 use orbit_agent_tools::agent_install::{self, Health, runtime};
 
-/// Samples this Orbit's managed runtimes and the host they share.
-pub(crate) async fn node_metrics(
-    sampler: &std::sync::Arc<orbit_agent::node_metrics::Sampler>,
-    settings: &roles::Settings,
-) -> Result<orbit_proto::metrics::NodeMetrics, String> {
-    use crate::executor::{processes::docker, roles::instances};
-    use orbit_agent::node_metrics::Sources;
-    use roles::runtime::Flavor::{Development, Production};
-
-    sampler
-        .sample(Sources {
-            projects: [Development, Production]
-                .into_iter()
-                .map(|flavor| instances::project(settings, flavor))
-                .collect(),
-            pools: [Development, Production]
-                .into_iter()
-                .map(|flavor| instances::pool(settings, flavor))
-                .collect(),
-            docker_prefix: format!("{}-process-", settings.prefix),
-            docker_labels: [
-                (docker::MANAGED.to_owned(), "true".to_owned()),
-                (docker::KIND.to_owned(), "process".to_owned()),
-            ]
-            .into(),
-        })
-        .await
-}
-
 /// What every heartbeat carries about the agent itself; read once at start.
 pub struct Facts {
     node: String,

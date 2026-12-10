@@ -7,9 +7,9 @@ description: "Discover active Prometheus HTTP Service Discovery scrape targets."
 
 Return Prometheus HTTP Service Discovery target groups to the Metrics node's WireGuard identity.
 
-Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when its Process is registered and active. Online host nodes with the Caddy metrics listener publish direct targets on port `19101`. The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance. FrankenPHP groups also carry `orbit_instance`.
+Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when the node is online and its cAdvisor Process is registered. Discovery publishes web targets only for online host-mode nodes with a configured Caddy metrics listener on port `19101`. The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance. FrankenPHP groups also carry `orbit_instance`.
 
-External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes with Docker or external selections use the Gateway scrape relay for web metrics. Online host nodes that serve Routes also use the relay until Orbit configures the Caddy metrics listener. Discovery omits all targets for disabled exporter selections. The Gateway serves task insights.
+External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes in Docker mode publish registered exporter Processes. Discovery omits all targets for disabled exporter selections. Prometheus reads task delivery metrics from the Gateway at `/api/v1/metrics/task-insights`.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
@@ -21,7 +21,6 @@ curl -s "$GATEWAY/api/v1/metrics/discovery"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-discovery` when `metrics` is enabled.
 
 ## Error codes
 

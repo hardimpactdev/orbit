@@ -7,24 +7,20 @@ use std::{
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{
-        Path, Query,
-        rejection::{JsonRejection, QueryRejection},
-    },
+    extract::rejection::JsonRejection,
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use futures::future::try_join_all;
 use laravel::container::Inject;
 use orbit_extension::{
-    Caller, FORWARDED_PEER_HEADER, Host, HostResult, MetricsRead, NodeMetrics, Refusal, WebMetrics,
-    task_insights::TaskInsights,
+    Caller, FORWARDED_PEER_HEADER, Host, HostResult, Refusal, task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    SCRAPE_PATH, SLUG, TASK_INSIGHTS_PATH,
+    SLUG, TASK_INSIGHTS_PATH,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
     stack, store,
@@ -34,51 +30,6 @@ use crate::{
 };
 
 const LOCK: &str = "stack";
-
-#[derive(Deserialize)]
-pub(super) struct MetricsQuery {
-    #[serde(default)]
-    fresh: bool,
-}
-
-#[derive(Serialize)]
-pub(super) struct NodeMetricsResponse {
-    data: NodeMetricsData,
-}
-
-#[derive(Serialize)]
-struct NodeMetricsData {
-    node_name: String,
-    #[serde(flatten)]
-    sample: NodeMetrics,
-}
-
-pub(super) async fn node_metrics(
-    host: Inject<dyn Host>,
-    Path(node): Path<String>,
-    query: Result<Query<MetricsQuery>, QueryRejection>,
-) -> HostResult<(
-    [(header::HeaderName, &'static str); 1],
-    Json<NodeMetricsResponse>,
-)> {
-    let Query(query) = query
-        .map_err(|_| Refusal::new(422, "validation.failed", "Fresh must be true or false."))?;
-    let read = if query.fresh {
-        MetricsRead::Live
-    } else {
-        MetricsRead::Recorded
-    };
-    let sample = host.node_metrics(&node, read).await?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(NodeMetricsResponse {
-            data: NodeMetricsData {
-                node_name: node,
-                sample,
-            },
-        }),
-    ))
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,12 +248,6 @@ impl TargetGroup {
         group.labels.insert("__metrics_path__", path);
         group
     }
-
-    fn relayed(job: &'static str, node: &str, gateway: std::net::SocketAddr, source: &str) -> Self {
-        let mut group = Self::gateway(job, gateway, &format!("{SCRAPE_PATH}/{node}/{source}"));
-        group.labels.insert("node", node.into());
-        group
-    }
 }
 
 fn require_scraper(caller: Option<&Extension<Caller>>, node: &str) -> HostResult<()> {
@@ -364,68 +309,46 @@ pub(super) async fn discovery(
             let Some(facts) = host.node(&selected.node).await? else {
                 continue;
             };
-            if facts.wireguard_address == Some(selected.address) {
-                match selected.mode {
-                    ExporterMode::Host | ExporterMode::External => groups.push(TargetGroup::new(
-                        Exporter::Node.job(),
-                        &selected.node,
-                        SocketAddrV4::new(selected.address, selected.port).to_string(),
-                    )),
-                    ExporterMode::Docker if facts.online => {
-                        for exporter in Exporter::ALL {
-                            if exporters::is_registered(&*host, &selected, exporter).await? {
-                                groups.push(TargetGroup::new(
-                                    exporter.job(),
-                                    &selected.node,
-                                    exporter.address(selected.address).to_string(),
-                                ));
-                            }
+            if facts.wireguard_address != Some(selected.address) {
+                continue;
+            }
+            match selected.mode {
+                ExporterMode::Host | ExporterMode::External => groups.push(TargetGroup::new(
+                    Exporter::Node.job(),
+                    &selected.node,
+                    SocketAddrV4::new(selected.address, selected.port).to_string(),
+                )),
+                ExporterMode::Docker if facts.online => {
+                    for exporter in Exporter::ALL {
+                        if exporters::is_registered(&*host, &selected, exporter).await? {
+                            groups.push(TargetGroup::new(
+                                exporter.job(),
+                                &selected.node,
+                                exporter.address(selected.address).to_string(),
+                            ));
                         }
                     }
-                    ExporterMode::Docker => {}
                 }
+                ExporterMode::Docker => {}
             }
-            if selected.mode == ExporterMode::Host {
-                if facts.online && facts.wireguard_address == Some(selected.address) {
-                    if selected.docker_available
-                        && exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
-                    {
-                        groups.push(TargetGroup::new(
-                            Exporter::Cadvisor.job(),
-                            &selected.node,
-                            Exporter::Cadvisor.address(selected.address).to_string(),
-                        ));
-                    }
-                    if let (true, Some(port), Some(scraper)) =
-                        (facts.serves_routes, selected.caddy_metrics_port, scraper)
-                    {
-                        let host = &*host;
-                        web_targets.push(async move {
-                            direct_web_targets(host, &selected, scraper, port).await
-                        });
-                        continue;
-                    }
-                }
-                if !facts.serves_routes || selected.caddy_metrics_port.is_some() {
-                    continue;
-                }
+            if selected.mode != ExporterMode::Host || !facts.online {
+                continue;
             }
-            if let Some(gateway) = gateway.filter(|_| facts.online) {
-                if facts.serves_routes {
-                    groups.push(TargetGroup::relayed(
-                        "caddy",
-                        &selected.node,
-                        gateway,
-                        "caddy",
-                    ));
-                }
-                for instance in host.web_instances(&selected.node).await? {
-                    let id = instance.to_string();
-                    let mut group =
-                        TargetGroup::relayed("frankenphp", &selected.node, gateway, &id);
-                    group.labels.insert("orbit_instance", id);
-                    groups.push(group);
-                }
+            if selected.docker_available
+                && exporters::is_registered(&*host, &selected, Exporter::Cadvisor).await?
+            {
+                groups.push(TargetGroup::new(
+                    Exporter::Cadvisor.job(),
+                    &selected.node,
+                    Exporter::Cadvisor.address(selected.address).to_string(),
+                ));
+            }
+            if let (true, Some(port), Some(scraper)) =
+                (facts.serves_routes, selected.caddy_metrics_port, scraper)
+            {
+                let host = &*host;
+                web_targets
+                    .push(async move { direct_web_targets(host, &selected, scraper, port).await });
             }
         }
         groups.extend(try_join_all(web_targets).await?.into_iter().flatten());
@@ -463,49 +386,6 @@ async fn direct_web_targets(
         }
     }
     Ok(groups)
-}
-
-pub(super) async fn scrape(
-    host: Inject<dyn Host>,
-    caller: Option<Extension<Caller>>,
-    Path((node, source)): Path<(String, String)>,
-) -> HostResult<PrometheusText> {
-    let db = host.database()?;
-    let missing = || Refusal::new(404, "not_found", "The scrape target is not registered.");
-    let placement = store::stack(&db).await?.ok_or_else(missing)?;
-    require_scraper(caller.as_ref(), &placement.node)?;
-    if store::node_exporters(&db, &node)
-        .await?
-        .is_none_or(|selected| !selected.enabled)
-    {
-        return Err(missing());
-    }
-    let facts = host
-        .node(&node)
-        .await?
-        .filter(|facts| facts.online)
-        .ok_or_else(missing)?;
-    let source = if source == "caddy" && facts.serves_routes {
-        WebMetrics::Caddy
-    } else {
-        let id = source
-            .parse::<i64>()
-            .ok()
-            .filter(|id| *id > 0)
-            .ok_or_else(missing)?;
-        let instance = host
-            .instance(id)
-            .await?
-            .filter(|instance| {
-                instance.node == node && instance.status == "active" && instance.power == "awake"
-            })
-            .ok_or_else(missing)?;
-        WebMetrics::FrankenPhp {
-            instance: id.unsigned_abs(),
-            production: instance.production,
-        }
-    };
-    Ok(prometheus_text(host.web_metrics(&node, source).await?))
 }
 
 pub(super) async fn task_insights(
