@@ -389,6 +389,20 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// Marks a registered node as running a managed agent and stores its fresh NATS nkey public key
+/// (clearing any prior seal key so the next presence put binds the agent's current seal key).
+pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
+    let n = sql("UPDATE nodes SET agent = 1, nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+        .bind(name)
+        .bind(nats_key)
+        .update()
+        .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(name)).await?;
+    }
+    Ok(n > 0)
+}
+
 /// Revokes a node's NATS key and clears its check-in fields (`seal_key`, `version`) when `node.add` fails before
 /// check-in, so the NATS auth callout and the presence intake refuse any late check-in from the bootstrapped agent.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {

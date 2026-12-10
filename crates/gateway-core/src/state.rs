@@ -214,6 +214,8 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
     /// The orders and receipts streams.
     pub bus: Arc<bus::Bus>,
+    /// The NATS URL agents connect to (`ORBIT_AGENT_NATS_URL`).
+    pub agent_nats_url: Arc<str>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
     /// The agent file and unit name prefix.
@@ -285,6 +287,7 @@ impl AppState {
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
+            agent_nats_url: config.bootstrap.agent_nats_url.as_str().into(),
             subject_prefix: config.subject_prefix.as_str().into(),
             name_prefix: config.bootstrap.prefix.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
@@ -337,6 +340,7 @@ impl AppState {
                 orbit_proto::DEFAULT_SUBJECT_PREFIX,
             )),
             nats,
+            agent_nats_url: "nats://127.0.0.1:4222".into(),
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(crate::testing::SERVING_NODE.into()),

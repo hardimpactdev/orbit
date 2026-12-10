@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+/* DesignKit tokens (Palette.swift). Text uses the macOS label colours. */
+.kit-light {
+  --kit-content: #f5f5f7;
+  --kit-surface: #ffffff;
+  --kit-raised: #ffffff;
+  --kit-separator: rgb(0 0 0 / 0.08);
+  --kit-border: rgb(0 0 0 / 0.13);
+  --kit-hover: rgb(0 0 0 / 0.045);
+  --kit-tile: rgb(0 0 0 / 0.055);
+  --kit-raised-shadow: rgb(0 0 0 / 0.1);
+  --kit-primary: rgb(0 0 0 / 0.85);
+  --kit-secondary: rgb(0 0 0 / 0.5);
+  --kit-tertiary: rgb(0 0 0 / 0.26);
+  --kit-accent: #007aff;
+  --kit-warning: #f2a900;
+  --kit-success: #28cd41;
+  --kit-meter: #32ade6;
+  --kit-error: #c4271c;
+  --kit-glass: rgb(252 252 253 / 0.8);
+  --kit-glass-edge: rgb(0 0 0 / 0.09);
+  --kit-glass-shine: rgb(255 255 255 / 0.9);
+  --kit-menu: rgb(246 246 246 / 0.94);
+  --kit-ink: #1d1d1f;
+  --kit-on-ink: #ececee;
+  color-scheme: light;
+}
+
+.kit-dark {
+  --kit-content: #1e1e1f;
+  --kit-surface: #2a2a2c;
+  --kit-raised: #353538;
+  --kit-separator: rgb(255 255 255 / 0.08);
+  --kit-border: rgb(255 255 255 / 0.14);
+  --kit-hover: rgb(255 255 255 / 0.06);
+  --kit-tile: rgb(255 255 255 / 0.08);
+  --kit-raised-shadow: transparent;
+  --kit-primary: rgb(255 255 255 / 0.88);
+  --kit-secondary: rgb(255 255 255 / 0.55);
+  --kit-tertiary: rgb(255 255 255 / 0.28);
+  --kit-accent: #0a84ff;
+  --kit-warning: #ffd60a;
+  --kit-success: #30d158;
+  --kit-meter: #64d2ff;
+  --kit-error: #ff6b61;
+  --kit-glass: rgb(62 62 66 / 0.72);
+  --kit-glass-edge: rgb(255 255 255 / 0.13);
+  --kit-glass-shine: rgb(255 255 255 / 0.1);
+  --kit-menu: rgb(40 40 42 / 0.95);
+  --kit-ink: #ececee;
+  --kit-on-ink: #1d1d1f;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-kit-content: var(--kit-content);
+  --color-kit-surface: var(--kit-surface);
+  --color-kit-raised: var(--kit-raised);
+  --color-kit-separator: var(--kit-separator);
+  --color-kit-border: var(--kit-border);
+  --color-kit-hover: var(--kit-hover);
+  --color-kit-tile: var(--kit-tile);
+  --color-kit-primary: var(--kit-primary);
+  --color-kit-secondary: var(--kit-secondary);
+  --color-kit-tertiary: var(--kit-tertiary);
+  --color-kit-accent: var(--kit-accent);
+  --color-kit-warning: var(--kit-warning);
+  --color-kit-success: var(--kit-success);
+  --color-kit-error: var(--kit-error);
+  --color-kit-ink: var(--kit-ink);
+  --color-kit-on-ink: var(--kit-on-ink);
+}
+
+/* KitHeaderSurface: .hudWindow material within the window plus kitContent at 50 %. */
+.kit-header-surface {
+  background: color-mix(in srgb, var(--kit-content) 82%, transparent);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
+/* KitDisclosure: content settles in from 4 pt above and fades in; closing is instant. */
+@keyframes kit-settle {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+.kit-settle {
+  animation: kit-settle 180ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kit-settle {
+    animation: none;
+  }
+}
+
+/* Rows fade out over 20 pt before they reach the controls above them. */
+.kit-top-fade {
+  mask-image: linear-gradient(to bottom, transparent, black 20px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 20px);
+}
+
+/* KitToolbarGroup: .glassEffect(.regular.interactive(), in: Capsule()) (adaptation). */
+.kit-glass {
+  background: var(--kit-glass);
+  box-shadow:
+    inset 0 0 0 0.5px var(--kit-glass-edge),
+    inset 0 1px 0 var(--kit-glass-shine),
+    0 2px 8px rgb(0 0 0 / 0.18);
+  backdrop-filter: blur(12px) saturate(170%);
+  -webkit-backdrop-filter: blur(12px) saturate(170%);
+}
+
+/* Native menu material (adaptation). */
+.kit-menu {
+  background: var(--kit-menu);
+  box-shadow:
+    inset 0 0 0 0.5px var(--kit-glass-edge),
+    0 12px 32px rgb(0 0 0 / 0.28);
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+}
+
+.macos-glass {
+  background: rgba(28, 28, 32, 0.78);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+}
+
+.macos-menubar {
+  background: rgba(20, 20, 24, 0.58);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+}

@@ -13,7 +13,7 @@
 
 #[cfg(target_os = "linux")]
 mod ai_forwarder;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod credentials;
 #[cfg(target_os = "linux")]
 mod executor;
@@ -21,6 +21,8 @@ mod executor;
 mod github_credentials;
 #[cfg(any(test, target_os = "linux"))]
 mod host_maintenance;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "linux")]
 mod observer;
 #[cfg(target_os = "linux")]
@@ -548,8 +550,13 @@ mod tests {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    macos::main()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("orbit-agent requires Linux");
+    eprintln!("orbit-agent requires Linux or macOS");
     std::process::ExitCode::FAILURE
 }

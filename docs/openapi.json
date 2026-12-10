@@ -20876,6 +20876,149 @@
           }
         }
       }
+    },
+    "/api/v1/nodes/whoami": {
+      "get": {
+        "operationId": "node-whoami",
+        "summary": "Identify the calling WireGuard peer node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Returns the registered node identity and NATS connection parameters for the calling WireGuard peer.",
+        "responses": {
+          "200": {
+            "description": "The calling peer's node identity and NATS connection details.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "node",
+                        "ip",
+                        "platform",
+                        "agent",
+                        "online",
+                        "nats_url",
+                        "subject_prefix"
+                      ],
+                      "properties": {
+                        "node": {
+                          "type": "string"
+                        },
+                        "ip": {
+                          "type": "string"
+                        },
+                        "platform": {
+                          "type": "string"
+                        },
+                        "agent": {
+                          "type": "boolean"
+                        },
+                        "online": {
+                          "type": "boolean"
+                        },
+                        "nats_url": {
+                          "type": "string"
+                        },
+                        "subject_prefix": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/whoami/enroll": {
+      "post": {
+        "operationId": "node-self-enroll",
+        "summary": "Self-enroll the calling macOS peer as a managed node",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Enables the Orbit agent on the calling macOS WireGuard peer and issues a fresh per-node NATS nkey seed (returned once).",
+        "responses": {
+          "200": {
+            "description": "The enrolled node identity and its new NATS credentials, shown only here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "credentials"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "node",
+                        "ip",
+                        "platform",
+                        "agent",
+                        "nats_url",
+                        "subject_prefix"
+                      ],
+                      "properties": {
+                        "node": {
+                          "type": "string"
+                        },
+                        "ip": {
+                          "type": "string"
+                        },
+                        "platform": {
+                          "type": "string"
+                        },
+                        "agent": {
+                          "type": "boolean"
+                        },
+                        "nats_url": {
+                          "type": "string"
+                        },
+                        "subject_prefix": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "credentials": {
+                      "$ref": "#/components/schemas/NodeCredentials"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Another node Operation holds this node (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
     }
   },
   "components": {

@@ -397,7 +397,12 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
             .map(|(_, value)| value)
     };
     match path {
-        "ca/root" | "openapi.json" if matches!(*method, Method::GET | Method::HEAD) => Scope::Peer,
+        "ca/root" | "openapi.json" | "nodes/whoami"
+            if matches!(*method, Method::GET | Method::HEAD) =>
+        {
+            Scope::Peer
+        }
+        "nodes/whoami/enroll" if *method == Method::POST => Scope::Peer,
         collection
             if matches!(*method, Method::GET | Method::HEAD)
                 && COLLECTIONS.contains(&collection) =>

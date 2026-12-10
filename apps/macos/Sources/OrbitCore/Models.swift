@@ -1,0 +1,128 @@
+import Foundation
+
+public struct HostMetrics: Codable, Sendable, Equatable {
+    public let cpuPct: Int
+    public let memPct: Int
+    public let diskPct: Int
+
+    enum CodingKeys: String, CodingKey {
+        case cpuPct = "cpu_pct"
+        case memPct = "mem_pct"
+        case diskPct = "disk_pct"
+    }
+
+    public init(cpuPct: Int, memPct: Int, diskPct: Int) {
+        self.cpuPct = cpuPct
+        self.memPct = memPct
+        self.diskPct = diskPct
+    }
+}
+
+public struct NetworkProfile: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let ip: String?
+    public let active: Bool
+
+    public init(id: String, name: String, ip: String? = nil, active: Bool) {
+        self.id = id
+        self.name = name
+        self.ip = ip
+        self.active = active
+    }
+}
+
+public struct ActivityEntry: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let detail: String?
+    public let at: String
+    public let status: String
+}
+
+public struct AgentStatus: Codable, Sendable, Equatable {
+    public let enrolled: Bool
+    public let online: Bool
+    public let node: String
+    public let ip: String?
+    public let version: String
+    public let os: String
+    public let arch: String
+    public let osVersion: String?
+    public let metrics: HostMetrics?
+    public let autoMaintain: Bool
+    public let networks: [NetworkProfile]
+    public let activity: [ActivityEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case enrolled, online, node, ip, version, os, arch, metrics, networks, activity
+        case osVersion = "os_version"
+        case autoMaintain = "auto_maintain"
+    }
+}
+
+public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let kind: String
+    public let current: String
+    public let latest: String
+    public let outdated: Bool
+    public let needsQuit: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, kind, current, latest, outdated
+        case needsQuit = "needs_quit"
+    }
+}
+
+public struct ProcessItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { label }
+    public let label: String
+    public let name: String
+    public let scope: String
+    public let status: String
+    public let pid: UInt32?
+}
+
+public struct ScanResult: Codable, Sendable, Equatable {
+    public let tools: [ToolItem]
+    public let processes: [ProcessItem]
+}
+
+public struct WhoAmIData: Codable, Sendable, Equatable {
+    public let node: String
+    public let ip: String
+    public let natsUrl: String
+    public let subjectPrefix: String
+
+    enum CodingKeys: String, CodingKey {
+        case node, ip
+        case natsUrl = "nats_url"
+        case subjectPrefix = "subject_prefix"
+    }
+}
+
+public struct SelfEnrollCredentials: Codable, Sendable, Equatable {
+    public let natsSeed: String
+
+    enum CodingKeys: String, CodingKey {
+        case natsSeed = "nats_seed"
+    }
+}
+
+public struct SelfEnrollEnvelope: Codable, Sendable, Equatable {
+    public let data: WhoAmIData
+    public let credentials: SelfEnrollCredentials
+}
+
+public struct ApiEnvelope<T: Codable & Sendable>: Codable, Sendable {
+    public let data: T
+}
+
+public struct IpcEnvelope<T: Codable & Sendable>: Codable, Sendable {
+    public let ok: Bool
+    public let data: T?
+    public let error: String?
+}

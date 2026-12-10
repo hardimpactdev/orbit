@@ -8,14 +8,19 @@ license.workspace = true
 orbit-proto = { path = "../proto" }
 anyhow.workspace = true
 async-nats.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
+libc.workspace = true
+nkeys.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
-tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 
@@ -36,15 +41,10 @@ orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 orbit-proxy = { path = "../proxy" }
 orbit-redact = { path = "../redact" }
-base64.workspace = true
 hmac.workspace = true
-nkeys.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
 rustix = { version = "1", features = ["fs", "net"] }
-tracing-subscriber.workspace = true
-uuid.workspace = true
-libc.workspace = true
 regex.workspace = true
 # The agent's wake.sock.
 http-body-util = "0.1"

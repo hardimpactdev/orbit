@@ -1,0 +1,25 @@
+{
+  "name": "orbit-labs",
+  "private": true,
+  "description": "Browser design labs for Orbit.",
+  "type": "module",
+  "scripts": {
+    "lab:macos": "vite lab-macos",
+    "build:macos": "vite build lab-macos",
+    "typecheck": "tsc -p lab-macos --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  }
+}

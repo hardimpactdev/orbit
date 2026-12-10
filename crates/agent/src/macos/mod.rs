@@ -1,0 +1,381 @@
+//! macOS `orbit-agent` runtime: LaunchDaemon lifecycle, WireGuard tunnel management,
+//! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
+
+pub mod config;
+pub mod host;
+pub mod ipc;
+pub mod nats;
+pub mod wireguard;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use chrono::{DateTime, Utc};
+use orbit_proto::state::STATE_INTERVAL_SECS;
+use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc};
+use tokio::sync::{Notify, watch};
+
+use crate::credentials;
+
+pub fn default_state_dir() -> String {
+    if host::is_root() {
+        "/Library/Application Support/Orbit/agent".into()
+    } else {
+        std::env::var("HOME").map_or_else(
+            |_| "/tmp/orbit-agent-state".into(),
+            |h| format!("{h}/Library/Application Support/Orbit/agent"),
+        )
+    }
+}
+
+pub fn default_ipc_socket() -> PathBuf {
+    if host::is_root() {
+        PathBuf::from("/var/run/orbit-agent.sock")
+    } else {
+        PathBuf::from("/tmp/orbit-agent.sock")
+    }
+}
+
+pub fn main() -> anyhow::Result<std::process::ExitCode> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run())?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+async fn run() -> anyhow::Result<()> {
+    let state_dir = std::env::var("ORBIT_STATE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_state_dir);
+    let socket_path = std::env::var("ORBIT_IPC_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_ipc_socket);
+
+    let mut saved = config::load(&state_dir);
+    if let Ok(n) = std::env::var("ORBIT_NODE")
+        && !n.is_empty()
+    {
+        saved.node = Some(n);
+    }
+    if let Ok(u) = std::env::var("ORBIT_NATS_URL")
+        && !u.is_empty()
+    {
+        saved.nats_url = Some(u);
+    }
+    if let Ok(p) = std::env::var("ORBIT_SUBJECT_PREFIX")
+        && !p.is_empty()
+    {
+        saved.subject_prefix = Some(p);
+    }
+    if let Ok(u) = std::env::var("ORBIT_PRIMARY_USER")
+        && !u.is_empty()
+    {
+        saved.primary_user = Some(u);
+    }
+
+    let started_at: DateTime<Utc> = Utc::now();
+    let wg = wireguard::WireGuardManager::new(&state_dir);
+    if host::is_root() {
+        wg.restore_active();
+    }
+
+    let nats_connected = Arc::new(AtomicBool::new(false));
+    let initial =
+        (saved.node.is_some() && config::nats_key_path(&state_dir).exists()).then(|| saved.clone());
+    let (enroll_tx, mut enroll_rx) = watch::channel(initial);
+
+    let ipc_state = Arc::new(ipc::IpcState {
+        state_dir: state_dir.clone(),
+        started_at,
+        saved: Mutex::new(saved),
+        nats_connected: nats_connected.clone(),
+        activity: Mutex::new(Vec::new()),
+        wireguard: wg,
+        enroll_tx,
+    });
+    tokio::spawn({
+        let s = ipc_state.clone();
+        async move {
+            if let Err(err) = ipc::run(socket_path, s).await {
+                tracing::error!(%err, "local IPC stopped");
+            }
+        }
+    });
+
+    // Wait for enrollment over local IPC (or immediate if already enrolled on disk).
+    let enrolled = loop {
+        if let Some(cfg) = enroll_rx.borrow().clone()
+            && cfg.node.is_some()
+            && config::nats_key_path(&state_dir).exists()
+        {
+            break cfg;
+        }
+        tracing::info!("waiting for macOS enrollment over local IPC");
+        tokio::select! {
+            res = enroll_rx.changed() => {
+                if res.is_err() {
+                    return Ok(());
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("shutting down");
+                return Ok(());
+            }
+        }
+    };
+
+    let node = enrolled.node.context("enrolled config missing node name")?;
+    let nats_url = enrolled
+        .nats_url
+        .unwrap_or_else(|| "nats://10.44.0.2:4222".into());
+    let subject_prefix = enrolled
+        .subject_prefix
+        .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
+    let primary_user = enrolled.primary_user;
+
+    let seed = credentials::nats_seed(&config::nats_key_path(&state_dir))?;
+    let seal = Arc::new(credentials::seal_key(&credentials::seal_key_path(
+        &state_dir,
+    ))?);
+    let seal_public = seal.public();
+
+    let flag = nats_connected.clone();
+    let client = async_nats::ConnectOptions::with_nkey(seed)
+        .name(format!("orbit-agent-{node}"))
+        .retry_on_initial_connect()
+        .event_callback(move |ev| {
+            let f = flag.clone();
+            async move {
+                match ev {
+                    async_nats::Event::Connected => f.store(true, Ordering::Relaxed),
+                    async_nats::Event::Disconnected | async_nats::Event::Closed => {
+                        f.store(false, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .connect(&nats_url)
+        .await
+        .with_context(|| format!("connect to NATS at {nats_url}"))?;
+    nats_connected.store(
+        client.connection_state() == async_nats::connection::State::Connected,
+        Ordering::Relaxed,
+    );
+    tracing::info!(node = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
+
+    let js = async_nats::jetstream::new(client.clone());
+    let presence_subj = kv::presence_subject(&subject_prefix, &node);
+    let state_subj = kv::node_state_subject(&subject_prefix, &node);
+    let changed = Arc::new(Notify::new());
+    let shutdown = Arc::new(Notify::new());
+    let ctx = Arc::new(nats::MacContext {
+        node: node.clone(),
+        state_dir: state_dir.clone(),
+        primary_user,
+        started_at,
+    });
+
+    let presence_loop = tokio::spawn({
+        let js = js.clone();
+        let node = node.clone();
+        let seal_public = seal_public.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+            loop {
+                tick.tick().await;
+                let hb = Heartbeat {
+                    node: node.clone(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    started_at,
+                    sent_at: Utc::now(),
+                    runtime_version: None,
+                    sha256: None,
+                    install: None,
+                    seal_key: seal_public.clone(),
+                };
+                if let Ok(payload) = serde_json::to_vec(&hb)
+                    && let Err(err) = kv::put(&js, presence_subj.clone(), payload).await
+                {
+                    tracing::warn!(%err, "presence put failed");
+                }
+            }
+        }
+    });
+
+    let state_loop = tokio::spawn({
+        let js = js.clone();
+        let ctx = Arc::clone(&ctx);
+        let changed = Arc::clone(&changed);
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(STATE_INTERVAL_SECS));
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = changed.notified() => {}
+                }
+                let ctx_run = Arc::clone(&ctx);
+                let Ok(report) =
+                    tokio::task::spawn_blocking(move || ctx_run.build_node_state()).await
+                else {
+                    continue;
+                };
+                if let Ok(payload) = serde_json::to_vec(&report)
+                    && let Err(err) = kv::put(&js, state_subj.clone(), payload).await
+                {
+                    tracing::warn!(%err, "node state put failed");
+                }
+            }
+        }
+    });
+
+    let rpc_loop = tokio::spawn({
+        let client = client.clone();
+        let prefix = subject_prefix.clone();
+        let node = node.clone();
+        let seal = Arc::clone(&seal);
+        let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx)));
+        async move {
+            if let Err(err) = rpc::serve(client, &prefix, &node, seal, handler).await {
+                tracing::error!(%err, "macOS RPC server stopped");
+            }
+        }
+    });
+
+    let orders_loop = tokio::spawn(nats::run_orders(
+        client.clone(),
+        subject_prefix,
+        Arc::clone(&seal),
+        Arc::clone(&ctx),
+        Arc::clone(&changed),
+        Arc::clone(&shutdown),
+    ));
+
+    tokio::select! {
+        _ = presence_loop => {}
+        _ = state_loop => {}
+        _ = rpc_loop => {}
+        _ = orders_loop => {}
+        _ = shutdown.notified() => tracing::info!("node removed; shutting down"),
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_brew_tools_and_services() {
+        let installed = r#"{
+            "formulae": [{"name": "git", "installed": [{"version": "2.48.1"}], "versions": {"stable": "2.49.0"}}],
+            "casks": [{"token": "ghostty", "installed": "1.1.2", "version": "1.1.3"}]
+        }"#;
+        let outdated = r#"{
+            "formulae": [{"name": "git", "current_version": "2.49.0"}],
+            "casks": [{"name": "ghostty", "current_version": "1.1.3"}]
+        }"#;
+        let items = host::parse_brew_tools(installed, outdated).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "ghostty");
+        assert!(items[0].needs_quit);
+        let map = host::tools_for_node_state(&items);
+        assert_eq!(map["brew"]["git"], "2.48.1");
+        assert_eq!(map["brew-cask"]["ghostty"], "1.1.2");
+
+        let services = host::parse_brew_services(
+            "Name Status User File\npostgresql@17 started nckrtl /tmp/p\ncaddy none\n",
+        );
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].status, "running");
+        assert_eq!(services[1].status, "stopped");
+    }
+
+    #[test]
+    fn parses_sysctl_loadavg_boottime_and_df() {
+        let load = host::parse_loadavg("{ 1.25 2.50 3.75 }\n").unwrap();
+        assert_eq!((load.one, load.five, load.fifteen), (1.25, 2.50, 3.75));
+        let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
+        assert_eq!(boot, 1_765_350_000);
+        let df = host::parse_df_k(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000 790 140 86% /System/Volumes/Data\n",
+            "/",
+        )
+        .unwrap();
+        assert_eq!(df.space.total, 1000 * 1024);
+        assert_eq!(df.space.used, 860 * 1024);
+    }
+
+    #[test]
+    fn dispatches_macos_orders_and_refuses_linux_only_actions() {
+        let ctx = nats::MacContext {
+            node: "nick".into(),
+            state_dir: "/tmp/orbit-mac-unused".into(),
+            primary_user: None,
+            started_at: Utc::now(),
+        };
+        let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
+        assert!(ping.ok);
+        assert_eq!(ping.output["platform"], "macos");
+
+        let remove = nats::dispatch_order(
+            &ctx,
+            orbit_proto::action::NODE_REMOVE,
+            &serde_json::json!({}),
+        );
+        assert!(remove.ok);
+        assert_eq!(remove.output["stopping"], true);
+
+        let linux_only = nats::dispatch_order(&ctx, "instance.create", &serde_json::json!({}));
+        assert!(!linux_only.ok);
+        assert!(
+            linux_only
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("node.unsupported_platform:")
+        );
+    }
+
+    #[test]
+    fn saves_config_and_wireguard_profiles() {
+        let dir = std::env::temp_dir().join(format!("orbit-mac-test-{}", uuid::Uuid::new_v4()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let cfg = config::SavedConfig {
+            node: Some("nick".into()),
+            nats_url: Some("nats://10.44.0.2:4222".into()),
+            subject_prefix: Some("orbit".into()),
+            primary_user: Some("nckrtl".into()),
+            auto_maintain: true,
+        };
+        config::save(&dir_str, &cfg).unwrap();
+        assert_eq!(config::load(&dir_str), cfg);
+
+        let wg = wireguard::WireGuardManager::new(&dir);
+        wg.import(
+            "home",
+            Some("Home Orbit"),
+            "[Interface]\nPrivateKey = x\nAddress = 10.44.0.6/32\n",
+        )
+        .unwrap();
+        let list = wg.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Home Orbit");
+        assert_eq!(list[0].ip.as_deref(), Some("10.44.0.6"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
