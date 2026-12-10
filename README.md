@@ -11,9 +11,28 @@ crates/incus, crates/host, crates/git, crates/docker
 swamp/           declarative operation & endpoint proofs (Swamp does not operate the fleet)
 node/            files the agent installs on a node
 docs/            Mintlify docs site
+docs/flows/      one Mermaid flow chart per operation (<family>/<command>.mmd), with build.py and check.py
 dev/             sync, build and restart scripts
 apps/hud         Orbit HUD: the live fleet panel (Conn panel and browser page), see apps/hud/README.md
 ```
+
+## How a feature is built
+
+Every feature and every behavior change goes through four stages, in this order:
+
+1. **Discuss.** Agree the behavior first: terms, ownership, and what happens in normal use, failure, recovery, and removal.
+2. **Get the Mermaid flowchart right.** Draw or correct the operation's chart in `docs/flows/<family>/<command>.mmd`. The chart is the contract for the next two stages.
+3. **Implement.** Build what the chart shows. When the code must differ from the chart, correct the chart first.
+4. **Prove via a reproducible Swamp workflow.** Add or update the proof cases in `swamp/proof/<family>/<command>.cases.yaml` and run them with the `proof-verify` Swamp workflow on a fan-out clone.
+
+```sh
+python3 docs/flows/build.py     # stage 2: write docs/flows-data.js from the charts placed on docs pages
+python3 docs/flows/check.py     # stage 2: the data is current, the renderer draws every line, proofs name real charts
+swamp workflow run proof-verify --repo-dir swamp \
+  --input host=beast --input clone=<clone> --input command=<family>:<command>     # stage 4
+```
+
+Run the proof from the repository root with the Swamp release listed in `swamp/.swamp.yaml`. `AGENTS.md` holds the rules for each stage, and [swamp/proof/README.md](swamp/proof/README.md) the proof commands.
 
 ## Run it locally
 
@@ -164,7 +183,7 @@ curl -X DELETE $B/processes/1
 
 With `"target_type":"instance","target_id":<id>` the unit runs inside that Instance's container as `www-data`. `instance:create` records one Process per development Project process and starts it; `process:*` then acts on each one alone.
 
-Roles are gateway, app-dev, app-prod, database, websocket and vpn. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
+Roles are gateway, app-dev, app-prod, database, websocket, vpn and ingress. `role.add` installs a role's software on the node and `role.remove` removes what only that role owns. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
 
 Tools are optional host packages (`apt`) and binary releases such as the Conn Server (`release`); the agent actions are `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` and `tool.manager_list`, and the call `tool.scan` (see `docs/concepts/tools.mdx`). Host primitives the actions call live in `crates/host`.
 

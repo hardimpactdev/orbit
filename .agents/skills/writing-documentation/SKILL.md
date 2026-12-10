@@ -70,6 +70,22 @@ Before finishing a draft or rewrite, make a tightening pass to strip AI-sounding
 - Use GitHub URLs for repository files outside `docs/`.
 - Keep `##` sections under 5 unbroken paragraphs (break them up with `###` subheadings, lists, tables, or examples), keep bullet lists to at most 8 consecutive items, and lead non-obvious sections with a short prose sentence before a list, table, or code block.
 
+## Flow charts
+
+Each operation has one Mermaid chart, `docs/flows/<family>/<command>.mmd`. It is the contract its implementation and its Swamp proof follow (`AGENTS.md`, "Feature workflow"), so it is right before the code is written, and it changes before the code does.
+
+- Place a chart on a page with `<div className="flow-at" data-chart="<family>/<command>"></div>`.
+- `docs/flow.js` draws a subset of Mermaid's `sequenceDiagram`: `participant`, `Note over`, `alt`/`else`, `opt`, `loop`, `par`/`and`, `autonumber`, and the arrows `->>`, `-->>`, `-x`, `--x`, `-)` and `--)`. It drops any other line without an error, so the check below is what catches one.
+- A `%%>` line explains the step above it. `%% lane <id> icon=… pill=… tone=…` styles a lane. `%% source:`, `%% deviation:` and `%% not built yet:` are review notes and stay out of the published data.
+- After editing a chart or a placement, run from the repository root:
+
+```sh
+python3 docs/flows/build.py
+python3 docs/flows/check.py
+```
+
+`build.py` writes `docs/flows-data.js`. `check.py` fails when that file is out of date, when a chart has a line the renderer does not draw, or when a proof spec names a chart that does not exist.
+
 ## Check
 
 Register each new page in `docs/docs.json`. From `docs/`, run:

@@ -2,10 +2,21 @@
 
 The canonical repository is `hardimpactdev/orbit`.
 
-- Speed first. Work directly on machines and sync with `dev/`; do not wait on Git pushes, auto-deploys or CI. Proofs follow once things settle.
+- Speed first. Work directly on machines and sync with `dev/`; do not wait on Git pushes, auto-deploys or CI. Proofs are stage 4 of the feature workflow below.
 - Code and docs use Orbit names. Never touch the running Orbit's files, units or Instances.
 - The Gateway uses SQLite in WAL mode.
 - There is no CLI. Callers use the HTTP API or MCP.
+
+## Feature workflow
+
+Every feature and every behavior change goes through these four stages, in this order. A stage starts only when the one before it is done.
+
+1. **Discuss.** Agree the behavior before anything is drawn or built: terms, ownership, and what happens in normal use, failure, recovery, and removal. Use the `grill-with-docs` skill. `docs/design/architecture-charter.md` bounds the discussion.
+2. **Get the Mermaid flowchart right.** Draw or correct the operation's chart in `docs/flows/<family>/<command>.mmd`: every lane, step, branch, refusal, and error code. Then run `python3 docs/flows/build.py` and `python3 docs/flows/check.py`. The chart is the contract for the next two stages, and it is agreed before implementation starts.
+3. **Implement.** Build what the chart shows, natively on Orbit's stack, with focused tests. When the code must differ from the chart, go back to stage 2: correct the chart first, then the code.
+4. **Prove via a reproducible Swamp workflow.** Add or update the operation's proof cases in `swamp/proof/<family>/<command>.cases.yaml` (its `chart:` names the chart from stage 2) and run them with the `proof-verify` Swamp workflow (`swamp/workflows/workflow-proof-verify.yaml`) on a fan-out clone. The feature is done when that run passes. A local test run is not a proof.
+
+Stages 1 and 2 settle every open question. From stage 3 on, do not ask questions and never end on a question: follow the chart, `docs/design/architecture-charter.md` and first principles, note the decision in your hand-back, and continue.
 
 ## Build on what already exists — contract parity, native implementation
 
@@ -19,12 +30,10 @@ Before building or modifying any subsystem, read **[docs/design/architecture-cha
 
 Reference sources (read-only; never edit, commit, or push there) — use them to check **expected API contracts, edge semantics, and proof coverage**, not to copy legacy plumbing:
 
-1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `swamp/proof/<family>/*.cases.yaml` in this repository (live declarative operation & endpoint proofs), `docs/design/flows/` (contract reference; overridden by the charter where they conflict), and the archived proof cases in `hardimpactdev/orbit-php` (`feat/gateway-rust-migration` / `main`).
+1. **Proofs and specs:** `docs/design/architecture-charter.md` (authoritative), `docs/flows/<family>/<command>.mmd` (each operation's flow chart: the contract from stage 2), `swamp/proof/<family>/*.cases.yaml` in this repository (live declarative operation & endpoint proofs), `docs/design/flows/` (design notes; overridden by the charter and the charts where they conflict), and the archived proof cases in `hardimpactdev/orbit-php` (`feat/gateway-rust-migration` / `main`).
 2. **Archived PHP repository (`hardimpactdev/orbit-php`, `feat/gateway-rust-migration`):** Consult `apps/gateway-rust`, `apps/agent`, and `apps/gateway` to verify contract details and domain rules. Copy a workaround only if you can prove it still applies on Orbit’s stack.
 
 Every hand-back notes what contract it satisfies and confirms compliance with the Hard Invariants in `docs/design/architecture-charter.md`.
-
-Never ask questions and never end on a question. When a decision is needed, follow `docs/design/architecture-charter.md` and first principles, note it in your hand-back, and continue.
 
 ## Code and boundaries
 
@@ -33,8 +42,8 @@ Never ask questions and never end on a question. When a decision is needed, foll
 - Keep secrets out of logs, errors, and command arguments.
 - Follow the `rust-best-practices` skill when writing Rust. For slice/family reviews, follow the blockers-only Charter review bar in `docs/design/architecture-charter.md` and `dev/orchestration.md` (use `rust-review` only when explicitly asked for a deep style/API audit).
 - **Focused, deterministic tests — no bloat:** Every behavior change gets a concise regression test covering the changed behavior (unit test or in-process fake). Do not pad test files with redundant helper permutations. Any test that spawns external daemons (`caddy`, `nats-server`, Incus, Docker) or relies on wall-clock timing must be opt-in (`ORBIT_TEST_*` env var or `#[ignore]`) so `cargo test` stays fast and flake-free under load.
-- **Swamp proofs are permanent and mandatory:** `swamp/` holds Orbit's declarative operation & endpoint proofs (`swamp/proof/<family>/*.cases.yaml`, `swamp/proof/runner/`, `swamp/workflows/`). Swamp does not operate the fleet — it proves and debugs Orbit operations. **NEVER delete `swamp/` proofs during cleanup or refactoring.** Every new or modified Orbit operation (core or extension) MUST add or update corresponding Swamp proof cases so `python3 swamp/proof/runner/runner.py validate` maintains 100% coverage of `docs/openapi.json` with zero obsolete commands.
-- **Docs are batched, not inline per worker:** Implementation workers do **not** edit Mintlify `docs/` or run `npx mint validate` unless their task brief explicitly owns docs or OpenAPI updates. Instead, list any user-facing contract change in the hand-back for the docs pass (using Orbit's own terminology per the `writing-documentation` skill).
+- **Swamp proofs are permanent and mandatory:** `swamp/` holds Orbit's declarative operation & endpoint proofs (`swamp/proof/<family>/*.cases.yaml`, `swamp/proof/runner/`, `swamp/workflows/`). Swamp does not operate the fleet — it proves and debugs Orbit operations. **NEVER delete `swamp/` proofs during cleanup or refactoring.** Every new or modified Orbit operation (core or extension) MUST add or update corresponding Swamp proof cases so `python3 swamp/proof/runner/runner.py validate` maintains 100% coverage of `docs/openapi.json` with zero obsolete commands. Each spec's `chart:` names an existing chart under `docs/flows/`; `python3 docs/flows/check.py` refuses a new spec without one.
+- **Docs are batched, not inline per worker:** Implementation workers do **not** edit Mintlify `docs/` or run `npx mint validate` unless their task brief explicitly owns docs or OpenAPI updates. Instead, list any user-facing contract change in the hand-back for the docs pass (using Orbit's own terminology per the `writing-documentation` skill). The flow chart is not part of that batch: it is stage 2 and is right before implementation starts. A worker that finds the chart wrong reports it, and the chart is corrected before the code.
 
 ## Build, test and lint
 
@@ -74,10 +83,15 @@ Only when `swamp/` or `docs/openapi.json` changed:
 ```sh
 python3 -m unittest discover -s swamp/proof/runner/tests
 python3 swamp/proof/runner/runner.py validate
+python3 docs/flows/check.py
 ```
 
 Only when `docs/` changed:
 
 ```sh
+python3 docs/flows/build.py && python3 docs/flows/check.py
+python3 -m unittest discover -s docs/flows && node --test docs/flows/render_test.mjs
 npx mint validate && npx mint broken-links
 ```
+
+`docs/flows/check.py` fails when `docs/flows-data.js` is out of date, when a chart has a line `docs/flow.js` does not draw, or when a proof spec names a chart that does not exist.

@@ -11,6 +11,7 @@ Mintlify documentation site for Orbit.
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference
+- `flows/`: One Mermaid flow chart per operation (`<family>/<command>.mmd`). `flow.js` and `flow.css` draw the charts that pages place, from `flows-data.js`.
 
 ## Local preview
 
@@ -26,4 +27,15 @@ Validate content, links, and the OpenAPI specification:
 python3 flows/build.py --check
 npx mint validate
 npx mint broken-links
+```
+
+## Flow charts
+
+A chart is drawn and agreed before its operation is implemented. After editing a chart or its placement on a page, run from the repository root:
+
+```bash
+python3 docs/flows/build.py     # writes docs/flows-data.js
+python3 docs/flows/check.py     # the data is current, the renderer draws every line, proofs name real charts
+python3 -m unittest discover -s docs/flows
+node --test docs/flows/render_test.mjs
 ```
