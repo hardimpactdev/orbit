@@ -139,7 +139,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_ENABLE
         | action::SCHEDULE_DISABLE
         | action::SCHEDULE_DESTROY
-        | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
+        | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
+        | action::NODE_POOL_EXPAND => PROCESS_ACTION_TIMEOUT,
         action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
         action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
@@ -239,6 +240,7 @@ pub mod kind {
     pub const ROLE_REMOVE: &str = "node.role_remove";
     pub const ACTION: &str = "node.action";
     pub const NODE_CONVERGE: &str = "node.converge";
+    pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
     pub const PROCESS_CREATE: &str = "process.create";
     pub const PROCESS_START: &str = "process.start";
     pub const PROCESS_STOP: &str = "process.stop";

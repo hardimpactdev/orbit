@@ -28,6 +28,11 @@ cases:
           path: nodes/app-dev/settings
           body: {caddy_http_port: "not-a-port"}
           expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {release_pool_size: 536870912}
+          expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

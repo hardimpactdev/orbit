@@ -246,6 +246,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
                 "instance_pool": "omega-instances",
                 "zfs_parent_dataset": "fast",
                 "zfs_arc_max": 16_466_888_192_u64,
+                "release_pool_size": 5_368_709_120_u64,
                 "mailpit_smtp_port": 1125,
                 "mailpit_ui_port": 8125
             }
@@ -261,6 +262,10 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     );
     assert_eq!(res["data"]["settings"]["zfs_parent_dataset"], "fast");
     assert_eq!(res["data"]["settings"]["zfs_arc_max"], 16_466_888_192_u64);
+    assert_eq!(
+        res["data"]["settings"]["release_pool_size"],
+        5_368_709_120_u64
+    );
 
     // Repeating the same values reports unchanged.
     let (status, res) = patch(
@@ -279,6 +284,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
         json!({"settings": {"instance_project": "default"}}),
         json!({"settings": {"zfs_parent_dataset": "/fast"}}),
         json!({"settings": {"zfs_arc_max": 100}}),
+        json!({"settings": {"release_pool_size": 512 * 1024 * 1024_u64}}),
     ] {
         let (status, res) = patch(&state, "beast", bad.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
@@ -298,16 +304,20 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
         assert_eq!(res["error"]["code"], "node.role_active");
     }
 
-    // Live-tunable settings (Caddy ports, ZFS ARC cap, null to clear) still update while app-dev is active.
+    // Live-tunable settings (Caddy ports, ZFS ARC cap, release_pool_size, null to clear) still update while app-dev is active.
     let (status, res) = patch(
         &state,
         "beast",
-        json!({"settings": {"caddy_http_port": 8481, "zfs_arc_max": null}}),
+        json!({"settings": {"caddy_http_port": 8481, "zfs_arc_max": null, "release_pool_size": 1_073_741_824_u64}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["settings"]["caddy_http_port"], 8481);
     assert!(res["data"]["settings"].get("zfs_arc_max").is_none());
+    assert_eq!(
+        res["data"]["settings"]["release_pool_size"],
+        1_073_741_824_u64
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]

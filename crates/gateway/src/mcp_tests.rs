@@ -822,3 +822,45 @@ fn gateway_release_deploy_mcp_result_exposes_operation_uuid_and_poll_interval() 
     assert_eq!(parsed["release"]["id"], 7);
     assert_eq!(parsed["meta"]["request_id"], "req-1");
 }
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_pool_expand_mcp_tool_lists_schema_and_dispatches_operation(app: Application) {
+    let (status, reply) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let tool = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "node-pool-expand")
+        .expect("node-pool-expand tool listed");
+    assert_eq!(tool["inputSchema"]["required"], json!(["node", "size"]));
+    assert!(tool["inputSchema"]["properties"].get("pool").is_some());
+
+    // Calling against an unknown node surfaces the Gateway 404 error cleanly through MCP.
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "node-pool-expand",
+            "arguments": {"node": "no-such-node", "size": 5_368_709_120_u64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(tool_body(&reply)["status"], 404);
+
+    // Calling with a size below 1 GiB surfaces 422 validation.failed through MCP.
+    let (status, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({
+            "name": "node-pool-expand",
+            "arguments": {"node": "no-such-node", "size": 512_u64}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(tool_body(&reply)["status"], 422);
+}

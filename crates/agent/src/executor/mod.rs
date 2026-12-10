@@ -26,6 +26,7 @@ pub(crate) mod role;
 pub mod roles;
 mod route;
 pub mod schedules;
+pub mod storage;
 pub mod tools;
 pub mod vpn;
 mod websocket;
@@ -223,6 +224,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_WIREGUARD_CONVERGE => {
             vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
         }
+        action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))
@@ -288,6 +290,7 @@ pub(crate) mod tests {
                 instance_pool: None,
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
+                release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
                 pki: None,

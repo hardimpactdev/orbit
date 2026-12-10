@@ -386,6 +386,19 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         if collection == "/1.0/networks" {
             object.entry("managed").or_insert(json!(true));
         }
+        // An Incus-managed file-backed btrfs pool stores its loop image under /var/lib/incus/disks.
+        if collection == "/1.0/storage-pools"
+            && object.get("driver").and_then(Value::as_str) == Some("btrfs")
+        {
+            if let Some(config) = object.get_mut("config").and_then(Value::as_object_mut) {
+                if config.get("size").is_some() && !config.contains_key("source") {
+                    config.insert(
+                        "source".to_owned(),
+                        json!(format!("/var/lib/incus/disks/{name}.img")),
+                    );
+                }
+            }
+        }
         if collection.ends_with("/profiles") {
             if let Some(project) = raw_query
                 .split('&')
@@ -450,8 +463,16 @@ fn write(
         object.insert("description".to_owned(), json!(""));
     }
     let next_get = state.staged_read.remove(&target);
+    let resized_pool_bytes = if method == "PATCH" && storage_pool_document(&target) {
+        body.get("config")
+            .and_then(|c| c.get("size"))
+            .and_then(Value::as_str)
+            .and_then(crate::pool::parse_pool_size)
+    } else {
+        None
+    };
     state.docs.insert(
-        target,
+        target.clone(),
         Doc {
             body: stored.clone(),
             version,
@@ -459,7 +480,28 @@ fn write(
             next_get,
         },
     );
+    if let Some(new_total) = resized_pool_bytes {
+        let resources_key = format!("{target}/resources");
+        if let Some(resources) = state.docs.get_mut(&resources_key) {
+            if let Some(space) = resources
+                .body
+                .get_mut("space")
+                .and_then(Value::as_object_mut)
+            {
+                space.insert("total".to_owned(), json!(new_total));
+            }
+        }
+    }
     (200, stored, Some(tag(version)))
+}
+
+/// One storage pool document, not the collection and not a sub-resource such as `/resources`.
+fn storage_pool_document(target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(
+        path.strip_prefix("/1.0/storage-pools/"),
+        Some(name) if !name.is_empty() && !name.contains('/')
+    )
 }
 
 /// Incus records the holding project on a network. A document that omits `project` takes it from the query.

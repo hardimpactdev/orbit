@@ -60,11 +60,12 @@ Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`, PHP Gateway, An
 - Delete zero-caller dead code in `crates/host`, `agent_install/containers.rs`, redundant bash scripts in `node/scripts/`, and useless container packages (`nftables`, `bind9-dnsutils`).
 - Replace untrusted-Gateway JSON-RPC wrappers in `crates/incus` and `crates/git` with **slim typed Rust clients** using direct `/var/lib/incus/unix.socket` file/exec APIs (eliminate 32 KiB `incus file pull` loops, 12–22 sequential `incus exec` calls per Process/Schedule, and stopped-container `incus query` polling).
 - Keep these active fixes permanently enforced:
-  - Production capacity checks real RSS + ZFS headroom (never hardcoded `limits.memory = "8GiB"` × 3).
+  - Production capacity checks real RSS + pool headroom (128 MiB minimum floor, 10% above 1.28 GiB; never hardcoded `limits.memory = "8GiB"` × 3).
+  - Non-nested `app-prod` nodes default to an Incus-managed file-backed Btrfs release pool (`orbit-releases`, configurable via `RoleSettings.release_pool_size`, default 5 GiB, minimum 1 GiB, online expansion via `node:pool:expand`) and automatically provision host `zram` swap (50% RAM, `lz4`, priority 100); nodes with `zfs_parent_dataset` explicitly set keep ZFS non-destructively until migrated.
   - `instance:create` attaches databases *before* running setup steps, while keeping `seed-<commit>` clean of live credentials.
   - No Ansible-era 540s setup-step sum cap or `rebalance` payload.
   - One `/opt/orbit-runtime` per node, mounted read-only (`readonly: true`, `shift: false`, never `security.shifted`) into development and production containers alike, with version-named tool folders and live minor links (`php/<minor>`, `bun/<minor>`) for the minors the node's Instances select; no runtime baked into the `app-prod` image, no separate `/opt/orbit-production-runtime`, no host `npm ci` + vendored lockfile.
-  - No mandatory 10s dev `NRestarts` sleep, no double 50k-file SHA-256 `digest()` on ZFS clones, no dead 600s `ss` drain loop after `systemctl disable --now`.
+  - No mandatory 10s dev `NRestarts` sleep, no double 50k-file SHA-256 `digest()` on ZFS/Btrfs clones, no dead 600s `ss` drain loop after `systemctl disable --now`.
 
 ## Slice 3–6 & Extensions Locked Decisions (8–15)
 
