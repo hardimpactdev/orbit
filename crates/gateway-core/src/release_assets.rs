@@ -36,6 +36,11 @@ impl AssetOrigin {
         laravel::config().get::<Self>().cloned()
     }
 
+    /// The DNS name agents download from, if the origin names one rather than an address.
+    pub fn domain(&self) -> Option<&str> {
+        self.0.domain()
+    }
+
     fn url(&self, commit: &str) -> Url {
         let mut url = self.0.clone();
         url.set_path(&format!("{PATH}{commit}/download"));

@@ -13,6 +13,8 @@ pub struct Config {
     pub listen: String,
     pub wireguard_network: access::WireGuardNetwork,
     pub trusted_proxies: access::TrustedProxies,
+    /// The DNS names a request's `Host` may carry (`ORBIT_GATEWAY_HOSTS` adds to the built-in ones).
+    pub gateway_hosts: access::GatewayHosts,
     /// Gateway and transport ports parsed from the configured addresses.
     pub firewall_ports: firewall::GatewayPorts,
     pub serving: Option<Serving>,
@@ -89,6 +91,8 @@ impl Config {
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
         let wireguard_network = access::WireGuardNetwork::from_env()?;
         let trusted_proxies = access::TrustedProxies::from_env()?;
+        let domain_suffix = var("ORBIT_DOMAIN_SUFFIX", "orbit");
+        let gateway_hosts = access::GatewayHosts::from_env(&domain_suffix)?;
         let serving = Serving::from_vars(
             std::env::var("ORBIT_SERVING_NODE").ok(),
             std::env::var("ORBIT_SERVING_ADDRESS").ok(),
@@ -137,12 +141,13 @@ impl Config {
             listen,
             wireguard_network,
             trusted_proxies,
+            gateway_hosts,
             firewall_ports,
             serving,
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
-            domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
+            domain_suffix,
             conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url,

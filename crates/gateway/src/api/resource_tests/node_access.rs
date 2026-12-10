@@ -182,6 +182,97 @@ async fn a_grant_to_one_node_reaches_that_node_and_lists_only(app: Application) 
     assert!(response.text().contains("node_access.required"));
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn a_grant_to_one_node_cannot_replace_its_wireguard_key_or_remove_it(app: Application) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let s = state(&app).await;
+    operator(&app, "mini", "10.44.0.9", "macos").await;
+    operator(&app, "ipad", "10.44.0.12", "ipados").await;
+    active_node("sabre", "10.44.0.10", "app-dev").await;
+    grant(&app, "ipad", "mini").await;
+    grant(&app, "sabre", "mini").await;
+    let mini = Ipv4Addr::new(10, 44, 0, 9);
+    let key = STANDARD.encode([7u8; 32]);
+    let scoped = |method: Method, uri: &'static str, input: Value| {
+        app.request(method, uri).with_ip(mini).json(input)
+    };
+
+    // The grant still reaches the node's own settings.
+    let allowed = scoped(
+        Method::PATCH,
+        "/api/v1/nodes/ipad",
+        json!({"settings": {"caddy_http_port": 8480}}),
+    )
+    .await;
+    assert_eq!(allowed.status(), StatusCode::OK, "{}", allowed.text());
+
+    for (method, uri, input) in [
+        (
+            Method::PATCH,
+            "/api/v1/nodes/ipad",
+            json!({"wireguard_public_key": key}),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/nodes/ipad",
+            json!({"offline": true, "force": true}),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/nodes/sabre/roles/app-dev",
+            json!({"force": true}),
+        ),
+    ] {
+        let refused = scoped(method.clone(), uri, input).await;
+        assert_eq!(
+            refused.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri}: {}",
+            refused.text()
+        );
+        let body: Value = refused.json();
+        assert_eq!(body["error"]["code"], "node_access.required", "{uri}");
+        assert_eq!(
+            body["error"]["details"]["serving_node"]["name"], SERVING_NODE,
+            "{uri} names the Gateway node"
+        );
+    }
+    let ipad = db::get_node("ipad").await.unwrap().unwrap();
+    assert!(ipad.wireguard_public_key.is_none());
+    let role = db::get_role("sabre", "app-dev").await.unwrap().unwrap();
+    assert_eq!(role.status, "active");
+    assert!(
+        db::sql("SELECT id FROM operations")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused caller starts no Operation"
+    );
+
+    // Gateway authority does both.
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/ipad",
+        Some(json!({"wireguard_public_key": key})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["wireguard_public_key"], key);
+    let (status, body) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/ipad",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "node.remove");
+}
+
 async fn active_node(node: &str, host: &str, role: &str) {
     let now = Utc::now();
     db::insert_node(node, host, &[role.into()], now)
@@ -470,10 +561,12 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         Scope::Node("sabre".into())
     );
     assert_eq!(
-        scope(&Method::DELETE, "/api/v1/nodes/{node}/roles/{role}", &node),
+        scope(&Method::PATCH, "/api/v1/nodes/{node}", &node),
         Scope::Node("sabre".into())
     );
     for (method, route) in [
+        (Method::DELETE, "/api/v1/nodes/{node}"),
+        (Method::DELETE, "/api/v1/nodes/{node}/roles/{role}"),
         (Method::PUT, "/api/v1/nodes/{node}/access/{consumer}"),
         (Method::POST, "/api/v1/nodes/{node}/credentials"),
         (Method::POST, "/api/v1/nodes/converge"),
@@ -997,6 +1090,42 @@ async fn an_activity_names_the_calling_node(app: Application) {
     .unwrap()
     .flatten();
     assert_eq!(caller.as_deref(), Some(SERVING_NODE));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_rebound_dns_name_cannot_use_the_peer_identity(app: Application) {
+    let s = state(&app).await;
+    let app = &s.app;
+    // The browser treats the rebound name as the page's own origin, so a read carries no Origin.
+    for host in ["attacker.example:8080", "gateway.orbit.attacker.example"] {
+        let response = app
+            .get("/api/v1/nodes")
+            .header("host", host)
+            .header("sec-fetch-site", "same-origin")
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
+        assert!(
+            response.text().contains("peer.origin_forbidden"),
+            "{host}: {}",
+            response.text()
+        );
+    }
+    let node = json!({"name": "rebound", "agent": false, "wireguard_ip": "10.44.0.36"});
+    let response = app
+        .post("/api/v1/nodes")
+        .header("host", "attacker.example:8080")
+        .header("origin", "http://attacker.example:8080")
+        .header("sec-fetch-site", "same-origin")
+        .json(node)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(db::get_node("rebound").await.unwrap().is_none());
+    let response = app
+        .get("/api/v1/nodes")
+        .header("host", "gateway.orbit")
+        .header("sec-fetch-site", "same-origin")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
 }
 
 #[laravel::test(app = crate::app::testing)]

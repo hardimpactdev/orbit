@@ -84,6 +84,7 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         .replace_env(env)
         .with_config(move |config, env| {
             config.set(crate::access::TrustedProxies::default());
+            config.set(crate::access::GatewayHosts::default());
             #[cfg(any(test, feature = "test-fixtures"))]
             config.set(crate::access::WireGuardNetwork::testing());
             for extension in crate::extensions::registry().iter() {
@@ -104,7 +105,8 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
         })
         .with_migrations(migrations())
         .with_middleware(|middleware, _| {
-            // The API answers any Host it is reached on, takes JSON as sent, and has no browser clients.
+            // The API takes JSON as sent and has no browser clients. Admission checks the request's Host against
+            // `access::GatewayHosts` itself, so a refusal has the API's envelope and also applies under test.
             middleware
                 .remove::<TrustHosts>()
                 .remove::<HandleCors>()

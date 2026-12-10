@@ -202,36 +202,59 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
 }
 
 fn browser_origin_allowed(request: &Request) -> bool {
-    if request.headers().contains_key("sec-fetch-site")
-        && !matches!(
-            request.header("sec-fetch-site"),
-            Some("same-origin" | "none")
-        )
+    origin_allowed(
+        &crate::access::GatewayHosts::configured(),
+        request.headers(),
+        request.uri(),
+        request
+            .extension::<crate::access::TrustedProxyForwarded>()
+            .is_some(),
+    )
+}
+
+/// Whether a request is no cross-origin browser request, and no same-origin one from a rebound DNS name.
+///
+/// A browser cannot hide where a request comes from: it sets `Sec-Fetch-Site`, sends `Origin` on every request that
+/// changes records, and names the page's host in `Host`. DNS rebinding makes a foreign page same-origin with the
+/// Gateway's address, so `Origin` and `Sec-Fetch-Site` agree with `Host` there. The `Host` itself gives it away: it is
+/// not one of the Gateway's names. `forwarded` is true when a trusted proxy supplied the request scheme.
+fn origin_allowed(
+    hosts: &crate::access::GatewayHosts,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    forwarded: bool,
+) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if headers.contains_key("sec-fetch-site")
+        && !matches!(text("sec-fetch-site"), Some("same-origin" | "none"))
     {
         return false;
     }
-    if !request.headers().contains_key(header::ORIGIN) {
+    let mut named = headers.get_all(header::HOST).iter();
+    let host = match (named.next(), named.next()) {
+        (Some(value), None) => match value.to_str() {
+            Ok(host) => Some(host),
+            Err(_) => return false,
+        },
+        (Some(_), Some(_)) => return false,
+        (None, _) => uri.authority().map(|authority| authority.as_str()),
+    };
+    // Only a client that is no browser leaves the host out; a browser always names one.
+    if host.is_some_and(|host| !hosts.allows(host)) {
+        return false;
+    }
+    if !headers.contains_key(header::ORIGIN) {
         return true;
     }
-    let scheme = if request
-        .extension::<crate::access::TrustedProxyForwarded>()
-        .is_some()
-    {
-        match request
-            .header("x-orbit-forwarded-proto")
-            .or_else(|| request.header("x-forwarded-proto"))
-        {
-            Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
-            Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
-            _ => request.uri().scheme_str().unwrap_or("http"),
-        }
-    } else {
-        request.uri().scheme_str().unwrap_or("http")
+    let forwarded_scheme = forwarded
+        .then(|| text("x-orbit-forwarded-proto").or_else(|| text("x-forwarded-proto")))
+        .flatten();
+    let scheme = match forwarded_scheme {
+        Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
+        Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
+        _ => uri.scheme_str().unwrap_or("http"),
     };
-    let host = request
-        .header(header::HOST)
-        .or_else(|| request.uri().authority().map(|value| value.as_str()));
-    match (request.header(header::ORIGIN), host) {
+    match (text(header::ORIGIN.as_str()), host) {
         (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")),
         _ => false,
     }
@@ -243,6 +266,154 @@ fn accepted_operation_id(body: &serde_json::Value) -> Option<&str> {
     body["data"]["id"]
         .as_str()
         .or_else(|| body["data"]["phases"]["run"]["operation_id"].as_str())
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use axum::http::{HeaderMap, Uri, header};
+
+    use super::origin_allowed;
+    use crate::access::GatewayHosts;
+
+    fn allowed(pairs: &[(&'static str, &str)], forwarded: bool) -> bool {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(*name, value.parse().unwrap());
+        }
+        let hosts = GatewayHosts::for_suffix("orbit");
+        origin_allowed(
+            &hosts,
+            &headers,
+            &Uri::from_static("/api/v1/nodes"),
+            forwarded,
+        )
+    }
+
+    #[test]
+    fn requests_to_the_gateways_own_names_and_addresses_pass() {
+        // Agents and scripts: a host, no browser headers.
+        assert!(allowed(&[("host", "10.44.0.1:8080")], false));
+        assert!(allowed(&[("host", "gateway.orbit")], false));
+        // A client that is no browser may leave the host out.
+        assert!(allowed(&[], false));
+        // A same-origin browser request, by address and by name.
+        assert!(allowed(
+            &[
+                ("host", "10.44.0.1:8080"),
+                ("origin", "http://10.44.0.1:8080"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            false,
+        ));
+        assert!(allowed(
+            &[("host", "gateway.orbit"), ("sec-fetch-site", "none")],
+            false,
+        ));
+        // Behind the trusted proxy the browser's scheme is the forwarded one.
+        let proxied = [
+            ("host", "gateway.orbit"),
+            ("origin", "https://gateway.orbit"),
+            ("x-forwarded-proto", "https"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        assert!(allowed(&proxied, true));
+        assert!(
+            !allowed(&proxied, false),
+            "an untrusted peer sets no scheme"
+        );
+    }
+
+    #[test]
+    fn a_rebound_host_is_refused_even_when_the_browser_calls_it_same_origin() {
+        // After rebinding, the attacker's page is same-origin with the Gateway's address: a read has no Origin.
+        assert!(!allowed(
+            &[
+                ("host", "attacker.example:8080"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            false,
+        ));
+        // A write carries an Origin that matches the rebound Host exactly.
+        assert!(!allowed(
+            &[
+                ("host", "attacker.example:8080"),
+                ("origin", "http://attacker.example:8080"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            false,
+        ));
+        // An older browser sends no Sec-Fetch-Site at all.
+        assert!(!allowed(&[("host", "attacker.example:8080")], false));
+        // Names that only resemble the Gateway's.
+        for host in ["gateway.orbit.attacker.example", "evil.gateway.orbit"] {
+            assert!(!allowed(&[("host", host)], false), "{host}");
+        }
+        // A forwarded host does not stand in for the Host the request arrived with.
+        assert!(!allowed(
+            &[
+                ("host", "attacker.example"),
+                ("x-forwarded-host", "gateway.orbit"),
+                ("origin", "https://attacker.example"),
+                ("x-forwarded-proto", "https"),
+            ],
+            true,
+        ));
+    }
+
+    #[test]
+    fn cross_origin_and_malformed_requests_are_refused() {
+        assert!(!allowed(
+            &[
+                ("host", "gateway.orbit"),
+                ("origin", "https://attacker.example"),
+            ],
+            false,
+        ));
+        assert!(!allowed(
+            &[("host", "gateway.orbit"), ("sec-fetch-site", "cross-site")],
+            false,
+        ));
+        assert!(!allowed(
+            &[("host", "gateway.orbit"), ("sec-fetch-site", "same-site")],
+            false,
+        ));
+        // An Origin needs a host to compare with.
+        assert!(!allowed(&[("origin", "http://gateway.orbit")], false));
+        // Two Host headers name no single host.
+        assert!(!allowed(
+            &[("host", "gateway.orbit"), ("host", "attacker.example")],
+            false,
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_bytes(b"gateway.orbit\xff").unwrap(),
+        );
+        assert!(!origin_allowed(
+            &GatewayHosts::for_suffix("orbit"),
+            &headers,
+            &Uri::from_static("/"),
+            false,
+        ));
+    }
+
+    #[test]
+    fn an_http2_authority_is_checked_like_a_host_header() {
+        let hosts = GatewayHosts::for_suffix("orbit");
+        let headers = HeaderMap::new();
+        assert!(origin_allowed(
+            &hosts,
+            &headers,
+            &Uri::from_static("https://gateway.orbit/api/v1/nodes"),
+            false,
+        ));
+        assert!(!origin_allowed(
+            &hosts,
+            &headers,
+            &Uri::from_static("https://attacker.example/api/v1/nodes"),
+            false,
+        ));
+    }
 }
 
 #[cfg(test)]

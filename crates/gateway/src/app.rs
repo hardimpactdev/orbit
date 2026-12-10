@@ -130,11 +130,17 @@ pub fn serve(
     let serving = config.serving.clone();
     let network = config.wireguard_network;
     let trusted_proxies = config.trusted_proxies.clone();
+    // Agents reach the release origin by name, so it is one of the Gateway's hosts.
+    let gateway_hosts = match asset_origin.as_ref().and_then(|origin| origin.domain()) {
+        Some(domain) => config.gateway_hosts.clone().with(domain),
+        None => config.gateway_hosts.clone(),
+    };
     let config = Arc::new(config);
     let builder = configure(&listen, env, database)
         .with_config(move |config, _| {
             config.set(network);
             config.set(trusted_proxies);
+            config.set(gateway_hosts);
             if let Some(origin) = &asset_origin {
                 config.set(origin.clone());
             }

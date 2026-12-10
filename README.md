@@ -53,6 +53,7 @@ Configuration comes from environment variables:
 | `APP_PREVIOUS_KEYS` | Gateway | none; old keys during a rotation, comma-separated |
 | `ORBIT_DB` | Gateway | `orbit.db` |
 | `ORBIT_LISTEN` | Gateway | `127.0.0.1:8080` |
+| `ORBIT_GATEWAY_HOSTS` | Gateway | none; more DNS names the Gateway is reached by, comma-separated. The API and MCP refuse a request whose `Host` is a name other than `localhost`, `gateway.<ORBIT_DOMAIN_SUFFIX>`, the host of `ORBIT_GATEWAY_RELEASE_URL` or one of these (`403 peer.origin_forbidden`); an IP address always passes. This stops DNS rebinding. |
 | `ORBIT_NODE_ADD_TIMEOUT_SECS` | Gateway | `600` |
 | `ORBIT_HIBERNATION_CONTAINER_SLEEP` | agent | `false`; `true` lets idle development Instances sleep by themselves |
 | `ORBIT_HIBERNATION_IDLE_SECONDS` | agent | `3600`; how long a development Instance is idle before it sleeps |
