@@ -10069,7 +10069,12 @@
                       "brew-cask",
                       "mas",
                       "composer",
-                      "bun"
+                      "bun",
+                      "vp",
+                      "uv",
+                      "cargo",
+                      "pnpm",
+                      "npm"
                     ]
                   },
                   "package": {
@@ -10255,7 +10260,11 @@
                                   "brew",
                                   "brew-cask",
                                   "mas",
-                                  "bun"
+                                  "bun",
+                                  "uv",
+                                  "cargo",
+                                  "pnpm",
+                                  "npm"
                                 ]
                               },
                               "scan_state": {
@@ -10679,9 +10688,14 @@
                       "brew-cask",
                       "mas",
                       "composer",
-                      "bun"
+                      "bun",
+                      "vp",
+                      "uv",
+                      "cargo",
+                      "pnpm",
+                      "npm"
                     ],
-                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, `mas`, `composer`, and `bun` run on macOS."
+                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS."
                   },
                   "package": {
                     "type": "string",
@@ -10827,6 +10841,10 @@
                                   "brew-cask",
                                   "mas",
                                   "bun",
+                                  "uv",
+                                  "cargo",
+                                  "pnpm",
+                                  "npm",
                                   "release"
                                 ]
                               },
@@ -25362,7 +25380,12 @@
               "brew-cask",
               "mas",
               "composer",
-              "bun"
+              "bun",
+              "vp",
+              "uv",
+              "cargo",
+              "pnpm",
+              "npm"
             ],
             "description": "Tool Manager."
           },

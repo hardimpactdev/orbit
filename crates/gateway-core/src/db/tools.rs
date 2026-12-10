@@ -278,7 +278,18 @@ pub async fn set_display_name(id: i64, display_name: Option<&str>) -> Result<()>
 }
 
 /// macOS package managers whose adopted Tools refresh their observed version and display name.
-pub const MACOS_MANAGERS: &[&str] = &["brew", "brew-cask", "mas", "composer", "bun"];
+pub const MACOS_MANAGERS: &[&str] = &[
+    "brew",
+    "brew-cask",
+    "mas",
+    "composer",
+    "bun",
+    "vp",
+    "uv",
+    "cargo",
+    "pnpm",
+    "npm",
+];
 
 /// Refreshes `installed_version` and `display_name` on already-adopted macOS Tools from a node's
 /// latest observed state.

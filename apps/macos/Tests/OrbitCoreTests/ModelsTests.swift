@@ -62,4 +62,19 @@ import Testing
     let bun = try JSONDecoder().decode(ToolItem.self, from: Data(bunJson.utf8))
     #expect(bun.upgradeTarget == "bun:@google/gemini-cli")
     #expect(bun.kindLabel == "Bun")
+
+    for (kind, name, label) in [
+        ("vp", "@anthropic-ai/claude-code", "Vite+"),
+        ("uv", "ruff", "uv"),
+        ("cargo", "cargo-deny", "Cargo"),
+        ("pnpm", "@hardimpactdev/liftoff-vue", "pnpm"),
+        ("npm", "corepack", "npm"),
+    ] {
+        let json = """
+        {"name":"\(name)","kind":"\(kind)","current":"1.0.0","latest":"1.1.0","outdated":true,"needs_quit":false}
+        """
+        let item = try JSONDecoder().decode(ToolItem.self, from: Data(json.utf8))
+        #expect(item.upgradeTarget == "\(kind):\(name)")
+        #expect(item.kindLabel == label)
+    }
 }

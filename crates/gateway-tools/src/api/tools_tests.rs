@@ -1560,7 +1560,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         assert_eq!(body["error"]["code"], "tool.package_invalid");
     }
 
-    // Adopting observed mas, brew, composer, and scoped bun packages succeeds and records ownership.
+    // Adopting observed macOS packages across all supported managers succeeds and records ownership.
     report(
         &state,
         "mac1",
@@ -1569,6 +1569,11 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
             ("brew", "postgresql@17", "17.2"),
             ("composer", "laravel/pint", "1.27.0"),
             ("bun", "@google/gemini-cli", "0.40.1"),
+            ("vp", "@anthropic-ai/claude-code", "2.1.322"),
+            ("uv", "ruff", "0.17.0"),
+            ("cargo", "cargo-deny", "0.20.2"),
+            ("pnpm", "@hardimpactdev/liftoff-vue", "link:../vue"),
+            ("npm", "corepack", "0.36.0"),
         ],
     );
     let (status, body) = post(
@@ -1611,7 +1616,33 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert_eq!(body["data"]["tool"]["manager"], "bun");
     assert_eq!(body["data"]["tool"]["package"], "@google/gemini-cli");
 
-    for (mgr, bad) in [("composer", "no-vendor"), ("bun", "@missing-pkg")] {
+    for (mgr, pkg) in [
+        ("vp", "@anthropic-ai/claude-code"),
+        ("uv", "ruff"),
+        ("cargo", "cargo-deny"),
+        ("pnpm", "@hardimpactdev/liftoff-vue"),
+        ("npm", "corepack"),
+    ] {
+        let (status, body) = post(
+            &state,
+            "/api/v1/tools/adopt",
+            json!({"node": "mac1", "manager": mgr, "package": pkg}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{mgr}/{pkg}: {body}");
+        assert_eq!(body["data"]["tool"]["manager"], mgr);
+        assert_eq!(body["data"]["tool"]["package"], pkg);
+    }
+
+    for (mgr, bad) in [
+        ("composer", "no-vendor"),
+        ("bun", "@missing-pkg"),
+        ("vp", "@missing-pkg"),
+        ("uv", "../bad"),
+        ("cargo", "1bad"),
+        ("pnpm", "-bad"),
+        ("npm", "BadUpper"),
+    ] {
         let (status, body) = post(
             &state,
             "/api/v1/tools",

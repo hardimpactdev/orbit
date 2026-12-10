@@ -138,19 +138,20 @@ fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
 
 /// Checks node eligibility (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
 /// (`tool.manager_unsupported`). `apt`, `release`, and `agent` run on Linux; `brew`, `brew-cask`,
-/// `mas`, `composer`, and `bun` run on macOS.
+/// `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS.
 fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
     check_node_eligible(node)?;
     let supported = match manager {
         "apt" | "release" | tdb::AGENT_MANAGER => node.platform == "linux",
-        "brew" | "brew-cask" | "mas" | "composer" | "bun" => node.platform == "macos",
+        "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo" | "pnpm"
+        | "npm" => node.platform == "macos",
         _ => false,
     };
     if !supported {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask, mas, composer and bun run on macOS",
+                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm run on macOS",
                 node.name, node.platform
             ),
         ));
@@ -324,7 +325,8 @@ fn check_pin(
     release: Option<&Release>,
 ) -> ApiResult<()> {
     match manager {
-        "apt" | "brew" | "brew-cask" | "mas" | "composer" | "bun" => {
+        "apt" | "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo"
+        | "pnpm" | "npm" => {
             if release.is_some() {
                 return Err(invalid(
                     "tool.package_invalid",
@@ -599,7 +601,7 @@ fn valid_package_for_manager(manager: &str, package: &str) -> bool {
                 && lower_segment(vendor)
                 && lower_segment(name)
         }
-        "bun" => {
+        "bun" | "vp" | "pnpm" | "npm" => {
             if package.is_empty() || package.len() > 128 || package.contains("..") {
                 return false;
             }
@@ -611,6 +613,21 @@ fn valid_package_for_manager(manager: &str, package: &str) -> bool {
             } else {
                 !package.contains('/') && lower_segment(package)
             }
+        }
+        "uv" => {
+            (1..=128).contains(&package.len())
+                && !package.contains("..")
+                && package.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && package
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }
+        "cargo" => {
+            (1..=64).contains(&package.len())
+                && package.starts_with(|c: char| c.is_ascii_alphabetic())
+                && package
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         }
         _ => valid_package(package),
     }
@@ -928,11 +945,21 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     check_new(&node, &b.manager, &b.package)?;
     if !matches!(
         b.manager.as_str(),
-        "apt" | "brew" | "brew-cask" | "mas" | "composer" | "bun"
+        "apt"
+            | "brew"
+            | "brew-cask"
+            | "mas"
+            | "composer"
+            | "bun"
+            | "vp"
+            | "uv"
+            | "cargo"
+            | "pnpm"
+            | "npm"
     ) {
         return Err(refuse(
             "tool.adoption_unsupported",
-            "only apt, brew, brew-cask, mas, composer and bun packages can be adopted; install a release Tool",
+            "only apt, brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm packages can be adopted; install a release Tool",
         ));
     }
     check_pin(&b.manager, b.desired_version.as_deref(), None)?;

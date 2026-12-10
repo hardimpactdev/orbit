@@ -40,17 +40,21 @@ impl MacContext {
             tools.insert("brew-cask".into(), BTreeMap::new());
             items.extend(brew_items);
         }
-        if let Ok(Some(mas_items)) = host::scan_mas_tools(user) {
-            tools.insert("mas".into(), BTreeMap::new());
-            items.extend(mas_items);
-        }
-        if let Ok(Some(composer_items)) = host::scan_composer_tools(user) {
-            tools.insert("composer".into(), BTreeMap::new());
-            items.extend(composer_items);
-        }
-        if let Ok(Some(bun_items)) = host::scan_bun_tools(user) {
-            tools.insert("bun".into(), BTreeMap::new());
-            items.extend(bun_items);
+        let optional_scans = [
+            ("mas", host::scan_mas_tools(user)),
+            ("composer", host::scan_composer_tools(user)),
+            ("bun", host::scan_bun_tools(user)),
+            ("vp", host::scan_vp_tools(user, false)),
+            ("uv", host::scan_uv_tools(user, false)),
+            ("cargo", host::scan_cargo_tools(user, false)),
+            ("pnpm", host::scan_pnpm_tools(user, false)),
+            ("npm", host::scan_npm_tools(user, false)),
+        ];
+        for (mgr, scanned) in optional_scans {
+            if let Ok(Some(found)) = scanned {
+                tools.insert(mgr.into(), BTreeMap::new());
+                items.extend(found);
+            }
         }
         for (mgr, pkgs) in host::tools_for_node_state(&items) {
             tools.insert(mgr, pkgs);
@@ -101,9 +105,14 @@ impl rpc::Handler for MacRpcHandler {
         let mas = host::scan_mas_tools(user).unwrap_or(None);
         let composer = host::scan_composer_tools(user).unwrap_or(None);
         let bun = host::scan_bun_tools(user).unwrap_or(None);
+        let vp = host::scan_vp_tools(user, false).unwrap_or(None);
+        let uv = host::scan_uv_tools(user, false).unwrap_or(None);
+        let cargo = host::scan_cargo_tools(user, false).unwrap_or(None);
+        let pnpm = host::scan_pnpm_tools(user, false).unwrap_or(None);
+        let npm = host::scan_npm_tools(user, false).unwrap_or(None);
         let by_brew = host::tools_for_node_state(&brew);
 
-        let mut managers = Vec::with_capacity(5);
+        let mut managers = Vec::with_capacity(10);
         for name in ["brew", "brew-cask"] {
             let packages: Vec<Value> = by_brew
                 .get(name)
@@ -152,7 +161,15 @@ impl rpc::Handler for MacRpcHandler {
                 });
             }
         }
-        for (name, scope, scanned) in [("composer", "composer", composer), ("bun", "bun", bun)] {
+        for (name, scope, scanned) in [
+            ("composer", "composer", composer),
+            ("bun", "bun", bun),
+            ("vp", "vp", vp),
+            ("uv", "uv", uv),
+            ("cargo", "cargo", cargo),
+            ("pnpm", "pnpm", pnpm),
+            ("npm", "npm", npm),
+        ] {
             match scanned {
                 Some(items) => {
                     let packages: Vec<Value> = items
@@ -224,7 +241,10 @@ struct ConvergeParams {
 }
 
 fn supported_macos_manager(manager: &str) -> bool {
-    matches!(manager, "brew" | "brew-cask" | "mas" | "composer" | "bun")
+    matches!(
+        manager,
+        "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo" | "pnpm" | "npm"
+    )
 }
 
 fn apply_tool_write(
@@ -266,43 +286,33 @@ fn apply_tool_write(
 
 pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     let brew = host::find_program_for_user(primary_user, "brew");
-    let mas = host::find_program_for_user(primary_user, "mas");
-    let composer = host::find_program_for_user(primary_user, "composer");
-    let bun = host::find_program_for_user(primary_user, "bun");
-    json!({
-        "managers": [
-            {
-                "manager": "brew",
-                "state": if brew.is_some() { "active" } else { "uninstalled" },
-                "scope": brew,
+    let entries: [(&str, Option<String>); 10] = [
+        ("brew", brew.clone()),
+        ("brew-cask", brew),
+        ("mas", host::find_program_for_user(primary_user, "mas")),
+        (
+            "composer",
+            host::find_program_for_user(primary_user, "composer"),
+        ),
+        ("bun", host::find_program_for_user(primary_user, "bun")),
+        ("vp", host::find_program_for_user(primary_user, "vp")),
+        ("uv", host::find_program_for_user(primary_user, "uv")),
+        ("cargo", host::find_program_for_user(primary_user, "cargo")),
+        ("pnpm", host::find_program_for_user(primary_user, "pnpm")),
+        ("npm", host::find_program_for_user(primary_user, "npm")),
+    ];
+    let managers: Vec<Value> = entries
+        .into_iter()
+        .map(|(manager, scope)| {
+            json!({
+                "manager": manager,
+                "state": if scope.is_some() { "active" } else { "uninstalled" },
+                "scope": scope,
                 "writes": true,
-            },
-            {
-                "manager": "brew-cask",
-                "state": if brew.is_some() { "active" } else { "uninstalled" },
-                "scope": brew,
-                "writes": true,
-            },
-            {
-                "manager": "mas",
-                "state": if mas.is_some() { "active" } else { "uninstalled" },
-                "scope": mas,
-                "writes": true,
-            },
-            {
-                "manager": "composer",
-                "state": if composer.is_some() { "active" } else { "uninstalled" },
-                "scope": composer,
-                "writes": true,
-            },
-            {
-                "manager": "bun",
-                "state": if bun.is_some() { "active" } else { "uninstalled" },
-                "scope": bun,
-                "writes": true,
-            },
-        ]
-    })
+            })
+        })
+        .collect();
+    json!({ "managers": managers })
 }
 
 /// Dispatches one opened JetStream order on macOS.

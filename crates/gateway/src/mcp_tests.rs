@@ -413,7 +413,12 @@ async fn tools_list_advertises_http_arguments(app: Application) {
             "brew-cask",
             "mas",
             "composer",
-            "bun"
+            "bun",
+            "vp",
+            "uv",
+            "cargo",
+            "pnpm",
+            "npm"
         ])
     );
     assert_eq!(install["enabled"]["type"], "boolean");

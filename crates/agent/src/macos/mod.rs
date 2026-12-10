@@ -416,7 +416,21 @@ mod tests {
             .iter()
             .filter_map(|m| m["manager"].as_str())
             .collect();
-        assert_eq!(names, vec!["brew", "brew-cask", "mas", "composer", "bun"]);
+        assert_eq!(
+            names,
+            vec![
+                "brew",
+                "brew-cask",
+                "mas",
+                "composer",
+                "bun",
+                "vp",
+                "uv",
+                "cargo",
+                "pnpm",
+                "npm",
+            ]
+        );
 
         let remove = nats::dispatch_order(
             &ctx,
@@ -593,5 +607,111 @@ bun outdated v1.4.0 (34cbb9a40)
         assert!(host::valid_bun_package("ralph-tui"));
         assert!(!host::valid_bun_package("-bad"));
         assert!(!host::valid_bun_package("@bad"));
+    }
+
+    #[test]
+    fn parses_vp_uv_cargo_pnpm_and_npm_tools() {
+        let vp_ls = "\
+Package                             Node version   Binaries
+---                                 ---            ---
+@anthropic-ai/claude-code@2.1.322   26.12.1        claude
+corepack@0.36.0                     26.13.1        corepack
+note: Run `vp env clean`
+";
+        let vp_out = "\
+Package                     Current   Latest
+---                         ---       ---
+@anthropic-ai/claude-code   2.1.322   2.1.341
+";
+        let vp = host::parse_vp_tools(vp_ls, vp_out);
+        assert_eq!(vp.len(), 2);
+        assert_eq!(vp[0].name, "@anthropic-ai/claude-code");
+        assert_eq!(vp[0].kind, "vp");
+        assert_eq!(vp[0].manager(), "vp");
+        assert!(vp[0].outdated);
+        assert_eq!(vp[0].latest, "2.1.341");
+        assert_eq!(vp[1].name, "corepack");
+        assert!(!vp[1].outdated);
+
+        let uv_ls = "\
+ansible-core v2.22.0 (/Users/nckrtl/.local/share/uv/tools/ansible-core)
+- ansible (/Users/nckrtl/.local/bin/ansible)
+ruff v0.17.0 (/Users/nckrtl/.local/share/uv/tools/ruff)
+- ruff (/Users/nckrtl/.local/bin/ruff)
+";
+        let uv_entries = host::parse_uv_tool_entries(uv_ls);
+        assert_eq!(uv_entries.len(), 2);
+        assert_eq!(
+            uv_entries[0].venv_path.as_deref(),
+            Some("/Users/nckrtl/.local/share/uv/tools/ansible-core")
+        );
+        let ruff_latest = host::parse_uv_outdated_latest(
+            "ruff",
+            r#"[{"name":"ruff","version":"0.17.0","latest_version":"0.17.7"}]"#,
+        );
+        assert_eq!(ruff_latest.as_deref(), Some("0.17.7"));
+        let mut uv_map = std::collections::BTreeMap::new();
+        uv_map.insert("ruff".into(), "0.17.7".into());
+        let uv = host::build_uv_tools(uv_entries, &uv_map);
+        assert_eq!(uv[0].name, "ansible-core");
+        assert!(!uv[0].outdated);
+        assert_eq!(uv[1].name, "ruff");
+        assert_eq!(uv[1].manager(), "uv");
+        assert!(uv[1].outdated);
+        assert_eq!(uv[1].latest, "0.17.7");
+
+        let cargo_ls = "\
+cargo-deny v0.20.2:
+    cargo-deny
+local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
+    local-bin
+";
+        let cargo_entries = host::parse_cargo_entries(cargo_ls);
+        assert_eq!(cargo_entries.len(), 2);
+        assert!(cargo_entries[0].from_registry);
+        assert!(!cargo_entries[1].from_registry);
+        assert_eq!(
+            host::parse_cargo_search_version(
+                "cargo-deny",
+                "cargo-deny = \"0.22.3\"    # Cargo plugin\n"
+            )
+            .as_deref(),
+            Some("0.22.3")
+        );
+        let mut cargo_map = std::collections::BTreeMap::new();
+        cargo_map.insert("cargo-deny".into(), "0.22.3".into());
+        cargo_map.insert("local-bin".into(), "9.9.9".into());
+        let cargo = host::build_cargo_tools(cargo_entries, &cargo_map);
+        assert!(cargo[0].outdated);
+        assert_eq!(cargo[0].latest, "0.22.3");
+        assert!(!cargo[1].outdated);
+
+        let pnpm_ls = r#"[{"dependencies":{"@hardimpactdev/liftoff-vue":{"version":"link:../vue"},"eslint":{"version":"9.0.0"}}}]"#;
+        let pnpm_out = r#"{"eslint":{"current":"9.0.0","latest":"9.2.0"}}"#;
+        let pnpm = host::parse_pnpm_tools(pnpm_ls, pnpm_out).unwrap();
+        assert_eq!(pnpm.len(), 2);
+        assert_eq!(pnpm[0].name, "@hardimpactdev/liftoff-vue");
+        assert!(!pnpm[0].outdated);
+        assert_eq!(pnpm[1].name, "eslint");
+        assert!(pnpm[1].outdated);
+        assert_eq!(pnpm[1].latest, "9.2.0");
+
+        let npm_ls = r#"{"name":"lib","dependencies":{"corepack":{"version":"0.36.0"},"npm":{"version":"11.19.1"}}}"#;
+        let npm_out = r#"{"corepack":{"current":"0.36.0","latest":"0.37.0"}}"#;
+        let npm = host::parse_npm_tools(npm_ls, npm_out).unwrap();
+        assert_eq!(npm.len(), 2);
+        assert_eq!(npm[0].name, "corepack");
+        assert_eq!(npm[0].manager(), "npm");
+        assert!(npm[0].outdated);
+        assert_eq!(npm[0].latest, "0.37.0");
+        assert_eq!(npm[1].name, "npm");
+        assert!(!npm[1].outdated);
+
+        assert!(host::valid_uv_package("ansible-core"));
+        assert!(host::valid_uv_package("PyYAML"));
+        assert!(!host::valid_uv_package("../bad"));
+        assert!(host::valid_cargo_package("cargo-deny"));
+        assert!(!host::valid_cargo_package("1bad"));
+        assert!(!host::valid_cargo_package("bad/crate"));
     }
 }
