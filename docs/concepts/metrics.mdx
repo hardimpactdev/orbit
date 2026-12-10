@@ -14,6 +14,14 @@ description: "Gateway extension running Prometheus and Grafana as managed Docker
 - **WireGuard Grafana auth:** [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) verifies a WireGuard peer's Grafana access (`204` or `403`). Inspect or rotate the Grafana administrator password with [`metrics:credentials`](/api/metrics/credentials) and [`metrics:credentials:reset`](/api/metrics/credentials-reset) (covered by `APP_KEY` rotation while disabled).
 - **Node resource metrics:** [`node:metrics`](/api/node/metrics) (`GET /api/v1/nodes/{node}/metrics`) reads live node CPU, memory, disk, and network usage over NATS KV and Core NATS Request/Reply.
 
+## Node exporter modes
+
+Docker mode deploys `node_exporter` on port `19100` and cAdvisor on port `19102` on an online Linux node with Docker. External mode registers an existing `node_exporter` on the node's WireGuard address. Set `"mode": "external"` and supply `port` if the exporter listens on a port other than `9100`.
+
+Prometheus discovers external exporters whose registered WireGuard address still matches, even when the node has no online Orbit agent. Online nodes can also expose Caddy and FrankenPHP metrics through the Gateway in either mode.
+
+Disabling an external exporter removes it from service discovery. The exporter keeps running on the node.
+
 ## Endpoints
 
 | Endpoint | MCP tool | Purpose |

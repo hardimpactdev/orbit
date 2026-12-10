@@ -11,6 +11,10 @@ Inspect the Prometheus/Grafana stack state and per-node exporter status across t
 curl -s "$GATEWAY/api/v1/metrics/status"
 ```
 
+Each entry in `data.exporters` includes the configured `mode` (`docker` or `external`) and `port` (the `node_exporter` port). The `online` field reports whether the Orbit agent is online. An external exporter can report `running` while `online` is `false`.
+
+The Gateway probes `/metrics` on external exporters. A valid metrics response reports `running`. A connection refusal, non-200 response, or unexpected content type reports `stopped`. A timeout, other network error, or changed WireGuard address reports `unknown`. External mode reports cAdvisor as `missing`.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

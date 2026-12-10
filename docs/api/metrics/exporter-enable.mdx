@@ -5,18 +5,33 @@ openapi: "/openapi.json PUT /api/v1/metrics/exporters/{node}"
 description: "Enable Metrics exporters on a fleet node."
 ---
 
-Enable Metrics exporters on a fleet node so Prometheus scrapes it via HTTP Service Discovery.
+Enable Docker exporters or register an existing `node_exporter` for Prometheus service discovery. Both modes use the node's WireGuard address.
 
 ```bash
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
 ```
+
+To register an existing exporter, send `"mode": "external"`. Set `port` if it listens on a port other than `9100`.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"external","port":9100}'
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `mode` | string | Defaults to `docker`, which starts `node_exporter` on port `19100` and cAdvisor on port `19102`. Docker mode requires an online Linux node with Docker. Use `external` for an existing exporter on any node with a WireGuard address, including agentless nodes. |
+| `port` | integer | Optional in external mode. Accepts `1` through `65535` and defaults to `9100`. |
+
+The Gateway probes the external exporter's `/metrics` endpoint before saving the selection or removing previous Docker exporters. The endpoint must respond with HTTP `200` and a `text/plain` or `application/openmetrics-text` content type. If the probe fails, the Operation fails with `metrics.exporter_not_running`.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `metrics` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `metrics-exporter-enable` when `metrics` is enabled.
+- The [`metrics-exporter-enable`](/api/mcp/tools) MCP tool takes `node` and optional `mode` and `port` arguments.
 
 ## Error codes
 
@@ -25,4 +40,5 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Node not found. |
 | `409` | `extension.disabled` or `operation.target_busy` | The `metrics` switch is off, or another Operation holds the node. |
-| `422` | `validation.failed` | Invalid node identifier. |
+| `409` | `metrics.node_unavailable` | The node has no WireGuard address or fails Docker mode's online Linux requirement. |
+| `422` | `validation.failed` | Malformed JSON, an unknown field or mode, an invalid port, or a port supplied in Docker mode. |

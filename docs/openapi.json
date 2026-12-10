@@ -13946,7 +13946,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts node_exporter and cAdvisor as Docker Processes on an online Linux node with Docker and a WireGuard address. Discovery also includes the node's managed Caddy and awake FrankenPHP Instances where available.",
+        "description": "Docker mode starts node_exporter and cAdvisor on an online Linux node with Docker. External mode registers an existing node_exporter on the node's WireGuard address, including on nodes without an online Orbit agent. The Operation fails with metrics.exporter_not_running if the external endpoint does not return HTTP 200 with a Prometheus or OpenMetrics text content type.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -13955,6 +13955,33 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "docker",
+                      "external"
+                    ],
+                    "default": "docker"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Port for an external node_exporter. Defaults to 9100 in external mode. Docker mode uses fixed ports."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "The metrics.exporter_enable Operation was started or replayed.",
@@ -13976,7 +14003,7 @@
             "description": "The extension is disabled, the node is unavailable, an exporter Operation is in progress on the node, or the idempotency key conflicts."
           },
           "422": {
-            "description": "The Idempotency-Key is invalid."
+            "description": "Invalid Idempotency-Key, malformed request body, unknown field or mode, invalid port, or port supplied in Docker mode."
           }
         }
       },
@@ -13986,7 +14013,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Removes the node's scrape targets from discovery and destroys its exporter Docker Processes.",
+        "description": "Removes the node's scrape targets from discovery and destroys any managed exporter Docker Processes. An external exporter continues to run independently.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14030,7 +14057,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stack placement and live Docker state for configured exporters. Offline nodes and unreachable Docker daemons report unknown runtime state for active Processes.",
+            "description": "The stack placement, live Docker state, and HTTP probe results for external exporters. Active Docker Processes report unknown when their runtime is unreachable. External probes run even when the node is offline and report unknown on timeout or a changed WireGuard address. External mode reports cAdvisor as missing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14081,6 +14108,8 @@
                               "node",
                               "enabled",
                               "online",
+                              "mode",
+                              "port",
                               "node_exporter",
                               "cadvisor"
                             ],
@@ -14093,6 +14122,17 @@
                               },
                               "online": {
                                 "type": "boolean"
+                              },
+                              "mode": {
+                                "type": "string",
+                                "enum": [
+                                  "docker",
+                                  "external"
+                                ]
+                              },
+                              "port": {
+                                "type": "integer",
+                                "description": "The configured node_exporter port."
                               },
                               "node_exporter": {
                                 "$ref": "#/components/schemas/MetricsProcessStatus"
@@ -14251,7 +14291,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, FrankenPHP, and Gateway task insights. The WireGuard peer identity must match the node running Metrics. Gateway targets supply a __metrics_path__ label.",
+        "description": "A Prometheus HTTP Service Discovery feed for Prometheus, Grafana, node_exporter, cAdvisor, node Caddy, FrankenPHP, and Gateway task insights. External node_exporter targets are included while their registered WireGuard address matches, even when the node is offline. The WireGuard peer identity must match the node running Metrics. Gateway targets supply a __metrics_path__ label.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
