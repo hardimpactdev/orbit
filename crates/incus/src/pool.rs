@@ -31,22 +31,85 @@ pub struct PoolRead {
     pub config: BTreeMap<String, String>,
 }
 
-/// Reads one storage pool with `GET /1.0/storage-pools/<pool>`. A pool is global, so the read names no project.
-///
-/// # Errors
-///
-/// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_missing` for a pool Incus does not hold;
-/// `incus.api_failed` for any other Incus error or an answer without a string driver, for another pool or with a
-/// configuration value that is not a string; `incus.operation_timeout` past the deadline.
-pub fn pool_read(input: &Input) -> Result<PoolRead, Failure> {
-    resources(&[&input.pool])?;
-    let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
-    let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
-    let (pool, _) = client
-        .get(&url)?
-        .ok_or_else(|| Failure::new("incus.pool_missing", input.pool.clone()))?;
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+const TIB: u64 = 1024 * GIB;
+const PIB: u64 = 1024 * TIB;
+
+/// Formats a byte count into an Incus storage size string (for example `5GiB`, `1536MiB`, or
+/// exact `<n>B`).
+#[must_use]
+pub fn format_pool_size(bytes: u64) -> String {
+    if bytes > 0 && bytes.is_multiple_of(GIB) {
+        format!("{}GiB", bytes / GIB)
+    } else if bytes > 0 && bytes.is_multiple_of(MIB) {
+        format!("{}MiB", bytes / MIB)
+    } else if bytes > 0 && bytes.is_multiple_of(KIB) {
+        format!("{}KiB", bytes / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// Parses an Incus storage size string (for example `"5GiB"`, `"5120MiB"`, `"1.5GiB"`, or
+/// `"5368709120B"`) into a positive byte count. Returns `None` for zero, invalid syntax, unknown
+/// units, or overflow.
+#[must_use]
+pub fn parse_pool_size(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let unit_start = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num, unit) = s.split_at(unit_start);
+    if num.is_empty() {
+        return None;
+    }
+    let multiplier: u64 = match unit.trim() {
+        "" | "B" | "b" => 1,
+        "KiB" | "kib" => KIB,
+        "MiB" | "mib" => MIB,
+        "GiB" | "gib" => GIB,
+        "TiB" | "tib" => TIB,
+        "PiB" | "pib" => PIB,
+        "kB" | "KB" | "kb" => 1_000,
+        "MB" | "mb" => 1_000_000,
+        "GB" | "gb" => 1_000_000_000,
+        "TB" | "tb" => 1_000_000_000_000,
+        "PB" | "pb" => 1_000_000_000_000_000,
+        _ => return None,
+    };
+    let bytes = if let Some((whole_str, frac_str)) = num.split_once('.') {
+        if whole_str.is_empty()
+            || frac_str.is_empty()
+            || frac_str.contains('.')
+            || frac_str.len() > 9
+        {
+            return None;
+        }
+        let whole: u64 = whole_str.parse().ok()?;
+        let frac: u64 = frac_str.parse().ok()?;
+        let scale = 10_u128.checked_pow(u32::try_from(frac_str.len()).ok()?)?;
+        let whole_bytes = u128::from(whole).checked_mul(u128::from(multiplier))?;
+        let frac_bytes = u128::from(frac).checked_mul(u128::from(multiplier))? / scale;
+        u64::try_from(whole_bytes.checked_add(frac_bytes)?).ok()?
+    } else {
+        let whole: u64 = num.parse().ok()?;
+        whole.checked_mul(multiplier)?
+    };
+    (bytes > 0).then_some(bytes)
+}
+
+fn parse_pool_read(
+    url: &str,
+    expected_name: &str,
+    pool: &serde_json::Value,
+) -> Result<PoolRead, Failure> {
     let malformed = |what: &str| Failure::new(API_FAILED, format!("{url}: {what}"));
-    if pool["name"] != input.pool.as_str() {
+    if pool["name"] != expected_name {
         return Err(malformed("another pool's name"));
     }
     let driver = pool["driver"]
@@ -61,6 +124,23 @@ pub fn pool_read(input: &Input) -> Result<PoolRead, Failure> {
         .collect::<Option<BTreeMap<_, _>>>()
         .ok_or_else(|| malformed("a config value that is not a string"))?;
     Ok(PoolRead { driver, config })
+}
+
+/// Reads one storage pool with `GET /1.0/storage-pools/<pool>`. A pool is global, so the read names no project.
+///
+/// # Errors
+///
+/// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_missing` for a pool Incus does not hold;
+/// `incus.api_failed` for any other Incus error or an answer without a string driver, for another pool or with a
+/// configuration value that is not a string; `incus.operation_timeout` past the deadline.
+pub fn pool_read(input: &Input) -> Result<PoolRead, Failure> {
+    resources(&[&input.pool])?;
+    let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
+    let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
+    let (pool, _) = client
+        .get(&url)?
+        .ok_or_else(|| Failure::new("incus.pool_missing", input.pool.clone()))?;
+    parse_pool_read(&url, &input.pool, &pool)
 }
 
 /// Bytes reported for an Incus storage pool by its storage driver.
@@ -133,9 +213,15 @@ pub struct EnsureInput {
     /// The storage driver to create when the pool is missing: `btrfs` (default) or `zfs`.
     #[serde(default = "default_driver")]
     pub driver: String,
-    /// For `btrfs`, the new absolute folder a missing pool's subvolumes go in; for `zfs`, the
-    /// child ZFS dataset (`<parent>/<name>`) Incus creates the pool on.
-    pub source: String,
+    /// For directory-backed `btrfs`, the new absolute folder a missing pool's subvolumes go in
+    /// (mutually exclusive with `size`). For `zfs`, the child ZFS dataset (`<parent>/<name>`)
+    /// Incus creates the pool on.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// For Incus-managed file-backed `btrfs`, the loop image size (for example `"5GiB"`),
+    /// mutually exclusive with `source`. Must be `None` for `zfs`.
+    #[serde(default)]
+    pub size: Option<String>,
     /// `user.*` keys a new pool carries, such as the owner key of the role that made it.
     #[serde(default)]
     pub config: BTreeMap<String, String>,
@@ -143,29 +229,57 @@ pub struct EnsureInput {
     pub timeout_ms: u64,
 }
 
-/// Makes a missing storage pool with `driver` (`btrfs` or `zfs`) at `source`, with the `user.*`
-/// keys of `config`, and answers 1. A pool that is there answers 0 when its driver is `zfs` or
-/// `btrfs`, the two drivers that copy by clone; its source is not compared, as an operator may
-/// have made it.
+/// Makes a missing storage pool with `driver` (`btrfs` or `zfs`) using either `source` or (for
+/// file-backed `btrfs`) `size`, with the `user.*` keys of `config`, and answers 1. A pool that is
+/// there answers 0 when its driver is `zfs` or `btrfs`, the two drivers that copy by clone; its
+/// source is not compared, as an operator may have made it.
 ///
 /// # Errors
 ///
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_driver_unsupported` for a pool that is there
 /// with another driver; `incus.api_failed` for a request Incus refuses or answers unexpectedly; `incus.operation_timeout`
-/// past the deadline; `incus.readback_mismatch` when the new pool does not read back with `driver`.
+/// past the deadline; `incus.not_converged` when the new pool does not read back with `driver`.
 pub fn pool_ensure(input: &EnsureInput) -> Result<u32, Failure> {
     resources(&[&input.pool])?;
     match input.driver.as_str() {
-        "btrfs" => {
-            if !crate::plain_path(&input.source) {
+        "btrfs" => match (input.source.as_deref(), input.size.as_deref()) {
+            (Some(source), None) => {
+                if !crate::plain_path(source) {
+                    return Err(Failure::new(
+                        "incus.input_invalid",
+                        "source is not a plain absolute path",
+                    ));
+                }
+            }
+            (None, Some(size)) => {
+                if parse_pool_size(size).is_none() {
+                    return Err(Failure::new(
+                        "incus.input_invalid",
+                        "size is not a valid positive byte size",
+                    ));
+                }
+            }
+            (Some(_), Some(_)) => {
                 return Err(Failure::new(
                     "incus.input_invalid",
-                    "source is not a plain absolute path",
+                    "btrfs pool cannot set both source and size",
                 ));
             }
-        }
+            (None, None) => {
+                return Err(Failure::new(
+                    "incus.input_invalid",
+                    "btrfs pool requires either source or size",
+                ));
+            }
+        },
         "zfs" => {
-            if !valid_zfs_child_dataset(&input.source) {
+            if input.size.is_some() {
+                return Err(Failure::new(
+                    "incus.input_invalid",
+                    "zfs pool does not accept size",
+                ));
+            }
+            if !input.source.as_deref().is_some_and(valid_zfs_child_dataset) {
                 return Err(Failure::new(
                     "incus.input_invalid",
                     "source is not a child ZFS dataset (<parent>/<dataset>)",
@@ -198,13 +312,66 @@ pub fn pool_ensure(input: &EnsureInput) -> Result<u32, Failure> {
         };
     }
     let mut config = input.config.clone();
-    config.insert("source".to_owned(), input.source.clone());
+    if let Some(source) = &input.source {
+        config.insert("source".to_owned(), source.clone());
+    }
+    if let Some(size) = &input.size {
+        config.insert("size".to_owned(), size.clone());
+    }
     let body = serde_json::json!({"name": input.pool, "driver": input.driver, "config": config});
     client.change("POST", "/1.0/storage-pools", Some(&body), None)?;
     match client.get(&url)? {
         Some((pool, _)) if driver(&pool).as_deref() == Some(input.driver.as_str()) => Ok(1),
         _ => Err(crate::not_converged(&url)),
     }
+}
+
+/// Pool resize request parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeInput {
+    /// Custom daemon socket path.
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// Incus storage pool name.
+    pub pool: String,
+    /// Target pool size string accepted by Incus (for example `"10GiB"` or `"10737418240B"`).
+    pub size: String,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// Updates `config.size` on an existing Incus storage pool via `PATCH /1.0/storage-pools/<pool>`
+/// under its current `ETag`, then reads back the pool to verify the new size.
+///
+/// # Errors
+///
+/// `incus.input_invalid` for an invalid pool name or size; `incus.pool_missing` when the pool does
+/// not exist; `incus.api_failed` if Incus refuses the resize; `incus.operation_timeout` past the
+/// deadline; `incus.not_converged` when the pool does not read back with the requested size.
+pub fn pool_resize(input: &ResizeInput) -> Result<PoolRead, Failure> {
+    resources(&[&input.pool])?;
+    let target_bytes = parse_pool_size(&input.size).ok_or_else(|| {
+        Failure::new(
+            "incus.input_invalid",
+            "size is not a valid positive byte size",
+        )
+    })?;
+    let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
+    let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
+    let (_, etag) = client
+        .get(&url)?
+        .ok_or_else(|| Failure::new("incus.pool_missing", input.pool.clone()))?;
+    let body = serde_json::json!({ "config": { "size": input.size } });
+    client.change("PATCH", &url, Some(&body), etag.as_deref())?;
+    let (after, _) = client
+        .get(&url)?
+        .ok_or_else(|| crate::not_converged(&url))?;
+    let read = parse_pool_read(&url, &input.pool, &after)?;
+    if read.config.get("size").and_then(|s| parse_pool_size(s)) != Some(target_bytes) {
+        return Err(crate::not_converged(&url));
+    }
+    Ok(read)
 }
 
 #[cfg(test)]
@@ -329,5 +496,87 @@ mod ensure_tests {
             );
         }
         assert_eq!(fake.calls().len(), 0, "no request");
+    }
+
+    #[test]
+    fn file_backed_btrfs_pool_is_created_with_size_and_no_source() {
+        let fake = Fake::new();
+        let input = json!({
+            "socket": fake.socket(),
+            "pool": "orbit-releases",
+            "driver": "btrfs",
+            "size": "5GiB",
+            "config": {"user.orbit.instance-host": "true"},
+            "timeout_ms": 5000,
+        });
+        assert_eq!(incus_fixture!(pool_ensure, &input), Ok(1));
+        let doc = fake
+            .doc("/1.0/storage-pools/orbit-releases")
+            .expect("file-backed btrfs pool");
+        assert_eq!(doc["driver"], "btrfs");
+        assert_eq!(doc["config"]["size"], "5GiB");
+        assert_eq!(
+            doc["config"]["source"],
+            "/var/lib/incus/disks/orbit-releases.img"
+        );
+        assert_eq!(doc["config"]["user.orbit.instance-host"], "true");
+        assert_eq!(incus_fixture!(pool_ensure, &input), Ok(0));
+    }
+
+    #[test]
+    fn pool_resize_patches_config_size_and_reads_back() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases",
+            json!({
+                "name": "orbit-releases",
+                "driver": "btrfs",
+                "config": {
+                    "source": "/var/lib/incus/disks/orbit-releases.img",
+                    "size": "5GiB",
+                    "user.orbit.instance-host": "true",
+                }
+            }),
+        );
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases/resources",
+            json!({"space": {"total": 5_368_709_120_u64, "used": 100_000_000_u64}}),
+        );
+        let resize = json!({
+            "socket": fake.socket(),
+            "pool": "orbit-releases",
+            "size": "10GiB",
+            "timeout_ms": 5000,
+        });
+        let updated = incus_fixture!(super::pool_resize, &resize).expect("resized pool");
+        assert_eq!(updated.driver, "btrfs");
+        assert_eq!(
+            updated.config.get("size").map(String::as_str),
+            Some("10GiB")
+        );
+        assert!(fake.calls().iter().any(|call| call.method == "PATCH"
+            && call.target == "/1.0/storage-pools/orbit-releases"
+            && call.if_match.is_some()));
+        let resources = fake
+            .doc("/1.0/storage-pools/orbit-releases/resources")
+            .expect("resources");
+        assert_eq!(resources["space"]["total"], 10_737_418_240_u64);
+    }
+
+    #[test]
+    fn pool_size_formats_and_parses_incus_units() {
+        assert_eq!(super::format_pool_size(1024 * 1024 * 1024), "1GiB");
+        assert_eq!(super::format_pool_size(5 * 1024 * 1024 * 1024), "5GiB");
+        assert_eq!(super::format_pool_size(1536 * 1024 * 1024), "1536MiB");
+        assert_eq!(super::format_pool_size(1_073_741_825), "1073741825B");
+
+        assert_eq!(super::parse_pool_size("5GiB"), Some(5 * 1024 * 1024 * 1024));
+        assert_eq!(super::parse_pool_size("1GiB"), Some(1024 * 1024 * 1024));
+        assert_eq!(super::parse_pool_size("1.5GiB"), Some(1536 * 1024 * 1024));
+        assert_eq!(super::parse_pool_size("5368709120B"), Some(5_368_709_120));
+        assert_eq!(super::parse_pool_size("5GB"), Some(5_000_000_000));
+        assert_eq!(super::parse_pool_size("0GiB"), None);
+        assert_eq!(super::parse_pool_size(""), None);
+        assert_eq!(super::parse_pool_size("5XB"), None);
     }
 }

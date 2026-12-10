@@ -99,8 +99,10 @@ pub use instance_profiles::Input as ProfilesRequest;
 pub use local::{Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;
-pub use pool::{pool_ensure, pool_read, PoolRead, PoolSpace};
-pub use pool::{EnsureInput as PoolRequest, Input as PoolQuery};
+pub use pool::{
+    format_pool_size, parse_pool_size, pool_ensure, pool_read, pool_resize, PoolRead, PoolSpace,
+};
+pub use pool::{EnsureInput as PoolRequest, Input as PoolQuery, ResizeInput as PoolResizeRequest};
 pub use profile::{profile_ensure, profile_read, ProfileRead};
 pub use profile::{EnsureInput as ProfileRequest, ReadInput as ProfileQuery};
 pub use project::project_ensure;

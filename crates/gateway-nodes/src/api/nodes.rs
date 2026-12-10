@@ -42,6 +42,11 @@ pub fn routes(route: &mut super::Api<'_>) {
         "/nodes/{node}/roles/{role}",
         role_remove,
     );
+    route.post(
+        "node:pool:expand",
+        "/nodes/{node}/pools/expand",
+        pool_expand,
+    );
     route.post("node:action", "/nodes/{node}/actions", run_action);
     route.post("node:credentials", "/nodes/{node}/credentials", credentials);
     route.http_only("node:credentials");
@@ -276,7 +281,8 @@ struct AddBody {
     #[serde(default)]
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
-    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`).
+    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`,
+    /// `mailpit_smtp_port`, `mailpit_ui_port`).
     #[serde(default)]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]
@@ -1128,6 +1134,43 @@ async fn role_remove(
     Ok(accepted(op))
 }
 
+async fn pool_expand(
+    state: Inject<AppState>,
+    Path(node): Path<String>,
+    body: Result<Json<orbit_proto::storage::PoolExpandRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    if let Err(err) = body.validate() {
+        return Err(ApiError::validation(err.field, err.message));
+    }
+    let pool = body
+        .pool
+        .unwrap_or_else(|| format!("{}-releases", state.name_prefix));
+    let size = body.size;
+    let n = find_node(&node).await?;
+    check_managed_node_eligible(&n, "Pool expansion requires a managed Linux Node.")?;
+    let claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
+    let op = super::transaction(async || {
+        ensure_no_running_node_operation(&node).await?;
+        let current = find_node(&node).await?;
+        check_managed_node_eligible(&current, "Pool expansion requires a managed Linux Node.")?;
+        Ok(operations::record(
+            &node,
+            kind::NODE_POOL_EXPAND,
+            json!({"pool": pool, "size": size}),
+        )
+        .await?)
+    })
+    .await?;
+    let (n2, p2) = (node.clone(), pool.clone());
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::node_pool_expand(s, n2, p2, size).await;
+        drop(claim);
+        res
+    });
+    Ok(accepted(op))
+}
+
 /// Holds every node in `nodes` for a node lifecycle, role, converge, or credential re-key
 /// Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`,
 /// `node.converge`, and `node:credentials`), matching Orbit's per-node
@@ -1355,5 +1398,140 @@ mod tests {
         let stored = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
         assert!(stored.agent);
         assert!(stored.nats_key.is_some());
+    }
+
+    fn pool_expand_agent() -> Application {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                orbit_proto::action::NODE_POOL_EXPAND => {
+                    let pool = params["pool"].as_str().unwrap().to_owned();
+                    let size = params["size"].as_u64().unwrap();
+                    if pool == "fail-pool" {
+                        return Err(crate::operations::JobError::coded(
+                            "storage.pool_shrink_unsupported",
+                            "target size must be larger",
+                        ));
+                    }
+                    Ok(json!({
+                        "pool": pool,
+                        "driver": "btrfs",
+                        "previous_size_bytes": 5 * GIB,
+                        "new_size_bytes": size,
+                        "used_bytes": 512 * 1024 * 1024_u64,
+                        "total_bytes": size,
+                    }))
+                }
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = pool_expand_agent)]
+    async fn pool_expand_validates_expands_and_syncs_release_pool_size_setting(app: Application) {
+        use orbit_gateway_test_support::{TestState, finished};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let s: TestState = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        crate::db::insert_node("prod-1", "10.0.0.10", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        crate::db::record_seal_key("prod-1", &agent.seal_key("prod-1"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("prod-1", "test", chrono::Utc::now())
+            .await
+            .unwrap();
+        crate::db::access::insert_operator_node("mac-1", "10.44.0.70", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+
+        // Validation failures (< 1 GiB, bad pool name, unknown field).
+        for bad in [
+            json!({"size": 100}),
+            json!({"pool": "Bad_Name", "size": 10 * GIB}),
+            json!({"size": 10 * GIB, "extra": true}),
+        ] {
+            let (status, _) = call(
+                &s,
+                Method::POST,
+                "/api/v1/nodes/prod-1/pools/expand",
+                Some(bad),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        // Unknown node -> 404.
+        let (status, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/missing/pools/expand",
+            Some(json!({"size": 10 * GIB})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Non-Linux / unmanaged node -> 422 operation.kind_unavailable.
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/mac-1/pools/expand",
+            Some(json!({"size": 10 * GIB})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "operation.kind_unavailable");
+
+        // Default pool (`orbit-releases`): succeeds and updates node RoleSettings.release_pool_size.
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/prod-1/pools/expand",
+            Some(json!({"size": 10 * GIB})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["data"]["kind"], "node.pool_expand");
+        assert_eq!(body["data"]["input"]["pool"], "orbit-releases");
+        let op_id = body["data"]["id"].as_str().unwrap();
+        let done = finished(&s, op_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["pool"], "orbit-releases");
+        assert_eq!(done["result"]["new_size_bytes"], 10 * GIB);
+        let stored = crate::db::get_node("prod-1").await.unwrap().unwrap();
+        assert_eq!(stored.settings.release_pool_size, Some(10 * GIB));
+
+        // Expanding another named pool succeeds without changing release_pool_size.
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/prod-1/pools/expand",
+            Some(json!({"pool": "custom-btrfs", "size": 12 * GIB})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let stored = crate::db::get_node("prod-1").await.unwrap().unwrap();
+        assert_eq!(stored.settings.release_pool_size, Some(10 * GIB));
+
+        // Agent failure leaves Operation failed and release_pool_size unchanged.
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/prod-1/pools/expand",
+            Some(json!({"pool": "fail-pool", "size": 12 * GIB})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let stored = crate::db::get_node("prod-1").await.unwrap().unwrap();
+        assert_eq!(stored.settings.release_pool_size, Some(10 * GIB));
     }
 }

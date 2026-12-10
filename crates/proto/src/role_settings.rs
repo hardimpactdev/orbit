@@ -10,6 +10,12 @@ use sha2::{Digest, Sha256};
 /// Minimum ZFS ARC cap a node setting may request (64 MiB).
 pub const MIN_ZFS_ARC_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Minimum production release pool size a node setting may request (1 GiB).
+pub const MIN_RELEASE_POOL_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default size for a new file-backed Btrfs production release pool (5 GiB).
+pub const DEFAULT_RELEASE_POOL_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
 /// Default Caddy HTTP and HTTPS ports.
 pub const DEFAULT_CADDY_HTTP_PORT: u16 = 80;
 pub const DEFAULT_CADDY_HTTPS_PORT: u16 = 443;
@@ -45,6 +51,10 @@ pub struct RoleSettings {
     /// `min(max(1 GiB, MemTotal / 8), running_arc_max_if_nonzero)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zfs_arc_max: Option<u64>,
+    /// Size in bytes for an `app-prod` node's file-backed Btrfs `orbit-releases` Incus storage
+    /// pool (default 5 GiB, minimum 1 GiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_pool_size: Option<u64>,
     /// Mailpit's SMTP port on the Instance bridge (default 1025).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_smtp_port: Option<u16>,
@@ -164,6 +174,14 @@ impl RoleSettings {
                 format!("must be at least {MIN_ZFS_ARC_MAX_BYTES} bytes (64 MiB)"),
             ));
         }
+        if let Some(size) = self.release_pool_size
+            && size < MIN_RELEASE_POOL_SIZE_BYTES
+        {
+            return Err(err(
+                "release_pool_size",
+                format!("must be at least {MIN_RELEASE_POOL_SIZE_BYTES} bytes (1 GiB)"),
+            ));
+        }
         if self.mailpit_smtp_port == Some(0) {
             return Err(err(
                 "mailpit_smtp_port",
@@ -209,12 +227,47 @@ mod tests {
             instance_pool: Some("omega-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(16 * 1024 * 1024 * 1024),
+            release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
         };
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_empty());
         assert_eq!(s.digest().len(), 64);
+    }
+
+    #[test]
+    fn validates_and_roundtrips_release_pool_size() {
+        let default = RoleSettings::default();
+        assert_eq!(default.release_pool_size, None);
+        assert_eq!(default.validate(), Ok(()));
+        assert_eq!(serde_json::to_string(&default).unwrap(), "{}");
+
+        for size in [
+            MIN_RELEASE_POOL_SIZE_BYTES,
+            DEFAULT_RELEASE_POOL_SIZE_BYTES,
+            12 * 1024 * 1024 * 1024,
+        ] {
+            let s = RoleSettings {
+                release_pool_size: Some(size),
+                ..Default::default()
+            };
+            assert_eq!(s.validate(), Ok(()), "size {size}");
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json, serde_json::json!({"release_pool_size": size}));
+            let decoded: RoleSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, s);
+        }
+
+        for bad in [0, 512 * 1024 * 1024, MIN_RELEASE_POOL_SIZE_BYTES - 1] {
+            let err = RoleSettings {
+                release_pool_size: Some(bad),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "release_pool_size", "size {bad}");
+        }
     }
 
     #[test]

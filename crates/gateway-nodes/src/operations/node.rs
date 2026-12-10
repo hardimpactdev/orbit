@@ -714,3 +714,34 @@ async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), 
         )),
     }
 }
+
+/// `node.pool_expand`: expands an Incus-managed file-backed Btrfs pool online on `node`, then
+/// updates `RoleSettings.release_pool_size` when expanding `<prefix>-releases` so future
+/// `node:converge` stays in sync.
+pub async fn node_pool_expand(state: AppState, node: String, pool: String, size: u64) -> JobResult {
+    require_online(&state, &node).await?;
+    let params = serde_json::to_value(orbit_proto::storage::PoolExpandRequest {
+        pool: Some(pool),
+        size,
+    })
+    .map_err(|err| format!("encode pool expand params: {err}"))?;
+    let out = send_action(&state, &node, action::NODE_POOL_EXPAND, params).await?;
+    let result: orbit_proto::storage::PoolExpandResult = serde_json::from_value(out.clone())
+        .map_err(|err| format!("invalid pool expand result from agent: {err}"))?;
+    let release_pool = format!("{}-releases", state.name_prefix);
+    if result.pool == release_pool {
+        db::transaction(async |_| {
+            if let Some(record) = db::get_node(&node).await? {
+                let mut settings = record.settings;
+                if settings.release_pool_size != Some(result.new_size_bytes) {
+                    settings.release_pool_size = Some(result.new_size_bytes);
+                    db::node_settings::set_settings(&node, &settings).await?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(out)
+}

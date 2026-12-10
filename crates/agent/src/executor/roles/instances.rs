@@ -690,6 +690,9 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         zfs_parent_dataset: s.zfs_parent_dataset.clone(),
         zfs_arc_max: s.zfs_arc_max,
         zfs_arc_conf: zfs_arc_conf(s),
+        release_pool_size: (flavor == Flavor::Production)
+            .then_some(s.release_pool_size)
+            .flatten(),
         runtime: (flavor == Flavor::Development).then(|| runtime::root(s)),
         path: path(s),
         vp_home: vp_home(s),
@@ -1195,6 +1198,10 @@ pub struct Host {
     pub zfs_arc_max: Option<u64>,
     /// `/etc/modprobe.d/<prefix>-instances-zfs.conf`.
     pub zfs_arc_conf: String,
+    /// Configured size in bytes for an `app-prod` file-backed Btrfs release pool; when `None`,
+    /// Orbit defaults to 5 GiB when creating a missing pool and leaves an existing pool's size
+    /// unchanged. Always `None` for `app-dev`.
+    pub release_pool_size: Option<u64>,
     /// The runtime folder development containers mount read-only at its own path. Release containers mount none: their
     /// image carries the runtime ([`Bake`]).
     pub runtime: Option<String>,
@@ -1695,6 +1702,9 @@ pub fn converge(
             nested,
         )?
     {
+        changes += 1;
+    }
+    if !host.isolated && converge_zram_swap(nested)? {
         changes += 1;
     }
 
@@ -2404,12 +2414,289 @@ pub fn bridge_order(bridge: &str, address: &str) -> NetworkRequest {
     }
 }
 
+/// Systemd unit name for host `zram` swap on non-nested `app-prod` nodes.
+pub const ZRAM_SWAP_UNIT: &str = "zram-swap.service";
+
+/// Path to the host `zram` swap unit file.
+pub const ZRAM_SWAP_UNIT_PATH: &str = "/etc/systemd/system/zram-swap.service";
+
+/// Computes 50% of `MemTotal` from `/proc/meminfo`, aligned down to a 4 KiB page boundary.
+pub fn zram_swap_size_bytes(meminfo: &str) -> Result<u64, String> {
+    let total_kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<u64>().ok())
+        .ok_or_else(|| "cannot read MemTotal from /proc/meminfo".to_owned())?;
+    let total_bytes = total_kib
+        .checked_mul(1024)
+        .ok_or_else(|| "MemTotal overflows u64".to_owned())?;
+    let half = (total_bytes / 2) & !4095;
+    if half < 4096 {
+        return Err(format!(
+            "MemTotal {total_bytes} bytes is too small for zram swap"
+        ));
+    }
+    Ok(half)
+}
+
+/// Renders `/etc/systemd/system/zram-swap.service` (50% RAM, `lz4`, priority 100).
+#[must_use]
+pub fn render_zram_swap_unit(size_bytes: u64) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Configure zram swap\n\
+         After=local-fs.target\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         ExecStart=/bin/sh -eu -c 'modprobe zram; if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi; if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then echo lz4 > /sys/block/zram0/comp_algorithm; echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; fi; if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi; swapon -p 100 /dev/zram0 || {{ mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }}'\n\
+         ExecStop=/bin/sh -eu -c 'swapoff /dev/zram0 || true; echo 1 > /sys/block/zram0/reset || true'\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+/// Whether `/proc/swaps` content lists at least one active swap device.
+#[must_use]
+pub fn parse_active_swaps(content: &str) -> bool {
+    content.lines().skip(1).any(|line| !line.trim().is_empty())
+}
+
+/// Whether the host currently has at least one active swap device in `swaps_path` (`/proc/swaps`).
+#[must_use]
+pub fn has_active_swap(swaps_path: &Path) -> bool {
+    std::fs::read_to_string(swaps_path)
+        .ok()
+        .is_some_and(|content| parse_active_swaps(&content))
+}
+
+/// Read-only check for whether the host kernel provides `zram` (already loaded or present for
+/// `modprobe -n -q zram`). Used by drift checks so hosts without a `zram` module do not report
+/// permanent unfixable `"zram swap"` drift.
+#[must_use]
+pub fn zram_module_available() -> bool {
+    if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
+        return true;
+    }
+    std::process::Command::new("modprobe")
+        .args(["-n", "-q", "zram"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Loads `zram` if not already present, returning `false` when the kernel does not ship `zram`
+/// so `app-prod` converge skips swap provisioning gracefully.
+fn probe_zram_module() -> bool {
+    if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
+        return true;
+    }
+    std::process::Command::new("modprobe")
+        .arg("zram")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Determines `Facts::swap_active` for `app-prod` drift detection:
+/// - `None` when nested, no `app-prod` role is planned, or the kernel has no `zram` module;
+/// - `Some(true)` when host swap is active;
+/// - `Some(false)` when host swap is inactive on a `zram`-capable `app-prod` host.
+#[must_use]
+pub fn swap_check_state_with(
+    nested: bool,
+    has_prod: bool,
+    swap_active: impl FnOnce() -> bool,
+    zram_available: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if nested || !has_prod {
+        return None;
+    }
+    if swap_active() {
+        return Some(true);
+    }
+    zram_available().then_some(false)
+}
+
+/// Paths inspected and written by [`converge_zram_swap_with`].
+pub struct ZramSwapPaths<'a> {
+    pub unit: &'a Path,
+    pub meminfo: &'a Path,
+    pub swaps: &'a Path,
+}
+
+/// Ensures `zram` swap is provisioned and active on a non-nested `app-prod` host without
+/// disrupting live swap on an already-configured node. Skips cleanly inside nested containers or
+/// on kernels without the `zram` module.
+pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
+    let paths = ZramSwapPaths {
+        unit: Path::new(ZRAM_SWAP_UNIT_PATH),
+        meminfo: Path::new("/proc/meminfo"),
+        swaps: Path::new("/proc/swaps"),
+    };
+    converge_zram_swap_with(
+        &paths,
+        nested,
+        probe_zram_module,
+        |unit| {
+            std::process::Command::new("systemctl")
+                .args(["is-enabled", "--quiet", unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        },
+        |unit| run_systemctl(&["enable", unit]),
+        |unit, reload| {
+            if reload {
+                run_systemctl(&["daemon-reload"])?;
+            }
+            run_systemctl(&["enable", unit])?;
+            run_systemctl(&["restart", unit])
+        },
+    )
+}
+
+fn run_systemctl(args: &[&str]) -> Result<(), String> {
+    let out = std::process::Command::new("systemctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl {}: {e}", args.join(" ")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "systemctl {} failed: {}",
+        args.join(" "),
+        orbit_redact::redact_tail(&stderr, 3)
+    ))
+}
+
+/// Testable core of [`converge_zram_swap`].
+pub fn converge_zram_swap_with(
+    paths: &ZramSwapPaths<'_>,
+    nested: bool,
+    zram_available: impl Fn() -> bool,
+    is_enabled: impl Fn(&str) -> bool,
+    enable_unit: impl Fn(&str) -> Result<(), String>,
+    activate_unit: impl Fn(&str, bool) -> Result<(), String>,
+) -> Result<bool, String> {
+    if nested {
+        return Ok(false);
+    }
+    let unit_exists = paths.unit.exists();
+    let swap_active = has_active_swap(paths.swaps);
+    match (unit_exists, swap_active) {
+        (true, true) => {
+            // Existing unit + active swap (for example live app-prod): never overwrite or restart
+            // the unit, which would swapoff active swap. Only ensure it stays enabled for reboot.
+            if !is_enabled(ZRAM_SWAP_UNIT) {
+                enable_unit(ZRAM_SWAP_UNIT)?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        (false, true) => {
+            tracing::info!("skipping zram-swap.service provisioning: host already has active swap");
+            Ok(false)
+        }
+        (true, false) => {
+            if !zram_available() {
+                tracing::warn!(
+                    "skipping zram-swap.service activation: zram kernel module is unavailable"
+                );
+                return Ok(false);
+            }
+            activate_unit(ZRAM_SWAP_UNIT, false)?;
+            Ok(true)
+        }
+        (false, false) => {
+            if !zram_available() {
+                tracing::warn!(
+                    "skipping zram-swap.service provisioning: zram kernel module is unavailable"
+                );
+                return Ok(false);
+            }
+            let meminfo = std::fs::read_to_string(paths.meminfo)
+                .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
+            let size_bytes = zram_swap_size_bytes(&meminfo)?;
+            let unit_content = render_zram_swap_unit(size_bytes);
+            if let Some(parent) = paths.unit.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let tmp = paths.unit.with_extension("service.new");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o644)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(unit_content.as_bytes()))
+                .and_then(|()| std::fs::rename(&tmp, paths.unit))
+                .map_err(|e| format!("write {}: {e}", paths.unit.display()))?;
+            activate_unit(ZRAM_SWAP_UNIT, true)?;
+            Ok(true)
+        }
+    }
+}
+
 /// Whether `pool` is already this prefix's ZFS Incus pool on `dataset`.
 fn is_owned_zfs_pool(pool: &orbit_incus::PoolRead, owner_key: &str, dataset: &str) -> bool {
     pool.driver == "zfs"
         && pool.config.get(owner_key).map(String::as_str) == Some("true")
         && (pool.config.get("source").map(String::as_str) == Some(dataset)
             || pool.config.get("zfs.pool_name").map(String::as_str) == Some(dataset))
+}
+
+/// Verifies the kernel supports `btrfs` (`/proc/filesystems`), loading the `btrfs` module when
+/// needed.
+fn ensure_btrfs_available() -> Result<(), String> {
+    let has_btrfs = || {
+        std::fs::read_to_string("/proc/filesystems")
+            .ok()
+            .is_some_and(|fs| {
+                fs.lines()
+                    .any(|line| line.split_whitespace().any(|tok| tok == "btrfs"))
+            })
+    };
+    if has_btrfs() {
+        return Ok(());
+    }
+    let out = std::process::Command::new("modprobe")
+        .arg("btrfs")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("instance.host_unavailable: cannot load btrfs module: {e}"))?;
+    if out.status.success() && has_btrfs() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(format!(
+        "instance.host_unavailable: btrfs kernel support is unavailable: {}",
+        orbit_redact::redact_tail(&stderr, 3)
+    ))
+}
+
+/// Injectable host probes for [`converge_pool_with`].
+pub struct PoolProbes<'a> {
+    pub filesystem: &'a dyn Fn(&str) -> Option<String>,
+    pub zfs_exists: &'a dyn Fn(&str) -> Result<bool, String>,
+    pub btrfs_ready: &'a dyn Fn() -> Result<(), String>,
+    pub host_free: &'a dyn Fn(&Path) -> Result<u64, String>,
+    pub file_allocated: &'a dyn Fn(&Path) -> Result<u64, String>,
 }
 
 /// Reads the pool, enforces [`pool_order`] (including the pre-existing ZFS dataset guard), converges
@@ -2420,6 +2707,27 @@ pub fn converge_pool(
     nested: bool,
     filesystem: impl Fn(&str) -> Option<String>,
     zfs_exists: impl Fn(&str) -> Result<bool, String>,
+) -> Result<(u32, orbit_incus::PoolRead), String> {
+    converge_pool_with(
+        host,
+        socket,
+        nested,
+        PoolProbes {
+            filesystem: &filesystem,
+            zfs_exists: &zfs_exists,
+            btrfs_ready: &ensure_btrfs_available,
+            host_free: &crate::executor::storage::host_available_bytes,
+            file_allocated: &crate::executor::storage::file_allocated_bytes,
+        },
+    )
+}
+
+/// Testable core of [`converge_pool`] with injectable host probes.
+pub fn converge_pool_with(
+    host: &Host,
+    socket: Option<&str>,
+    nested: bool,
+    probes: PoolProbes<'_>,
 ) -> Result<(u32, orbit_incus::PoolRead), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let read_req = PoolQuery {
@@ -2432,31 +2740,90 @@ pub fn converge_pool(
         Err(f) if f.code == "incus.pool_missing" => None,
         Err(f) => return Err(incus(f)),
     };
-    let mut order = pool_order(host, existing.as_ref(), nested, filesystem, zfs_exists)?;
+    let mut order = pool_order(
+        host,
+        existing.as_ref(),
+        nested,
+        probes.filesystem,
+        probes.zfs_exists,
+    )?;
+    if existing.is_none() && !nested && order.driver == "btrfs" {
+        (probes.btrfs_ready)()?;
+        let target_bytes = host
+            .release_pool_size
+            .unwrap_or(orbit_proto::role_settings::DEFAULT_RELEASE_POOL_SIZE_BYTES);
+        let image_path =
+            Path::new(crate::executor::storage::INCUS_DISKS_DIR).join(format!("{}.img", host.pool));
+        crate::executor::storage::ensure_host_space_for_pool(
+            &host.pool,
+            &image_path,
+            target_bytes,
+            0,
+            probes.host_free,
+        )
+        .map_err(|err| err.to_string())?;
+    }
     order.socket = socket.map(str::to_owned);
-    let changes = orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
+    let mut changes = orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
         "incus.pool_driver_unsupported" => format!(
             "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
             host.pool
         ),
         _ => incus(f),
     })?;
+    if let Some(pool) = &existing
+        && !host.isolated
+        && !nested
+        && host.zfs_parent_dataset.is_none()
+        && let Some(target_bytes) = host.release_pool_size
+        && crate::executor::storage::is_file_backed_btrfs(&host.pool, pool)
+        && let Some(current_bytes) = pool
+            .config
+            .get("size")
+            .and_then(|s| orbit_incus::parse_pool_size(s))
+    {
+        if target_bytes > current_bytes {
+            crate::executor::storage::expand_btrfs_pool_with(
+                socket,
+                &host.pool,
+                target_bytes,
+                probes.host_free,
+                probes.file_allocated,
+            )
+            .map_err(|err| err.to_string())?;
+            changes += 1;
+        } else if target_bytes < current_bytes {
+            tracing::info!(
+                pool = %host.pool,
+                current_bytes,
+                configured_bytes = target_bytes,
+                "keeping existing btrfs pool size: shrinking is not supported"
+            );
+        }
+    }
     let pool_now = orbit_incus::pool_read(&read_req).map_err(incus)?;
     Ok((changes, pool_now))
 }
 
 /// The `incus.pool.ensure` order for the host's pool:
 /// - A pool that is there needs nothing made (`pool_ensure` only checks its driver is `zfs` or `btrfs`),
-///   except when `zfs_parent_dataset` is configured and `<parent>/<pool>` already exists without
-///   belonging to this prefix's Incus pool, which fails closed.
+///   except:
+///   - when `zfs_parent_dataset` is configured and `<parent>/<pool>` already exists without
+///     belonging to this prefix's Incus pool, which fails closed;
+///   - on a non-nested `app-prod` node without `zfs_parent_dataset`, an existing `zfs` pool fails
+///     non-destructively with `instance.pool_driver_unsupported` so Btrfs is enforced once
+///     `zfs_parent_dataset` is cleared.
 /// - A missing pool on a node with [`Host::zfs_parent_dataset`] creates a ZFS Incus pool on
 ///   `<parent>/<pool>` tagged with [`Host::pool_owner`], after checking that `<parent>` exists and
 ///   `<parent>/<pool>` does NOT already exist (failing closed so role removal never deletes a
 ///   pre-existing dataset).
+/// - A missing pool on a non-nested `app-prod` node without `zfs_parent_dataset` creates an
+///   Incus-managed file-backed `btrfs` pool (`size` from [`Host::release_pool_size`], defaulting
+///   to 5 GiB) tagged with [`Host::pool_owner`].
 /// - A missing pool on a nested node without `zfs_parent_dataset` goes in [`Host::nested_source`]
 ///   with the `btrfs` driver (root only, others may pass through, as Incus's own pool folder),
 ///   which must lie on btrfs (`8cdd193`).
-/// - A missing pool on a real node without `zfs_parent_dataset` refuses with
+/// - A missing pool on a real `app-dev` node without `zfs_parent_dataset` refuses with
 ///   `instance.host_unavailable`.
 pub fn pool_order(
     host: &Host,
@@ -2465,15 +2832,30 @@ pub fn pool_order(
     filesystem: impl Fn(&str) -> Option<String>,
     zfs_exists: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<PoolRequest, String> {
-    let request = |driver: &str, source: String| PoolRequest {
+    let request_source = |driver: &str, source: String| PoolRequest {
         pool: host.pool.clone(),
         driver: driver.into(),
-        source,
+        source: Some(source),
+        size: None,
         config: BTreeMap::from([(host.pool_owner.clone(), "true".into())]),
         timeout_ms: 60_000,
         socket: None,
     };
-    let btrfs_order = || request("btrfs", format!("{}/pool", host.nested_source));
+    let request_file_btrfs = || {
+        let size_bytes = host
+            .release_pool_size
+            .unwrap_or(orbit_proto::role_settings::DEFAULT_RELEASE_POOL_SIZE_BYTES);
+        PoolRequest {
+            pool: host.pool.clone(),
+            driver: "btrfs".into(),
+            source: None,
+            size: Some(orbit_incus::format_pool_size(size_bytes)),
+            config: BTreeMap::from([(host.pool_owner.clone(), "true".into())]),
+            timeout_ms: 60_000,
+            socket: None,
+        }
+    };
+    let btrfs_order = || request_source("btrfs", format!("{}/pool", host.nested_source));
     if let Some(pool) = existing {
         return match &host.zfs_parent_dataset {
             Some(parent) => {
@@ -2487,9 +2869,22 @@ pub fn pool_order(
                         host.pool, host.pool_owner
                     ));
                 }
-                Ok(request("zfs", dataset))
+                Ok(request_source("zfs", dataset))
             }
-            None => Ok(btrfs_order()),
+            None => {
+                if !host.isolated && !nested {
+                    if pool.driver == "zfs" {
+                        return Err(format!(
+                            "instance.pool_driver_unsupported: pool {} uses zfs, but app-prod \
+                             requires btrfs when zfs_parent_dataset is unset (migrate the pool \
+                             to btrfs or set zfs_parent_dataset)",
+                            host.pool
+                        ));
+                    }
+                    return Ok(request_file_btrfs());
+                }
+                Ok(btrfs_order())
+            }
         };
     }
     if let Some(parent) = &host.zfs_parent_dataset {
@@ -2506,9 +2901,12 @@ pub fn pool_order(
                 host.pool, host.pool_owner
             ));
         }
-        return Ok(request("zfs", dataset));
+        return Ok(request_source("zfs", dataset));
     }
     if !nested {
+        if !host.isolated {
+            return Ok(request_file_btrfs());
+        }
         return Err(format!(
             "instance.host_unavailable: the node has no Incus pool {} and no zfs_parent_dataset setting; \
              set zfs_parent_dataset on the node or create the pool on its own ZFS dataset first: \
@@ -3354,6 +3752,7 @@ exit 0
             zfs_parent_dataset: None,
             zfs_arc_max: None,
             zfs_arc_conf: zfs_arc_conf(&s),
+            release_pool_size: None,
             runtime: Some("/opt/orbit-runtime".into()),
             path: path(&s),
             vp_home: vp_home(&s),
@@ -3557,7 +3956,11 @@ exit 0
         assert_eq!(folder.permissions().mode() & 0o777, 0o711);
         assert_eq!(order.pool, "orbit-omega-instances");
         assert_eq!(order.driver, "btrfs");
-        assert_eq!(order.source, format!("{}/pool", host.nested_source));
+        assert_eq!(
+            order.source.as_deref(),
+            Some(format!("{}/pool", host.nested_source).as_str())
+        );
+        assert_eq!(order.size, None);
         assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
         // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
         assert_eq!(
@@ -3598,7 +4001,8 @@ exit 0
             .expect("the zfs pool order");
         assert_eq!(order.pool, "omega-instances");
         assert_eq!(order.driver, "zfs");
-        assert_eq!(order.source, "fast/omega-instances");
+        assert_eq!(order.source.as_deref(), Some("fast/omega-instances"));
+        assert_eq!(order.size, None);
         assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
 
         // Missing parent dataset refuses before any Incus call.
@@ -3789,6 +4193,470 @@ exit 0
         assert!(real.contains("zfs_parent_dataset"), "{real}");
         assert!(!dir.join("real").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn prod_host(release_pool_size: Option<u64>, zfs_parent_dataset: Option<&str>) -> Host {
+        let mut s = settings("orbit");
+        s.release_pool_size = release_pool_size;
+        s.zfs_parent_dataset = zfs_parent_dataset.map(str::to_owned);
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Production)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no app-prod host step")
+        };
+        *host
+    }
+
+    #[test]
+    fn app_prod_real_host_creates_file_backed_btrfs_pool_with_default_and_custom_sizes() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let fake = orbit_incus::fake::Fake::new();
+        let host = prod_host(None, None);
+        let (changes, pool) = converge_pool_with(
+            &host,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .expect("default 5 GiB btrfs pool created");
+        assert_eq!(changes, 1);
+        assert_eq!(pool.driver, "btrfs");
+        assert_eq!(pool.config.get("size").map(String::as_str), Some("5GiB"));
+        assert_eq!(
+            pool.config.get("source").map(String::as_str),
+            Some("/var/lib/incus/disks/orbit-releases.img")
+        );
+        assert_eq!(
+            pool.config
+                .get("user.orbit.instance-host")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        // Repeat converge is idempotent (0 changes).
+        let (changes, _) = converge_pool_with(
+            &host,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .expect("repeat converge");
+        assert_eq!(changes, 0);
+
+        // Custom 1 GiB pool works cleanly.
+        let small_fake = orbit_incus::fake::Fake::new();
+        let small = prod_host(Some(GIB), None);
+        let (changes, pool) = converge_pool_with(
+            &small,
+            Some(&small_fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(10 * GIB),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .expect("1 GiB btrfs pool created");
+        assert_eq!(changes, 1);
+        assert_eq!(pool.config.get("size").map(String::as_str), Some("1GiB"));
+
+        // Creating a 5 GiB sparse pool on a host with only 5 GiB free (missing 512 MiB buffer)
+        // refuses before any Incus write.
+        let full_fake = orbit_incus::fake::Fake::new();
+        let err = converge_pool_with(
+            &host,
+            Some(&full_fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| {
+                    Ok(5 * GIB + crate::executor::storage::HOST_FS_SAFETY_BUFFER_BYTES - 1)
+                },
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("storage.insufficient_host_space:"), "{err}");
+        assert!(full_fake.calls().iter().all(|c| c.method == "GET"));
+
+        // Missing btrfs kernel support refuses before any Incus write.
+        let err_fake = orbit_incus::fake::Fake::new();
+        let err = converge_pool_with(
+            &host,
+            Some(&err_fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| {
+                    Err("instance.host_unavailable: btrfs kernel support is unavailable".into())
+                },
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("btrfs kernel support"), "{err}");
+        assert!(err_fake.calls().iter().all(|c| c.method == "GET"));
+    }
+
+    #[test]
+    fn app_prod_converge_expands_btrfs_pool_when_larger_and_never_shrinks() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases",
+            json!({
+                "name": "orbit-releases",
+                "driver": "btrfs",
+                "config": {
+                    "source": "/var/lib/incus/disks/orbit-releases.img",
+                    "size": "5GiB",
+                    "user.orbit.instance-host": "true",
+                }
+            }),
+        );
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases/resources",
+            json!({"space": {"total": 5 * GIB, "used": 400 * 1024 * 1024}}),
+        );
+
+        // Smaller target (1 GiB < 5 GiB): never shrinks, 0 changes, no PATCH.
+        let smaller = prod_host(Some(GIB), None);
+        let (changes, pool) = converge_pool_with(
+            &smaller,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(GIB),
+            },
+        )
+        .expect("smaller target stays non-destructive");
+        assert_eq!(changes, 0);
+        assert_eq!(pool.config.get("size").map(String::as_str), Some("5GiB"));
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+
+        // Sparse overcommit during converge: 12 GiB target with 1 GiB allocated needs 11.5 GiB,
+        // so 8 GiB free refuses before any PATCH.
+        let larger = prod_host(Some(12 * GIB), None);
+        let err = converge_pool_with(
+            &larger,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(8 * GIB),
+                file_allocated: &|_| Ok(GIB),
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("storage.insufficient_host_space:"), "{err}");
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+
+        // Larger target (12 GiB > 5 GiB) with enough host free space: expands online via PATCH.
+        let (changes, pool) = converge_pool_with(
+            &larger,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(GIB),
+            },
+        )
+        .expect("larger target expands pool");
+        assert_eq!(changes, 1);
+        assert_eq!(pool.config.get("size").map(String::as_str), Some("12GiB"));
+        assert!(fake.calls().iter().any(|c| c.method == "PATCH"));
+    }
+
+    #[test]
+    fn app_prod_existing_zfs_pool_is_safe_with_zfs_parent_dataset_and_enforces_btrfs_once_cleared()
+    {
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases",
+            json!({
+                "name": "orbit-releases",
+                "driver": "zfs",
+                "config": {
+                    "source": "fast/orbit-releases",
+                    "user.orbit.instance-host": "true",
+                }
+            }),
+        );
+
+        // Pre-migration live app-prod: zfs_parent_dataset still set -> converges safely with 0 changes.
+        let pre_migration = prod_host(None, Some("fast"));
+        let (changes, pool) = converge_pool_with(
+            &pre_migration,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|ds| Ok(ds == "fast" || ds == "fast/orbit-releases"),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(0),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .expect("pre-migration zfs pool stays healthy");
+        assert_eq!(changes, 0);
+        assert_eq!(pool.driver, "zfs");
+
+        // Once zfs_parent_dataset is cleared while pool is still zfs -> refuses non-destructively.
+        let cleared = prod_host(None, None);
+        let err = converge_pool_with(
+            &cleared,
+            Some(&fake.socket()),
+            false,
+            PoolProbes {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(0),
+                file_allocated: &|_| Ok(0),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("instance.pool_driver_unsupported:"),
+            "{err}"
+        );
+        // Never deletes or mutates the existing pool.
+        assert!(fake.calls().iter().all(|c| c.method == "GET"));
+    }
+
+    #[test]
+    fn zram_swap_sizing_rendering_and_idempotent_converge() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 4 GiB host -> 2 GiB zram; odd KiB aligns down to 4 KiB page.
+        assert_eq!(
+            zram_swap_size_bytes("MemTotal:        4194304 kB\n"),
+            Ok(2 * GIB)
+        );
+        assert_eq!(
+            zram_swap_size_bytes("MemTotal:        3997695 kB\n"),
+            Ok((3_997_695 * 1024 / 2) & !4095)
+        );
+        let unit = render_zram_swap_unit(2 * GIB);
+        assert!(unit.contains("modprobe zram"));
+        assert!(unit.contains("echo lz4 > /sys/block/zram0/comp_algorithm"));
+        assert!(unit.contains(&format!("echo {} > /sys/block/zram0/disksize", 2 * GIB)));
+        assert!(unit.contains("grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps"));
+        assert!(unit.contains(
+            "swapon -p 100 /dev/zram0 || { mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }"
+        ));
+        assert!(!unit.contains("!= \"0\" ]; then exit 0"));
+
+        assert!(!parse_active_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n"
+        ));
+        assert!(parse_active_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n"
+        ));
+
+        // Drift helper: skips when nested, non-prod, or kernel lacks zram; flags when zram exists
+        // and swap is inactive.
+        assert_eq!(swap_check_state_with(true, true, || false, || true), None);
+        assert_eq!(swap_check_state_with(false, false, || false, || true), None);
+        assert_eq!(
+            swap_check_state_with(false, true, || true, || false),
+            Some(true)
+        );
+        assert_eq!(
+            swap_check_state_with(false, true, || false, || true),
+            Some(false)
+        );
+        assert_eq!(swap_check_state_with(false, true, || false, || false), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit_path = dir.path().join("zram-swap.service");
+        let meminfo_path = dir.path().join("meminfo");
+        let swaps_path = dir.path().join("swaps");
+        std::fs::write(&meminfo_path, "MemTotal:        4194304 kB\n").unwrap();
+        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
+        let paths = ZramSwapPaths {
+            unit: &unit_path,
+            meminfo: &meminfo_path,
+            swaps: &swaps_path,
+        };
+
+        // 1. Nested host skips cleanly.
+        let activated = std::cell::Cell::new(0_u32);
+        let enabled = std::cell::Cell::new(0_u32);
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                true,
+                || true,
+                |_| false,
+                |_| {
+                    enabled.set(enabled.get() + 1);
+                    Ok(())
+                },
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert!(!unit_path.exists());
+        assert_eq!(activated.get(), 0);
+
+        // 2. Host without zram kernel module skips gracefully without failing converge.
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || false,
+                |_| false,
+                |_| Ok(()),
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert!(!unit_path.exists());
+        assert_eq!(activated.get(), 0);
+
+        // 3. Fresh non-nested host with zram writes unit and activates it with daemon-reload.
+        let saw_reload = std::cell::Cell::new(false);
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || true,
+                |_| false,
+                |_| Ok(()),
+                |name, reload| {
+                    assert_eq!(name, ZRAM_SWAP_UNIT);
+                    saw_reload.set(reload);
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        assert!(unit_path.exists());
+        assert!(saw_reload.get());
+        assert_eq!(activated.get(), 1);
+        let written = std::fs::read_to_string(&unit_path).unwrap();
+        assert_eq!(written, unit);
+
+        // 4. Existing custom unit + active swap (e.g. live app-prod): never overwrites or restarts.
+        let custom = "[Unit]\nDescription=Live custom zram\n";
+        std::fs::write(&unit_path, custom).unwrap();
+        std::fs::write(
+            &swaps_path,
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n",
+        )
+        .unwrap();
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || true,
+                |_| true,
+                |_| {
+                    enabled.set(enabled.get() + 1);
+                    Ok(())
+                },
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
+        assert_eq!(activated.get(), 1);
+        assert_eq!(enabled.get(), 0);
+
+        // 5. Active swap without unit file: leaves existing swap untouched.
+        std::fs::remove_file(&unit_path).unwrap();
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || true,
+                |_| false,
+                |_| Ok(()),
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert!(!unit_path.exists());
+        assert_eq!(activated.get(), 1);
+
+        // 6. Unit exists, swap inactive, zram missing: skips without failing.
+        std::fs::write(&unit_path, custom).unwrap();
+        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || false,
+                |_| false,
+                |_| Ok(()),
+                |_, _| {
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(false)
+        );
+        assert_eq!(activated.get(), 1);
+
+        // 7. Unit exists, swap inactive, zram available: enables and restarts without overwriting.
+        assert_eq!(
+            converge_zram_swap_with(
+                &paths,
+                false,
+                || true,
+                |_| false,
+                |_| Ok(()),
+                |_, reload| {
+                    assert!(!reload);
+                    activated.set(activated.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
+        assert_eq!(activated.get(), 2);
     }
 
     #[test]

@@ -1754,6 +1754,86 @@
         }
       }
     },
+    "/api/v1/nodes/{node}/pools/expand": {
+      "post": {
+        "operationId": "node-pool-expand",
+        "summary": "Expand a file-backed Btrfs storage pool",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Queues a `node.pool_expand` Operation on a managed Linux node to expand an Incus-managed file-backed Btrfs storage pool online. Defaults to the node's production release pool (`orbit-releases`) and updates `settings.release_pool_size` on success when expanding it.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "size"
+                ],
+                "properties": {
+                  "pool": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+                    "description": "Incus storage pool name on the node. Defaults to the node's production release pool (`orbit-releases`)."
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1073741824,
+                    "description": "Target pool size in bytes (at least `1073741824`, 1 GiB, and strictly greater than the current pool size)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The `node.pool_expand` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another node Operation holds this node, or the idempotency key is in use.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{node}/maintenance/receipts": {
       "get": {
         "operationId": "node-maintenance-receipts",
@@ -26945,6 +27025,15 @@
             ],
             "minimum": 67108864,
             "description": "Explicit ZFS ARC maximum in bytes (minimum `67108864`, 64 MiB). When omitted on a ZFS pool, Orbit applies one eighth of host RAM, at least 1 GiB, and never above a non-zero running ARC cap already set on the host."
+          },
+          "release_pool_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1073741824,
+            "default": 5368709120,
+            "description": "Target size in bytes for a non-nested `app-prod` node's Incus-managed file-backed Btrfs release pool (`orbit-releases`). Minimum `1073741824` (1 GiB); defaults to `5368709120` (5 GiB) when creating a new pool. Never shrinks an existing pool."
           },
           "mailpit_smtp_port": {
             "type": [
