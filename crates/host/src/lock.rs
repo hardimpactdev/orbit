@@ -33,7 +33,7 @@ pub fn lock_exclusive(
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(crate::fs::NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&local)
         .map_err(|error| Failure::new("host.lock_invalid", error.to_string()))?;
     acquire(system, file, local, path, wait)
