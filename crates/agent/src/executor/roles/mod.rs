@@ -65,6 +65,9 @@ pub struct Settings {
     /// Explicit ZFS ARC maximum in bytes (owned by Gateway `RoleSettings`). When `None`, Orbit's
     /// default applies on ZFS pools.
     pub zfs_arc_max: Option<u64>,
+    /// Size in bytes for an `app-prod` node's file-backed Btrfs release pool (owned by Gateway
+    /// `RoleSettings`). When `None`, Orbit defaults to 5 GiB on pool creation.
+    pub release_pool_size: Option<u64>,
     /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
     /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
@@ -154,6 +157,7 @@ impl Settings {
         out.instance_pool = rs.instance_pool.clone();
         out.zfs_parent_dataset = rs.zfs_parent_dataset.clone();
         out.zfs_arc_max = rs.zfs_arc_max;
+        out.release_pool_size = rs.release_pool_size;
         out.mailpit_smtp_port = rs.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
         out.mailpit_ui_port = rs.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
         out.role_settings = Some(rs.clone());
@@ -671,6 +675,7 @@ pub(crate) mod tests {
             instance_pool: None,
             zfs_parent_dataset: None,
             zfs_arc_max: None,
+            release_pool_size: None,
             role_settings: None,
             pki: None,
             agent: AgentBinary {

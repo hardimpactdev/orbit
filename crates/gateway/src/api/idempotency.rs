@@ -283,6 +283,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/nodes/{}/maintenance/run",
         crate::node_maintenance::KIND,
     ),
+    endpoint("POST", "/api/v1/nodes/{}/pools/expand", "node.pool_expand"),
     Endpoint {
         method: "POST",
         path: "/api/v1/nodes/{}/firewall-rules",

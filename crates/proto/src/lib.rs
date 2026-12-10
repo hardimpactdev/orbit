@@ -42,6 +42,7 @@ pub mod role_settings;
 pub mod rpc;
 pub mod seal;
 pub mod state;
+pub mod storage;
 pub mod version;
 pub mod websocket_apps;
 
@@ -558,6 +559,9 @@ pub mod action {
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
     pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
+    /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
+    /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
+    pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -642,6 +646,7 @@ pub mod action {
         TOOL_MANAGER_LIST,
         VPN_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
+        NODE_POOL_EXPAND,
     ];
 }
 

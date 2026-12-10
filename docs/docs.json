@@ -167,6 +167,7 @@
               "api/node/converge",
               "api/node/maintenance-run",
               "api/node/maintenance-receipts",
+              "api/node/pool-expand",
               "api/node/role-list",
               "api/node/role-add",
               "api/node/role-remove",

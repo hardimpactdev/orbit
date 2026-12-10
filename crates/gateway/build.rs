@@ -260,6 +260,19 @@ fn rust_json(value: &Value) -> String {
                 .join(", ");
             format!("{{{items}}}")
         }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64()
+                && u > i32::MAX as u64
+            {
+                format!("{u}_u64")
+            } else if let Some(i) = n.as_i64()
+                && !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&i)
+            {
+                format!("{i}_i64")
+            } else {
+                n.to_string()
+            }
+        }
         _ => value.to_string(),
     }
 }

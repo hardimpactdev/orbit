@@ -52,7 +52,11 @@ pub use orbit_gateway_core::operations::kinds::INSTANCE_ROLLBACK as ROLLBACK;
 /// The environment a Project process names to run in a production Instance.
 pub const PRODUCTION: &str = "production";
 
-const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Minimum free headroom reserved on the production release pool (128 MiB), so small file-backed
+/// pools (such as 1 GiB) stay usable while larger pools reserve 10%.
+const MIN_POOL_HEADROOM: u64 = 128 * MIB;
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
 
@@ -589,7 +593,7 @@ struct Need {
 /// candidate run beside it, each holding what the release really holds (the larger of live's and preparation's resident
 /// memory and swap), plus the live release's swapped-out memory and 1 GiB of headroom. Preparation's resident
 /// charge is already out of the node's free memory. The pool takes the release plus a tenth of the pool
-/// (at least 1 GiB).
+/// (at least 128 MiB).
 fn need(f: &Capacity) -> Result<Need, JobError> {
     let (prep_resident, prep_swap) = held(f.preparation)?;
     let (live_resident, live_swap) = held(f.live)?;
@@ -605,7 +609,7 @@ fn need(f: &Capacity) -> Result<Need, JobError> {
     let release = f.live_build_bytes.unwrap_or(0);
     Ok(Need {
         ram,
-        disk: release.saturating_add(GIB.max(total / 10)),
+        disk: release.saturating_add(MIN_POOL_HEADROOM.max(total / 10)),
         available_ram: f.mem_available,
         available_pool: total.saturating_sub(f.pool.used),
     })
@@ -726,6 +730,43 @@ mod tests {
         );
         f.pool.used = 88 * GIB;
         capacity(&f).unwrap();
+    }
+
+    #[test]
+    fn small_pools_use_128_mib_headroom_floor_and_ten_percent_above_1280_mib() {
+        let with_pool = |total: u64, used: u64, release_bytes: Option<u64>| Capacity {
+            mem_available: 4 * GIB,
+            pool: orbit_proto::production::Pool { total, used },
+            preparation: None,
+            live: None,
+            live_build_bytes: release_bytes,
+        };
+
+        // 1 GiB pool: 10% is 102.4 MiB -> clamped to 128 MiB floor (~896 MiB usable).
+        let n_1g = need(&with_pool(GIB, 0, None)).unwrap();
+        assert_eq!(n_1g.disk, 128 * MIB);
+        capacity(&with_pool(GIB, 896 * MIB, None)).unwrap();
+        let err = capacity(&with_pool(GIB, 896 * MIB + 1, None)).unwrap_err();
+        assert!(
+            err.message()
+                .starts_with("deployment.node_capacity: pool needs"),
+            "{err}"
+        );
+        // 1 GiB pool with a 256 MiB release needs 256 + 128 = 384 MiB free.
+        let n_1g_rel = need(&with_pool(GIB, 0, Some(256 * MIB))).unwrap();
+        assert_eq!(n_1g_rel.disk, 384 * MIB);
+
+        // 5 GiB pool: 10% is 512 MiB (> 128 MiB floor).
+        let n_5g = need(&with_pool(5 * GIB, 0, None)).unwrap();
+        assert_eq!(n_5g.disk, 512 * MIB);
+        capacity(&with_pool(5 * GIB, 5 * GIB - 512 * MIB, None)).unwrap();
+        capacity(&with_pool(5 * GIB, 5 * GIB - 512 * MIB + 1, None)).unwrap_err();
+
+        // 10 GiB pool: 10% is 1 GiB (unchanged).
+        assert_eq!(need(&with_pool(10 * GIB, 0, None)).unwrap().disk, GIB);
+
+        // 20 GiB pool: 10% is 2 GiB (unchanged).
+        assert_eq!(need(&with_pool(20 * GIB, 0, None)).unwrap().disk, 2 * GIB);
     }
 
     /// Two deploys on one node: the second counts what the first reserved, so together they never overcommit it.

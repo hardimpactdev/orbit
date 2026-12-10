@@ -527,7 +527,7 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
          WHERE status = 'running'
            AND (
-             (kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
+             (kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge', 'node.pool_expand')
               AND node = ?1)
              OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
              OR (kind = 'node.converge' AND node = '*'

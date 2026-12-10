@@ -75,6 +75,8 @@ pub struct Facts {
     pub database_servers: BTreeMap<String, Option<BTreeMap<String, bool>>>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
+    /// Whether host swap is active on a non-nested `app-prod` node (`None` when nested or unchecked).
+    pub swap_active: Option<bool>,
 }
 
 /// What `systemctl show` says about one unit.
@@ -206,6 +208,8 @@ impl Facts {
                 });
             database_servers.insert(prefix.to_owned(), running);
         }
+        let swap_active = (!nested && !prod_projects.is_empty())
+            .then(|| super::instances::has_active_swap(Path::new("/proc/swaps")));
         Self {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),
@@ -216,6 +220,7 @@ impl Facts {
             dev_pkg_cache_supported,
             address_problems,
             clock: Clock::now(),
+            swap_active,
         }
     }
 }
@@ -503,6 +508,10 @@ fn instance_host_drift(
                 ));
             }
         }
+    }
+
+    if !host.isolated && facts.swap_active == Some(false) {
+        drifted.push("zram swap".into());
     }
 
     drifted
@@ -1064,6 +1073,18 @@ mod tests {
         };
         assert_eq!(
             instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
+        );
+        let mut no_swap = prod_facts.clone();
+        no_swap.swap_active = Some(false);
+        assert_eq!(
+            instance_host_drift(&prod_host, &no_swap, &unit_dir_str, &user, &group),
+            vec!["zram swap".to_owned()]
+        );
+        let mut dev_no_swap = healthy.clone();
+        dev_no_swap.swap_active = Some(false);
+        assert_eq!(
+            instance_host_drift(&host, &dev_no_swap, &unit_dir_str, &user, &group),
             Vec::<String>::new()
         );
         prod_facts.prepare_profiles.remove(&prod_host.project);

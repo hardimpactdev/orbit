@@ -100,6 +100,7 @@ impl Config {
                 instance_pool: None,
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
+                release_pool_size: None,
                 role_settings: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
@@ -531,6 +532,7 @@ mod tests {
                 instance_pool: None,
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
+                release_pool_size: None,
                 role_settings: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),

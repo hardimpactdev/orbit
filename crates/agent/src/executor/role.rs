@@ -120,6 +120,13 @@ where
         ),
         None => None,
     };
+    let release_pool_size = match opt("ORBIT_RELEASE_POOL_SIZE") {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|_| "ORBIT_RELEASE_POOL_SIZE must be a byte count".to_owned())?,
+        ),
+        None => None,
+    };
     let rs = orbit_proto::RoleSettings {
         caddy_http_port: port("ORBIT_HTTP_PORT", DEFAULT_CADDY_HTTP_PORT)?,
         caddy_https_port: port("ORBIT_HTTPS_PORT", DEFAULT_CADDY_HTTPS_PORT)?,
@@ -127,6 +134,7 @@ where
         instance_pool: opt("ORBIT_INSTANCE_POOL"),
         zfs_parent_dataset: opt("ORBIT_ZFS_PARENT_DATASET"),
         zfs_arc_max,
+        release_pool_size,
         mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", DEFAULT_MAILPIT_SMTP_PORT)?,
         mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", DEFAULT_MAILPIT_UI_PORT)?,
     };
@@ -439,6 +447,7 @@ mod tests {
             instance_pool: Some("omega-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
+            release_pool_size: None,
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
         };
@@ -488,6 +497,7 @@ mod tests {
             instance_pool: Some("omega-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
+            release_pool_size: None,
         };
         resolve_settings(&base, Some(initial)).unwrap();
 
@@ -502,6 +512,7 @@ mod tests {
             instance_pool: Some("omega-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
+            release_pool_size: None,
         };
         let eff = resolve_settings(&base, Some(partial.clone())).unwrap();
         assert_eq!(eff.http_port, 8480);
@@ -567,6 +578,7 @@ mod tests {
             instance_pool: Some("omega-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
+            release_pool_size: None,
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
         };

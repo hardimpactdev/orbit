@@ -1,0 +1,81 @@
+# Swamp proof cases for `node` family: `node:pool:expand` (`POST /api/v1/nodes/{node}/pools/expand`).
+command: node:pool:expand
+chart: node/pool-expand
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-node-invalid-size-and-unmanaged-node-refused
+    batch: fresh-fleet
+    covers: [refused, not-found, validation]
+    summary: >-
+      POST /api/v1/nodes/{node}/pools/expand returns 404 for unknown nodes, 422 validation.failed
+      for sizes below 1 GiB or invalid pool names, and 422 operation.kind_unavailable for agentless
+      operator devices with no Operation.
+    setup:
+      - api:
+          method: POST
+          path: nodes
+          body:
+            name: proof-ipad-pool
+            agent: false
+            platform: ipados
+            wireguard_ip: "10.232.2.212"
+          expect: {status: 201, request: none}
+    act:
+      - api:
+          method: POST
+          path: nodes/no-such-node/pools/expand
+          body: {size: 10737418240}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: nodes/app-prod/pools/expand
+          body: {size: 536870912}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/app-prod/pools/expand
+          body: {pool: "Bad_Pool", size: 10737418240}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: nodes/proof-ipad-pool/pools/expand
+          body: {size: 10737418240}
+          expect: {status: 422, code: operation.kind_unavailable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: expand-pool-on-nested-btrfs-dir-refuses-non-file-backed
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [main, failed]
+    summary: >-
+      POST /api/v1/nodes/app-prod/pools/expand starts a node.pool_expand Operation; on a nested
+      directory-backed btrfs pool the agent refuses with storage.pool_not_file_backed without
+      mutating the pool.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/pools/expand
+          body: {size: 10737418240}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: node.pool_expand}
+              - {path: data.node, equals: app-prod}
+              - {path: data.input.pool, equals: orbit-releases}
+            operation:
+              - {path: status, in: [succeeded, failed]}
+    expect:
+      - api:
+          method: GET
+          path: nodes/app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: app-prod}
+              - {path: data.online, equals: true}
