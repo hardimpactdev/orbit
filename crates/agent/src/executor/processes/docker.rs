@@ -152,6 +152,8 @@ pub trait Parked {
 
 /// The Docker Engine. Tests answer for it.
 pub trait Engine {
+    /// Whether the node has evidence of a Docker installation, even with its daemon stopped.
+    fn installed(&self) -> bool;
     fn read(&self, name: &str) -> Result<Option<Found>, String>;
     fn pull(&self, repository: &str, digest: &str) -> Result<(), String>;
     /// Creates or converges the container; answers the changes and the parked previous container after a replace.
@@ -200,7 +202,29 @@ fn labels(process_id: u64) -> BTreeMap<String, String> {
     ])
 }
 
+fn docker_installed_in(root: &Path) -> bool {
+    // A failed path check cannot establish that Docker is absent.
+    [
+        orbit_docker::SOCKET,
+        "/var/lib/docker",
+        "/usr/bin/dockerd",
+        "/usr/local/bin/dockerd",
+        "/sbin/dockerd",
+        "/usr/sbin/dockerd",
+    ]
+    .iter()
+    .any(|path| {
+        root.join(path.trim_start_matches('/'))
+            .try_exists()
+            .unwrap_or(true)
+    })
+}
+
 impl Engine for Docker {
+    fn installed(&self) -> bool {
+        docker_installed_in(Path::new("/"))
+    }
+
     fn read(&self, name: &str) -> Result<Option<Found>, String> {
         engine::run(Duration::from_secs(10), async |client| {
             client.inspect(name).await
@@ -778,18 +802,23 @@ pub fn destroy(
         &target.name,
         &target.runtime,
     )?;
-    let had = owned(engine, &name, target.process_id)?.is_some();
-    let mut doomed = engine
-        .names(target.process_id)
-        .map_err(|code| failed_step("list", code, remove_failed))?;
-    if had && !doomed.contains(&name) {
-        doomed.push(name.clone());
-    }
-    for container in &doomed {
-        engine
-            .remove(container, target.process_id)
-            .map_err(|code| failed_step("remove", code, remove_failed))?;
-    }
+    let (had, parked_removed) = if engine.installed() {
+        let had = owned(engine, &name, target.process_id)?.is_some();
+        let mut doomed = engine
+            .names(target.process_id)
+            .map_err(|code| failed_step("list", code, remove_failed))?;
+        if had && !doomed.contains(&name) {
+            doomed.push(name.clone());
+        }
+        for container in &doomed {
+            engine
+                .remove(container, target.process_id)
+                .map_err(|code| failed_step("remove", code, remove_failed))?;
+        }
+        (had, doomed.len() - usize::from(had))
+    } else {
+        (false, 0)
+    };
     super::prune_environment_files(
         &mut Local,
         place.environment_dir,
@@ -797,9 +826,7 @@ pub fn destroy(
         None,
         remove_failed,
     )?;
-    Ok(
-        json!({"container": name, "removed": had, "parked_removed": doomed.len() - usize::from(had)}),
-    )
+    Ok(json!({"container": name, "removed": had, "parked_removed": parked_removed}))
 }
 
 /// `process.logs` of a docker Process: its newest `lines` lines, newest first, each with Docker's timestamp. A line
@@ -948,7 +975,10 @@ mod tests {
         broken: RefCell<Vec<String>>,
         /// Images whose container exits before the replace reads it back: the replace restores the previous one.
         refused: RefCell<Vec<String>>,
+        uninstalled: bool,
+        read_error: Option<&'static str>,
         reads: Cell<u32>,
+        lists: Cell<u32>,
         log: RefCell<Vec<String>>,
         /// Docker's `HEALTHCHECK` status of the container, read by read.
         health: RefCell<Vec<&'static str>>,
@@ -992,9 +1022,16 @@ mod tests {
     }
 
     impl Engine for Fake {
+        fn installed(&self) -> bool {
+            !self.0.uninstalled
+        }
+
         fn read(&self, _: &str) -> Result<Option<Found>, String> {
             let w = &self.0;
             w.reads.set(w.reads.get() + 1);
+            if let Some(code) = w.read_error {
+                return Err(code.into());
+            }
             let mut found = w.container.borrow().clone();
             if let Some(f) = &mut found
                 && w.broken.borrow().contains(&f.image)
@@ -1105,6 +1142,7 @@ mod tests {
             Ok(())
         }
         fn names(&self, _: u64) -> Result<Vec<String>, String> {
+            self.0.lists.set(self.0.lists.get() + 1);
             let mut names = self.0.stray.borrow().clone();
             if self
                 .0
@@ -1442,6 +1480,97 @@ mod tests {
             "process.name_collision"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destroy_without_docker_prunes_environment_without_contacting_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            prefix: "orbit",
+            environment_dir: dir.path().to_str().unwrap(),
+            on_demand: false,
+        };
+        let staged = stage_environment(&input(OLD), &place).unwrap().unwrap();
+        let world = Rc::new(World {
+            uninstalled: true,
+            read_error: Some("docker.engine_failed"),
+            ..World::default()
+        });
+        let engine = Fake(world.clone());
+
+        assert_eq!(
+            destroy(&engine, &place, &target("systemd"))
+                .unwrap_err()
+                .code(),
+            "process.invalid"
+        );
+        assert!(Path::new(&staged.path).exists());
+        assert_eq!(
+            destroy(&engine, &place, &target("docker")).unwrap(),
+            json!({"container": "orbit-process-7-redis", "removed": false, "parked_removed": 0})
+        );
+        assert_eq!(world.reads.get(), 0);
+        assert_eq!(world.lists.get(), 0);
+        assert!(world.log.borrow().is_empty());
+        assert!(!dir.path().join("7").exists());
+    }
+
+    #[test]
+    fn destroy_with_docker_installed_propagates_a_daemon_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place {
+            prefix: "orbit",
+            environment_dir: dir.path().to_str().unwrap(),
+            on_demand: false,
+        };
+        let staged = stage_environment(&input(OLD), &place).unwrap().unwrap();
+        let world = Rc::new(World {
+            read_error: Some("docker.engine_failed"),
+            ..World::default()
+        });
+        let engine = Fake(world.clone());
+
+        let error = destroy(&engine, &place, &target("docker")).unwrap_err();
+        assert_eq!(error.code(), "process.converge_failed");
+        assert!(
+            error
+                .to_string()
+                .ends_with("(step read, exit 1): docker.engine_failed"),
+            "{error}"
+        );
+        assert_eq!(world.reads.get(), 1);
+        assert_eq!(world.lists.get(), 0);
+        assert!(world.log.borrow().is_empty());
+        assert!(Path::new(&staged.path).exists());
+    }
+
+    #[test]
+    fn docker_installation_is_detected_from_any_standard_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!docker_installed_in(root));
+
+        let socket = root.join("var/run/docker.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(docker_installed_in(root));
+        drop(listener);
+        std::fs::remove_file(socket).unwrap();
+
+        let data = root.join("var/lib/docker");
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(docker_installed_in(root));
+        std::fs::remove_dir(data).unwrap();
+
+        for path in ["usr/bin", "usr/local/bin", "sbin", "usr/sbin"] {
+            let bin = root.join(path);
+            std::fs::create_dir_all(&bin).unwrap();
+            let dockerd = bin.join("dockerd");
+            std::fs::write(&dockerd, "").unwrap();
+            assert!(docker_installed_in(root), "{}", dockerd.display());
+            std::fs::remove_file(dockerd).unwrap();
+        }
+        assert!(!docker_installed_in(root));
     }
 
     #[test]
