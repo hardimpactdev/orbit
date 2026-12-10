@@ -35,7 +35,7 @@ pub fn routes(route: &mut super::Api<'_>) {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct NodeBody {
-    /// Converge only these assigned roles (and no Tools).
+    /// Limits role work and skips Tools. Host checks still run.
     roles: Option<Vec<String>>,
     /// Run every item, even one the node reports in sync.
     #[serde(default)]
@@ -242,6 +242,7 @@ mod tests {
         state.node_states.record(
             NodeState {
                 apt_auto_upgrades_disabled: None,
+                fleet_root_ca_sha256: None,
                 reboot_required: false,
                 wireguard_peer: None,
                 instance_power: Default::default(),
@@ -338,7 +339,7 @@ mod tests {
                 roles.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>(),
             );
             async move {
-                crate::operations::converge::role_params(&n1, &roles, false, "orbit")
+                crate::operations::converge::role_params(&n1, &roles, false, "orbit", None)
                     .await
                     .unwrap()
             }
@@ -554,6 +555,53 @@ mod tests {
             runs[0].params["transport_ports"],
             json!(state.firewall_ports.transport())
         );
+    }
+
+    #[laravel::test(app = with_converge_agent)]
+    async fn fleet_root_ca_drift_dispatches_a_converge_order_without_roles(app: Application) {
+        use orbit_proto::{action, pki::sha256_hex};
+
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("prod1", &[]).await;
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("prod1", Utc::now())
+            .await
+            .unwrap();
+        let pem = crate::pki::generate(false).await.unwrap().certificate;
+        let expected = sha256_hex(pem.as_bytes());
+        report(&state, "prod1", &[]).await;
+
+        let doctor_path = "/api/v1/nodes/prod1/doctor";
+        let (_, before) = call(&state, Method::GET, doctor_path, None).await;
+        assert_eq!(before["data"]["health"], "healthy", "{before}");
+        let mut observed = state.node_states.fresh("prod1", Utc::now()).unwrap();
+        observed.fleet_root_ca_sha256 = Some("missing".into());
+        state.node_states.record(observed, Utc::now());
+
+        let (status, doctor) = call(&state, Method::GET, doctor_path, None).await;
+        assert_eq!(status, StatusCode::OK, "{doctor}");
+        assert_eq!(doctor["data"]["health"], "drifted", "{doctor}");
+        let items = doctor["data"]["drift"]["items"].as_array().unwrap();
+        assert!(
+            items.contains(&json!({
+                "family": "host", "resource": "fleet_root_ca",
+                "expected": expected, "observed": "missing", "matches": false, "unverifiable": false
+            })),
+            "{items:?}"
+        );
+
+        let (status, body) = post(&state, "/api/v1/nodes/prod1/converge", None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, action::NODE_CONVERGE);
+        assert_eq!(runs[0].params["roles"], json!([]));
+        assert_eq!(runs[0].params["fleet_root_ca"], pem);
     }
 
     #[laravel::test(app = crate::app::testing)]

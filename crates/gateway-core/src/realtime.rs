@@ -605,7 +605,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 .as_ref()
                 .filter(|(_, at)| converge::is_fresh(*at, now));
             let items = converge::items(
-                &converge::desired(&db_node, &[]),
+                &converge::desired(&db_node, &[], None),
                 fresh.map(|(s, _)| s),
                 None,
             );

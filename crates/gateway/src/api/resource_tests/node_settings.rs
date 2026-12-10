@@ -457,6 +457,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         // drift detection and converge planning must see a mismatch against the empty digest.
         let old_state = orbit_proto::state::NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
@@ -482,7 +483,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         state.node_states.record(old_state.clone(), Utc::now());
 
         let loaded = db::get_node("beast-clear").await.unwrap().unwrap();
-        let desired = crate::converge::desired(&loaded, &[]);
+        let desired = crate::converge::desired(&loaded, &[], None);
         let observed = state.node_states.newest(&loaded.name).unwrap().0;
         let items = crate::converge::items(&desired, Some(&observed), None);
         assert_eq!(items.len(), 1);
@@ -568,6 +569,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
 
         let prev_both_state = orbit_proto::state::NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),

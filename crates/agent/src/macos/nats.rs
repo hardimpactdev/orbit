@@ -35,6 +35,7 @@ impl MacContext {
         let scanned = host::scan_tools(self.primary_user.as_deref()).unwrap_or_default();
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             node: self.node.clone(),
             observed_at: Utc::now(),

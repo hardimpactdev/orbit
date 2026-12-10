@@ -23,6 +23,9 @@ pub struct NodeState {
     /// Whether Linux unattended upgrade units are disabled and inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apt_auto_upgrades_disabled: Option<bool>,
+    /// SHA-256 of the installed Linux Fleet Root CA PEM bytes, or `missing` if no file can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_root_ca_sha256: Option<String>,
     /// Whether installed updates require a manual reboot.
     #[serde(default)]
     pub reboot_required: bool,
@@ -154,6 +157,7 @@ mod tests {
     fn state() -> NodeState {
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             node: "n1".into(),
@@ -179,6 +183,19 @@ mod tests {
         let state = state();
         let mut report = serde_json::to_value(&state).unwrap();
         report["metrics"] = serde_json::json!({"uptime_seconds": 3600, "cores": [0.25]});
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
+    }
+
+    #[test]
+    fn fleet_root_ca_observation_is_optional_in_node_state() {
+        let mut state = state();
+        let older = serde_json::to_value(&state).unwrap();
+        assert!(older.get("fleet_root_ca_sha256").is_none());
+        assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), state);
+
+        state.fleet_root_ca_sha256 = Some("missing".into());
+        let report = serde_json::to_value(&state).unwrap();
+        assert_eq!(report["fleet_root_ca_sha256"], "missing");
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
     }
 

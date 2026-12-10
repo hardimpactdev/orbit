@@ -71,12 +71,13 @@ sequenceDiagram
     else setup not recorded yet
       GW->>B: Publish node.setup order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Gateway `public_key`, and `harden_ssh`
+      %%> - publishes a sealed JetStream `Order` (`node.setup`, order ID `<operation>.node.setup.0`, 30-minute timeout) with `login_user`, Gateway `public_key`, `harden_ssh`, and the Fleet Root CA PEM when one is stored
       %%> - if the Gateway stopped while `node.setup` was still running (up to 30 minutes), resuming resends `<operation>.node.setup.0` and re-attaches to the running order or its journaled receipt instead of failing
       B->>N: Pull node.setup order
-      Note over N: Run node.setup<br/>OS check · base packages · harden SSH
+      Note over N: Run node.setup<br/>OS check · base packages · host trust · harden SSH
       %%> What it does:
       %%> - checks `/etc/os-release` (supported Ubuntu codename) and account/sudoers path safety, installs Orbit base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `wireguard`, narrowly suspending owned route-all DNS if needed), ensures `login_user`'s `.ssh`/`.orbit`/sudoers, and when `harden_ssh` is `true`, closes root SSH login with rollback checks
+      %%> - after installing the base packages, installs the Fleet Root CA in the Linux system trust store when provided
       N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
       B-->>GW: Deliver receipt
       Note over GW: Record setup phase

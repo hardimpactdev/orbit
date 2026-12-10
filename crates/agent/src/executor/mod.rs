@@ -17,7 +17,7 @@ pub mod journal;
 pub mod logs;
 mod metrics;
 pub mod node_remove;
-mod node_setup;
+pub(crate) mod node_setup;
 mod ping;
 mod pki;
 pub mod processes;

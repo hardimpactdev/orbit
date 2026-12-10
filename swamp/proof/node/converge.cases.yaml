@@ -56,6 +56,52 @@ cases:
             json:
               - {path: data.health, equals: healthy}
 
+  - id: restore-host-fleet-root-ca
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [host, fleet-root-ca]
+    timeout: 300
+    summary: A full convergence with an empty role scope restores the Linux system's Fleet Root CA file and trust.
+    setup:
+      - node_sh:
+          on: app-prod
+          cmd: sha256sum /usr/local/share/ca-certificates/orbit-fleet-root.crt | cut -d ' ' -f1
+          save_stdout: fleet_root_hash
+      - api:
+          method: GET
+          path: nodes/app-prod/doctor
+          expect:
+            status: 200
+            json:
+              - path: data.drift.items
+                contains:
+                  family: host
+                  resource: fleet_root_ca
+                  expected: "${fleet_root_hash}"
+                  observed: "${fleet_root_hash}"
+                  matches: true
+                  unverifiable: false
+    act:
+      - node_sh:
+          on: app-prod
+          cmd: rm /usr/local/share/ca-certificates/orbit-fleet-root.crt
+      - api:
+          method: POST
+          path: nodes/app-prod/converge
+          body: {roles: [], full: true}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-prod.roles, equals: {}}
+    expect:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            ca=/usr/local/share/ca-certificates/orbit-fleet-root.crt;
+            test "$(sha256sum "$ca" | cut -d ' ' -f1)" = "${fleet_root_hash}" &&
+            openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"
+
   - id: selected-roles-scope
     batch: enrolled-nodes
     covers: [roles]

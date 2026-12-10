@@ -358,6 +358,7 @@ async fn report(state: &TestState, installed: &[&str]) {
     state.node_states.record(
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
