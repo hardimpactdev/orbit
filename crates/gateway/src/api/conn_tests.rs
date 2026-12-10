@@ -787,6 +787,8 @@ struct FakeHostConnState {
     held_sessions: Vec<(String, String, String)>,                // (session_id, label, token)
     revoked_session_ids: Vec<String>,
     logged_out_tokens: Vec<String>,
+    /// The server answers every revoke with HTTP 500 and keeps the session.
+    fail_revoke: bool,
     next_id: usize,
 }
 
@@ -950,6 +952,12 @@ async fn start_fake_host_conn(
                     let mut guard = st.lock().unwrap();
                     if !guard.admin_tokens.contains_key(token) {
                         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+                    }
+                    if guard.fail_revoke {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "unavailable" })),
+                        );
                     }
                     let sid = body["sessionId"].as_str().unwrap_or_default().to_owned();
                     guard.revoked_session_ids.push(sid.clone());
@@ -1175,5 +1183,85 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
                 .contains(&"admin-tok-1".to_owned()),
             "unregister must log out the Gateway admin session"
         );
+    });
+}
+
+#[test]
+fn unregister_keeps_unrevoked_host_sessions_until_a_retry_revokes_them() {
+    with_agent(answer, async |s, _agent| {
+        let now = Utc::now();
+        let (url, fake) = start_fake_host_conn("host-env-nick", "admin-tok-1", None).await;
+        db::insert_node("nick", "127.0.0.1", &[], now)
+            .await
+            .unwrap();
+        db::access::set_address("nick", Some("10.44.0.6"))
+            .await
+            .unwrap();
+        db::insert_node("polar", "10.44.0.8", &[], now)
+            .await
+            .unwrap();
+        db::access::set_address("polar", Some("10.44.0.8"))
+            .await
+            .unwrap();
+        db::access::add_grant("polar", "nick", now).await.unwrap();
+        let nick_ip: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 6));
+        let polar_ip: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 8));
+        let (status, body) = send_as(
+            &s,
+            nick_ip,
+            Method::POST,
+            "/api/v1/conn/environments",
+            Some(json!({
+                "environment_id": "host-env-nick",
+                "label": "nick",
+                "url": url,
+                "admin_session": "admin-tok-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = "/api/v1/conn/environments/host-env-nick/session";
+        let (status, body) = send_as(&s, polar_ip, Method::GET, session, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fake.lock().unwrap().held_sessions.len(), 1);
+
+        // The host Conn Server does not confirm the revocation.
+        fake.lock().unwrap().fail_revoke = true;
+        let environment = "/api/v1/conn/environments/host-env-nick";
+        let (status, body) = send_as(&s, nick_ip, Method::DELETE, environment, None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "conn.revoke_failed");
+        assert!(
+            cdb::node_env("nick").await.unwrap().is_some(),
+            "the record that can revoke the session stays"
+        );
+        let pending = cdb::all_node_sessions_for_serving("nick").await.unwrap();
+        assert_eq!(pending.len(), 1, "the unrevoked session stays tracked");
+        assert_eq!(pending[0].status, cdb::status::REVOKING);
+        assert!(pending[0].token.is_none());
+        {
+            let host = fake.lock().unwrap();
+            assert_eq!(host.held_sessions.len(), 1);
+            assert!(
+                host.logged_out_tokens.is_empty(),
+                "the admin session that revokes it stays logged in"
+            );
+        }
+
+        // The repeat revokes the session, then removes the record and logs out.
+        fake.lock().unwrap().fail_revoke = false;
+        let (status, body) = send_as(&s, nick_ip, Method::DELETE, environment, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["removed"], true);
+        assert!(cdb::node_env("nick").await.unwrap().is_none());
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let host = fake.lock().unwrap();
+        assert!(host.held_sessions.is_empty());
+        assert_eq!(host.logged_out_tokens, ["admin-tok-1"]);
     });
 }

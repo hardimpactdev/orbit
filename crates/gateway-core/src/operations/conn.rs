@@ -224,7 +224,8 @@ pub async fn revoke_prior_gateway_sessions(url: &str, admin_session: &str, sessi
     }
 }
 
-/// Logs out the Gateway's own admin session on a host Conn Server (best-effort during unregister).
+/// Logs out the Gateway's own admin session on a host Conn Server. Best-effort, and only after every held session is
+/// revoked: the admin session is what revokes them.
 pub async fn logout_host_admin_session(url: &str, admin_session: &str) {
     let Ok(client) = host_http_client() else {
         return;
@@ -406,7 +407,11 @@ async fn revoke_host_session_id(
     Ok(())
 }
 
-/// Revokes all `revoking` held sessions for `(consumer, serving)` on `serving`'s host Conn Server.
+/// Revokes `rows` on `env`'s host Conn Server. The caller holds each row's [`node_session_key`] claim.
+///
+/// A row is deleted only when the server confirmed its session gone: the revoke succeeded, or the server lists no
+/// session under the row's label. Every other row stays `revoking` and the error names what failed, so the caller
+/// must not delete those rows or their environment record; a later call retries them.
 pub async fn revoke_node_sessions_locked(
     env: &cdb::NodeEnvironment,
     rows: &[cdb::NodeHeld],
