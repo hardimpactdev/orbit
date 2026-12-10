@@ -722,13 +722,45 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
     })))
 }
 
+/// Refuses a new key for a node whose agent has connected with the key it holds, unless the request asks for
+/// re-enrollment by name and its caller has Gateway authority.
+///
+/// Any request from the node's WireGuard address acts as the node. A new key ends the running agent's access and
+/// hands the node's NATS identity to whoever asked, so the first enrollment is open to the peer and a repeat is not.
+/// A node whose agent never connected holds no working identity yet: it enrolls again freely, which recovers a seed
+/// lost during setup.
+async fn check_self_enrollment(
+    state: &AppState,
+    caller: &access::Caller,
+    node: &db::Node,
+    reenroll: bool,
+) -> ApiResult<()> {
+    if node.nats_key.is_none() || !node.has_checked_in() {
+        return Ok(());
+    }
+    if !reenroll {
+        return Err(ApiError::conflict(
+            "node.already_enrolled",
+            format!(
+                "Node {} is enrolled and its agent has connected. A new key needs reenroll: true from a caller with Gateway authority; the current key then stops working.",
+                node.name
+            ),
+        ));
+    }
+    super::require_access(state, caller, &access::Scope::Gateway).await
+}
+
 /// Self-enrolls the calling macOS WireGuard peer as a managed Orbit node, issuing a fresh
-/// per-node NATS nkey seed (returned once) and enabling its agent on the Gateway.
+/// per-node NATS nkey seed (returned once) and enabling its agent on the Gateway. The optional body
+/// `{"reenroll": true}` asks for a new key on an enrolled node ([`check_self_enrollment`]).
 async fn self_enroll(
     state: Inject<AppState>,
     caller: Option<Extension<access::Caller>>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    let node_name = require_peer_caller(caller)?.node;
+    let caller = require_peer_caller(caller)?;
+    let reenroll = bool_flags(&body, &["reenroll"])?[0];
+    let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
     let (updated, nats_seed) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
@@ -742,6 +774,7 @@ async fn self_enroll(
                 ),
             ));
         }
+        check_self_enrollment(&state, &caller, &current, reenroll).await?;
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
@@ -1403,6 +1436,76 @@ mod tests {
         let stored = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
         assert!(stored.agent);
         assert!(stored.nats_key.is_some());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn self_enroll_issues_no_new_key_to_an_enrolled_node_without_approval(app: Application) {
+        use orbit_gateway_test_support::{GatewayRequests as _, SERVING_NODE};
+        use std::net::Ipv4Addr;
+
+        let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
+        crate::db::access::insert_operator_node(
+            "nicks-mac",
+            &mac_ip.to_string(),
+            "macos",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let enroll = || app.post("/api/v1/nodes/whoami/enroll").with_ip(mac_ip);
+        let key = async || {
+            let node = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
+            node.nats_key.unwrap()
+        };
+
+        // Until its agent connects, the node holds no working identity: a lost seed is issued again.
+        enroll().await.assert_ok();
+        let first = key().await;
+        enroll().await.assert_ok();
+        let second = key().await;
+        assert_ne!(first, second);
+
+        // The agent connected with its key. The node is enrolled.
+        crate::db::record_version("nicks-mac", "1.0.0")
+            .await
+            .unwrap();
+        for body in [None, Some(json!({})), Some(json!({"reenroll": false}))] {
+            let request = match body {
+                Some(body) => enroll().json(body),
+                None => enroll(),
+            };
+            let refused = request.await;
+            refused.assert_status(StatusCode::CONFLICT);
+            let refused: serde_json::Value = refused.json();
+            assert_eq!(refused["error"]["code"], "node.already_enrolled");
+            assert!(refused.get("credentials").is_none());
+        }
+        enroll()
+            .json(json!({"reenroll": "yes"}))
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Asking for re-enrollment is not enough without Gateway authority.
+        let refused = enroll().json(json!({"reenroll": true})).await;
+        refused.assert_status(StatusCode::FORBIDDEN);
+        let refused: serde_json::Value = refused.json();
+        assert_eq!(refused["error"]["code"], "node_access.required");
+        assert_eq!(key().await, second, "every refusal keeps the node's key");
+
+        // A grant to the Gateway node approves it.
+        crate::db::access::add_grant("nicks-mac", SERVING_NODE, chrono::Utc::now())
+            .await
+            .unwrap();
+        let enrolled = enroll().json(json!({"reenroll": true})).await;
+        enrolled.assert_ok();
+        let enrolled: serde_json::Value = enrolled.json();
+        assert!(
+            enrolled["credentials"]["nats_seed"]
+                .as_str()
+                .unwrap()
+                .starts_with("SU")
+        );
+        assert_ne!(key().await, second);
     }
 
     fn pool_expand_agent() -> Application {
