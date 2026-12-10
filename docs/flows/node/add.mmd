@@ -42,13 +42,19 @@ sequenceDiagram
     else first run (or bootstrap not yet recorded)
       GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
       %%> What it does:
-      %%> - issues a NATS nkey (seed sent only over SSH stdin), checks `ssh_host_fingerprint`, creates or reuses `login_user` with sudo and the Gateway's key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if missing, writes `/etc/orbit/nats.nkey` and `/etc/orbit/agent.env` (with `ORBIT_INSTANCE_PROXY` and configured `settings`), and starts `orbit-agent.service` (5-minute budget)
-      %%> - stores `nats_key` and records the `bootstrap` phase (with `keyed_at`) in one transaction only once SSH bootstrap finishes; a refused bootstrap leaves the node's key untouched
+      %%> - resolves and caches a checked agent release, or uses the Gateway's local binary when a release is unavailable
+      %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
+      %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged
+      %%> - starts the agent and saves the public NATS key, WireGuard public key, and completed bootstrap phase in one transaction
     end
     alt setup or seal key recorded
       Note over GW: Resume after check-in<br/>keep node credentials
       %%> - the recorded setup or seal key proves the node checked in. The check-in deadline has ended.
     else first check-in pending
+      opt WireGuard peer key recorded
+        GW->>B: Apply peer on VPN hub<br/>vpn.converge
+        %%> - publishes the node's public key and address to the hub before waiting for its heartbeat
+      end
       loop until first check-in or deadline
         N->>B: Put heartbeat in presence bucket<br/>$KV.orbit_presence.{node}
         %%> What it does:
@@ -77,11 +83,9 @@ sequenceDiagram
       %%> Result:
       %%> - stores the `setup` phase result in SQLite so any later resume skips `node.setup`
     end
-    %% not built yet: WireGuard tunnel setup and VPN hub peering during node:add
-    opt Linux peer joins the VPN hub
-      Note over GW,N: Set up WireGuard tunnel & add hub peer (being built)
-      %%> Status:
-      %%> - being built: automatic WireGuard tunnel configuration and hub peering during `node:add` when a `vpn` hub exists
+    opt Verified agent release pin available
+      Note over GW: Register orbit-agent Tool<br/>release pin and binary checksum
+      %%> - records the installed release for managed agent updates and drift checks
     end
     opt roles requested
       loop each non-active role
@@ -106,22 +110,20 @@ sequenceDiagram
         %%> - marks the role `active` only when every step succeeded (for `websocket`, listener setup too), or `failed` on error and stops applying further roles
       end
     end
-    %% not built yet: private DNS publication during node:add
-    opt DNS needs publication
-      Note over GW,N: Publish private DNS records (being built)
-      %%> Status:
-      %%> - being built: publishing private DNS records after initial roles finish during `node:add`
+    opt VPN hub is converged
+      Note over GW,B: Converge VPN and private DNS
     end
     alt every step passes
       Note over GW: Finish node.add<br/>succeeded · version · roles_added
       %%> Result:
-      %%> - marks `node.add` as `succeeded` with `result` containing `version`, `bootstrap`, `setup`, `roles_added`, and `timings_ms`
+      %%> - marks `node.add` as `succeeded` with `result` containing `version`, `bootstrap`, `setup`, `roles_added`, `vpn`, and `timings_ms`
     else SSH, timeout, node.setup, or role fails
       Note over GW: Fail remaining roles and Operation<br/>pending -> failed · status: failed
       %%> When:
       %%> - SSH bootstrap fails, no heartbeat arrives before the deadline, the node is removed while waiting, `node.setup` fails, the node goes offline, or any `role.add` fails
       %%> Result:
       %%> - marks every remaining `pending` role on the node as `failed` (already-applied roles stay `active`) and marks `node.add` as `failed` with `error` and `finished_at`
+      %%> - before first check-in, revokes the NATS key and clears the WireGuard public key, then refreshes the hub so the node can enroll again
       %%> On the node:
       %%> - finished steps stay; there is no rollback
       %%> Retry or clear:

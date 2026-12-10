@@ -11,7 +11,7 @@ use futures::future::join_all;
 use orbit_proto::action;
 use orbit_proto::state::wireguard_peer_input_digest;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -144,7 +144,7 @@ async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Resu
     let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
     let removing = store::removing_nodes().await?;
     nodes.retain(|node| !removing.contains(&node.name));
-    let imported_peers = store::peers().await?;
+    let mut imported_peers = store::peers().await?;
     let routes = store::private_routes().await?;
     let clusters = db::clusters::list().await?;
     let routed_members: BTreeSet<_> = clusters
@@ -192,6 +192,13 @@ async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Resu
             .chain(settings.imported_domains.iter().map(String::as_str)),
     )
     .map_err(laravel::Error::msg)?;
+    // Keep an imported peer staged until check-in, but use the bootstrapped key while enrolling.
+    let keyed_nodes: BTreeSet<_> = nodes
+        .iter()
+        .filter(|node| node.wireguard_public_key.is_some())
+        .map(|node| node.name.as_str())
+        .collect();
+    imported_peers.retain(|peer| !keyed_nodes.contains(peer.name.as_str()));
     let peers = imported_peers
         .into_iter()
         .chain(nodes.into_iter().filter_map(|n| {
@@ -234,6 +241,55 @@ async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
             domains,
         },
     })
+}
+
+async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobError> {
+    let Some(address) = node
+        .wireguard_ip
+        .as_deref()
+        .and_then(|a| a.parse::<Ipv4Addr>().ok())
+    else {
+        return Ok(None);
+    };
+    if !hub.address.peer(address) {
+        return Err(JobError::coded(
+            "vpn.peer_address_invalid",
+            "The Node address is outside the VPN peer network.",
+        ));
+    }
+    params(PeerInput {
+        address: format!("{address}/{}", hub.address.subnet.prefix_len()),
+        policy: peer_policy(hub).await?,
+    })
+    .map(Some)
+}
+
+/// The initial peer configuration for a managed Linux node joining a converged VPN.
+pub async fn bootstrap_peer_input(node: &str) -> Result<Option<Value>, JobError> {
+    let Some(hub) = hub()
+        .await
+        .map_err(db_err)?
+        .filter(|hub| hub.settings.converged_at.is_some())
+    else {
+        return Ok(None);
+    };
+    let Some(node) = db::get_node(node).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    if !node.agent
+        || node.platform != "linux"
+        || node.name == hub.node.name
+        || node.roles.iter().any(|role| role.role == "vpn")
+    {
+        return Ok(None);
+    }
+    let input = peer_input(&hub, &node).await?.ok_or_else(|| {
+        JobError::coded(
+            "vpn.peer_address_invalid",
+            "The Node needs an IPv4 address in the VPN peer network.",
+        )
+    })?;
+    Ok(Some(input))
 }
 
 /// Remove names that a parent routing domain already covers.
@@ -303,6 +359,11 @@ enum Push {
 async fn publish_hub(state: &AppState, push: Push) -> JobResult {
     let _claim = claim(state).await;
     publish_claimed(state, push).await
+}
+
+/// Authorizes a newly bootstrapped peer on the hub before its first heartbeat.
+pub async fn publish_hub_changed(state: &AppState) -> JobResult {
+    publish_hub(state, Push::Changed).await
 }
 
 async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
@@ -383,12 +444,21 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
 
 /// Keep both the node table and the imported peer table unique.
 async fn record_key(node: &str, key: &str) -> db::Result<()> {
-    if !crate::api::canonical_wireguard_key(key) || store::peer_by_key(key).await?.is_some() {
+    if !crate::api::canonical_wireguard_key(key)
+        || store::peer_by_key(key)
+            .await?
+            .is_some_and(|peer| peer != node)
+    {
         return Err(laravel::Error::msg(
             "invalid or already assigned WireGuard public key",
         ));
     }
     db::node_settings::set_wireguard_key(node, key).await
+}
+
+/// Records the public key returned by SSH bootstrap in the enrollment transaction.
+pub async fn record_bootstrap_key(node: &str, key: &str) -> db::Result<()> {
+    record_key(node, key).await
 }
 
 fn params(input: impl Serialize) -> Result<serde_json::Value, JobError> {
@@ -460,23 +530,9 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
     {
         return Ok(json!({"skipped": "vpn.peer_unmanaged"}));
     }
-    let Some(address) = n
-        .wireguard_ip
-        .as_deref()
-        .and_then(|a| a.parse::<Ipv4Addr>().ok())
-    else {
+    let Some(input) = peer_input(&hub, &n).await? else {
         return Ok(json!({"skipped": "vpn.peer_address_missing"}));
     };
-    if !hub.address.peer(address) {
-        return Err(JobError::coded(
-            "vpn.peer_address_invalid",
-            "The Node address is outside the VPN peer network.",
-        ));
-    }
-    let input = params(PeerInput {
-        address: format!("{address}/{}", hub.address.subnet.prefix_len()),
-        policy: peer_policy(&hub).await?,
-    })?;
     let input_digest = wireguard_peer_input_digest(&input).map_err(|_| {
         JobError::coded(
             "vpn.input_invalid",
@@ -672,7 +728,12 @@ pub async fn cluster_dns_withdraw(state: &AppState, cluster: i64) -> JobResult {
 pub async fn adopt_peer(node: &str) -> db::Result<()> {
     if let Some(peer) = store::peer(node).await? {
         store::delete_peer(node).await?;
-        record_key(node, &peer.public_key).await?;
+        if db::get_node(node)
+            .await?
+            .is_some_and(|node| node.wireguard_public_key.is_none())
+        {
+            record_key(node, &peer.public_key).await?;
+        }
     }
     Ok(())
 }

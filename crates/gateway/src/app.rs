@@ -311,6 +311,9 @@ pub fn serve(
 
 fn with_access_hooks(mut state: AppState) -> AppState {
     state.hooks = orbit_gateway_core::state::Hooks {
+        resolve_bootstrap_agent: Some(|state| {
+            Box::pin(crate::gateway_release::agent_assets::ensure_bootstrap_agent(state))
+        }),
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),

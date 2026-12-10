@@ -377,6 +377,7 @@ impl AppState {
 /// Services wired by the binary that combine resource crates.
 #[derive(Clone, Copy, Default)]
 pub struct Hooks {
+    pub resolve_bootstrap_agent: Option<ResolveBootstrapAgent>,
     pub refresh_cluster_routes: Option<RefreshClusterRoutes>,
     pub refresh_vpn: Option<RefreshVpn>,
     pub settle_release: Option<SettleRelease>,
@@ -402,6 +403,8 @@ pub type RefreshClusterRoutes = for<'a> fn(
     &'a std::collections::BTreeMap<i64, Vec<&'a str>>,
 ) -> BoxFuture<'a, Result<(), JobError>>;
 pub type RefreshVpn = for<'a> fn(&'a AppState) -> BoxFuture<'a, ()>;
+pub type ResolveBootstrapAgent =
+    fn(&AppState) -> BoxFuture<'_, Result<Option<bootstrap::ResolvedAgent>, String>>;
 pub type SettleRelease =
     for<'a> fn(&'a mut db::Operation, JobResult) -> BoxFuture<'a, db::Result<()>>;
 pub type RebindBridge = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, JobResult>;

@@ -150,6 +150,22 @@ impl Config {
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<std::process::ExitCode> {
     use tracing_subscriber::prelude::*;
+    let args: Vec<_> = std::env::args_os().collect();
+    if args
+        .get(1)
+        .is_some_and(|mode| mode == "wireguard-bootstrap")
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+        executor::vpn::wireguard_bootstrap(&args[2..]).map_err(anyhow::Error::msg)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     // Bollard can log full container configuration and response bodies at trace level.
@@ -164,7 +180,6 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 
     // Standalone egress proxy mode (`orbit-agent proxy --listen <bridge-gw>:3128 ...`),
     // run in its own `<prefix>-proxy.service` unit for process isolation across agent upgrades.
-    let args: Vec<_> = std::env::args_os().collect();
     if args.get(1).is_some_and(|mode| mode == "proxy") {
         let config = proxy_cli::parse(&args[2..])?;
         tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;

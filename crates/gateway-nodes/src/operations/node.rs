@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// runs again after a Gateway restart skips them. So it never logs in over SSH again once the bootstrap finished (after
 /// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
 /// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
-/// marked `failed`. A failure before check-in also revokes the node's NATS key. The recorded seal key or a finished
+/// marked `failed`. A failure before check-in also revokes the node's NATS and WireGuard keys. The recorded seal key or a finished
 /// setup proves check-in across restarts, so the first heartbeat deadline does not apply after either is recorded.
 pub async fn node_add(
     state: AppState,
@@ -42,6 +42,7 @@ pub async fn node_add(
         if revoked {
             state.presence.forget(&name);
             state.node_states.forget(&name);
+            crate::vpn::refresh(&state).await;
         }
     }
     res
@@ -87,6 +88,12 @@ async fn add_node(
         None => bootstrap_node(state, &target, operation).await?,
     };
     if !*joined {
+        // A restart can leave the step committed before the hub has authorized the peer.
+        if node.wireguard_public_key.is_some()
+            || bootstrap.result["output"]["wireguard_public_key"].is_string()
+        {
+            crate::vpn::publish_hub_changed(state).await?;
+        }
         let keyed_at = bootstrap.result["keyed_at"]
             .as_str()
             .and_then(|t| t.parse::<DateTime<Utc>>().ok())
@@ -115,6 +122,7 @@ async fn add_node(
             out
         }
     };
+    register_agent_tool(&name, &bootstrap.result["output"]).await?;
     // An active role finished before a restart; each other requested role is sent under its own step, so a role
     // install still in flight is waited for and never answered with another role's result. Only this node.add's
     // own target roles are touched.
@@ -177,23 +185,54 @@ async fn wait_for_first_heartbeat(
 }
 
 /// The SSH step: issues the node's NATS key (the seed lives only in this call and the node's file) and runs the
-/// bootstrap. Only a bootstrap that finished stores the key, in one transaction with the step's record: a refused
-/// bootstrap leaves the key the node's agent runs with, and a recorded bootstrap is never run again, so the key never
-/// changes after it. Until the key is stored, NATS refuses the new agent, which systemd starts again every 2 s.
+/// bootstrap. Stores the NATS key, any WireGuard public key and the finished step together. The agent retries NATS
+/// until its key is stored and the hub accepts the peer. Resumed operations reuse the stored keys.
 async fn bootstrap_node(
     state: &AppState,
     target: &Target,
     operation: Uuid,
 ) -> Result<db::OperationStep, crate::operations::JobError> {
+    let wireguard_peer = crate::vpn::bootstrap_peer_input(&target.name).await?;
+    let resolved_agent = match state.hooks.resolve_bootstrap_agent {
+        Some(resolve) => resolve(state).await.map_err(|error| {
+            JobError::coded(
+                "node.bootstrap_failed",
+                format!("resolve agent release: {error}"),
+            )
+        })?,
+        None => None,
+    };
     let (nats_key, nats_seed) = crate::nats_auth::issue_node_key();
-    let output = state
+    let mut output = state
         .bootstrap
-        .run(target, &nats_seed)
+        .run(
+            target,
+            &nats_seed,
+            wireguard_peer.as_ref(),
+            resolved_agent.as_ref().map(|resolved| &resolved.agent),
+        )
         .await
         .map_err(|error| {
             JobError::from(format!("bootstrap over SSH: {error}"))
                 .with_code("node.bootstrap_failed")
         })?;
+    if let Some(resolved) = resolved_agent {
+        output["binary_sha256"] = json!(resolved.agent.sha256);
+        if let Some(commit) = resolved.commit {
+            output["agent_commit"] = json!(commit);
+        }
+        if let Some(sha256) = resolved.tarball_sha256 {
+            if let Some(url) = resolved.release_url {
+                output["release"] = json!(db::tools::Release {
+                    url,
+                    sha256: sha256.clone(),
+                    source: db::tools::AGENT_PACKAGE.into(),
+                    unit: None,
+                });
+            }
+            output["tarball_sha256"] = json!(sha256);
+        }
+    }
     let keyed_at = Utc::now();
     let done = db::OperationStep {
         result: json!({"output": output, "keyed_at": keyed_at.to_rfc3339()}),
@@ -201,6 +240,9 @@ async fn bootstrap_node(
     };
     crate::db::transaction(async |_| {
         db::set_nats_key(&target.name, &nats_key).await?;
+        if let Some(key) = done.result["output"]["wireguard_public_key"].as_str() {
+            crate::vpn::record_bootstrap_key(&target.name, key).await?;
+        }
         db::put_operation_step(operation, BOOTSTRAP_STEP, &done.result, done.done_at).await
     })
     .await
@@ -208,6 +250,60 @@ async fn bootstrap_node(
     // The node's seal key is gone; its next presence put records the one its agent holds now.
     state.presence.forget(&target.name);
     Ok(done)
+}
+
+async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError> {
+    use db::tools::{self, AGENT_MANAGER, AGENT_PACKAGE};
+    let (Some(commit), Some(binary_sha256), Some(release)) = (
+        output["agent_commit"].as_str(),
+        output["binary_sha256"].as_str(),
+        output.get("release"),
+    ) else {
+        return Ok(());
+    };
+    let release = serde_json::from_value(release.clone())
+        .map_err(|_| JobError::coded("node.bootstrap_failed", "invalid agent release pin"))?;
+    db::transaction(async |_| {
+        let now = Utc::now();
+        let tool = match tools::find(node, AGENT_MANAGER, AGENT_PACKAGE).await? {
+            // Admission creates an unversioned record. Fill it once, preserving any existing pin.
+            Some(tool) if tool.release.is_none() && tool.desired_version.is_none() => {
+                tools::set_intent(
+                    tool.id,
+                    Some(commit),
+                    None,
+                    Some(&release),
+                    "installed",
+                    now,
+                )
+                .await?;
+                tool
+            }
+            Some(_) => return Ok(()),
+            None => {
+                tools::insert(
+                    &tools::NewTool {
+                        node,
+                        manager: AGENT_MANAGER,
+                        package: AGENT_PACKAGE,
+                        desired_version: Some(commit),
+                        version_constraint: None,
+                        apt_repository_id: None,
+                        release: Some(&release),
+                        status: "installed",
+                        installed_version: Some(commit),
+                        owned: true,
+                    },
+                    now,
+                )
+                .await?
+            }
+        };
+        let installed_version = tool.installed_version.as_deref().unwrap_or(commit);
+        tools::set_installed(tool.id, Some(installed_version), Some(binary_sha256), now).await
+    })
+    .await
+    .map_err(|error| db_err(error).into())
 }
 
 /// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.

@@ -40,6 +40,8 @@ pub enum ResourceKind {
     RouteSend,
     /// A full VPN snapshot and its delivery to the hub.
     VpnSend,
+    /// Downloads and validates one agent release into the bootstrap cache.
+    BootstrapAgent,
     /// A connection being attached to an Instance or destroyed (named by slug).
     DatabaseConnection,
     /// A managed database server an Operation changes (`409 operation.target_busy`).
