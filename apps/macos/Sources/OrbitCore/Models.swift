@@ -52,6 +52,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public let osVersion: String?
     public let metrics: HostMetrics?
     public let autoMaintain: Bool
+    public let toolsGeneration: Int?
     public let networks: [NetworkProfile]
     public let activity: [ActivityEntry]
 
@@ -59,6 +60,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         case enrolled, online, node, ip, version, os, arch, metrics, networks, activity
         case osVersion = "os_version"
         case autoMaintain = "auto_maintain"
+        case toolsGeneration = "tools_generation"
     }
 }
 

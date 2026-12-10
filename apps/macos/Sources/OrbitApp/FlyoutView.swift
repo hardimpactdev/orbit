@@ -79,6 +79,7 @@ struct FlyoutView: View {
         .task {
             state.startPolling()
             await state.refresh()
+            await state.scanToolsIfStale()
         }
         .onChange(of: tab) { _, next in
             if (next == .tools || next == .processes) && state.isOnline {

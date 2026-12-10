@@ -1505,7 +1505,7 @@ pub fn upgrade_tool(
             run_output(user_command(
                 primary_user,
                 "composer",
-                &["global", "update", package],
+                &["global", "update", "-W", package],
             ))
         }
         "bun" => {

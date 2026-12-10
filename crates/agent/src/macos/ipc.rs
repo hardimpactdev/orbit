@@ -3,7 +3,7 @@
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ pub struct IpcState {
     pub nats_connected: Arc<AtomicBool>,
     pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
     pub changed: Arc<Notify>,
+    pub tools_generation: Arc<AtomicU64>,
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
@@ -339,6 +340,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             .await
             .map_err(|e| format!("panic: {e}"))??;
             if !upgraded.is_empty() {
+                state.tools_generation.fetch_add(1, Ordering::Relaxed);
                 state.changed.notify_one();
                 state.record_activity("update", "Updated tools", None, "ok");
             }
@@ -369,6 +371,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
                 "stop" => "Stopped",
                 _ => "Restarted",
             };
+            state.tools_generation.fetch_add(1, Ordering::Relaxed);
             state.record_activity("restart", format!("{past} {label}"), None, "ok");
             Ok(json!({ "label": label, "output": out.trim() }))
         }
@@ -401,6 +404,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 "os_version": host::os_version(),
                 "metrics": host::host_metrics_summary(),
                 "auto_maintain": saved.auto_maintain,
+                "tools_generation": state.tools_generation.load(Ordering::Relaxed),
                 "networks": networks,
                 "activity": activity,
             }))
@@ -501,6 +505,7 @@ mod tests {
             nats_connected: Arc::new(AtomicBool::new(false)),
             nats_handle: Arc::new(RwLock::new(None)),
             changed: Arc::new(Notify::new()),
+            tools_generation: Arc::new(AtomicU64::new(0)),
             activity: Mutex::new(Vec::new()),
             wireguard: WireGuardManager::new(dir),
             enroll_tx,
@@ -591,5 +596,18 @@ mod tests {
     fn a_socket_whose_permissions_cannot_be_set_fails_startup() {
         let dir = tempfile::tempdir().unwrap();
         assert!(restrict_socket(&dir.path().join("missing.sock"), false).is_err());
+    }
+
+    #[test]
+    fn status_reports_tools_generation_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let req = IpcRequest {
+            method: "status".into(),
+            params: Value::Null,
+        };
+        assert_eq!(handle_sync(&st, &req).unwrap()["tools_generation"], 0);
+        st.tools_generation.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(handle_sync(&st, &req).unwrap()["tools_generation"], 1);
     }
 }

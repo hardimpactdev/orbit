@@ -26,6 +26,10 @@ final class OrbitState {
     let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
     private var pollTask: Task<Void, Never>?
     private var hasScannedOnline = false
+    private var lastScannedGeneration: Int?
+    private var lastScanAt: Date?
+    private var isScanning = false
+    private static let backgroundScanInterval: TimeInterval = 15 * 60
 
     init(client: AgentClient = AgentClient()) {
         self.client = client
@@ -71,16 +75,22 @@ final class OrbitState {
             }
             lastError = nil
             if s.online {
-                if !hasScannedOnline {
+                let generationChanged = s.toolsGeneration != nil && s.toolsGeneration != lastScannedGeneration
+                let stale = lastScanAt.map { Date().timeIntervalSince($0) >= Self.backgroundScanInterval } ?? true
+                if !hasScannedOnline || generationChanged || stale {
                     hasScannedOnline = true
                     await scanTools()
                 }
             } else {
                 hasScannedOnline = false
+                lastScannedGeneration = nil
+                lastScanAt = nil
             }
         } catch {
             status = nil
             hasScannedOnline = false
+            lastScannedGeneration = nil
+            lastScanAt = nil
             lastError = error.localizedDescription
         }
     }
@@ -110,13 +120,29 @@ final class OrbitState {
     }
 
     func scanTools(manual: Bool = false) async {
+        guard !isScanning else { return }
+        isScanning = true
+        let generationAtStart = status?.toolsGeneration
+        defer { isScanning = false }
         do {
             let scan = try await Task.detached { [client] in try client.scanTools(manual: manual) }.value
             tools = scan.tools
             processes = scan.processes
+            lastScanAt = Date()
+            if let generationAtStart {
+                lastScannedGeneration = generationAtStart
+            }
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    func scanToolsIfStale(maxAge: TimeInterval = 30) async {
+        guard isOnline else { return }
+        if let lastScanAt, Date().timeIntervalSince(lastScanAt) < maxAge {
+            return
+        }
+        await scanTools()
     }
 
     func connectNetwork(_ net: NetworkProfile) async {

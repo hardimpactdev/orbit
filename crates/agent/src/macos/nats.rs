@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
@@ -445,6 +446,7 @@ pub async fn run_orders(
     seal: Arc<SealKey>,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
+    tools_generation: Arc<AtomicU64>,
     shutdown: Arc<Notify>,
 ) -> anyhow::Result<()> {
     let js = jetstream::new(client.clone());
@@ -514,6 +516,15 @@ pub async fn run_orders(
             continue;
         }
         let _ = message.double_ack().await;
+        if matches!(
+            order.kind.as_str(),
+            action::TOOL_INSTALL
+                | action::TOOL_UPDATE
+                | action::TOOL_REMOVE
+                | action::TOOL_CONVERGE
+        ) {
+            tools_generation.fetch_add(1, Ordering::Relaxed);
+        }
         changed.notify_one();
         if is_remove {
             let _ = client.flush().await;

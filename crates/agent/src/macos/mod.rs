@@ -9,7 +9,7 @@ pub mod nats;
 pub mod wireguard;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -96,6 +96,7 @@ async fn run() -> anyhow::Result<()> {
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());
+    let tools_generation = Arc::new(AtomicU64::new(0));
     let initial =
         (saved.node.is_some() && config::nats_key_path(&state_dir).exists()).then(|| saved.clone());
     let (enroll_tx, mut enroll_rx) = watch::channel(initial);
@@ -107,6 +108,7 @@ async fn run() -> anyhow::Result<()> {
         nats_connected: nats_connected.clone(),
         nats_handle: nats_handle.clone(),
         changed: changed.clone(),
+        tools_generation: tools_generation.clone(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg,
         enroll_tx,
@@ -287,6 +289,7 @@ async fn run() -> anyhow::Result<()> {
         let seal = Arc::clone(&seal);
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
+        let tools_generation = Arc::clone(&tools_generation);
         let shutdown = Arc::clone(&shutdown);
         async move {
             loop {
@@ -296,6 +299,7 @@ async fn run() -> anyhow::Result<()> {
                     Arc::clone(&seal),
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
+                    Arc::clone(&tools_generation),
                     Arc::clone(&shutdown),
                 )
                 .await
