@@ -168,8 +168,61 @@ fn copy_releases(staged: &Path, database: &Path) -> Result<()> {
                );",
         )?;
     }
+    copy_fleet_rollout(&tx)?;
+    copy_webhook_events(&tx)?;
     tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
+    Ok(())
+}
+
+fn copy_fleet_rollout(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM live.sqlite_schema WHERE name = 'gateway_fleet_rollout')",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        tx.execute_batch(orbit_gateway_core::app::CREATE_FLEET_ROLLOUT)?;
+        tx.execute_batch(
+            "DELETE FROM gateway_fleet_rollout;
+             INSERT INTO gateway_fleet_rollout (id, last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest)
+             SELECT id, last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest FROM live.gateway_fleet_rollout;
+
+             INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
+             SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
+             FROM live.operations
+             WHERE kind = 'node.converge' AND id = (
+                 SELECT json_extract(latest, '$.operation_id') FROM gateway_fleet_rollout
+             )
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, result = excluded.result,
+                 error = excluded.error, error_code = excluded.error_code, finished_at = excluded.finished_at;
+
+             UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
+               error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE status IN ('queued', 'running') AND id = (
+                 SELECT json_extract(latest, '$.operation_id') FROM gateway_fleet_rollout
+             );",
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_webhook_events(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let has_events = |database| {
+        tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('github_app', ?1) WHERE name = 'webhook_events')",
+        [database], |row| row.get::<_, bool>(0),
+    )
+    };
+    if has_events("live")? {
+        if !has_events("main")? {
+            tx.execute_batch(orbit_gateway_core::app::ADD_WEBHOOK_EVENTS)?;
+        }
+        tx.execute_batch(
+            "UPDATE github_app SET webhook_events = live_app.webhook_events
+             FROM live.github_app AS live_app WHERE github_app.app_id = live_app.app_id;",
+        )?;
+    }
     Ok(())
 }
 
@@ -313,12 +366,16 @@ mod tests {
                     },
                 )
                 .await?;
+                db::sql("INSERT INTO github_app (id, app_id, slug, name, owner, owner_type, url, private_key, created_at)
+                         VALUES (1, 77, 'app', 'App', 'acme', 'organization', 'https://github.com/apps/app', 'fixture', 't')")?
+                    .statement().await?;
                 snapshot_with_keys(&target, ["test app key", "test seed"])
                     .await
                     .unwrap();
                 open_database(&target.join(DATABASE))
                     .unwrap()
-                    .execute_batch("DROP TABLE gateway_release_automation")
+                    .execute_batch("DROP TABLE gateway_release_automation; DROP TABLE gateway_fleet_rollout;
+                                    ALTER TABLE github_app DROP COLUMN webhook_events")
                     .unwrap();
                 crate::gateway_release::automation::change(crate::gateway_release::automation::Change::Enable).await?;
                 records::finish(
@@ -331,6 +388,11 @@ mod tests {
                     .bind(old_op.id.to_string())
                     .update()
                     .await?;
+                let fleet = operations::record("*", "node.converge", serde_json::json!({"nodes": ["test"], "full": true})).await?;
+                db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1,
+                         last_rolled_out_agent_sha = ?2, latest = json_object('operation_id', ?3) WHERE id = 1")?
+                    .bind(FIRST).bind(SECOND).bind(fleet.id.to_string()).update().await?;
+                db::github::observe_webhook_events(77, Some(&["release".into()])).await?;
                 db::sql("UPDATE sample SET n = 2")?.statement().await?;
                 let (op, _) = records::admit(
                     "gateway",
@@ -373,6 +435,22 @@ mod tests {
             .unwrap();
         assert!(enabled);
         assert_eq!(reason, "rollback");
+        let (gateway_sha, agent_sha, fleet_status, fleet_error): (String, String, String, String) = db.query_row(
+            "SELECT last_rolled_out_gateway_sha, last_rolled_out_agent_sha, status, error_code
+             FROM gateway_fleet_rollout JOIN operations ON operations.id = json_extract(latest, '$.operation_id')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(gateway_sha, FIRST);
+        assert_eq!(agent_sha, SECOND);
+        assert_eq!(fleet_status, "failed");
+        assert_eq!(fleet_error, "operation.interrupted_by_database_restore");
+        let events: String = db
+            .query_row("SELECT webhook_events FROM github_app", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(events, r#"["release"]"#);
         let activity: String = db
             .query_row(
                 "SELECT operation_id FROM activities WHERE command = 'gateway:auto-release:pause'",

@@ -79,7 +79,14 @@ Webhook configuration and removal wait for the required Route Operations before 
   - Eligible check, status, pull request, and merge group events can schedule task PR merge Operations. `push`, completed `check_suite` and `check_run`, `status`, and `release` events can also wake deployment or Gateway release automation. The Gateway returns `202 Accepted` with `handled: "scheduled"` when either path queues work, or `handled: "ignored"` when neither does.
   - A repeated successful non-ping delivery with the same `X-GitHub-Delivery` GUID returns `200 OK` with `handled: "duplicate"`.
 
-With a webhook configured, [automatic deployment](/concepts/production-instances#automatic-deploys) responds to pushes and check updates. Local deadlines wake it for retries, failed-gate rechecks, and stall alerts. `gateway:auto-release` responds to successful check suites on `main`, successful runs of the configured release check, and publish, release, or edit events for `builds-main` on the release repository. Both workers check at Gateway startup. Without a webhook, automatic deployment checks every minute and Gateway release automation checks every five minutes.
+Both workers check at Gateway startup and accept eligible signed events as they arrive. Each worker uses the webhook in place of its periodic check once the Gateway has a signing secret and GitHub reports all the worker's subscriptions.
+
+| Worker | Required events | Interval while subscriptions are missing or unknown |
+| --- | --- | --- |
+| [Automatic deployment](/concepts/production-instances#automatic-deploys) | `push`, `check_suite`, `check_run`, `status` | 1 minute |
+| [Automatic release and fleet rollout](/concepts/fleet-releases) | `check_suite`, `check_run`, `release` | 5 minutes |
+
+The Gateway reads the App subscriptions at startup and every five minutes. It also refreshes them on App install, sync, and webhook setup with GitHub sync enabled. Check `missing_events` in [`github:app:show`](/api/github/app-show) after changing subscriptions in GitHub.
 
 ### Manage the webhook
 

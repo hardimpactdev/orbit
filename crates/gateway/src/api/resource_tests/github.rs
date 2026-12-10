@@ -150,7 +150,10 @@ async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
     );
 
     store_app_with_secret(TEST_KEY, None).await;
-    let _http = client::fake().with("api.github.com/app/installations?*", installations_page());
+    let _http = client::fake()
+        .with("api.github.com/app", app_answer())
+        .with("api.github.com/app/installations?*", installations_page())
+        .prevent_stray_requests();
     let (body, error) = tool(&s, "github-app-sync", json!({})).await;
     assert!(!error, "{body}");
     assert_eq!(body["data"]["installations"].as_array().unwrap().len(), 2);
@@ -172,7 +175,10 @@ async fn activity_records_the_family_without_the_key(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let _http = client::fake().with("api.github.com/app/installations?*", installations_page());
+    let _http = client::fake()
+        .with("api.github.com/app", app_answer())
+        .with("api.github.com/app/installations?*", installations_page())
+        .prevent_stray_requests();
     call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
     let rows = db::sql("SELECT command, properties FROM activities ORDER BY id")
         .unwrap()
@@ -394,7 +400,10 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(agent.runs().is_empty());
 
+        let mut metadata = app_answer();
+        metadata["events"] = json!(["push"]);
         let http = client::fake()
+            .with("api.github.com/app", metadata)
             .with(
                 "api.github.com/app/hook/config",
                 client::sequence()
@@ -421,6 +430,8 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         let id = answer["data"]["webhook_route_id"].as_i64().unwrap();
         assert_eq!(answer["data"]["webhook_domain"], "hooks.example.com");
         assert_eq!(answer["data"]["webhook_configured"], true);
+        assert_eq!(answer["data"]["events"], json!(["push"]));
+        assert_eq!(answer["data"]["webhook_events_ok"], false);
         let url = "https://hooks.example.com/api/v1/github/webhook";
         assert_eq!(answer["data"]["webhook_url"], url);
 
@@ -476,8 +487,18 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
             WEBHOOK_SECRET
         );
 
-        for (request, secret) in http.sent().iter().zip([generated.as_str(), WEBHOOK_SECRET]) {
-            assert_eq!(request.method(), Method::PATCH);
+        let sent = http.sent();
+        assert_eq!(
+            sent.iter()
+                .map(|request| request.method().clone())
+                .collect::<Vec<_>>(),
+            [Method::PATCH, Method::GET, Method::PATCH, Method::GET]
+        );
+        for (request, secret) in sent
+            .iter()
+            .filter(|request| request.method() == Method::PATCH)
+            .zip([generated.as_str(), WEBHOOK_SECRET])
+        {
             assert!(
                 request
                     .header("authorization")
@@ -644,7 +665,7 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         assert!(routes::get(id).await.unwrap().is_none());
         assert!(!gdb::has_delivery("old").await.unwrap());
         assert!(gdb::app().await.unwrap().is_none());
-        http.assert_sent_count(5);
+        http.assert_sent_count(8);
 
         let rows = activities::list(
             &activities::Filter {

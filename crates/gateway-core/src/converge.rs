@@ -192,6 +192,14 @@ struct ToolObservation<'a> {
     binary_drift: bool,
 }
 
+/// Whether the node already runs its desired and verified agent binary.
+pub fn agent_in_sync(desired: &Desired, heartbeat: Option<&Heartbeat>) -> bool {
+    desired
+        .tools
+        .iter()
+        .any(|wanted| wanted.is_agent() && wanted.observe(None, heartbeat).matches)
+}
+
 /// What a node should have.
 #[derive(Debug, Clone)]
 pub struct Desired {

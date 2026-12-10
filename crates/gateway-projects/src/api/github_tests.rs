@@ -30,6 +30,7 @@ fn conversion() -> Value {
         "client_id": "Iv1.x", "client_secret": "client-secret-not-kept",
         "webhook_secret": WEBHOOK_SECRET,
         "pem": TEST_KEY,
+        "events": gdb::DEPLOYMENT_EVENTS,
     })
 }
 
@@ -165,6 +166,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
             "api.github.com/app-manifests/code-1/conversions",
             conversion(),
         )
+        .with("api.github.com/app", app_answer())
         .prevent_stray_requests();
     let res = s
         .app
@@ -179,6 +181,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     assert_eq!(body["data"]["status"], "registered");
     assert_eq!(body["data"]["app_id"], 77);
     assert_eq!(body["data"]["webhook_configured"], true);
+    assert_eq!(body["data"]["webhook_events_ok"], true);
     assert_eq!(
         body["data"]["settings_url"],
         "https://github.com/organizations/acme/settings/apps/orbit-acme"
@@ -213,6 +216,7 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
         "https://github.com/apps/orbit-acme/installations/new"
     );
     assert_eq!(body["data"]["accounts_status"], "unknown");
+    http.assert_sent_count(2);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -295,6 +299,34 @@ async fn install_checks_its_input(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some(WEBHOOK_SECRET)).await;
+    let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert!(show["data"]["events"].is_null());
+    assert_eq!(show["data"]["webhook_events_ok"], false);
+
+    let required = json!(["push", "check_suite", "check_run", "status", "release"]);
+    for (events, missing, ready) in [
+        (json!([]), required.clone(), false),
+        (required, json!([]), true),
+    ] {
+        let mut answer = app_answer();
+        answer["events"] = events.clone();
+        let _http = client::fake()
+            .with("api.github.com/app", answer)
+            .with("api.github.com/app/installations?*", installations_page())
+            .prevent_stray_requests();
+        let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+        assert_eq!(show["data"]["events"], events);
+        assert_eq!(show["data"]["missing_events"], missing);
+        assert_eq!(show["data"]["webhook_events_ok"], ready);
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn sync_stores_the_installations_and_keeps_the_last_list_when_github_fails(app: Application) {
     let s = state(&app).await;
     let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
@@ -303,6 +335,7 @@ async fn sync_stores_the_installations_and_keeps_the_last_list_when_github_fails
 
     store_app_with_secret(TEST_KEY, None).await;
     let http = client::fake()
+        .with("api.github.com/app", app_answer())
         .with("api.github.com/app/installations?*", installations_page())
         .prevent_stray_requests();
     let (status, body) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
@@ -329,7 +362,10 @@ async fn sync_stores_the_installations_and_keeps_the_last_list_when_github_fails
     // An answer that holds another App's installation is not stored.
     let mut foreign = installations_page();
     foreign[1]["app_id"] = json!(1);
-    let _http = client::fake().with("api.github.com/app/installations?*", foreign);
+    let _http = client::fake()
+        .with("api.github.com/app", app_answer())
+        .with("api.github.com/app/installations?*", foreign)
+        .prevent_stray_requests();
     let (status, _) = call(&s, Method::POST, "/api/v1/github/app/sync", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 

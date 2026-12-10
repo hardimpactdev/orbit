@@ -433,6 +433,9 @@ async fn apply_presence(
     if came_online && queue_events {
         node_updated(&node).await;
         ingress_came_online(state, &node).await;
+        if let Some(wake) = state.hooks.wake_fleet_rollout {
+            wake().await;
+        }
     }
 }
 

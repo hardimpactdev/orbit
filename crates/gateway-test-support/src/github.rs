@@ -19,7 +19,7 @@ pub async fn store_app_with_secret(key: &str, secret: Option<&str>) {
         url: "https://github.com/apps/orbit-acme".into(),
     };
     assert!(
-        db::github::insert_app(&identity, key, secret, Utc::now())
+        db::github::insert_app(&identity, key, secret, None, Utc::now())
             .await
             .expect("valid Gateway test fixture")
     );

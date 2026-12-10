@@ -17,11 +17,12 @@ use crate::{
     AppState, access,
     api::{ApiError, ApiResult, data},
     db::{self, github as gdb},
-    github::{Credentials, webhooks},
+    github::{self, Credentials, webhooks},
     locks::{Claim, Key, ResourceKind},
     validation::domain::normalize_domain,
 };
 
+const EVENT_REFRESH_PERIOD: Duration = Duration::from_secs(5 * 60);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PAGES: usize = 5;
 const MAX_REPLAYS: usize = 50;
@@ -150,6 +151,7 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
                 "The Gateway could not update the App webhook on GitHub.",
             ));
         }
+        refresh_webhook_events(state, &credentials).await;
     }
     destroy_routes(state, GitHubWebhookCleanup::Except(route)).await?;
 
@@ -314,6 +316,34 @@ pub struct Catchup {
 
 pub(super) async fn catchup(state: Inject<AppState>) -> ApiResult {
     Ok(data(catchup_webhooks(&state).await?))
+}
+
+pub(super) async fn refresh_webhook_events(state: &AppState, credentials: &Credentials) {
+    match github::app_identity(&state.github_api, credentials).await {
+        Ok(app) => {
+            if let Err(error) =
+                gdb::observe_webhook_events(app.identity.app_id, app.events.as_deref()).await
+            {
+                tracing::warn!(%error, "could not store GitHub App webhook events");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not read GitHub App webhook events"),
+    }
+}
+
+/// Refreshes subscriptions even when no delivery can signal a change to the App settings.
+pub async fn observe_webhook_events(state: AppState) {
+    use tokio::time::{self, MissedTickBehavior};
+    let mut timer = time::interval(EVENT_REFRESH_PERIOD);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        match Credentials::stored().await {
+            Ok(credentials) => refresh_webhook_events(&state, &credentials).await,
+            Err(github::GitHubError::Missing) => {}
+            Err(error) => tracing::warn!(%error, "could not read GitHub App credentials"),
+        }
+    }
 }
 
 /// Catches up once in the application context, without delaying Gateway startup or the presence watch.

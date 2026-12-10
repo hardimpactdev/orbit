@@ -253,6 +253,7 @@ pub fn serve(
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS KV: {err:#}")))?;
             crate::api::github::spawn_webhook_catchup((*state).clone());
+            laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
             let deploys = (*state).clone();
             let wake = app.resolve::<AutoDeployWake>().await?;
@@ -347,6 +348,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::routes::github_webhook::destroy(state, cleanup))
         }),
         catchup_github_webhooks: Some(crate::api::github::spawn_webhook_catchup),
+        wake_fleet_rollout: Some(|| Box::pin(crate::gateway_release::automation::wake())),
         github_webhook: Some(|signal| Box::pin(route_deployment_webhook(signal))),
         github_webhook_changed: Some(|| {
             Box::pin(async {
@@ -721,6 +723,7 @@ mod tests {
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
+            "ALTER TABLE github_app DROP COLUMN webhook_events".to_owned(),
             "ALTER TABLE routes DROP COLUMN restricted_proxy".to_owned(),
             "ALTER TABLE routes DROP COLUMN github_webhook".to_owned(),
             "ALTER TABLE routes ADD COLUMN published_vite TEXT".to_owned(),
@@ -757,6 +760,7 @@ mod tests {
             "DROP TABLE fleet_ca".to_owned(),
             "DROP TABLE node_pki".to_owned(),
             "DROP TABLE gateway_releases".to_owned(),
+            "DROP TABLE gateway_fleet_rollout".to_owned(),
             "DROP TABLE gateway_release_automation".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),

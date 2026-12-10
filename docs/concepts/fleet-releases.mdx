@@ -1,0 +1,26 @@
+---
+title: "Automatic releases and fleet rollouts"
+description: "How the Gateway verifies, deploys, and converges published Orbit releases."
+---
+
+Enable [automatic releases](/api/gateway/auto-release-enable) to update an adopted Gateway and converge online managed Linux Nodes from green builds on `main`.
+
+The Gateway uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_GATEWAY_RELEASE_URL` to the HTTPS origin the Nodes use to download private Agent assets. The Gateway verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
+
+| Published build | Rollout |
+| --- | --- |
+| Gateway and Agent | Deploy and health-check the Gateway first. After it restarts, pin the newest green Agent build and start a full fleet converge. |
+| Agent only | Keep the serving Gateway and start a normal fleet converge for the newer Agent build. Online Nodes with missing or behind Agent pins can also trigger a converge. |
+| Gateway only | Deploy and health-check the Gateway, then run a full fleet converge to apply the updated desired configuration. |
+
+## Canary order
+
+The Gateway orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, and `vpn`, then `app-prod`, and finally `ingress`. Node name breaks ties. The first Node that needs an Agent change acts as the canary before the Gateway sends the remaining Agent Tool work.
+
+Agent pins and the fleet's [converge Operation](/api/node/converge#converge-several-nodes) commit together. A busy target defers the batch until the target is free. Nodes outside the batch keep their pins.
+
+## Follow an attempt
+
+Use [`gateway:auto-release:status`](/api/gateway/auto-release-status) to see the last successful fleet commits and latest attempt. Follow an admitted attempt using its Operation ID. A failed canary holds the other Agent changes. A failed fleet converge pauses release automation. Once you resolve the failure, call [`gateway:auto-release:resume`](/api/gateway/auto-release-resume).
+
+The [GitHub App](/concepts/github-app#webhook) wakes release automation on eligible check and release events. When release subscriptions are missing or unknown, the Gateway also checks every five minutes.
