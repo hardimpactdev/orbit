@@ -214,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-    async fn only_the_owned_reply_is_published() {
+    async fn live_nats_only_the_owned_reply_is_published() {
         use std::sync::atomic::Ordering;
         let server = crate::bus::test_nats::Nats::start().await;
         let client = server.connect().await;

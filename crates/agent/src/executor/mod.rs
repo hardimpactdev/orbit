@@ -225,6 +225,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
         }
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
+        action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
+        action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))

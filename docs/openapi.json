@@ -4449,7 +4449,7 @@
             }
           },
           "409": {
-            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`).",
+            "description": "The Instance is not a production Instance that is cloning or active with a branch (`deployment_config.unavailable`), `worker_node` cannot be changed once a release is live (`instance.worker_node_locked`), the worker node is being removed (`node.removing`), or the worker node has no active `app-prod` role (`instance.host_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4494,6 +4494,13 @@
                       "null"
                     ],
                     "description": "Keeps the Instance awake when true. A null value follows the default. Any attached Node service keeps a development Instance awake by default. An attached PowerSync service keeps a production Instance awake by default."
+                  },
+                  "worker_node": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional separate `app-prod` node running builds, Processes, and Schedules for a split production Instance, or null for single-node. Can only be changed while no release is live (`instance.worker_node_locked` once a release serves)."
                   }
                 }
               }
@@ -13562,6 +13569,14 @@
                     "maxLength": 253,
                     "description": "Lowercase DNS domain for the Route. Domains under the Gateway's suffix or the Node's Cluster suffix produce private Routes. Other domains produce public Routes.",
                     "example": "shop.example.com"
+                  },
+                  "worker_node": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Optional separate `app-prod` node for builds, Processes, and Schedules. Omitting, passing null, or matching `node` creates a single-node production Instance.",
+                    "example": "worker-1"
                   }
                 }
               }
@@ -23551,6 +23566,13 @@
           "node": {
             "type": "string",
             "description": "Node name hosting the Instance."
+          },
+          "worker_node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional separate `app-prod` node running builds, Processes, and Schedules for a split production Instance, or null when single-node."
           },
           "name": {
             "type": "string",

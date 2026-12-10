@@ -1057,6 +1057,7 @@ mod tests {
             id: 3,
             project_id: 1,
             node: "n".into(),
+            worker_node: None,
             name: "default".into(),
             branch: None,
             root: root.map(str::to_owned),
@@ -1229,6 +1230,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: Some("main".into()),
                 root: None,
@@ -1434,6 +1436,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: None,
                 root: None,
@@ -1481,6 +1484,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: None,
                 root: None,
@@ -1524,6 +1528,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: Some("main".into()),
                 root: None,
@@ -1539,6 +1544,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "n1".into(),
+                worker_node: None,
                 name: "feature".into(),
                 branch: Some("feature".into()),
                 root: None,

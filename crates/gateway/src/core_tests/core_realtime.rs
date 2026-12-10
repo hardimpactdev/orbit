@@ -278,6 +278,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "project",
             "project_id",
             "node",
+            "worker_node",
             "name",
             "status",
             "branch",
@@ -290,7 +291,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "created_at",
             "updated_at",
         ],
-        "instance.deleted" => vec!["id", "name", "project_id", "node"],
+        "instance.deleted" => vec!["id", "name", "project_id", "node", "worker_node"],
         "route.created" | "route.updated" => vec![
             "id",
             "domain",
@@ -423,6 +424,7 @@ async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: App
         &instances::NewInstance {
             project_id: project,
             node: "dev".into(),
+            worker_node: None,
             name: "feature".into(),
             branch: Some("feature".into()),
             root: None,

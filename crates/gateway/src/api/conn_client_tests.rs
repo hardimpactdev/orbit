@@ -91,6 +91,7 @@ async fn seed(agent: &Agent) -> i64 {
         &instances::NewInstance {
             project_id: default.project_id,
             node: DEV.into(),
+            worker_node: None,
             name: "checkout".into(),
             branch: Some("feature/other".into()),
             root: None,

@@ -276,6 +276,7 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
         &instances::NewInstance {
             project_id: project,
             node: node.into(),
+            worker_node: None,
             name: branch.into(),
             branch: Some(branch.into()),
             root: None,

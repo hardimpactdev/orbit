@@ -1022,3 +1022,187 @@ async fn rollback_cancels_only_a_queued_deploy_and_preserves_its_block(app: Appl
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(refused["error"]["code"], "operation.target_busy");
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn clone_and_update_validate_normalize_and_lock_worker_node(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    prod_node().await;
+    for (name, ip) in [
+        ("worker", "10.0.0.12"),
+        ("worker-2", "10.0.0.13"),
+        ("removing-worker", "10.0.0.14"),
+    ] {
+        db::insert_node(name, ip, &["app-prod".into()], now)
+            .await
+            .unwrap();
+        db::set_role(name, "app-prod", "active", now).await.unwrap();
+    }
+    db::node_removal::claim("removing-worker", false, now)
+        .await
+        .unwrap();
+
+    let candidate = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+
+    // Invalid worker_node inputs on clone: bad name -> 422, unknown -> 422, non-prod -> 409, removing -> 409.
+    for (worker, expected_status, expected_code) in [
+        (json!("bad node!"), StatusCode::UNPROCESSABLE_ENTITY, None),
+        (json!("missing"), StatusCode::UNPROCESSABLE_ENTITY, None),
+        (
+            json!("dev"),
+            StatusCode::CONFLICT,
+            Some("instance.host_unavailable"),
+        ),
+        (
+            json!("removing-worker"),
+            StatusCode::CONFLICT,
+            Some("node.removing"),
+        ),
+    ] {
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &clone_url(candidate),
+            Some(json!({
+                "node": "prod",
+                "worker_node": worker,
+                "name": "production",
+                "domain": "shop.orbit"
+            })),
+        )
+        .await;
+        assert_eq!(st, expected_status, "{res}");
+        if let Some(code) = expected_code {
+            assert_eq!(res["error"]["code"], code, "{res}");
+        }
+    }
+
+    // Clone with worker_node == node normalizes to null.
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &clone_url(candidate),
+        Some(json!({
+            "node": "prod",
+            "worker_node": "prod",
+            "name": "production",
+            "domain": "shop.orbit"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let id = res["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &res["data"]).await;
+    idb::set_status(id, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    let (_, shown) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+    assert!(shown["data"]["worker_node"].is_null(), "{shown}");
+
+    // Clone with a distinct app-prod worker_node persists it.
+    let cand2 = instance_on("dev", "blog", "laravel-app", status::ACTIVE).await;
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &clone_url(cand2),
+        Some(json!({
+            "node": "prod",
+            "worker_node": "worker",
+            "name": "production",
+            "domain": "blog.orbit"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let split_id = res["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &res["data"]).await;
+    idb::set_status(split_id, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    let (_, shown) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/instances/{split_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(shown["data"]["worker_node"], "worker", "{shown}");
+
+    // PATCH worker_node before first release updates it, normalizes same-as-node to null, and rejects bad nodes.
+    let patch_url = format!("/api/v1/instances/{id}");
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({"worker_node": "worker-2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["worker_node"], "worker-2");
+
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({"worker_node": "prod"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert!(res["data"]["worker_node"].is_null());
+
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({"worker_node": "worker"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["worker_node"], "worker");
+
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({"worker_node": null})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert!(res["data"]["worker_node"].is_null());
+
+    // Dev Instance cannot set worker_node.
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/instances/{candidate}"),
+        Some(json!({"worker_node": "worker"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "deployment_config.unavailable");
+
+    // Once release_live is set, PATCH worker_node is locked with 409 instance.worker_node_locked.
+    let commit = "a".repeat(40);
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-2-aaaaaaaaaaaa"),
+            address: Some("10.253.0.30"),
+            live: Some(&commit),
+            old: None,
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &patch_url,
+        Some(json!({"worker_node": "worker"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "instance.worker_node_locked");
+}

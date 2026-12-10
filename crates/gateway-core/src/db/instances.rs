@@ -37,6 +37,8 @@ pub struct Instance {
     pub id: i64,
     pub project_id: i64,
     pub node: String,
+    /// Optional separate `app-prod` node for a split production Instance's builds, Processes and Schedules.
+    pub worker_node: Option<String>,
     pub name: String,
     /// The branch the Instance follows; the origin's default branch until the create resolves it.
     pub branch: Option<String>,
@@ -129,6 +131,16 @@ impl Instance {
     pub fn is_production(&self) -> bool {
         self.kind == kind::PRODUCTION
     }
+
+    /// The node running this Instance's Processes and Schedules: `worker_node` when split, else `node`.
+    pub fn effective_worker_node(&self) -> &str {
+        self.worker_node.as_deref().unwrap_or(&self.node)
+    }
+
+    /// Whether this production Instance splits build/worker execution onto a separate node.
+    pub fn is_split(&self) -> bool {
+        self.worker_node.is_some()
+    }
 }
 
 macro_rules! never_sleep {
@@ -150,7 +162,7 @@ macro_rules! columns {
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
          auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!(), ", \
-         php_version, bun_version")
+         php_version, bun_version, worker_node")
     };
 }
 
@@ -199,7 +211,38 @@ fn row(r: &Row) -> Result<Instance> {
         never_sleep: r.try_get::<i64>(28)? != 0,
         php_version: r.try_get(29)?,
         bun_version: r.try_get(30)?,
+        worker_node: r.try_get(31)?,
     })
+}
+
+/// Sets or clears a production Instance's build/worker node, and keeps any pre-release Process records aligned with
+/// `effective_worker_node()`.
+pub async fn set_worker_node(id: i64, worker_node: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+    let now = ts(now);
+    crate::db::transaction(async |_| {
+        sql("UPDATE instances SET worker_node = ?2, updated_at = ?3 WHERE id = ?1")?
+            .bind(id)
+            .bind(worker_node)
+            .bind(&now)
+            .update()
+            .await?;
+        realtime::updated(Record::Instance(id)).await?;
+        let processes = sql("UPDATE processes
+             SET node = COALESCE(?2, (SELECT node FROM instances WHERE id = ?1)), updated_at = ?3
+             WHERE instance_id = ?1
+               AND node != COALESCE(?2, (SELECT node FROM instances WHERE id = ?1))
+             RETURNING id")?
+        .bind(id)
+        .bind(worker_node)
+        .bind(&now)
+        .select()
+        .await?;
+        for p in &processes {
+            realtime::updated(Record::Process(p.try_get(0)?)).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Sets the Instance's PHP and Bun minor overrides; `None` takes the Project's minor.
@@ -242,7 +285,8 @@ pub async fn selection(id: i64) -> Result<Option<orbit_proto::runtimes::Selectio
 pub async fn node_runtimes(node: &str) -> Result<orbit_proto::runtimes::NodeRuntimes> {
     let rows = sql(
         "SELECT COALESCE(i.php_version, p.php_version), COALESCE(i.bun_version, p.bun_version)
-         FROM instances AS i JOIN projects AS p ON p.id = i.project_id WHERE i.node = ?1",
+         FROM instances AS i JOIN projects AS p ON p.id = i.project_id
+         WHERE i.node = ?1 OR i.worker_node = ?1",
     )?
     .bind(node)
     .select()
@@ -372,6 +416,7 @@ pub async fn delete_environment(id: i64, key: &str) -> Result<()> {
 pub struct NewInstance {
     pub project_id: i64,
     pub node: String,
+    pub worker_node: Option<String>,
     pub name: String,
     pub branch: Option<String>,
     pub root: Option<String>,
@@ -383,11 +428,12 @@ pub struct NewInstance {
 pub async fn insert(n: &NewInstance, now: DateTime<Utc>) -> Result<Instance> {
     let now = ts(now);
     let id = crate::db::transaction(async |_| {
-        let id = sql("INSERT INTO instances (project_id, node, name, branch, root, domain, status, source_instance_id,
+        let id = sql("INSERT INTO instances (project_id, node, worker_node, name, branch, root, domain, status, source_instance_id,
                  created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) RETURNING id")?
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING id")?
         .bind(n.project_id)
         .bind(&n.node)
+        .bind(&n.worker_node)
         .bind(&n.name)
         .bind(&n.branch)
         .bind(&n.root)
@@ -912,6 +958,7 @@ pub mod tests {
         NewInstance {
             project_id,
             node: "n1".into(),
+            worker_node: None,
             name: name.into(),
             branch: None,
             root: None,
@@ -1140,5 +1187,119 @@ mod unit_tests {
         assert_eq!(node_runtimes("n2").await.unwrap(), NodeRuntimes::default());
         set_runtime(b.id, None, None, Utc::now()).await.unwrap();
         assert_eq!(node_runtimes("n1").await.unwrap(), NodeRuntimes::default());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn split_worker_node_model_guards_runtimes_processes_access_and_rename(
+        app: laravel::Application,
+    ) {
+        use crate::access::{Caller, Scope, admit};
+        use crate::db::{node_removal, node_settings, processes as pdb};
+
+        let now = Utc::now();
+        for name in ["web", "worker", "caller"] {
+            db::insert_node(name, "h", &["app-prod".into()], now)
+                .await
+                .unwrap();
+        }
+        let pid = project("shop").await;
+        let mut req = new(pid, "production", None);
+        req.node = "web".into();
+        req.worker_node = Some("worker".into());
+        let i = insert(&req, now).await.unwrap();
+        set_production(i.id, i.id, "main", &"a".repeat(40), now)
+            .await
+            .unwrap();
+        let bun = orbit_proto::runtimes::bun().default.to_owned();
+        set_runtime(i.id, Some("8.5"), Some(&bun), now)
+            .await
+            .unwrap();
+
+        let loaded = get(i.id).await.unwrap().unwrap();
+        assert!(loaded.is_split());
+        assert_eq!(loaded.effective_worker_node(), "worker");
+
+        // Worker node converges the split Instance's runtimes.
+        assert_eq!(node_runtimes("worker").await.unwrap().bun, [bun].into());
+
+        // Processes resolve to effective_worker_node().
+        assert_eq!(
+            pdb::instance_node(i.id).await.unwrap().as_deref(),
+            Some("worker")
+        );
+        let proc = pdb::insert_process(
+            &pdb::NewProcess {
+                node: "worker".into(),
+                instance_id: Some(i.id),
+                project_process_id: None,
+                name: "horizon".into(),
+                runtime: "systemd".into(),
+                spec: Map::new(),
+                desired_state: "running".into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Node removal and app-prod role removal refuse on the worker node too.
+        assert_eq!(
+            node_removal::refusal_for("worker", false)
+                .await
+                .unwrap()
+                .unwrap()
+                .code,
+            "node.has_instances"
+        );
+        assert_eq!(
+            node_removal::role_refusal("worker", "app-prod")
+                .await
+                .unwrap()
+                .unwrap()
+                .code,
+            "instance.host_busy"
+        );
+
+        // Scope::Instance requires grants to BOTH web and worker nodes.
+        let state = crate::api::tests::state(&app).await;
+        let caller = Caller {
+            node: "caller".into(),
+            idempotency_scope: "caller".into(),
+        };
+        db::access::add_grant("caller", "web", now).await.unwrap();
+        assert_eq!(
+            admit(&state, &caller, &Scope::Instance(i.id))
+                .await
+                .unwrap(),
+            Err(crate::access::Refused {
+                serving: Some("worker".into())
+            })
+        );
+        db::access::add_grant("caller", "worker", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            admit(&state, &caller, &Scope::Instance(i.id))
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Node rename updates instances.worker_node via FK introspection.
+        db::transaction(async |_| node_settings::rename("worker", "worker-renamed").await)
+            .await
+            .unwrap();
+        let renamed = get(i.id).await.unwrap().unwrap();
+        assert_eq!(renamed.worker_node.as_deref(), Some("worker-renamed"));
+
+        // Clearing worker_node reverts to single-node and realigns pre-release Processes.
+        set_worker_node(i.id, None, Utc::now()).await.unwrap();
+        let single = get(i.id).await.unwrap().unwrap();
+        assert!(!single.is_split());
+        assert_eq!(single.effective_worker_node(), "web");
+        assert_eq!(
+            pdb::get_process(proc.id).await.unwrap().unwrap().node,
+            "web"
+        );
     }
 }

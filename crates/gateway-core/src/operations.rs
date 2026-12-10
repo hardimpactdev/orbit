@@ -156,7 +156,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
-        action::WEBSOCKET_LISTENER | action::METRICS_EXPORTER_REMOVE => WEBSOCKET_LISTENER_TIMEOUT,
+        action::WEBSOCKET_LISTENER
+        | action::METRICS_EXPORTER_REMOVE
+        | action::INCUS_PEER_CLIENT_IDENTITY
+        | action::INCUS_PEER_TRUST_ENSURE => WEBSOCKET_LISTENER_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }

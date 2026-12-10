@@ -176,6 +176,7 @@ async fn a_default_with_copies_does_not_transfer(app: Application) {
         &idb::NewInstance {
             project_id: d.project_id,
             node: "a".into(),
+            worker_node: None,
             name: "feature".into(),
             branch: Some("feature".into()),
             root: None,

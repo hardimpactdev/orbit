@@ -109,17 +109,15 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
         .await?;
     // Clients hear of the node under its new name and of each record that moved with it.
     realtime::updated(Record::Node(new)).await?;
-    for (table, record) in [
-        ("instances", Record::Instance as fn(i64) -> Record<'static>),
-        ("routes", Record::Route),
-        ("processes", Record::Process),
+    for (query, record) in [
+        (
+            "SELECT id FROM instances WHERE node = ?1 OR worker_node = ?1",
+            Record::Instance as fn(i64) -> Record<'static>,
+        ),
+        ("SELECT id FROM routes WHERE node = ?1", Record::Route),
+        ("SELECT id FROM processes WHERE node = ?1", Record::Process),
     ] {
-        let statement = format!("SELECT id FROM {table} WHERE node = ?1");
-        let rows = laravel::db::default_connection()?
-            .query(AssertSqlSafe(statement))
-            .bind(new)
-            .select()
-            .await?;
+        let rows = sql(query)?.bind(new).select().await?;
         for r in &rows {
             realtime::updated(record(r.try_get(0)?)).await?;
         }

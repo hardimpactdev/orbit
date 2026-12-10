@@ -71,7 +71,9 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         return Ok(());
     };
     let host = match s.instance_id {
-        Some(id) => idb::get(id).await?.map(|i| i.node),
+        Some(id) => idb::get(id)
+            .await?
+            .map(|i| i.effective_worker_node().to_owned()),
         None => s.node.clone(),
     };
     if run.instance_id != s.instance_id.map(i64::unsigned_abs) || host.as_deref() != Some(node) {

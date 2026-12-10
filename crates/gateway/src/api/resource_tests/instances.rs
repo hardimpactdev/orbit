@@ -32,6 +32,7 @@ async fn dev_default_auto_deploy_policy_is_available_only_on_the_default(app: Ap
         &idb::NewInstance {
             project_id,
             node: "dev".into(),
+            worker_node: None,
             name: "feat-shop".into(),
             branch: Some("main".into()),
             root: None,

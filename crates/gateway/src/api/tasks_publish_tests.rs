@@ -529,6 +529,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
             &db::instances::NewInstance {
                 project_id: project,
                 node: NODE.into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: Some("main".into()),
                 root: None,

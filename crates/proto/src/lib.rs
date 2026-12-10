@@ -564,6 +564,16 @@ pub mod action {
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
+    /// No params. Ensures this node's ECDSA P-256 Incus peer client keypair under
+    /// `<state>/incus-peer/` and answers `{"certificate_pem", "fingerprint"}`. Never returns the
+    /// private key.
+    pub const INCUS_PEER_CLIENT_IDENTITY: &str = "incus.peer_client_identity";
+    /// Params `{"bind_address", "peer_source_ip", "client_name", "client_cert_pem"}`.
+    /// Configures the local Incus HTTPS listener, registers the `/32` private LAN firewall rule
+    /// when `peer_source_ip` is RFC1918 private, trusts `client_cert_pem` restricted to the
+    /// production release project, and answers
+    /// `{"https_address", "server_cert_pem", "server_cert_fingerprint"}`.
+    pub const INCUS_PEER_TRUST_ENSURE: &str = "incus.peer_trust_ensure";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -649,6 +659,8 @@ pub mod action {
         VPN_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
         NODE_POOL_EXPAND,
+        INCUS_PEER_CLIENT_IDENTITY,
+        INCUS_PEER_TRUST_ENSURE,
     ];
 }
 

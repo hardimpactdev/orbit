@@ -109,6 +109,7 @@ pub async fn second_dev_instance(project_id: i64, name: &str, address: &str) -> 
         &idb::NewInstance {
             project_id,
             node: "prod".into(),
+            worker_node: None,
             name: name.into(),
             branch: Some(name.into()),
             root: None,

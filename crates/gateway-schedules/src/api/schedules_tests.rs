@@ -450,3 +450,161 @@ async fn node_schedules_use_host_placement_and_keep_a_stable_timer_id(app: Appli
     settle(&s, &op["data"]).await;
     assert!(sdb::get(&first.id).await.unwrap().is_none());
 }
+
+fn split_schedule_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, _params| match kind {
+            orbit_proto::action::SCHEDULE_CREATE => Ok(json!({"enabled": true, "active": true})),
+            orbit_proto::rpc::kind::SCHEDULE_LOGS => Ok(json!({
+                "unit": "orbit-schedule.service",
+                "output": "ran on worker",
+                "truncated": false
+            })),
+            orbit_proto::action::SCHEDULE_DESTROY => Ok(json!({"removed": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = split_schedule_agent)]
+async fn split_production_instance_schedules_route_to_worker_node(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("web", "10.0.0.21", &["app-prod".into()], now)
+        .await
+        .unwrap();
+    db::insert_node("worker", "10.0.0.22", &["app-prod".into()], now)
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap().clone();
+    for node in ["web", "worker"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    let pid = db::instances::tests::project("split-shop").await;
+    let inst = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: pid,
+            node: "web".into(),
+            worker_node: Some("worker".into()),
+            name: "production".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: Some("split-shop.orbit".into()),
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_production(inst.id, inst.id, "main", &"a".repeat(40), now)
+        .await
+        .unwrap();
+    db::instances::set_status(inst.id, instance_status::ACTIVE, now)
+        .await
+        .unwrap();
+    let commit = "b".repeat(40);
+    db::instances::set_release(
+        inst.id,
+        &db::instances::Release {
+            container: Some("instance-split-bbbbbbbbbbbb"),
+            address: Some("10.253.0.40"),
+            live: Some(&commit),
+            old: None,
+            artifact: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Schedule create Operation is recorded on and dispatched to worker_node (`worker`), not `web`.
+    let (status, op) = post(
+        &s,
+        S,
+        Some(json!({
+            "target_type": "instance",
+            "target_id": inst.id,
+            "name": "laravel-scheduler",
+            "calendar": "minutely",
+            "command": "php artisan schedule:run",
+            "start": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+    assert_eq!(op["data"]["node"], "worker");
+    settle(&s, &op["data"]).await;
+
+    let sched = sdb::by_name(inst.id, "laravel-scheduler")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sched.status, status::ACTIVE);
+
+    // Run report from web node is ignored; run report from worker node is recorded.
+    let report = |exit| {
+        serde_json::to_vec(&orbit_proto::ScheduleRun {
+            instance_id: Some(inst.id.unsigned_abs()),
+            schedule_id: sched.id.clone(),
+            finished_at: Utc::now(),
+            status: orbit_proto::ScheduleRunStatus::Success,
+            result: "success".into(),
+            exit_code: Some(exit),
+            timer_state: Some(orbit_proto::ScheduleTimerState::Enabled),
+        })
+        .unwrap()
+    };
+    assert!(crate::schedule_runs::answer("web", &report(7)).await.ok);
+    assert_eq!(
+        sdb::get(&sched.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run
+            .last_run_exit_code,
+        None
+    );
+
+    assert!(crate::schedule_runs::answer("worker", &report(0)).await.ok);
+    assert_eq!(
+        sdb::get(&sched.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run
+            .last_run_exit_code,
+        Some(0)
+    );
+
+    // Enable/run/disable/logs/destroy all target worker_node (`worker`).
+    let schedule_path = format!("{S}/{}", sched.id);
+    for verb in ["enable", "run", "disable"] {
+        let (st, op) = post(&s, &format!("{schedule_path}/{verb}"), None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{verb}: {op}");
+        assert_eq!(op["data"]["node"], "worker", "{verb}");
+        settle(&s, &op["data"]).await;
+    }
+    let (st, logs) = call(&s, Method::GET, &format!("{schedule_path}/logs"), None).await;
+    assert_eq!(st, StatusCode::OK, "{logs}");
+    assert_eq!(logs["data"]["output"], "ran on worker");
+    let (st, op) = call(&s, Method::DELETE, &schedule_path, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+    assert_eq!(op["data"]["node"], "worker");
+    settle(&s, &op["data"]).await;
+    assert!(sdb::get(&sched.id).await.unwrap().is_none());
+    let runs = agent.runs();
+    assert!(!runs.is_empty());
+    assert!(
+        runs.iter().all(|r| r.node == "worker"),
+        "expected every schedule order on worker, got {runs:?}"
+    );
+}

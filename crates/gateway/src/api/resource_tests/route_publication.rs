@@ -384,6 +384,7 @@ fn a_rename_rewrites_instance_env_and_a_sleeping_instance_gets_it_on_wake() {
             &idb::NewInstance {
                 project_id: def_rec.project_id,
                 node: "dev".into(),
+                worker_node: None,
                 name: "feat-a".into(),
                 branch: Some("feat-a".into()),
                 root: None,

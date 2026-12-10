@@ -1130,6 +1130,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             &db::instances::NewInstance {
                 project_id: project,
                 node: NODE.into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: Some("main".into()),
                 root: None,
