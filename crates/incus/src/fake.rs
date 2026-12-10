@@ -55,6 +55,12 @@ struct State {
     files: Option<VecDeque<FileExchange>>,
     /// A body the `GET` after the next successful write of that target answers once.
     staged_read: BTreeMap<String, Value>,
+    /// Counter for async operations emitted by the fake.
+    next_op: u64,
+    /// When set, the async operation for custom volume migration finishes with this error.
+    volume_migration_error: Option<String>,
+    /// When set, `POST` custom volume migration is refused immediately with `(status, error)`.
+    volume_migration_refuse: Option<(u16, String)>,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -87,6 +93,9 @@ impl Fake {
             calls: Vec::new(),
             files: None,
             staged_read: BTreeMap::new(),
+            next_op: 0,
+            volume_migration_error: None,
+            volume_migration_refuse: None,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -216,6 +225,29 @@ impl Fake {
     pub fn calls(&self) -> Vec<Call> {
         self.state.lock().expect("state").calls.clone()
     }
+
+    /// Configures the outcome of subsequent custom-volume push migration async operations.
+    ///
+    /// Pass `Some(message)` to make `/1.0/operations/<id>/wait` finish with a failure carrying
+    /// `message`, or `None` to succeed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn set_volume_migration_error(&self, error: Option<&str>) {
+        self.state.lock().expect("state").volume_migration_error = error.map(str::to_owned);
+    }
+
+    /// Configures an immediate HTTP error response for subsequent custom-volume push migration
+    /// `POST` requests (before any async operation is created).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn set_volume_migration_refuse(&self, error: Option<(u16, &str)>) {
+        self.state.lock().expect("state").volume_migration_refuse =
+            error.map(|(code, msg)| (code, msg.to_owned()));
+    }
 }
 
 fn serve(mut stream: UnixStream, state: &Mutex<State>) {
@@ -283,26 +315,66 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
         .lines()
         .find_map(|line| line.strip_prefix("If-Match: "))
         .map(str::to_owned);
-    let (status, metadata, etag) = answer(&mut state, &method, &target, &body, if_match.as_deref());
+    let reply = answer(&mut state, &method, &target, &body, if_match.as_deref());
     state.calls.push(Call {
         method,
         target,
         if_match,
         body,
-        response: metadata.clone(),
+        response: reply.metadata.clone(),
     });
     drop(state);
-    let envelope = if (200..300).contains(&status) {
-        json!({"type": "sync", "status": "Success", "status_code": status, "metadata": metadata})
+    let envelope = if let Some(operation) = reply.async_operation {
+        json!({
+            "type": "async",
+            "status": "Operation created",
+            "status_code": 100,
+            "operation": operation,
+            "metadata": reply.metadata,
+        })
+    } else if (200..300).contains(&reply.status) {
+        json!({"type": "sync", "status": "Success", "status_code": reply.status, "metadata": reply.metadata})
     } else {
-        json!({"type": "error", "error_code": status, "error": metadata["error"].as_str().unwrap_or("failed")})
+        json!({"type": "error", "error_code": reply.status, "error": reply.metadata["error"].as_str().unwrap_or("failed")})
     };
     let text = envelope.to_string();
-    let tag = etag
+    let tag = reply
+        .etag
         .map(|tag| format!("ETag: {tag}\r\n"))
         .unwrap_or_default();
-    let reply = format!("HTTP/1.0 {status} X\r\nContent-Type: application/json\r\n{tag}Content-Length: {}\r\n\r\n{text}", text.len());
+    let reply = format!(
+        "HTTP/1.0 {} X\r\nContent-Type: application/json\r\n{tag}Content-Length: {}\r\n\r\n{text}",
+        reply.status,
+        text.len()
+    );
     let _ = stream.write_all(reply.as_bytes());
+}
+
+struct FakeReply {
+    status: u16,
+    metadata: Value,
+    etag: Option<String>,
+    async_operation: Option<String>,
+}
+
+impl FakeReply {
+    fn sync(status: u16, metadata: Value, etag: Option<String>) -> Self {
+        Self {
+            status,
+            metadata,
+            etag,
+            async_operation: None,
+        }
+    }
+
+    fn async_op(operation: String, metadata: Value) -> Self {
+        Self {
+            status: 202,
+            metadata,
+            etag: None,
+            async_operation: Some(operation),
+        }
+    }
 }
 
 /// The status, the metadata (or an error object), and the `ETag` when the document is still there.
@@ -312,31 +384,31 @@ fn answer(
     target: &str,
     body: &Value,
     if_match: Option<&str>,
-) -> (u16, Value, Option<String>) {
+) -> FakeReply {
     match method {
         "GET" => {
             let key = resolve_get_key(&state.docs, target);
-            let Some(doc) = state.docs.get_mut(&key) else {
-                return not_found();
-            };
-            let etag = doc.etag.then(|| tag(doc.version));
-            let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
-            (200, body, etag)
+            if let Some(doc) = state.docs.get_mut(&key) {
+                let etag = doc.etag.then(|| tag(doc.version));
+                let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+                return FakeReply::sync(200, body, etag);
+            }
+            if let Some(snapshots) = list_volume_snapshots(&state.docs, target) {
+                return FakeReply::sync(200, snapshots, None);
+            }
+            not_found()
         }
         "DELETE" => state
             .docs
             .remove(&canonical_target(target))
-            .map_or_else(not_found, |_| (200, Value::Null, None)),
+            .map_or_else(not_found, |_| FakeReply::sync(200, Value::Null, None)),
         "POST" => create(state, target, body),
         "PUT" | "PATCH" => write(state, method, target, body, if_match),
-        _ => (400, json!({"error": "method"}), None),
+        _ => FakeReply::sync(400, json!({"error": "method"}), None),
     }
 }
 
-fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<String>) {
-    let Some(name) = body["name"].as_str() else {
-        return (400, json!({"error": "no name"}), None);
-    };
+fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
     let (collection, raw_query) = target
         .split_once('?')
         .map_or((target, ""), |(path, query)| (path, query));
@@ -345,6 +417,39 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     } else {
         format!("?{raw_query}")
     };
+    if custom_volume_document(collection)
+        && body.get("migration").and_then(Value::as_bool) == Some(true)
+    {
+        if let Some((status, error)) = &state.volume_migration_refuse {
+            return FakeReply::sync(*status, json!({"error": error}), None);
+        }
+        if !state.docs.contains_key(&canonical_target(target)) {
+            return not_found();
+        }
+        state.next_op += 1;
+        let id = format!("00000000-0000-0000-0000-{:012x}", state.next_op);
+        let operation = format!("/1.0/operations/{id}");
+        let wait_body = match &state.volume_migration_error {
+            Some(err) => json!({"id": id, "status": "Failure", "status_code": 400, "err": err}),
+            None => json!({"id": id, "status": "Success", "status_code": 200, "err": ""}),
+        };
+        state.docs.insert(
+            format!("{operation}/wait"),
+            Doc {
+                body: wait_body,
+                version: 1,
+                etag: false,
+                next_get: None,
+            },
+        );
+        return FakeReply::async_op(
+            operation,
+            json!({"id": id, "class": "task", "status": "Running", "status_code": 103}),
+        );
+    }
+    let Some(name) = body["name"].as_str() else {
+        return FakeReply::sync(400, json!({"error": "no name"}), None);
+    };
     let rename = snapshot_segment(collection)
         .map(|segment| (segment, encode(&encode(name))))
         .or_else(|| volume_snapshot_segment(collection).map(|segment| (segment, encode(name))));
@@ -352,14 +457,39 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         let prefix = &collection[..collection.len() - segment.len()];
         let destination = format!("{prefix}{name_encoded}{query}");
         if state.docs.contains_key(&destination) {
-            return (409, json!({"error": "snapshot exists"}), None);
+            return FakeReply::sync(409, json!({"error": "snapshot exists"}), None);
         }
         let Some(mut found) = state.docs.remove(&canonical_target(target)) else {
             return not_found();
         };
         found.body["name"] = json!(name);
         state.docs.insert(destination, found);
-        return (200, Value::Null, None);
+        return FakeReply::sync(200, Value::Null, None);
+    }
+    if custom_volume_collection(collection) && body["source"]["type"].as_str() == Some("copy") {
+        let Some(source_pool) = body["source"]["pool"].as_str().filter(|s| !s.is_empty()) else {
+            return FakeReply::sync(400, json!({"error": "missing source pool"}), None);
+        };
+        let Some(source_name) = body["source"]["name"].as_str().filter(|s| !s.is_empty()) else {
+            return FakeReply::sync(400, json!({"error": "missing source name"}), None);
+        };
+        let source_key = if let Some((vol, snap)) = source_name.split_once('/') {
+            format!(
+                "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}{query}",
+                encode(source_pool),
+                encode(vol),
+                encode(snap),
+            )
+        } else {
+            format!(
+                "/1.0/storage-pools/{}/volumes/custom/{}{query}",
+                encode(source_pool),
+                encode(source_name),
+            )
+        };
+        if !state.docs.contains_key(&source_key) {
+            return not_found();
+        }
     }
     // An instance snapshot is stored under the JSON name. The path key is that name encoded twice:
     // Incus unescapes the snapshot segment twice, and the encoded URL is not the snapshot's name.
@@ -370,7 +500,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     };
     let key = format!("{collection}/{encoded}{query}");
     if state.docs.contains_key(&key) {
-        return (409, json!({"error": "already exists"}), None);
+        return FakeReply::sync(409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
     if collection == "/1.0/instances" && body["source"]["type"] == "image" {
@@ -419,7 +549,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
             next_get: None,
         },
     );
-    (200, stored, None)
+    FakeReply::sync(200, stored, None)
 }
 
 fn write(
@@ -428,13 +558,13 @@ fn write(
     target: &str,
     body: &Value,
     if_match: Option<&str>,
-) -> (u16, Value, Option<String>) {
+) -> FakeReply {
     let target = canonical_target(target);
     let Some(doc) = state.docs.get(&target) else {
         return not_found();
     };
     if if_match != Some(tag(doc.version).as_str()) {
-        return (412, json!({"error": "etag"}), None);
+        return FakeReply::sync(412, json!({"error": "etag"}), None);
     }
     let version = doc.version + 1;
     let mut stored = doc.body.clone();
@@ -492,7 +622,7 @@ fn write(
             }
         }
     }
-    (200, stored, Some(tag(version)))
+    FakeReply::sync(200, stored, Some(tag(version)))
 }
 
 /// One storage pool document, not the collection and not a sub-resource such as `/resources`.
@@ -599,6 +729,56 @@ fn volume_snapshot_segment(path: &str) -> Option<&str> {
     (!segment.is_empty() && !segment.contains('/')).then_some(segment)
 }
 
+/// `/1.0/storage-pools/<pool>/volumes/custom`, the collection a custom volume create or copy posts to.
+fn custom_volume_collection(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/1.0/storage-pools/") else {
+        return false;
+    };
+    let Some((pool, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    !pool.is_empty() && tail == "volumes/custom"
+}
+
+/// `/1.0/storage-pools/<pool>/volumes/custom/<volume>`, one custom volume document.
+fn custom_volume_document(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/1.0/storage-pools/") else {
+        return false;
+    };
+    let Some((pool, after_pool)) = rest.split_once("/volumes/custom/") else {
+        return false;
+    };
+    !pool.is_empty() && !after_pool.is_empty() && !after_pool.contains('/')
+}
+
+/// Lists stored snapshot URLs for `GET /1.0/storage-pools/<pool>/volumes/custom/<vol>/snapshots`.
+fn list_volume_snapshots(docs: &BTreeMap<String, Doc>, target: &str) -> Option<Value> {
+    let (path, query) = split_query(target);
+    let volume_path = path.strip_suffix("/snapshots")?;
+    if !custom_volume_document(volume_path) {
+        return None;
+    }
+    let query_suffix = query.map_or_else(String::new, |q| format!("?{q}"));
+    let volume_key = format!("{volume_path}{query_suffix}");
+    let prefix = format!("{path}/");
+    let urls: Vec<String> = docs
+        .keys()
+        .filter_map(|key| {
+            let (doc_path, doc_query) = split_query(key);
+            if doc_query != query {
+                return None;
+            }
+            let segment = doc_path.strip_prefix(&prefix)?;
+            (!segment.is_empty() && !segment.contains('/')).then(|| doc_path.to_owned())
+        })
+        .collect();
+    if docs.contains_key(&volume_key) || !urls.is_empty() {
+        Some(json!(urls))
+    } else {
+        None
+    }
+}
+
 /// `/1.0/instances/<instance>/snapshots`, the collection a snapshot create posts to.
 fn instance_snapshot_collection(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/1.0/instances/") else {
@@ -642,6 +822,6 @@ fn query_unescape(input: &str) -> Option<String> {
     percent_decode(&input.replace('+', " "))
 }
 
-fn not_found() -> (u16, Value, Option<String>) {
-    (404, json!({"error": "not found"}), None)
+fn not_found() -> FakeReply {
+    FakeReply::sync(404, json!({"error": "not found"}), None)
 }

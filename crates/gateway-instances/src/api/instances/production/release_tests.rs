@@ -336,6 +336,79 @@ async fn parallel_deploys_on_one_node_respect_the_reservations(app: Application)
     assert_eq!(done["status"], "succeeded", "{done}");
 }
 
+/// A single split-deploy Operation can hold independent capacity reservations on both its build
+/// worker node and its web node, and `cdb::free` clears both rows together.
+#[laravel::test(app = release_agent)]
+async fn one_operation_can_reserve_capacity_on_multiple_nodes(app: Application) {
+    let s = state(&app).await;
+    nodes(s.bus.agent().unwrap()).await;
+    let op = crate::operations::record("prod", "instance.deploy", json!({"instance_id": 77}))
+        .await
+        .unwrap();
+    let op_id = op.id.to_string();
+    let worker_held = Held {
+        ram: 2 * GIB,
+        pool: 3 * GIB,
+    };
+    let web_held = Held {
+        ram: 256 << 20,
+        pool: GIB,
+    };
+    let now = Utc::now();
+
+    cdb::reserve(&op_id, "worker-1", 77, worker_held, now)
+        .await
+        .unwrap();
+    cdb::reserve(&op_id, "web-1", 77, web_held, now)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cdb::of_node(&op_id, "worker-1").await.unwrap(),
+        Some(worker_held)
+    );
+    assert_eq!(cdb::of_node(&op_id, "web-1").await.unwrap(), Some(web_held));
+    assert_eq!(
+        cdb::others("worker-1", "other-op").await.unwrap(),
+        worker_held
+    );
+    assert_eq!(cdb::others("web-1", "other-op").await.unwrap(), web_held);
+    assert_eq!(
+        cdb::others("worker-1", &op_id).await.unwrap(),
+        Held::default()
+    );
+
+    // Updating one node's reservation preserves the other node's row.
+    let updated_web = Held {
+        ram: 512 << 20,
+        pool: 2 * GIB,
+    };
+    cdb::reserve(&op_id, "web-1", 77, updated_web, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        cdb::of_node(&op_id, "worker-1").await.unwrap(),
+        Some(worker_held)
+    );
+    assert_eq!(
+        cdb::of_node(&op_id, "web-1").await.unwrap(),
+        Some(updated_web)
+    );
+
+    // Freeing the Operation releases all per-node reservations.
+    cdb::free(&op_id).await.unwrap();
+    assert_eq!(cdb::of_node(&op_id, "worker-1").await.unwrap(), None);
+    assert_eq!(cdb::of_node(&op_id, "web-1").await.unwrap(), None);
+    assert_eq!(
+        cdb::others("worker-1", "other-op").await.unwrap(),
+        Held::default()
+    );
+    assert_eq!(
+        cdb::others("web-1", "other-op").await.unwrap(),
+        Held::default()
+    );
+}
+
 /// Before its first release a production Instance has no container: Process and Schedule changes are recorded and the
 /// first release installs them. Once a release serves, each change goes to the live release.
 #[laravel::test(app = release_agent)]

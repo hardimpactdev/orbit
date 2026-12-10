@@ -12,14 +12,17 @@ test-util = ["dep:tempfile"]
 [dependencies]
 regex.workspace = true
 rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile = { workspace = true, optional = true }
 uuid.workspace = true
 # The exec websockets of the node's own Incus (local.rs): output stays in memory, never in a log file.
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tempfile.workspace = true
 
 [lints]

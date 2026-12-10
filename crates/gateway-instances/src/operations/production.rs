@@ -57,6 +57,8 @@ const GIB: u64 = 1024 * MIB;
 /// Minimum free headroom reserved on the production release pool (128 MiB), so small file-backed
 /// pools (such as 1 GiB) stay usable while larger pools reserve 10%.
 const MIN_POOL_HEADROOM: u64 = 128 * MIB;
+/// RAM headroom reserved on an artifact-receiving web node during a split deploy (256 MiB).
+const WEB_RAM_HEADROOM: u64 = 256 * MIB;
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
 
@@ -380,7 +382,11 @@ async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), 
         json!({"instance_id": i.id}),
     )
     .await?;
-    if cdb::of(operation).await.map_err(db_err)?.is_some() {
+    if cdb::of_node(operation, &i.node)
+        .await
+        .map_err(db_err)?
+        .is_some()
+    {
         return Ok(());
     }
     let figures = serde_json::from_value(figures).map_err(|e| {
@@ -389,7 +395,7 @@ async fn reserve(state: &AppState, i: &Instance, operation: &str) -> Result<(), 
             format_args!("invalid node measurements: {e}"),
         )
     })?;
-    let need = need(&figures)?;
+    let need = need_build(&figures)?;
     let others = cdb::others(&i.node, operation).await.map_err(db_err)?;
     admit(&need, others)?;
     let held = Held {
@@ -585,19 +591,26 @@ fn held(memory: Option<Memory>) -> Result<(u64, u64), JobError> {
 
 /// What a deploy needs on its node and what the node has free, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Need {
-    ram: u64,
-    disk: u64,
-    available_ram: u64,
-    available_pool: u64,
+pub struct Need {
+    pub ram: u64,
+    pub disk: u64,
+    pub available_ram: u64,
+    pub available_pool: u64,
 }
 
-/// What a release needs before a deploy, from what the node measured: live keeps serving while preparation and a
-/// candidate run beside it, each holding what the release really holds (the larger of live's and preparation's resident
-/// memory and swap), plus the live release's swapped-out memory and 1 GiB of headroom. Preparation's resident
-/// charge is already out of the node's free memory. The pool takes the release plus a tenth of the pool
-/// (at least 128 MiB).
-fn need(f: &Capacity) -> Result<Need, JobError> {
+fn pool_need(f: &Capacity) -> u64 {
+    let total = f.pool.total;
+    let release = f.live_build_bytes.unwrap_or(0);
+    release.saturating_add(MIN_POOL_HEADROOM.max(total / 10))
+}
+
+/// What a single-node or build-worker release needs before a deploy, from what the node measured:
+/// live keeps serving while preparation and a candidate run beside it, each holding what the
+/// release really holds (the larger of live's and preparation's resident memory and swap), plus
+/// the live release's swapped-out memory and 1 GiB of build headroom. Preparation's resident
+/// charge is already out of the node's free memory. The pool takes the release plus a tenth of the
+/// pool (at least 128 MiB).
+pub fn need_build(f: &Capacity) -> Result<Need, JobError> {
     let (prep_resident, prep_swap) = held(f.preparation)?;
     let (live_resident, live_swap) = held(f.live)?;
     let working = prep_resident
@@ -608,13 +621,27 @@ fn need(f: &Capacity) -> Result<Need, JobError> {
         .saturating_sub(prep_resident)
         .saturating_add(live_swap)
         .saturating_add(GIB);
-    let total = f.pool.total;
-    let release = f.live_build_bytes.unwrap_or(0);
     Ok(Need {
         ram,
-        disk: release.saturating_add(MIN_POOL_HEADROOM.max(total / 10)),
+        disk: pool_need(f),
         available_ram: f.mem_available,
-        available_pool: total.saturating_sub(f.pool.used),
+        available_pool: f.pool.total.saturating_sub(f.pool.used),
+    })
+}
+
+/// What an artifact-receiving web node needs during a split deploy: no preparation or build runs
+/// on the web node, only the new candidate alongside the live container, so RAM needs
+/// `live_resident + live_swap + 256 MiB` and the pool keeps the `max(128 MiB, 10%)` floor.
+pub fn need_web(f: &Capacity) -> Result<Need, JobError> {
+    let (live_resident, live_swap) = held(f.live)?;
+    let ram = live_resident
+        .saturating_add(live_swap)
+        .saturating_add(WEB_RAM_HEADROOM);
+    Ok(Need {
+        ram,
+        disk: pool_need(f),
+        available_ram: f.mem_available,
+        available_pool: f.pool.total.saturating_sub(f.pool.used),
     })
 }
 
@@ -639,7 +666,12 @@ fn admit(n: &Need, reserved: Held) -> Result<(), JobError> {
 
 #[cfg(test)]
 fn capacity(f: &Capacity) -> Result<(), JobError> {
-    admit(&need(f)?, Held::default())
+    admit(&need_build(f)?, Held::default())
+}
+
+#[cfg(test)]
+fn capacity_web(f: &Capacity) -> Result<(), JobError> {
+    admit(&need_web(f)?, Held::default())
 }
 
 #[cfg(test)]
@@ -684,7 +716,7 @@ mod tests {
     #[test]
     fn a_running_live_counts_its_resident_memory_without_file_cache() {
         let live = Some(memory(5 * GIB, GIB, 2 * GIB, 0));
-        let n = need(&figures(live, 10)).unwrap();
+        let n = need_build(&figures(live, 10)).unwrap();
         assert_eq!(n.ram, 5 * GIB);
         capacity(&figures(live, 10)).unwrap();
         capacity(&figures(live, 5)).unwrap();
@@ -710,14 +742,14 @@ mod tests {
     #[test]
     fn swap_counts_and_a_running_preparation_is_not_counted_twice() {
         let mut f = figures(Some(memory(GIB, 0, 0, GIB)), 0);
-        assert_eq!(need(&f).unwrap().ram, 6 * GIB);
+        assert_eq!(need_build(&f).unwrap().ram, 6 * GIB);
         f.live = Some(memory(GIB, 0, 0, 0));
         f.preparation = Some(memory(3 * GIB, 0, 0, 0));
         // 2 × 3 GiB + 1 GiB − 3 GiB already resident.
-        assert_eq!(need(&f).unwrap().ram, 4 * GIB);
+        assert_eq!(need_build(&f).unwrap().ram, 4 * GIB);
         // A frozen preparation whose non-file resident RAM reclaimed to 0 still counts its swapped memory.
         f.preparation = Some(memory(0, 0, 0, 2 * GIB));
-        assert_eq!(need(&f).unwrap().ram, 5 * GIB);
+        assert_eq!(need_build(&f).unwrap().ram, 5 * GIB);
     }
 
     #[test]
@@ -746,7 +778,7 @@ mod tests {
         };
 
         // 1 GiB pool: 10% is 102.4 MiB -> clamped to 128 MiB floor (~896 MiB usable).
-        let n_1g = need(&with_pool(GIB, 0, None)).unwrap();
+        let n_1g = need_build(&with_pool(GIB, 0, None)).unwrap();
         assert_eq!(n_1g.disk, 128 * MIB);
         capacity(&with_pool(GIB, 896 * MIB, None)).unwrap();
         let err = capacity(&with_pool(GIB, 896 * MIB + 1, None)).unwrap_err();
@@ -756,27 +788,89 @@ mod tests {
             "{err}"
         );
         // 1 GiB pool with a 256 MiB release needs 256 + 128 = 384 MiB free.
-        let n_1g_rel = need(&with_pool(GIB, 0, Some(256 * MIB))).unwrap();
+        let n_1g_rel = need_build(&with_pool(GIB, 0, Some(256 * MIB))).unwrap();
         assert_eq!(n_1g_rel.disk, 384 * MIB);
 
         // 5 GiB pool: 10% is 512 MiB (> 128 MiB floor).
-        let n_5g = need(&with_pool(5 * GIB, 0, None)).unwrap();
+        let n_5g = need_build(&with_pool(5 * GIB, 0, None)).unwrap();
         assert_eq!(n_5g.disk, 512 * MIB);
         capacity(&with_pool(5 * GIB, 5 * GIB - 512 * MIB, None)).unwrap();
         capacity(&with_pool(5 * GIB, 5 * GIB - 512 * MIB + 1, None)).unwrap_err();
 
         // 10 GiB pool: 10% is 1 GiB (unchanged).
-        assert_eq!(need(&with_pool(10 * GIB, 0, None)).unwrap().disk, GIB);
+        assert_eq!(need_build(&with_pool(10 * GIB, 0, None)).unwrap().disk, GIB);
 
         // 20 GiB pool: 10% is 2 GiB (unchanged).
-        assert_eq!(need(&with_pool(20 * GIB, 0, None)).unwrap().disk, 2 * GIB);
+        assert_eq!(
+            need_build(&with_pool(20 * GIB, 0, None)).unwrap().disk,
+            2 * GIB
+        );
+    }
+
+    #[test]
+    fn web_node_admission_fits_small_host_and_rejects_tight_host() {
+        // 1.8 GiB / 2 GiB host with 808 MiB MemAvailable and a 160 MiB live web container
+        // (plus 64 MiB reclaimable file cache) on a 5 GiB release pool.
+        let small_web = Capacity {
+            mem_available: 808 * MIB,
+            pool: orbit_proto::production::Pool {
+                total: 5 * GIB,
+                used: 2 * GIB,
+            },
+            preparation: None,
+            live: Some(memory(224 * MIB, 40 * MIB, 24 * MIB, 0)),
+            live_build_bytes: Some(256 * MIB),
+        };
+        let web = need_web(&small_web).unwrap();
+        // 160 MiB live resident + 0 swap + 256 MiB web headroom = 416 MiB.
+        assert_eq!(web.ram, 416 * MIB);
+        // 256 MiB release + 10% of 5 GiB (512 MiB) = 768 MiB.
+        assert_eq!(web.disk, 768 * MIB);
+        capacity_web(&small_web).unwrap();
+        // The same small host would be rejected under full build admission (2×160 MiB + 1 GiB = 1344 MiB).
+        assert!(capacity(&small_web).is_err());
+
+        // Live swap is included in the web node working set.
+        let mut with_swap = small_web;
+        with_swap.live = Some(memory(120 * MIB, 0, 0, 40 * MIB));
+        assert_eq!(need_web(&with_swap).unwrap().ram, 416 * MIB);
+        capacity_web(&with_swap).unwrap();
+
+        // Tight host (< live + 256 MiB) is rejected cleanly.
+        let mut tight = small_web;
+        tight.mem_available = 416 * MIB - 1;
+        let err = capacity_web(&tight).unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "deployment.node_capacity: ram needs {} bytes, {} unreserved",
+                416 * MIB,
+                416 * MIB - 1
+            )
+        );
+
+        // First deploy on an empty web node needs only 256 MiB RAM headroom + pool floor.
+        let first = Capacity {
+            mem_available: 256 * MIB,
+            pool: orbit_proto::production::Pool {
+                total: GIB,
+                used: 0,
+            },
+            preparation: None,
+            live: None,
+            live_build_bytes: None,
+        };
+        let n_first = need_web(&first).unwrap();
+        assert_eq!(n_first.ram, 256 * MIB);
+        assert_eq!(n_first.disk, 128 * MIB);
+        capacity_web(&first).unwrap();
     }
 
     /// Two deploys on one node: the second counts what the first reserved, so together they never overcommit it.
     #[test]
     fn a_second_deploy_counts_the_firsts_reservation() {
         // 4 GiB free; a first release needs 1 GiB of headroom.
-        let n = need(&figures(None, 4)).unwrap();
+        let n = need_build(&figures(None, 4)).unwrap();
         assert_eq!(n.ram, GIB);
         admit(&n, Held::default()).unwrap();
         admit(
@@ -804,7 +898,7 @@ mod tests {
         );
         let mut full = figures(None, 64);
         full.pool.used = 80 * GIB;
-        let n = need(&full).unwrap();
+        let n = need_build(&full).unwrap();
         admit(
             &n,
             Held {

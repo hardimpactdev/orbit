@@ -17,10 +17,27 @@ fn bytes(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-/// The reservation of Operation `operation`, when it made one.
+/// The reservation of Operation `operation`, when it made one (first matching row for single-node callers).
 pub async fn of(operation: &str) -> Result<Option<Held>> {
     sql("SELECT ram, pool FROM capacity_reservations WHERE operation_id = ?1")?
         .bind(operation)
+        .select()
+        .await?
+        .first()
+        .map(|r| -> Result<Held> {
+            Ok(Held {
+                ram: bytes(r.try_get(0)?),
+                pool: bytes(r.try_get(1)?),
+            })
+        })
+        .transpose()
+}
+
+/// The reservation of Operation `operation` on a specific `node`, when it made one.
+pub async fn of_node(operation: &str, node: &str) -> Result<Option<Held>> {
+    sql("SELECT ram, pool FROM capacity_reservations WHERE operation_id = ?1 AND node = ?2")?
+        .bind(operation)
+        .bind(node)
         .select()
         .await?
         .first()
