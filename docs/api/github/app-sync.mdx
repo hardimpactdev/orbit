@@ -21,6 +21,8 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/sync" \
 - **Failure handling**: Any GitHub error, malformed row, foreign `app_id`, duplicate ID, or list exceeding 10 full pages fails the entire read with `503 github.unavailable` and keeps the previous stored installation list and `observed_at` intact.
 - **Success (`200 OK`)**: Stores the installation list with the current UTC `observed_at` (if the App is still stored) and returns `{ "data": ... }` with `installations_status: "current"` and no secrets.
 
+The Gateway also requests `GET /app` to refresh the observed webhook subscriptions. If that request fails, the Gateway keeps its last subscription observation.
+
 ## Flow
 
 <div className="flow-at" data-chart="github/app-sync"></div>

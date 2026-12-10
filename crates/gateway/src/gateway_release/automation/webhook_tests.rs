@@ -68,6 +68,14 @@ async fn production(s: &TestState, merge_check: Option<&str>) -> i64 {
         .unwrap();
     idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    let events: Vec<_> = db::github::AUTO_DEPLOY_EVENTS
+        .iter()
+        .map(|event| (*event).to_owned())
+        .collect();
+    db::github::observe_webhook_events(77, Some(&events))
+        .await
+        .unwrap();
+
     id
 }
 
@@ -142,7 +150,6 @@ async fn signed_push_queues_only_a_matching_branch_and_repository(app: Applicati
     let duplicate = signed(&app, "main", "push", REPO, payload).await;
     assert_eq!(duplicate.0, StatusCode::OK);
     assert_eq!(duplicate.1["data"]["handled"], "duplicate");
-    time::pause();
     assert!(wake.run_notified(&s).await);
     assert_admitted(id).await;
 }
@@ -295,7 +302,7 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
     }
 
     time::pause();
-    let op = tick(
+    let op = tick_gateway(
         &s,
         || Some(LIVE.into()),
         async |live, _| {
@@ -333,15 +340,45 @@ async fn setting_and_clearing_the_webhook_switches_worker_modes(app: Application
     let deploy = app.resolve::<AutoDeployWake>().await;
     let release = super::super::service().await.unwrap();
     store_app(TEST_KEY).await;
-    assert!(!gdb::webhook_configured().await.unwrap());
+    let release_ready = async || {
+        gdb::webhook_events_ready(gdb::RELEASE_EVENTS)
+            .await
+            .unwrap()
+    };
+    let deploy_ready = async || {
+        gdb::webhook_events_ready(gdb::AUTO_DEPLOY_EVENTS)
+            .await
+            .unwrap()
+    };
+    assert!(!release_ready().await && !deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 
     gdb::set_webhook(77, SECRET, "hooks.example.com", 1, Utc::now())
         .await
         .unwrap();
-    let configured = gdb::webhook_configured().await.unwrap();
-    assert!(configured);
+    assert!(!release_ready().await && !deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&[])).await.unwrap();
+    assert!(!release_ready().await && !deploy_ready().await);
+    let events = |events: &[&str]| {
+        events
+            .iter()
+            .map(|event| (*event).to_owned())
+            .collect::<Vec<_>>()
+    };
+    gdb::observe_webhook_events(77, Some(&events(gdb::RELEASE_EVENTS)))
+        .await
+        .unwrap();
+    assert!(release_ready().await && !deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&events(gdb::AUTO_DEPLOY_EVENTS)))
+        .await
+        .unwrap();
+    assert!(!release_ready().await && deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&events(gdb::DEPLOYMENT_EVENTS)))
+        .await
+        .unwrap();
+    let configured = release_ready().await;
+    assert!(configured && deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 
@@ -355,8 +392,8 @@ async fn setting_and_clearing_the_webhook_switches_worker_modes(app: Application
 
     let (status, result) = call(&s, Method::DELETE, "/api/v1/github/app/webhook", None).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    let configured = gdb::webhook_configured().await.unwrap();
-    assert!(!configured);
+    let configured = release_ready().await;
+    assert!(!configured && !deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 

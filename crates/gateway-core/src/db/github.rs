@@ -10,6 +10,20 @@ use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
 /// The only public path on a managed GitHub webhook Route.
 pub const WEBHOOK_PATH: &str = "/api/v1/github/webhook";
 
+/// Subscriptions needed by each worker and by the App readiness view.
+pub const RELEASE_EVENTS: &[&str] = &["check_suite", "check_run", "release"];
+pub const AUTO_DEPLOY_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status"];
+pub const DEPLOYMENT_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status", "release"];
+
+/// Events GitHub has yet to confirm for this worker.
+pub fn missing_events<'a>(observed: Option<&[String]>, required: &'a [&str]) -> Vec<&'a str> {
+    required
+        .iter()
+        .copied()
+        .filter(|event| !observed.is_some_and(|events| events.iter().any(|e| e == event)))
+        .collect()
+}
+
 /// Who owns the App registration on GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +70,7 @@ pub struct App {
     pub webhook_domain: Option<String>,
     pub webhook_route_id: Option<i64>,
     pub webhook_configured_at: Option<DateTime<Utc>>,
+    pub webhook_events: Option<Vec<String>>,
     pub installations: Option<Vec<Installation>>,
     pub observed_at: Option<DateTime<Utc>>,
 }
@@ -87,7 +102,7 @@ pub enum RepositorySelection {
     Selected,
 }
 
-const APP_COLUMNS: &str = "SELECT app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, installations, observed_at, webhook_domain, webhook_route_id, webhook_configured_at FROM github_app WHERE id = 1";
+const APP_COLUMNS: &str = "SELECT app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, installations, observed_at, webhook_domain, webhook_route_id, webhook_configured_at, webhook_events FROM github_app WHERE id = 1";
 
 fn app_row(r: &Row) -> Result<App> {
     let installations = r
@@ -113,6 +128,7 @@ fn app_row(r: &Row) -> Result<App> {
         webhook_domain: r.try_get(10)?,
         webhook_route_id: r.try_get(11)?,
         webhook_configured_at: opt_time(r, 12)?,
+        webhook_events: decode_events(r.try_get(13)?)?,
     })
 }
 
@@ -126,14 +142,50 @@ pub async fn app() -> Result<Option<App>> {
         .transpose()
 }
 
-/// Whether workers can rely on signed deliveries, without reading either App credential.
-pub async fn webhook_configured() -> Result<bool> {
-    Ok(
-        sql("SELECT 1 FROM github_app WHERE id = 1 AND webhook_secret IS NOT NULL")?
-            .scalar::<i64>()
+fn decode_events(stored: Option<String>) -> Result<Option<Vec<String>>> {
+    stored
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("GitHub App webhook events: {e}")))
+}
+
+fn encode_events(events: Option<&[String]>) -> Result<Option<String>> {
+    events
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("GitHub App webhook events: {e}")))
+}
+
+/// Whether a signing secret and every required subscription are present.
+pub async fn webhook_events_ready(required: &[&str]) -> Result<bool> {
+    let Some(row) =
+        sql("SELECT webhook_events FROM github_app WHERE id = 1 AND webhook_secret IS NOT NULL")?
+            .select_one()
             .await?
-            .is_some(),
-    )
+    else {
+        return Ok(false);
+    };
+    let events = decode_events(row.try_get(0)?)?;
+    Ok(events.is_some() && missing_events(events.as_deref(), required).is_empty())
+}
+
+/// Updates the App's observed subscriptions and wakes workers when their input changes.
+pub async fn observe_webhook_events(app_id: i64, events: Option<&[String]>) -> Result<()> {
+    let stored = encode_events(events)?;
+    crate::db::transaction(async |_| {
+        let changed = sql("UPDATE github_app SET webhook_events = ?2
+          WHERE id = 1 AND app_id = ?1 AND webhook_events IS NOT ?2")?
+        .bind(app_id)
+        .bind(stored)
+        .update()
+        .await?;
+        if changed != 0 {
+            wake_webhook_workers().await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn wake_webhook_workers() -> Result<()> {
@@ -153,6 +205,7 @@ pub async fn insert_app(
     identity: &Identity,
     private_key: &str,
     webhook_secret: Option<&str>,
+    webhook_events: Option<&[String]>,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let key = encrypt(private_key.to_owned()).await?;
@@ -160,12 +213,13 @@ pub async fn insert_app(
         Some(s) => Some(encrypt(s.to_owned()).await?),
         None => None,
     };
+    let events = encode_events(webhook_events)?;
     crate::db::transaction(async |_| {
         if app().await?.is_some() {
             return Ok(false);
         }
-        sql("INSERT INTO github_app (id, app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?
+        sql("INSERT INTO github_app (id, app_id, slug, name, owner, owner_type, url, private_key, webhook_secret, webhook_events, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?
         .bind(identity.app_id)
         .bind(&identity.slug)
         .bind(&identity.name)
@@ -174,6 +228,7 @@ pub async fn insert_app(
         .bind(&identity.url)
         .bind(&key)
         .bind(&secret)
+        .bind(events)
         .bind(ts(now))
         .update()
         .await?;
@@ -432,7 +487,7 @@ mod tests {
             url: "https://github.com/apps/orbit".into(),
         };
         assert!(
-            insert_app(&identity, "fixture-key", Some("fixture-secret"), now)
+            insert_app(&identity, "fixture-key", Some("fixture-secret"), None, now)
                 .await
                 .unwrap()
         );

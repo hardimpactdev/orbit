@@ -493,7 +493,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Shows whether automatic Gateway releases are enabled or paused, the serving release, and the last check. Automation starts disabled. Once enabled and unpaused, the Gateway checks up to 20 first-parent commits on main every five minutes and submits the newest eligible green commit with a published Gateway asset to the native updater. The serving commit must be an ancestor of the candidate. A commit whose latest release failed is skipped. The source defaults to `hardimpactdev/orbit` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. The native updater verifies the binary against its SHA-256 checksum.",
+        "description": "Shows automatic release controls, the serving Gateway commit, the last source check, and fleet rollout status. Automation starts disabled. When enabled and unpaused, it checks first-parent commits on main for green builds on startup and relevant webhook events. It checks every five minutes when release webhook subscriptions are missing or unknown, or when no signing secret is stored. The source defaults to `hardimpactdev/orbit` and the check defaults to `Required checks`. Override them with `ORBIT_GATEWAY_RELEASE_REPOSITORY` and `ORBIT_GATEWAY_RELEASE_CHECK`. The GitHub App needs contents and checks read access. After a Gateway release verifies, automation runs a full fleet converge. A newer green Agent build can also trigger a normal fleet converge on its own.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"
@@ -511,7 +511,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Turns automatic Gateway releases on. A pause holds until resume.",
+        "description": "Enables automatic Gateway releases and fleet rollouts. A pause holds until resume.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"
@@ -529,7 +529,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Turns automatic Gateway releases off. A release already admitted continues.",
+        "description": "Disables automatic Gateway releases and fleet rollouts. An admitted Operation continues.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"
@@ -547,7 +547,7 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Clears the pause caused by a failed or switched-back release, a rollback, or a manual deploy of an older commit. A manual deploy also pauses automation if GitHub cannot determine whether it pins an older commit. The enabled setting controls whether checks run.",
+        "description": "Clears the pause caused by a failed fleet rollout, a failed or switched-back Gateway release, a rollback, or a manual deploy of an older commit. A manual deploy also pauses automation if GitHub cannot determine whether it pins an older commit. The enabled setting controls whether checks run.",
         "responses": {
           "200": {
             "$ref": "#/components/responses/GatewayReleaseAutomation"
@@ -9274,7 +9274,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Reads the App's installations from GitHub with an App JWT, stores them and answers like show. When GitHub fails the last list stays.",
+        "description": "Reads and stores the App's installations and refreshes the observed webhook subscriptions with an App JWT. Returns the same public view as github:app:show. Failed reads leave the previous observation in place.",
         "responses": {
           "200": {
             "description": "The App's public state; never the key, the webhook secret, or a token.",
@@ -21714,7 +21714,8 @@
           "last_tick",
           "branch_head",
           "branch",
-          "check"
+          "check",
+          "fleet"
         ],
         "properties": {
           "enabled": {
@@ -21772,6 +21773,117 @@
           },
           "check": {
             "type": "string"
+          },
+          "fleet": {
+            "$ref": "#/components/schemas/GatewayFleetRollout"
+          }
+        }
+      },
+      "GatewayFleetRollout": {
+        "type": "object",
+        "required": [
+          "last_rolled_out_gateway_sha",
+          "last_rolled_out_agent_sha",
+          "latest"
+        ],
+        "properties": {
+          "last_rolled_out_gateway_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "last_rolled_out_agent_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewayFleetRolloutAttempt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "GatewayFleetRolloutAttempt": {
+        "type": "object",
+        "required": [
+          "status",
+          "operation_id",
+          "gateway_sha",
+          "agent_sha",
+          "nodes",
+          "started_at",
+          "finished_at",
+          "error_code",
+          "message"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "busy",
+              "running",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The admitted node.converge Operation, when available."
+          },
+          "gateway_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "agent_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target Nodes in canary selection order."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -21791,6 +21903,7 @@
             "type": "string",
             "enum": [
               "release_failed",
+              "fleet_rollout_failed",
               "rollback",
               "manual_deploy"
             ]
@@ -21800,7 +21913,11 @@
             "format": "date-time"
           },
           "record": {
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Gateway release record ID. Null for a fleet rollout pause."
           },
           "release": {
             "type": "string",
@@ -26536,6 +26653,9 @@
           "url",
           "settings_url",
           "webhook_configured",
+          "events",
+          "webhook_events_ok",
+          "missing_events",
           "webhook_domain",
           "webhook_url",
           "webhook_route_id",
@@ -26597,6 +26717,27 @@
           "webhook_configured": {
             "type": "boolean",
             "description": "Whether the Gateway stores an encrypted webhook secret for verifying deliveries."
+          },
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "GitHub App event subscriptions. Null until observed."
+          },
+          "webhook_events_ok": {
+            "type": "boolean",
+            "description": "Whether the observed subscriptions include every automatic deployment and release event."
+          },
+          "missing_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Required subscriptions absent or unobserved, from push, check_suite, check_run, status, and release."
           },
           "webhook_domain": {
             "type": [

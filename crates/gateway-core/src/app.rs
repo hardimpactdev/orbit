@@ -20,6 +20,16 @@ laravel::db::migrations!(fn gateway_migrations = "database/migrations");
 )]
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 pub mod schema_migration;
+/// Adds the optional GitHub App webhook subscription observation.
+pub const ADD_WEBHOOK_EVENTS: &str = "ALTER TABLE github_app ADD COLUMN webhook_events TEXT";
+
+/// Fleet history kept across an explicit Gateway database restore.
+pub const CREATE_FLEET_ROLLOUT: &str = "CREATE TABLE IF NOT EXISTS gateway_fleet_rollout (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_rolled_out_gateway_sha TEXT,
+    last_rolled_out_agent_sha TEXT,
+    latest TEXT
+);";
 
 /// The name of the Gateway's SQLite connection, the default one.
 const CONNECTION: &str = "gateway";

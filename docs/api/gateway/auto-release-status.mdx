@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/gateway/release-automation"
 description: "Show automatic Gateway release status."
 ---
 
-Inspect whether automatic Gateway releases are enabled, paused after a failure, or disabled.
+Inspect whether [automatic releases and fleet rollouts](/concepts/fleet-releases) are enabled or paused.
 
 ```bash
 curl -s "$GATEWAY/api/v1/gateway/release-automation"
@@ -15,6 +15,21 @@ curl -s "$GATEWAY/api/v1/gateway/release-automation"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `gateway-auto-release-status`.
+
+## Fleet status
+
+| Field | Meaning |
+| --- | --- |
+| `fleet.last_rolled_out_gateway_sha` | Gateway commit from the last successful fleet converge, or `null`. |
+| `fleet.last_rolled_out_agent_sha` | Agent commit from the last successful fleet converge, or `null`. |
+| `fleet.latest` | Latest attempt, or `null` before the first attempt. |
+| `fleet.latest.status` | `busy`, `running`, `succeeded`, or `failed`. |
+| `fleet.latest.gateway_sha`, `agent_sha` | Gateway and Agent commits targeted by the attempt. The Agent commit can be `null`. |
+| `fleet.latest.nodes`, `operation_id` | Nodes in canary selection order and the optional `node.converge` Operation ID. |
+| `fleet.latest.started_at`, `finished_at` | When the attempt started and when it ended, if it has finished. |
+| `fleet.latest.error_code`, `message` | Error details for a busy or failed attempt. |
+
+A fleet failure sets `pause.reason` to `fleet_rollout_failed`. The fleet Operation ID is in `fleet.latest.operation_id` when admission succeeded. `pause.record` is null for a fleet failure.
 
 ## Error codes
 

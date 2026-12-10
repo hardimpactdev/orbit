@@ -31,6 +31,15 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 | `repositories` | `all` or `selected`. |
 | `suspended` | Whether the account suspended the installation. |
 
+| Webhook field | Meaning |
+| --- | --- |
+| `webhook_configured` | The Gateway stores a signing secret. |
+| `events` | The last list of event subscriptions GitHub reported, or `null` before an observation. |
+| `webhook_events_ok` | The observed list includes `push`, `check_suite`, `check_run`, `status`, and `release`. |
+| `missing_events` | Required events absent from the observed list. Before an observation, this lists all five. |
+
+See the [GitHub App webhook settings](/concepts/github-app#manage-the-webhook) for each worker's subscription requirements.
+
 ## Flow
 
 <div className="flow-at" data-chart="github/app-show"></div>

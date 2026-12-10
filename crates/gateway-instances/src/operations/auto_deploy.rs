@@ -913,7 +913,7 @@ impl AutoDeployWake {
             return false;
         }
         let targets = self.take();
-        let configured = db::github::webhook_configured()
+        let configured = db::github::webhook_events_ready(db::github::AUTO_DEPLOY_EVENTS)
             .await
             .expect("test webhook mode");
         evaluate_targets(state, &targets, configured).await;
@@ -1079,17 +1079,21 @@ async fn evaluate_targets(state: &AppState, targets: &Pending, webhook_configure
 /// Checks once at startup, then waits for signals or the next due policy deadline.
 pub async fn run(state: AppState, wake: &AutoDeployWake) {
     let mut fallback = None;
-    let mut webhook_configured = true;
+
     let mut targets = Pending {
         all: true,
         ..Pending::default()
     };
     loop {
         let checked_at = Utc::now();
-        match db::github::webhook_configured().await {
-            Ok(configured) => webhook_configured = configured,
-            Err(_) => tracing::error!("auto-deploy: read GitHub webhook mode"),
-        }
+        let webhook_configured =
+            match db::github::webhook_events_ready(db::github::AUTO_DEPLOY_EVENTS).await {
+                Ok(configured) => configured,
+                Err(_) => {
+                    tracing::error!("auto-deploy: read GitHub webhook mode");
+                    false
+                }
+            };
         if webhook_configured {
             fallback = None;
         } else {

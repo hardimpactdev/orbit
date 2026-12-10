@@ -212,13 +212,7 @@ pub(crate) async fn pin(state: Inject<AppState>, Path(commit): Path<String>) -> 
     if !super::is_hex(&commit, 40) {
         return Err(missing());
     }
-    let origin = AssetOrigin::configured().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway.agent_assets_disabled",
-            "The Gateway has no HTTPS release origin.",
-        )
-    })?;
+    let origin = release_origin()?;
     let service = super::service().await?;
     let digest = service
         .source
@@ -230,6 +224,31 @@ pub(crate) async fn pin(state: Inject<AppState>, Path(commit): Path<String>) -> 
         release: origin.pin(&commit, digest),
         desired_version: commit,
     }))
+}
+
+fn release_origin() -> ApiResult<AssetOrigin> {
+    AssetOrigin::configured().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway.agent_assets_disabled",
+            "The Gateway has no HTTPS release origin.",
+        )
+    })
+}
+
+/// Verifies the published tarball before an automated rollout writes any Tool pins.
+pub(super) async fn rollout_pin(
+    source: &crate::github::release::Settings,
+    api: &str,
+    commit: &str,
+) -> ApiResult<crate::db::tools::Release> {
+    let origin = release_origin()?;
+    let asset = source
+        .download(api, Binary::Agent, commit, &std::env::temp_dir())
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(missing)?;
+    Ok(origin.pin(commit, asset.sha256))
 }
 
 pub(crate) async fn download(

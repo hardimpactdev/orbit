@@ -29,7 +29,8 @@ mod deploy_events;
 mod merge_events;
 mod webhook_management;
 
-pub use webhook_management::{catchup_webhooks, spawn_webhook_catchup};
+use webhook_management::refresh_webhook_events;
+pub use webhook_management::{catchup_webhooks, observe_webhook_events, spawn_webhook_catchup};
 
 /// How long a registration waits for GitHub's redirect: GitHub's one-time code is good for an hour.
 const REGISTRATION_LIFETIME: TimeDelta = TimeDelta::hours(1);
@@ -155,11 +156,13 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
             "status": "pending",
             "name": null, "slug": null, "app_id": null, "owner": null, "url": null, "settings_url": null,
             "webhook_configured": false,
+            "events": null, "webhook_events_ok": false, "missing_events": gdb::DEPLOYMENT_EVENTS,
             "webhook_domain": null, "webhook_url": null, "webhook_route_id": null,
             "installations": [], "installations_status": "unknown", "observed_at": null,
         });
     };
     let id = &app.identity;
+    let missing = gdb::missing_events(app.webhook_events.as_deref(), gdb::DEPLOYMENT_EVENTS);
     json!({
         "status": "registered",
         "name": id.name,
@@ -169,6 +172,9 @@ fn view(app: Option<&App>, now: DateTime<Utc>) -> Value {
         "url": id.url,
         "settings_url": settings_url(id),
         "webhook_configured": app.webhook_secret.is_some(),
+        "events": app.webhook_events,
+        "webhook_events_ok": missing.is_empty(),
+        "missing_events": missing,
         "webhook_domain": app.webhook_domain.as_deref(),
         "webhook_url": app.webhook_domain.as_deref().map(webhook_management::webhook_url),
         "webhook_route_id": app.webhook_route_id,
@@ -257,6 +263,10 @@ async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
 pub async fn install_data(body: InstallBody, reached_at: Option<String>) -> ApiResult<Value> {
     let now = Utc::now();
     if let Some(app) = stored_app().await? {
+        let state = laravel::container::resolve::<AppState>().await?;
+        let credentials =
+            Credentials::new(app.identity.app_id, app.private_key.as_str().to_owned());
+        refresh_webhook_events(&state, &credentials).await;
         let view = view(Some(&app), now);
         let accounts: Vec<&str> = app
             .installations
@@ -478,6 +488,7 @@ async fn callback(
         &registered.identity,
         &registered.private_key,
         registered.webhook_secret.as_deref(),
+        registered.events.as_deref(),
         Utc::now(),
     )
     .await?;
@@ -544,11 +555,19 @@ async fn adopt(state: Inject<AppState>, body: Bytes) -> ApiResult {
         ));
     }
     let credentials = Credentials::new(body.app_id, body.private_key);
-    let identity = github::app_identity(&state.github_api, &credentials)
+    let observed = github::app_identity(&state.github_api, &credentials)
         .await
         .map_err(github_error)?;
     let key = credentials.into_key();
-    if !gdb::insert_app(&identity, &key, body.webhook_secret.as_deref(), Utc::now()).await? {
+    if !gdb::insert_app(
+        &observed.identity,
+        &key,
+        body.webhook_secret.as_deref(),
+        observed.events.as_deref(),
+        Utc::now(),
+    )
+    .await?
+    {
         return Err(ApiError::conflict(
             "github.app_exists",
             "the Gateway already has a GitHub App; run github:app:destroy first",
@@ -591,7 +610,10 @@ async fn sync(state: Inject<AppState>) -> ApiResult {
 }
 
 pub async fn sync_data(state: &AppState) -> ApiResult<Value> {
-    refresh(state).await?;
+    let credentials = Credentials::stored().await.map_err(github_error)?;
+    let (installations, ()) =
+        tokio::join!(refresh(state), refresh_webhook_events(state, &credentials));
+    installations?;
     Ok(view(stored_app().await?.as_ref(), Utc::now()))
 }
 

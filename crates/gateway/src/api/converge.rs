@@ -110,34 +110,72 @@ async fn admit(
     Ok(target)
 }
 
-async fn start(
+/// A recorded converge and its exclusive claim. Start it only after admission commits.
+#[derive(Debug)]
+pub(crate) struct Admitted {
+    pub operation: db::Operation,
+    targets: Vec<Target>,
+    full: bool,
+    claim: crate::locks::Claim,
+}
+
+impl Admitted {
+    pub fn start(self, state: &AppState) {
+        operations::run(state, self.operation, move |s| {
+            operations::converge::run(s, self.targets, self.full, self.claim)
+        });
+    }
+}
+
+/// Shares batch admission with automation. The caller owns the transaction.
+pub(crate) async fn admit_many(
+    state: &AppState,
+    names: &[String],
+    full: bool,
+) -> ApiResult<Admitted> {
+    admit_operation(
+        state,
+        MANY,
+        json!({"nodes": names, "full": full}),
+        names,
+        None,
+        full,
+    )
+    .await
+}
+
+async fn admit_operation(
     state: &AppState,
     op_node: &str,
     input: serde_json::Value,
-    names: Vec<String>,
-    scope: Option<Vec<String>>,
+    names: &[String],
+    scope: Option<&[String]>,
     full: bool,
-) -> ApiResult<Response> {
-    let claim = claim_node_operation(state, &names)?;
-    let (op, targets) = super::transaction(async || {
-        let mut targets = Vec::with_capacity(names.len());
-        let mut batch_singletons = HashMap::new();
-        for name in &names {
-            ensure_no_running_node_operation(name).await?;
-            let n = db::get_node(name)
-                .await?
-                .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?;
-            validate_scope(&n, scope.as_deref())?;
-            targets.push(admit(&n, scope.as_deref(), &mut batch_singletons).await?);
-        }
-        let op = operations::record(op_node, kind::NODE_CONVERGE, input.clone()).await?;
-        Ok((op, targets))
+) -> ApiResult<Admitted> {
+    let claim = claim_node_operation(state, names)?;
+    let mut targets = Vec::with_capacity(names.len());
+    let mut batch_singletons = HashMap::new();
+    for name in names {
+        ensure_no_running_node_operation(name).await?;
+        let n = db::get_node(name)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?;
+        validate_scope(&n, scope)?;
+        targets.push(admit(&n, scope, &mut batch_singletons).await?);
+    }
+    let operation = operations::record(op_node, kind::NODE_CONVERGE, input).await?;
+    Ok(Admitted {
+        operation,
+        targets,
+        full,
+        claim,
     })
-    .await?;
-    operations::run(state, op.clone(), move |s| {
-        operations::converge::run(s, targets, full, claim)
-    });
-    Ok(accepted(op))
+}
+
+fn start(state: &AppState, admitted: Admitted) -> Response {
+    let response = accepted(admitted.operation.clone());
+    admitted.start(state);
+    response
 }
 
 async fn node_converge(
@@ -151,7 +189,19 @@ async fn node_converge(
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
     validate_scope(&n, b.roles.as_deref())?;
     let input = json!({"roles": b.roles, "full": b.full});
-    start(&state, &node, input, vec![node.clone()], b.roles, b.full).await
+    let admitted = super::transaction(async || {
+        admit_operation(
+            &state,
+            &node,
+            input,
+            std::slice::from_ref(&node),
+            b.roles.as_deref(),
+            b.full,
+        )
+        .await
+    })
+    .await?;
+    Ok(start(&state, admitted))
 }
 
 async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
@@ -182,11 +232,8 @@ async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Respo
             "there is no node to converge",
         ));
     }
-    let input = json!({
-        "nodes": names,
-        "full": b.full,
-    });
-    start(&state, MANY, input, names, None, b.full).await
+    let admitted = super::transaction(async || admit_many(&state, &names, b.full).await).await?;
+    Ok(start(&state, admitted))
 }
 
 #[cfg(test)]

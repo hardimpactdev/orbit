@@ -37,7 +37,7 @@ use super::{
 use crate::{
     AppState,
     api::routes::mailpit,
-    converge::{Desired, MetTool, Plan, desired_tool, desired_tools, plan},
+    converge::{Desired, MetTool, Plan, agent_in_sync, desired_tool, desired_tools, plan},
     db::{self, Operation},
     locks::Claim,
 };
@@ -126,7 +126,13 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     };
     // Only the other agent changes wait for the first one.
     let agent_rollout = async {
-        let mut changes = agent_changes.into_iter();
+        let mut changes = agent_changes;
+        // A full converge can also schedule Tool checks for a binary already running.
+        // Prefer a node that actually needs a change before sending the rest.
+        if let Some(index) = changes.iter().position(|(_, p)| !p.agent_already_current) {
+            changes[..=index].rotate_right(1);
+        }
+        let mut changes = changes.into_iter();
         let Some(first) = changes.next() else {
             return Vec::new();
         };
@@ -199,6 +205,7 @@ struct Prepared {
     started: Instant,
     work: Plan,
     observed_at: Option<DateTime<Utc>>,
+    agent_already_current: bool,
 }
 
 /// A node's plan as the Operation's `plan` step records it.
@@ -206,6 +213,8 @@ struct Prepared {
 struct Stored {
     work: Plan,
     observed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    agent_already_current: bool,
 }
 
 /// The step that keeps the converge's plan: each node's work, before anything is sent.
@@ -227,6 +236,7 @@ async fn plans(
                         started: Instant::now(),
                         work: s.work,
                         observed_at: s.observed_at,
+                        agent_already_current: s.agent_already_current,
                     }),
                     Err(_) => prepare(state, target, full).await,
                 },
@@ -243,6 +253,7 @@ async fn plans(
             let stored = Stored {
                 work: p.work.clone(),
                 observed_at: p.observed_at,
+                agent_already_current: p.agent_already_current,
             };
             Some((t.node.clone(), serde_json::to_value(stored).ok()?))
         })
@@ -297,6 +308,7 @@ async fn prepare(
         started,
         work: plan(&desired, observed.as_ref(), heartbeat.as_ref(), full),
         observed_at: observed.as_ref().map(|s| s.observed_at),
+        agent_already_current: full && agent_in_sync(&desired, heartbeat.as_ref()),
     })
 }
 
@@ -311,6 +323,7 @@ async fn apply(
         started,
         work,
         observed_at,
+        ..
     } = p;
     let vpn_mode = if full {
         crate::vpn::PeerConverge::Full

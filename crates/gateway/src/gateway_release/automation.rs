@@ -13,10 +13,16 @@ use tokio::{
 use uuid::Uuid;
 
 use super::records::{self, Admission, Record, Trigger};
-use super::{Outcome, release_id};
+use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
 use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection};
-use crate::{AppState, access, github};
+use crate::{
+    AppState, access,
+    api::{ApiResult, converge},
+    github,
+};
+
+mod fleet;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 const PATH: &str = "/api/v1/gateway/release-automation";
@@ -28,6 +34,7 @@ pub(crate) struct State {
     pause: Option<Pause>,
     last_tick: Option<Tick>,
     branch_head: Option<String>,
+    fleet: fleet::State,
 }
 
 impl State {
@@ -51,6 +58,7 @@ impl State {
             branch_head: self.branch_head,
             branch: BRANCH,
             check: release.source.check.clone(),
+            fleet: self.fleet,
         }
     }
 }
@@ -66,13 +74,14 @@ pub(crate) struct Status {
     branch_head: Option<String>,
     branch: &'static str,
     check: String,
+    fleet: fleet::State,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Pause {
     reason: PauseReason,
     since: DateTime<Utc>,
-    record: i64,
+    record: Option<i64>,
     release: String,
     sha: String,
     error_code: Option<String>,
@@ -83,6 +92,7 @@ struct Pause {
 #[serde(rename_all = "snake_case")]
 pub(super) enum PauseReason {
     ReleaseFailed,
+    FleetRolloutFailed,
     Rollback,
     ManualDeploy,
 }
@@ -135,6 +145,7 @@ pub(crate) async fn state() -> Result<State> {
         pause: decode(row.try_get(2)?)?,
         last_tick: decode(row.try_get(3)?)?,
         branch_head: row.try_get(4)?,
+        fleet: fleet::state().await?,
     })
 }
 
@@ -190,7 +201,7 @@ pub(super) async fn pause(node: &str, record: &Record, reason: PauseReason) -> R
     let pause = Pause {
         reason,
         since: Utc::now(),
-        record: record.id,
+        record: Some(record.id),
         release: release_id(&record.sha).to_owned(),
         sha: record.sha.clone(),
         error_code: record.error_code.clone(),
@@ -210,6 +221,26 @@ pub(super) async fn pause(node: &str, record: &Record, reason: PauseReason) -> R
         json!({"reason": reason, "sha": record.sha}),
     )
     .await
+}
+
+async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
+    let pause = Pause {
+        reason: PauseReason::FleetRolloutFailed,
+        since: Utc::now(),
+        record: None,
+        release: release_id(sha).to_owned(),
+        sha: sha.to_owned(),
+        error_code: error_code.map(str::to_owned),
+        snapshot: None,
+    };
+    db::sql(
+        "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1
+        WHERE id = 1 AND pause IS NULL",
+    )?
+    .bind(serde_json::to_string(&pause).map_err(json_error)?)
+    .update()
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn settled(node: &str, record: &Record) -> Result<()> {
@@ -274,11 +305,15 @@ async fn audit(
     Ok(())
 }
 
+pub(crate) async fn wake() {
+    if let Ok(release) = super::service().await {
+        release.wake.notify_one();
+    }
+}
+
 pub(super) async fn wake_after_commit() -> Result<()> {
     laravel::db::after_commit(|| async {
-        if let Ok(release) = super::service().await {
-            release.wake.notify_one();
-        }
+        wake().await;
         Ok(())
     })
     .await
@@ -326,14 +361,55 @@ async fn wait(wake: &Notify, fallback: &mut Option<Interval>, webhook_configured
     }
 }
 
+#[derive(Debug)]
+enum Work {
+    Idle,
+    Gateway(Operation),
+    Fleet(converge::Admitted),
+    WaitForFleet(Uuid),
+    Busy(Vec<String>),
+    Recheck,
+}
+
+enum WaitFor {
+    Fleet(Uuid),
+    Nodes(Vec<String>),
+}
+
+impl WaitFor {
+    async fn ready(self, gateway: &AppState) -> Result<()> {
+        match self {
+            Self::Fleet(id) => {
+                let mut releases = gateway.locks.releases(None);
+                while db::get_operation(id)
+                    .await?
+                    .is_some_and(|op| op.status.is_open())
+                {
+                    if !releases.next().await {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Self::Nodes(names) => fleet::wait_until_available(gateway, &names).await,
+        }
+    }
+}
+
 pub(crate) async fn run(gateway: AppState, release: super::Service) {
     let mut fallback = None;
-    let mut webhook_configured = true;
     loop {
-        match db::github::webhook_configured().await {
-            Ok(configured) => webhook_configured = configured,
-            Err(_) => tracing::error!("automatic Gateway releases: read GitHub webhook mode"),
-        }
+        let webhook_configured =
+            match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {
+                Ok(configured) => configured,
+                Err(_) => {
+                    tracing::error!("automatic Gateway releases: read GitHub webhook mode");
+                    false
+                }
+            };
+        let retry = |error: &github::GitHubError| {
+            webhook_configured && *error == github::GitHubError::Unavailable
+        };
         let result = tick(
             &gateway,
             || {
@@ -355,94 +431,236 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                         .await
                         .unwrap_or(Err(github::GitHubError::Unavailable))
                     },
-                    |error| webhook_configured && *error == github::GitHubError::Unavailable,
+                    retry,
                 )
                 .await
             },
+            async |previous| {
+                github::retry_webhook_read(
+                    || async {
+                        time::timeout(
+                            CHECK_TIMEOUT,
+                            release
+                                .source
+                                .newer_green_agent(&gateway.github_api, previous.as_deref()),
+                        )
+                        .await
+                        .unwrap_or(Err(github::GitHubError::Unavailable))
+                    },
+                    retry,
+                )
+                .await
+            },
+            async |commit| {
+                agent_assets::rollout_pin(&release.source, &gateway.github_api, &commit).await
+            },
         )
         .await;
-        match result {
-            Ok(Some(operation)) => super::start(&gateway, operation),
-            Ok(None) => {}
-            Err(err) => tracing::error!(%err, "check automatic Gateway releases"),
+        let pending = match result {
+            Ok(Work::Gateway(operation)) => {
+                super::start(&gateway, operation);
+                None
+            }
+            Ok(Work::Fleet(admitted)) => {
+                let id = admitted.operation.id;
+                admitted.start(&gateway);
+                Some(WaitFor::Fleet(id))
+            }
+            Ok(Work::WaitForFleet(id)) => Some(WaitFor::Fleet(id)),
+            Ok(Work::Busy(nodes)) => Some(WaitFor::Nodes(nodes)),
+            Ok(Work::Recheck) => continue,
+            Ok(Work::Idle) => None,
+            Err(err) => {
+                tracing::error!(%err, "check automatic Gateway releases");
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            tokio::select! {
+                () = wait(&release.wake, &mut fallback, webhook_configured) => {}
+                result = pending.ready(&gateway) => {
+                    if let Err(err) = result {
+                        tracing::error!(%err, "wait for fleet rollout");
+                        wait(&release.wake, &mut fallback, webhook_configured).await;
+                    }
+                }
+            }
+        } else {
+            wait(&release.wake, &mut fallback, webhook_configured).await;
         }
-        wait(&release.wake, &mut fallback, webhook_configured).await;
     }
 }
 
-/// Read GitHub outside the transaction. Recheck the controls and live revision at admission
-/// so a disable, pause or manual release during a check takes effect immediately.
-async fn tick<F>(
+/// Rechecks the state that allowed an automatic admission before the source read.
+struct Gate<'a> {
+    revision: i64,
+    sha: Option<&'a str>,
+    current: &'a (dyn Fn() -> Option<String> + Send + Sync),
+}
+
+impl Gate<'_> {
+    async fn open(&self) -> Result<bool> {
+        Ok(state().await?.revision == self.revision
+            && !records::active().await?
+            && (self.current)().as_deref() == self.sha)
+    }
+}
+
+/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes.
+async fn tick<I, A, P>(
     gateway: &AppState,
     current: impl Fn() -> Option<String> + Send + Sync,
-    inspect: impl FnOnce(String, HashSet<String>) -> F + Send,
-) -> Result<Option<Operation>>
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+    newer_agent: impl FnOnce(Option<String>) -> A + Send,
+    resolve_pin: impl FnOnce(String) -> P + Send,
+) -> Result<Work>
 where
-    F: Future<Output = github::Result<Inspection>> + Send,
+    I: Future<Output = github::Result<Inspection>> + Send,
+    A: Future<Output = github::Result<Option<String>>> + Send,
+    P: Future<Output = ApiResult<db::tools::Release>> + Send,
 {
     let before = state().await?;
+    if let Some(work) = fleet::settle(&before.fleet).await? {
+        return Ok(work);
+    }
     if !before.running() || records::active().await? {
-        return Ok(None);
+        return Ok(Work::Idle);
     }
     let deployed = current();
-    let mut head = None;
-    let mut check = Tick::new(TickResult::NotAdopted);
-    if let Some(sha) = &deployed {
-        let failed = records::failed_commits().await?;
-        match inspect(sha.clone(), failed).await {
-            Ok(inspection) => {
-                head = Some(inspection.head);
-                check.result = TickResult::UpToDate;
-                check.sha = inspection.green;
+    let gate = Gate {
+        revision: before.revision,
+        sha: deployed.as_deref(),
+        current: &current,
+    };
+    let Some(sha) = &deployed else {
+        db::transaction(async |_| {
+            if gate.open().await? {
+                save_tick(&Tick::new(TickResult::NotAdopted), None).await?;
             }
-            Err(err) => {
-                tracing::warn!(%err, "could not check main for a Gateway release");
-                check.result = TickResult::SourceUnavailable;
-                check.error_code = Some("gateway.release_source_unavailable".into());
-                check.message = Some(err.to_string());
+            Ok(())
+        })
+        .await?;
+        return Ok(Work::Idle);
+    };
+
+    // Finish a verified automatic handover before admitting another Gateway release.
+    let handover = before.fleet.gateway_changed(sha)
+        && records::verified(sha)
+            .await?
+            .is_some_and(|record| record.trigger == Trigger::Auto)
+        && db::list_nodes(None, i64::MAX as usize)
+            .await?
+            .iter()
+            .any(|node| fleet::eligible(gateway, node));
+    if !handover {
+        let inspection = inspect(sha.clone(), records::failed_commits().await?).await;
+        let work = db::transaction(async |_| {
+            if !gate.open().await? {
+                return Ok(Some(Work::Idle));
             }
+            match inspection {
+                Ok(inspection) => {
+                    let mut check = Tick::new(TickResult::UpToDate);
+                    let mut work = None;
+                    if let Some(target) = inspection.green.filter(|target| target != sha) {
+                        check.sha = Some(target.clone());
+                        if let Some(node) = access::gateway_node(gateway).await? {
+                            let (op, record) = records::admit(
+                                &node,
+                                Admission {
+                                    commit: &target,
+                                    previous: sha,
+                                    trigger: Trigger::Auto,
+                                    restore_from: None,
+                                },
+                            )
+                            .await?;
+                            audit(
+                                "gateway:auto-release:deploy",
+                                &node,
+                                &record,
+                                202,
+                                json!({"sha": target}),
+                            )
+                            .await?;
+                            check.result = TickResult::Queued;
+                            check.record = Some(record.id);
+                            work = Some(Work::Gateway(op));
+                        } else {
+                            check.result = TickResult::NotAdopted;
+                            work = Some(Work::Idle);
+                        }
+                    }
+                    save_tick(&check, Some(&inspection.head)).await?;
+                    Ok(work)
+                }
+                Err(error) => {
+                    record_source_error(&error).await?;
+                    Ok(Some(Work::Idle))
+                }
+            }
+        })
+        .await?;
+        if let Some(work) = work {
+            return Ok(work);
         }
     }
-    db::transaction(async move |_| {
-        if state().await?.revision != before.revision
-            || records::active().await?
-            || current() != deployed
-        {
-            return Ok(None);
-        }
-        let mut operation = None;
-        if let (Some(sha), Some(previous)) = (&check.sha, &deployed)
-            && sha != previous
-            && let Some(node) = access::gateway_node(gateway).await?
-        {
-            let (op, record) = records::admit(
-                &node,
-                Admission {
-                    commit: sha,
-                    previous,
-                    trigger: Trigger::Auto,
-                    restore_from: None,
-                },
-            )
+
+    let previous_agent = before.fleet.last_rolled_out_agent_sha.clone();
+    let agent_sha = match newer_agent(previous_agent.clone()).await {
+        Ok(newer) => newer.or(previous_agent),
+        Err(error) => {
+            db::transaction(async |_| {
+                if gate.open().await? {
+                    record_source_error(&error).await?;
+                }
+                Ok(())
+            })
             .await?;
-            audit(
-                "gateway:auto-release:deploy",
-                &node,
-                &record,
-                202,
-                json!({"sha": sha}),
-            )
-            .await?;
-            check.result = TickResult::Queued;
-            check.record = Some(record.id);
-            operation = Some(op);
-        } else if check.sha.is_some() {
-            check.result = TickResult::NotAdopted;
+            return Ok(Work::Idle);
         }
-        save_tick(&check, head.as_deref()).await?;
-        Ok(operation)
-    })
+    };
+    fleet::roll_out(
+        gateway,
+        &before.fleet,
+        sha,
+        agent_sha.as_deref(),
+        &gate,
+        resolve_pin,
+    )
     .await
+}
+
+async fn record_source_error(error: &github::GitHubError) -> Result<()> {
+    tracing::warn!(%error, "could not check main for a release");
+    let mut check = Tick::new(TickResult::SourceUnavailable);
+    check.error_code = Some("gateway.release_source_unavailable".into());
+    check.message = Some(error.to_string());
+    save_tick(&check, None).await
+}
+
+#[cfg(test)]
+async fn tick_gateway<I>(
+    gateway: &AppState,
+    current: impl Fn() -> Option<String> + Send + Sync,
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+) -> Result<Option<Operation>>
+where
+    I: Future<Output = github::Result<Inspection>> + Send,
+{
+    match tick(
+        gateway,
+        current,
+        inspect,
+        async |_| panic!("unexpected agent lookup"),
+        async |_| panic!("unexpected pin lookup"),
+    )
+    .await?
+    {
+        Work::Gateway(op) => Ok(Some(op)),
+        Work::Idle => Ok(None),
+        work => panic!("unexpected work: {work:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -465,7 +683,7 @@ mod tests {
         let gateway = crate::api::tests::state(&app).await;
         change(Change::Enable).await.unwrap();
         let current = || Some(CURRENT.into());
-        let op = tick(&gateway, current, async |sha, failed: HashSet<String>| {
+        let op = tick_gateway(&gateway, current, async |sha, failed: HashSet<String>| {
             assert_eq!(sha, CURRENT);
             assert!(failed.is_empty());
             Ok(Inspection {
@@ -487,7 +705,7 @@ mod tests {
         assert_eq!(last.result, TickResult::Queued);
         assert_eq!(last.record, Some(rec.id));
         assert!(
-            tick(&gateway, current, |_, _| async {
+            tick_gateway(&gateway, current, |_, _| async {
                 panic!("a release is active")
             })
             .await
@@ -516,7 +734,7 @@ mod tests {
         let gateway = crate::api::tests::state(&app).await;
         change(Change::Enable).await.unwrap();
 
-        let op = tick(
+        let op = tick_gateway(
             &gateway,
             || Some(CURRENT.into()),
             async |_, _| {
@@ -566,6 +784,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(state().await.unwrap().pause.unwrap().record, record.id);
+        assert_eq!(
+            state().await.unwrap().pause.unwrap().record,
+            Some(record.id)
+        );
     }
 }

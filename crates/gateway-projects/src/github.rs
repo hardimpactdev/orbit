@@ -229,6 +229,7 @@ pub struct Registered {
     pub identity: Identity,
     pub private_key: String,
     pub webhook_secret: Option<String>,
+    pub events: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for Registered {
@@ -272,6 +273,7 @@ pub async fn convert_manifest(api: &str, code: &str) -> Result<Registered> {
         identity,
         private_key: pem.to_owned(),
         webhook_secret,
+        events: app_events(&data)?,
     })
 }
 
@@ -317,15 +319,30 @@ fn account_type(value: &Value) -> Result<OwnerType> {
     }
 }
 
-/// The identity of the App `credentials` sign for (`GET /app`), so an adopted key is checked against GitHub.
-pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<Identity> {
+/// The App's verified identity and its reported webhook subscriptions.
+#[derive(Debug)]
+pub struct AppIdentity {
+    pub identity: Identity,
+    pub events: Option<Vec<String>>,
+}
+
+fn app_events(data: &Value) -> Result<Option<Vec<String>>> {
+    serde_json::from_value(data["events"].clone()).map_err(|_| GitHubError::Unavailable)
+}
+
+/// Reads the App signed for by `credentials` using GitHub's `GET /app`.
+pub async fn app_identity(api: &str, credentials: &Credentials) -> Result<AppIdentity> {
     let jwt = credentials.jwt()?;
     let response = send(request(client::reqwest::Method::GET, api, "/app").token(&jwt)).await?;
-    let identity = identity(&ok_json(&response)?)?;
+    let data = ok_json(&response)?;
+    let identity = identity(&data)?;
     if identity.app_id != credentials.app_id {
         return Err(GitHubError::Unavailable);
     }
-    Ok(identity)
+    Ok(AppIdentity {
+        identity,
+        events: app_events(&data)?,
+    })
 }
 
 /// Every installation of the App (`GET /app/installations`), up to [`PAGES`] pages. A row of another App, a repeated
