@@ -27,6 +27,9 @@ pub fn routes(route: &mut super::Api<'_>) {
     route
         .post("node:add", "/nodes", add)
         .middleware(Timeout::after(access::REVOKE_ROUTE_TIMEOUT));
+    route.get("node:whoami", "/nodes/whoami", whoami);
+    route.post("node:self-enroll", "/nodes/whoami/enroll", self_enroll);
+    route.http_only("node:self-enroll");
     route.get("node:show", "/nodes/{node}", show);
     route.get("doctor", "/nodes/{node}/doctor", show);
     route
@@ -677,6 +680,77 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     ))
 }
 
+fn require_peer_caller(caller: Option<Extension<access::Caller>>) -> ApiResult<access::Caller> {
+    caller.map(|Extension(c)| c).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+        )
+    })
+}
+
+/// Identifies the calling WireGuard peer node and returns its connection parameters.
+async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller>>) -> ApiResult {
+    let caller = require_peer_caller(caller)?;
+    let n = find_node(&caller.node).await?;
+    let ip = n.wireguard_ip.clone().unwrap_or_else(|| n.host.clone());
+    Ok(data(json!({
+        "node": n.name,
+        "ip": ip,
+        "platform": n.platform,
+        "agent": n.agent,
+        "online": state.presence.is_online(&n.name),
+        "nats_url": state.agent_nats_url.as_ref(),
+        "subject_prefix": state.subject_prefix.as_ref(),
+    })))
+}
+
+/// Self-enrolls the calling macOS WireGuard peer as a managed Orbit node, issuing a fresh
+/// per-node NATS nkey seed (returned once) and enabling its agent on the Gateway.
+async fn self_enroll(
+    state: Inject<AppState>,
+    caller: Option<Extension<access::Caller>>,
+) -> ApiResult<Response> {
+    let node_name = require_peer_caller(caller)?.node;
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
+    let (updated, nats_seed) = super::transaction(async || {
+        ensure_no_running_node_operation(&node_name).await?;
+        let current = find_node(&node_name).await?;
+        if current.platform != "macos" {
+            return Err(ApiError::validation(
+                "platform",
+                format!(
+                    "Self-enrollment is only supported for macOS nodes; node {} runs {}.",
+                    current.name, current.platform
+                ),
+            ));
+        }
+        let (nats_key, nats_seed) = nats_auth::issue_node_key();
+        db::enable_node_agent(&node_name, &nats_key).await?;
+        let updated = find_node(&node_name).await?;
+        Ok((updated, nats_seed))
+    })
+    .await?;
+    state.presence.forget(&node_name);
+    let ip = updated
+        .wireguard_ip
+        .clone()
+        .unwrap_or_else(|| updated.host.clone());
+    Ok(with_credentials(
+        StatusCode::OK,
+        json!({
+            "node": updated.name,
+            "ip": ip,
+            "platform": updated.platform,
+            "agent": updated.agent,
+            "nats_url": state.agent_nats_url.as_ref(),
+            "subject_prefix": state.subject_prefix.as_ref(),
+        }),
+        &nats_seed,
+    ))
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     limit: Option<usize>,
@@ -1194,5 +1268,67 @@ mod tests {
             );
         }
         assert_operations_hold_none_of(&[secret]).await;
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn whoami_and_self_enroll_work_for_macos_peers(app: Application) {
+        use orbit_gateway_test_support::GatewayRequests as _;
+        use std::net::Ipv4Addr;
+
+        let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
+        let linux_ip = Ipv4Addr::new(10, 44, 0, 43);
+        crate::db::access::insert_operator_node(
+            "nicks-mac",
+            &mac_ip.to_string(),
+            "macos",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        crate::db::access::insert_operator_node(
+            "linux-op",
+            &linux_ip.to_string(),
+            "linux",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        // Unknown IP gets 403 peer.identity_unknown.
+        app.get("/api/v1/nodes/whoami")
+            .with_ip(Ipv4Addr::new(10, 44, 0, 99))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        // Registered macOS peer gets its node identity + NATS coordinates.
+        let who = app.get("/api/v1/nodes/whoami").with_ip(mac_ip).await;
+        who.assert_ok();
+        let who_json: serde_json::Value = who.json();
+        assert_eq!(who_json["data"]["node"], "nicks-mac");
+        assert_eq!(who_json["data"]["ip"], "10.44.0.42");
+        assert_eq!(who_json["data"]["platform"], "macos");
+        assert_eq!(who_json["data"]["agent"], false);
+
+        // Linux peer is refused self-enrollment (Linux nodes enroll via node:add).
+        app.post("/api/v1/nodes/whoami/enroll")
+            .with_ip(linux_ip)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // macOS peer self-enrolls, receives a one-time NATS user seed, and flips agent=true.
+        let enrolled = app
+            .post("/api/v1/nodes/whoami/enroll")
+            .with_ip(mac_ip)
+            .await;
+        enrolled.assert_ok();
+        let enrolled_json: serde_json::Value = enrolled.json();
+        assert_eq!(enrolled_json["data"]["node"], "nicks-mac");
+        assert_eq!(enrolled_json["data"]["agent"], true);
+        let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
+        assert!(seed.starts_with("SU"));
+
+        let stored = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
+        assert!(stored.agent);
+        assert!(stored.nats_key.is_some());
     }
 }

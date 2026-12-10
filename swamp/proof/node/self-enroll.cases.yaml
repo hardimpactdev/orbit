@@ -1,0 +1,22 @@
+# Swamp proof cases for `node` family: `node:self-enroll`.
+command: node:self-enroll
+chart: node/self-enroll
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: linux-peer-self-enroll-refused
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, validation]
+    summary: POST /api/v1/nodes/whoami/enroll from a Linux node is refused with 422 validation.failed and no Operation.
+    act:
+      - api:
+          method: POST
+          path: nodes/whoami/enroll
+          as: app-prod
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

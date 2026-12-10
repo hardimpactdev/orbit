@@ -1,0 +1,26 @@
+# Swamp proof cases for `node` family: `node:whoami`.
+command: node:whoami
+chart: node/whoami
+target: gateway
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: whoami-identifies-calling-peer
+    batch: standing-fixture
+    read_only: true
+    covers: [main, peer-identity]
+    summary: GET /api/v1/nodes/whoami returns the calling WireGuard peer's node identity and NATS coordinates with no Operation.
+    act:
+      - api:
+          method: GET
+          path: nodes/whoami
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.node, equals: app-prod}
+    expect:
+      - unchanged: {since: act, what: [operations]}
