@@ -246,9 +246,18 @@ fn origin_allowed(
     if !headers.contains_key(header::ORIGIN) {
         return true;
     }
-    let forwarded_scheme = forwarded
-        .then(|| text("x-orbit-forwarded-proto").or_else(|| text("x-forwarded-proto")))
-        .flatten();
+    #[expect(clippy::double_ended_iterator_last)]
+    let forwarded_scheme = if forwarded {
+        headers
+            .get_all("x-forwarded-proto")
+            .iter()
+            .last()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| raw.rsplit(',').next())
+            .map(str::trim)
+    } else {
+        None
+    };
     let scheme = match forwarded_scheme {
         Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
         Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
@@ -321,6 +330,21 @@ mod origin_tests {
             !allowed(&proxied, false),
             "an untrusted peer sets no scheme"
         );
+    }
+
+    #[test]
+    fn origin_allowed_uses_only_the_last_forwarded_proto_entry() {
+        let mut headers = vec![
+            ("host", "gateway.orbit"),
+            ("origin", "https://gateway.orbit"),
+            ("x-orbit-forwarded-proto", "https"),
+        ];
+        assert!(!allowed(&headers, true));
+
+        headers.push(("x-forwarded-proto", "http"));
+        assert!(!allowed(&headers, true));
+        headers.push(("x-forwarded-proto", "http, HTTPS "));
+        assert!(allowed(&headers, true));
     }
 
     #[test]

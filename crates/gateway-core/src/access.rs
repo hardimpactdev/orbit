@@ -111,9 +111,11 @@ impl TrustedProxies {
         if !self.contains(socket_ip) {
             return (socket_ip, false);
         }
+        #[expect(clippy::double_ended_iterator_last)]
         let forwarded = headers
-            .get(orbit_proto::ingress::FORWARDED_PEER_HEADER)
-            .or_else(|| headers.get("x-forwarded-for"))
+            .get_all("x-forwarded-for")
+            .iter()
+            .last()
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| raw.rsplit(',').next())
             .and_then(|last| last.trim().parse::<IpAddr>().ok())
@@ -323,20 +325,38 @@ mod tests {
             trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &headers),
             (std::net::Ipv4Addr::new(10, 44, 0, 6).into(), true)
         );
-        let mut peer_hdr = axum::http::HeaderMap::new();
-        peer_hdr.insert(
-            orbit_proto::ingress::FORWARDED_PEER_HEADER,
-            "10.44.0.6".parse().unwrap(),
-        );
-        assert_eq!(
-            trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &peer_hdr),
-            (std::net::Ipv4Addr::new(10, 44, 0, 6).into(), true)
-        );
         // Missing or invalid X-Forwarded-For from a trusted proxy fails closed to 0.0.0.0.
         let empty = axum::http::HeaderMap::new();
         assert_eq!(
             trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &empty),
             (std::net::Ipv4Addr::UNSPECIFIED.into(), true)
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_uses_only_the_last_forwarded_for_entry() {
+        use std::net::Ipv4Addr;
+
+        let trusted = TrustedProxies::parse("127.0.0.1").unwrap();
+        let socket = Ipv4Addr::LOCALHOST.into();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-orbit-forwarded-peer", "10.44.0.1".parse().unwrap());
+        assert_eq!(
+            trusted.resolve_peer(socket, &headers),
+            (Ipv4Addr::UNSPECIFIED.into(), true)
+        );
+
+        headers.append("x-forwarded-for", "10.44.0.2".parse().unwrap());
+        headers.append("x-forwarded-for", "10.44.0.3, 10.44.0.4".parse().unwrap());
+        assert_eq!(
+            trusted.resolve_peer(socket, &headers),
+            (Ipv4Addr::new(10, 44, 0, 4).into(), true)
+        );
+
+        headers.append("x-forwarded-for", "invalid".parse().unwrap());
+        assert_eq!(
+            trusted.resolve_peer(socket, &headers),
+            (Ipv4Addr::UNSPECIFIED.into(), true)
         );
     }
 
