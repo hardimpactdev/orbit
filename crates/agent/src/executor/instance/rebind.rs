@@ -94,14 +94,16 @@ pub struct File {
 }
 
 /// Every node-bound file of a container on the node whose bridge gateway is `gateway` and whose Mailpit listens on
-/// `smtp_port`. `web` is the Instance's web server, when it serves web pages.
+/// `smtp_port`. `web` is the Instance's web server, when it serves web pages. `pkg_cache` controls whether shared
+/// package cache variables are emitted (true only on idmapped-capable development hosts).
 pub fn files(
     s: &Settings,
     gateway: &str,
     smtp_port: u16,
     web: Option<&Web>,
+    pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
-    let mut files: Vec<File> = instances::node_bound_files(s, &egress::origin(gateway))
+    let mut files: Vec<File> = instances::node_bound_files(s, &egress::origin(gateway), pkg_cache)
         .into_iter()
         .map(|(path, content)| File {
             path,
@@ -172,7 +174,12 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
                 .map_err(incus::incus_error)?;
         }
     }
-    for file in files(&s, &gateway, s.mailpit_smtp_port, web)? {
+    let pkg_cache = instances::dev_pkg_cache_supported(
+        &client,
+        instances::in_container(),
+        &instances::pool(&s, super::FLAVOR),
+    )?;
+    for file in files(&s, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
@@ -207,8 +214,8 @@ mod tests {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
         };
-        let a = files(&s, "10.10.0.1", 1025, Some(&web)).unwrap();
-        let b = files(&s, "10.20.0.1", 2025, Some(&web)).unwrap();
+        let a = files(&s, "10.10.0.1", 1025, Some(&web), true).unwrap();
+        let b = files(&s, "10.20.0.1", 2025, Some(&web), true).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
@@ -270,10 +277,19 @@ mod tests {
         );
         // An Instance without web pages has no FrankenPHP configuration to write.
         assert!(
-            !paths(&files(&s, "10.20.0.1", 2025, None).unwrap())
+            !paths(&files(&s, "10.20.0.1", 2025, None, true).unwrap())
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );
+        // Nested / non-idmapped nodes emit no package cache env vars in runtime files.
+        let nested = files(&s, "10.20.0.1", 2025, None, false).unwrap();
+        for f in &nested {
+            assert!(
+                !f.content.contains(instances::PKG_CACHE_MOUNT),
+                "{} must not reference pkg cache on nested node",
+                f.path
+            );
+        }
     }
 
     #[test]

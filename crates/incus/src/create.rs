@@ -29,6 +29,9 @@ pub struct Input {
     /// Instance keys set in the create, from a closed list ([`admitted`]).
     #[serde(default)]
     pub config: BTreeMap<String, String>,
+    /// Profiles assigned to the container on creation. Omitted lets Incus attach `["default"]`.
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
     /// A root disk on this pool with this size, in place of the profile's: only a pool that can bound it takes one.
     #[serde(default)]
     pub root: Option<Root>,
@@ -76,6 +79,9 @@ pub fn instance_create(input: &Input) -> Result<u32, Failure> {
         "config": config,
         "source": {"type": "image", "alias": input.image},
     });
+    if let Some(profiles) = &input.profiles {
+        body["profiles"] = json!(profiles);
+    }
     if let Some(root) = &input.root {
         body["devices"] =
             json!({"root": {"type": "disk", "path": "/", "pool": root.pool, "size": root.size}});
@@ -107,6 +113,11 @@ fn validate(input: &Input) -> Result<(), Failure> {
     }
     if !input.config.iter().all(|(key, value)| admitted(key, value)) {
         return Err(invalid("config"));
+    }
+    if let Some(profiles) = &input.profiles {
+        if profiles.is_empty() || !profiles.iter().all(|profile| NAME.is_match(profile)) {
+            return Err(invalid("profiles"));
+        }
     }
     if let Some(root) = &input.root {
         if !NAME.is_match(&root.pool) || !size(&root.size) {
@@ -198,6 +209,29 @@ mod tests {
             doc["devices"]["root"],
             json!({"type": "disk", "path": "/", "pool": "orbit-instances", "size": "40GiB"})
         );
+    }
+
+    #[test]
+    fn explicit_profiles_are_sent_on_create_and_validated() {
+        let fake = Fake::new();
+        let mut input = order(&fake);
+        input["profiles"] = json!(["default", "prepare"]);
+        assert_eq!(incus_fixture!(instance_create, &input), Ok(1));
+        let doc = fake
+            .doc("/1.0/instances/instance-1?project=orbit-instances")
+            .expect("the container");
+        assert_eq!(doc["profiles"], json!(["default", "prepare"]));
+
+        for bad in [json!([]), json!(["../escape"]), json!([""])] {
+            let mut input = order(&fake);
+            input["profiles"] = bad;
+            assert_eq!(
+                incus_fixture!(instance_create, &input)
+                    .expect_err("bad profiles")
+                    .code,
+                "incus.input_invalid"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! A new version goes next to the old one, then `current` flips to it, as Orbit's
 //! `instance-folder.yml` does.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -142,6 +143,70 @@ pub fn build(
         let _ = remove_tree(&stage);
     }
     result
+}
+
+/// The version folder `exe` sits in, checking both `root`/`exe` directly and their canonicalized
+/// paths so symlinks (such as `current` or platform temp-dir aliases) still match.
+pub fn version_for_root(root: &Path, exe: &Path) -> Option<String> {
+    if let Some(version) = version_of(root, exe) {
+        return Some(version);
+    }
+    let root = fs::canonicalize(root).ok()?;
+    let exe = fs::canonicalize(exe).ok()?;
+    version_of(&root, &exe)
+}
+
+/// Removes older `<root>/<version>` folders not listed in `keep`.
+///
+/// Only genuine agent version directories (valid version name, directory, containing
+/// `bin/orbit-agent`) are considered; `current`, hidden staging/fetch directories, regular files,
+/// symlinks, and unrelated directories are left untouched. Per-entry removal errors are logged and
+/// skipped so pruning stays best-effort.
+pub fn prune(root: &Path, keep: &BTreeSet<String>) -> io::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(%err, root = %root.display(), "could not read entry while pruning agent versions");
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                tracing::warn!(%err, path = %entry.path().display(), "could not stat entry while pruning agent versions");
+                continue;
+            }
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !valid_version(&name) || keep.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.join(AGENT).is_file() {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => removed.push(name),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    version = %name,
+                    path = %path.display(),
+                    "could not remove superseded agent version"
+                );
+            }
+        }
+    }
+    removed.sort();
+    Ok(removed)
 }
 
 fn remove_tree(path: &Path) -> io::Result<()> {
@@ -296,6 +361,36 @@ mod tests {
             sha256_file(&root.join("f")).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prune_deletes_older_versions_and_ignores_kept_and_non_version_entries() {
+        let root = root();
+        for version in ["v1", "v2", "v3", "v4"] {
+            let download = root.join(".download");
+            fs::write(&download, version).unwrap();
+            build(&root, version, &download, &[]).unwrap();
+        }
+        flip(&root, "v4").unwrap();
+        // Non-version entries that must never be touched.
+        fs::write(root.join("README"), "keep").unwrap();
+        fs::create_dir_all(root.join(".v5.stage")).unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        symlink("v4", root.join("alias")).unwrap();
+
+        let keep = BTreeSet::from(["v4".into(), "v3".into()]);
+        let removed = prune(&root, &keep).unwrap();
+        assert_eq!(removed, ["v1", "v2"]);
+        assert!(!root.join("v1").exists());
+        assert!(!root.join("v2").exists());
+        assert!(root.join("v3").is_dir());
+        assert!(root.join("v4").is_dir());
+        assert_eq!(current(&root).unwrap().as_deref(), Some("v4"));
+        assert!(root.join("README").is_file());
+        assert!(root.join(".v5.stage").is_dir());
+        assert!(root.join("notes").is_dir());
+        assert!(root.join("alias").is_symlink());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -185,7 +185,7 @@ fn empty(input: &Input, path: &str) -> Result<u32, Failure> {
     if input
         .config
         .iter()
-        .all(|(key, value)| found["config"][key.as_str()] == json!(value))
+        .all(|(key, value)| config_matches(key, &found["config"][key.as_str()], value))
     {
         return Ok(changes);
     }
@@ -196,12 +196,59 @@ fn empty(input: &Input, path: &str) -> Result<u32, Failure> {
     if input
         .config
         .iter()
-        .all(|(key, value)| volume["config"][key.as_str()] == json!(value))
+        .all(|(key, value)| config_matches(key, &volume["config"][key.as_str()], value))
     {
         Ok(changes + 1)
     } else {
         Err(not_converged(&input.name))
     }
+}
+
+/// Compares a volume config entry against `wanted`. For `size`, accepts normalized byte-size
+/// representations (such as `20GiB`, `20480MiB`, `21474836480`, `21474836480B`) that denote the
+/// exact same byte count so `volume_ensure` stays idempotent across Incus unit normalization.
+fn config_matches(key: &str, actual: &Value, wanted: &str) -> bool {
+    let Some(actual) = actual.as_str() else {
+        return false;
+    };
+    if actual == wanted {
+        return true;
+    }
+    if key == "size" {
+        if let (Some(a), Some(w)) = (parse_size_bytes(actual), parse_size_bytes(wanted)) {
+            return a == w;
+        }
+    }
+    false
+}
+
+/// Parses an Incus byte-size string (whole positive integer with an optional binary or SI unit).
+fn parse_size_bytes(value: &str) -> Option<u64> {
+    const UNITS: [(&str, u64); 13] = [
+        ("KiB", 1024),
+        ("MiB", 1024_u64.pow(2)),
+        ("GiB", 1024_u64.pow(3)),
+        ("TiB", 1024_u64.pow(4)),
+        ("PiB", 1024_u64.pow(5)),
+        ("kB", 1000),
+        ("KB", 1000),
+        ("MB", 1000_u64.pow(2)),
+        ("GB", 1000_u64.pow(3)),
+        ("TB", 1000_u64.pow(4)),
+        ("PB", 1000_u64.pow(5)),
+        ("B", 1),
+        ("", 1),
+    ];
+    let trimmed = value.trim();
+    for (suffix, multiplier) in UNITS {
+        let Some(digits) = trimmed.strip_suffix(suffix) else {
+            continue;
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return digits.parse::<u64>().ok()?.checked_mul(multiplier);
+        }
+    }
+    None
 }
 
 fn put(

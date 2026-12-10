@@ -57,6 +57,12 @@ pub struct EnsureInput {
     /// Absolute host paths a folder disk may mount. The Gateway sends them.
     #[serde(default)]
     pub host_sources: Vec<String>,
+    /// Admitted configuration keys to remove from the profile if present.
+    #[serde(default)]
+    pub remove_config: Vec<String>,
+    /// Device names to remove from the profile if present.
+    #[serde(default)]
+    pub remove_devices: Vec<String>,
 }
 
 /// Profile query parameters for the Incus client.
@@ -134,14 +140,18 @@ fn wanted(input: &EnsureInput) -> bool {
                 .as_deref()
                 .is_none_or(|text| text.is_empty() || plain(text))
                 && config_ok(&input.config)
+                && remove_config_ok(&input.remove_config, &input.config)
                 && sources_ok(&input.host_sources)
                 && devices_ok(&input.devices, &input.host_sources)
+                && remove_devices_ok(&input.remove_devices, &input.devices)
         }
         State::Absent => {
             input.description.as_deref().unwrap_or("").is_empty()
                 && input.config.is_empty()
                 && input.devices.is_empty()
                 && input.host_sources.is_empty()
+                && input.remove_config.is_empty()
+                && input.remove_devices.is_empty()
         }
     }
 }
@@ -149,7 +159,11 @@ fn wanted(input: &EnsureInput) -> bool {
 fn config_ok(config: &BTreeMap<String, String>) -> bool {
     config.iter().all(|(key, value)| match key.as_str() {
         "environment.PATH" => path_env(value),
-        "environment.VP_HOME" => absolute(value),
+        "environment.VP_HOME"
+        | "environment.COMPOSER_CACHE_DIR"
+        | "environment.NPM_CONFIG_CACHE"
+        | "environment.BUN_INSTALL_CACHE_DIR"
+        | "environment.pnpm_config_store_dir" => absolute(value),
         "environment.VP_NO_UPDATE_CHECK" | "environment.NODE_USE_ENV_PROXY" => value == "1",
         "environment.HTTP_PROXY"
         | "environment.HTTPS_PROXY"
@@ -158,6 +172,35 @@ fn config_ok(config: &BTreeMap<String, String>) -> bool {
         "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
         _ => false,
     })
+}
+
+fn remove_config_ok(remove: &[String], set: &BTreeMap<String, String>) -> bool {
+    remove.iter().all(|key| {
+        !set.contains_key(key)
+            && matches!(
+                key.as_str(),
+                "environment.PATH"
+                    | "environment.VP_HOME"
+                    | "environment.COMPOSER_CACHE_DIR"
+                    | "environment.NPM_CONFIG_CACHE"
+                    | "environment.BUN_INSTALL_CACHE_DIR"
+                    | "environment.pnpm_config_store_dir"
+                    | "environment.VP_NO_UPDATE_CHECK"
+                    | "environment.NODE_USE_ENV_PROXY"
+                    | "environment.HTTP_PROXY"
+                    | "environment.HTTPS_PROXY"
+                    | "environment.http_proxy"
+                    | "environment.https_proxy"
+                    | "environment.NO_PROXY"
+                    | "environment.no_proxy"
+            )
+    })
+}
+
+fn remove_devices_ok(remove: &[String], set: &BTreeMap<String, BTreeMap<String, String>>) -> bool {
+    remove
+        .iter()
+        .all(|name| NAME.is_match(name) && !set.contains_key(name))
 }
 
 fn path_env(value: &str) -> bool {
@@ -205,8 +248,8 @@ fn sources_ok(sources: &[String]) -> bool {
         .all(|(index, source)| absolute(source) && !sources[..index].contains(source))
 }
 
-/// A pool disk, a read-only folder disk whose source the order names, or a NIC on one network, isolated from its other
-/// ports, with or without ACLs.
+/// A pool disk, a custom storage volume disk, a read-only folder disk whose source the order names, or a NIC on one
+/// network, isolated from its other ports, with or without ACLs.
 fn devices_ok(devices: &BTreeMap<String, BTreeMap<String, String>>, sources: &[String]) -> bool {
     devices
         .iter()
@@ -215,11 +258,26 @@ fn devices_ok(devices: &BTreeMap<String, BTreeMap<String, String>>, sources: &[S
 
 fn device_shape(name: &str, device: &BTreeMap<String, String>, sources: &[String]) -> bool {
     match device.get("type").map(String::as_str) {
+        Some("disk") if device.contains_key("pool") && device.contains_key("source") => {
+            volume_disk(device)
+        }
         Some("disk") if device.contains_key("source") => folder_disk(device, sources),
         Some("disk") => pool_disk(device),
         Some("nic") => nic(name, device),
         _ => false,
     }
+}
+
+fn volume_disk(device: &BTreeMap<String, String>) -> bool {
+    device.len() == 4
+        && device.get("type").map(String::as_str) == Some("disk")
+        && device.get("pool").is_some_and(|pool| NAME.is_match(pool))
+        && device
+            .get("source")
+            .is_some_and(|source| NAME.is_match(source))
+        && device
+            .get("path")
+            .is_some_and(|path| path != "/" && absolute(path))
 }
 
 fn pool_disk(device: &BTreeMap<String, String>) -> bool {
@@ -401,11 +459,17 @@ fn incus_true(value: &str) -> bool {
 /// The profile from this read, with `description` and the order's admitted keys written over it.
 fn merged(profile: &Value, input: &EnsureInput, description: &str) -> Result<Value, Failure> {
     let mut config = string_field(profile.get("config"))?;
+    for key in &input.remove_config {
+        config.remove(key);
+    }
     for (key, value) in &input.config {
         config.insert(key.clone(), value.clone());
     }
     let mut devices = device_field(profile.get("devices"))?;
     devices.retain(|name, device| !stale_folder(name, device, input));
+    for name in &input.remove_devices {
+        devices.remove(name);
+    }
     for (name, device) in &input.devices {
         let slot = devices.entry(name.clone()).or_default();
         for (key, value) in device {
@@ -445,10 +509,18 @@ fn holds(profile: &Value, input: &EnsureInput, description: Option<&str>) -> boo
             .unwrap_or("")
             == wanted
     }) && keys_hold(profile.get("config"), &input.config)
+        && input
+            .remove_config
+            .iter()
+            .all(|key| profile.get("config").and_then(|map| map.get(key)).is_none())
         && device_field(profile.get("devices")).is_ok_and(|devices| {
             !devices
                 .iter()
                 .any(|(name, device)| stale_folder(name, device, input))
+                && input
+                    .remove_devices
+                    .iter()
+                    .all(|name| !devices.contains_key(name))
         })
         && input.devices.iter().all(|(name, device)| {
             keys_hold(
@@ -1265,5 +1337,122 @@ mod tests {
             "incus.input_invalid"
         );
         assert_eq!(fake.calls(), Vec::new());
+    }
+
+    #[test]
+    fn a_custom_volume_disk_and_package_cache_env_are_admitted_and_checked() {
+        let fake = Fake::new();
+        owns(&fake);
+        let body = ensure(
+            &fake.socket(),
+            "present",
+            &json!({
+                "config": {
+                    "environment.COMPOSER_CACHE_DIR": "/srv/orbit-cache/composer",
+                    "environment.NPM_CONFIG_CACHE": "/srv/orbit-cache/npm",
+                    "environment.BUN_INSTALL_CACHE_DIR": "/srv/orbit-cache/bun",
+                    "environment.pnpm_config_store_dir": "/srv/orbit-cache/pnpm"
+                },
+                "devices": {
+                    "root": { "type": "disk", "path": "/", "pool": "default" },
+                    "pkg-cache": {
+                        "type": "disk",
+                        "pool": "orbit-instances",
+                        "source": "orbit-pkg-cache",
+                        "path": "/srv/orbit-cache"
+                    }
+                }
+            }),
+        );
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("create"), 1);
+        assert_eq!(incus_fixture!(profile_ensure, &body).expect("repeat"), 0);
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert_eq!(doc["devices"]["pkg-cache"]["source"], "orbit-pkg-cache");
+        assert_eq!(doc["devices"]["pkg-cache"]["path"], "/srv/orbit-cache");
+        assert_eq!(
+            doc["config"]["environment.COMPOSER_CACHE_DIR"],
+            "/srv/orbit-cache/composer"
+        );
+        assert_eq!(
+            doc["config"]["environment.pnpm_config_store_dir"],
+            "/srv/orbit-cache/pnpm"
+        );
+
+        let socket = fake.socket();
+        // Legacy PNPM_STORE_DIR is rejected by the profile allowlist.
+        let legacy_pnpm = ensure(
+            &socket,
+            "present",
+            &json!({ "config": { "environment.PNPM_STORE_DIR": "/srv/orbit-cache/pnpm" } }),
+        );
+        assert_eq!(
+            incus_fixture!(profile_ensure, &legacy_pnpm)
+                .expect_err("legacy pnpm env")
+                .code,
+            "incus.input_invalid"
+        );
+        // Removing cache env keys and pkg-cache device cleans them up idempotently.
+        let strip = ensure(
+            &socket,
+            "present",
+            &json!({
+                "remove_config": [
+                    "environment.COMPOSER_CACHE_DIR",
+                    "environment.NPM_CONFIG_CACHE",
+                    "environment.BUN_INSTALL_CACHE_DIR",
+                    "environment.pnpm_config_store_dir"
+                ],
+                "remove_devices": ["pkg-cache"],
+                "devices": {
+                    "root": { "type": "disk", "path": "/", "pool": "default" }
+                }
+            }),
+        );
+        assert_eq!(incus_fixture!(profile_ensure, &strip).expect("strip"), 1);
+        assert_eq!(
+            incus_fixture!(profile_ensure, &strip).expect("repeat strip"),
+            0
+        );
+        let stripped = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stripped");
+        assert!(stripped["devices"].get("pkg-cache").is_none());
+        assert!(stripped["config"]
+            .get("environment.pnpm_config_store_dir")
+            .is_none());
+        assert!(stripped["config"]
+            .get("environment.COMPOSER_CACHE_DIR")
+            .is_none());
+        for bad_device in [
+            json!({"type": "disk", "pool": "orbit-instances", "source": "orbit-pkg-cache", "path": "/"}),
+            json!({"type": "disk", "pool": "orbit-instances", "source": "/etc/passwd", "path": "/srv/orbit-cache"}),
+            json!({"type": "disk", "pool": "orbit-instances", "source": "orbit-pkg-cache", "path": "relative"}),
+            json!({"type": "disk", "pool": "orbit-instances", "source": "orbit-pkg-cache", "path": "/srv/orbit-cache", "dependent": "true"}),
+        ] {
+            let order = ensure(
+                &socket,
+                "present",
+                &json!({ "devices": { "pkg-cache": bad_device } }),
+            );
+            assert_eq!(
+                incus_fixture!(profile_ensure, &order)
+                    .expect_err("bad volume disk")
+                    .code,
+                "incus.input_invalid"
+            );
+        }
+        let bad_env = ensure(
+            &socket,
+            "present",
+            &json!({ "config": { "environment.COMPOSER_CACHE_DIR": "relative/path" } }),
+        );
+        assert_eq!(
+            incus_fixture!(profile_ensure, &bad_env)
+                .expect_err("bad cache env")
+                .code,
+            "incus.input_invalid"
+        );
     }
 }

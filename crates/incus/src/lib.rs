@@ -44,6 +44,7 @@ mod exec_tests;
 pub mod fake;
 mod files;
 mod instance;
+mod instance_profiles;
 mod local;
 mod network;
 mod pool;
@@ -93,6 +94,8 @@ pub use instance::{
     Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,
     Unshift as UnshiftSource,
 };
+pub use instance_profiles::instance_profiles_ensure;
+pub use instance_profiles::Input as ProfilesRequest;
 pub use local::{Local, LocalCommand, OutputCancel};
 pub use network::network_ensure;
 pub use network::Input as NetworkRequest;

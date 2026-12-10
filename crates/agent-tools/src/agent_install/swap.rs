@@ -8,6 +8,7 @@
 //! flip of `current`. Orbit's observer check (the running digest on an active unit) becomes: the
 //! unit's main process runs the new version's binary and has published a heartbeat.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -53,6 +54,12 @@ pub trait Host {
     fn exe(&mut self, pid: u32) -> Option<PathBuf>;
     /// The agent's last heartbeat health file.
     fn health(&mut self) -> Option<Health>;
+    /// Executable paths of running processes on the host, used to keep versions still referenced
+    /// by live sibling units (such as `<prefix>-proxy.service`). Returns `Err` when `/proc` cannot
+    /// be read so callers fail closed instead of pruning blindly.
+    fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
 }
@@ -72,7 +79,80 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
     let (outcome, error) = swap(plan, host);
     let done = record(outcome, error);
     store(plan, &done);
+    if done.outcome == InstallOutcome::Installed {
+        prune_old_versions(plan, host);
+    }
     done
+}
+
+/// Best-effort cleanup of older `<root>/<version>` folders after a confirmed install.
+/// Keeps `current` (`plan.version`), `previous` (1 rollback target), and any version referenced
+/// by a running executable on the host (e.g. `orbit-proxy.service`).
+fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
+    let mut keep = BTreeSet::new();
+    keep.insert(plan.version.clone());
+    if runtime::valid_version(&plan.previous) {
+        keep.insert(plan.previous.clone());
+    }
+    if let Ok(Some(current)) = runtime::current(&plan.root) {
+        keep.insert(current);
+    }
+    let exes = match host.running_exes() {
+        Ok(exes) => exes,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                root = %plan.root.display(),
+                "skipping agent version prune: cannot read running processes"
+            );
+            return;
+        }
+    };
+    for exe in exes {
+        if let Some(version) = runtime::version_for_root(&plan.root, &exe) {
+            keep.insert(version);
+        }
+    }
+    match runtime::prune(&plan.root, &keep) {
+        Ok(removed) if !removed.is_empty() => {
+            tracing::info!(
+                root = %plan.root.display(),
+                ?removed,
+                "pruned superseded agent versions"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                root = %plan.root.display(),
+                "could not prune superseded agent versions"
+            );
+        }
+    }
+}
+
+/// Sibling egress proxy unit for `<prefix>-agent.service` (`<prefix>-proxy.service`).
+fn proxy_unit_for(agent_unit: &str) -> Option<String> {
+    agent_unit
+        .strip_suffix("-agent.service")
+        .map(|prefix| format!("{prefix}-proxy.service"))
+}
+
+/// Reads `/proc/<pid>/exe` links under `proc_root`, skipping vanished/inaccessible entries.
+/// Returns `Err` if `proc_root` itself cannot be read so callers fail closed.
+fn proc_exes(proc_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(proc_root)?;
+    Ok(entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
+        .collect())
 }
 
 pub(super) fn store(plan: &Plan, record: &InstallRecord) {
@@ -174,6 +254,7 @@ pub fn main(plan: &Path) -> ExitCode {
     };
     let mut host = System {
         state: plan.state.clone(),
+        proxy_unit: proxy_unit_for(&plan.unit),
     };
     let record = run(&plan, &mut host);
     tracing::info!(outcome = ?record.outcome, error = ?record.error, "agent install ended");
@@ -187,6 +268,7 @@ pub fn main(plan: &Path) -> ExitCode {
 /// The real node: systemd and `/proc`.
 struct System {
     state: PathBuf,
+    proxy_unit: Option<String>,
 }
 
 fn quiet(program: &str, args: &[&str]) -> bool {
@@ -243,6 +325,17 @@ impl Host for System {
         serde_json::from_slice(&std::fs::read(super::health_path(&self.state)).ok()?).ok()
     }
 
+    fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+        let mut exes = proc_exes(Path::new("/proc"))?;
+        if let Some(proxy_unit) = self.proxy_unit.clone()
+            && let Some(pid) = self.main_pid(&proxy_unit)
+            && let Some(exe) = self.exe(pid)
+        {
+            exes.push(exe);
+        }
+        Ok(exes)
+    }
+
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -266,6 +359,8 @@ mod tests {
         pid: u32,
         running: Option<String>,
         restarts: Vec<String>,
+        running_exes: Vec<PathBuf>,
+        fail_running_exes: bool,
     }
 
     impl Fake {
@@ -278,6 +373,8 @@ mod tests {
                 pid: 100,
                 running: Some(plan.previous.clone()),
                 restarts: Vec::new(),
+                running_exes: Vec::new(),
+                fail_running_exes: false,
             }
         }
 
@@ -314,6 +411,15 @@ mod tests {
                 runtime_version: Some(version),
                 sent_at: Utc::now(),
             })
+        }
+        fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+            if self.fail_running_exes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unreadable /proc",
+                ));
+            }
+            Ok(self.running_exes.clone())
         }
         fn now(&self) -> Instant {
             self.start + self.elapsed
@@ -450,6 +556,101 @@ mod tests {
         assert_eq!(serde_json::from_value::<Plan>(value.clone()).unwrap(), plan);
         value["extra"] = 1.into();
         assert!(serde_json::from_value::<Plan>(value).is_err());
+        clean(&plan);
+    }
+
+    fn seed_version(root: &Path, version: &str) {
+        let binary = root.join(".source");
+        std::fs::write(&binary, version).unwrap();
+        runtime::build(root, version, &binary, &[]).unwrap();
+    }
+
+    #[test]
+    fn installed_swap_prunes_older_versions_while_keeping_current_previous_and_running_exes() {
+        let plan = plan();
+        seed_version(&plan.root, "v0-old");
+        seed_version(&plan.root, "v0-proxy");
+        std::fs::write(plan.root.join("README"), "note").unwrap();
+        std::fs::create_dir_all(plan.root.join(".v3.stage")).unwrap();
+        std::fs::create_dir_all(plan.root.join("unrelated")).unwrap();
+
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        // Simulate orbit-proxy.service still executing an older version's binary.
+        host.running_exes
+            .push(runtime::agent(&plan.root, "v0-proxy"));
+
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert!(plan.root.join("v2").is_dir(), "current version kept");
+        assert!(plan.root.join("v1").is_dir(), "previous version kept");
+        assert!(
+            plan.root.join("v0-proxy").is_dir(),
+            "version running in sibling unit kept"
+        );
+        assert!(!plan.root.join("v0-old").exists(), "older version pruned");
+        assert!(plan.root.join("README").is_file(), "non-version file kept");
+        assert!(
+            plan.root.join(".v3.stage").is_dir(),
+            "staging dir ignored by prune"
+        );
+        assert!(
+            plan.root.join("unrelated").is_dir(),
+            "unrelated dir without bin/orbit-agent ignored"
+        );
+        clean(&plan);
+    }
+
+    #[test]
+    fn non_installed_outcomes_do_not_prune_older_versions() {
+        for good in [&["v1"][..], &[][..]] {
+            let plan = plan();
+            seed_version(&plan.root, "v0-old");
+            let mut host = Fake::new(&plan, good);
+            let record = run(&plan, &mut host);
+            assert_ne!(record.outcome, InstallOutcome::Installed);
+            assert!(
+                plan.root.join("v0-old").is_dir(),
+                "older version must remain when outcome is {:?}",
+                record.outcome
+            );
+            clean(&plan);
+        }
+    }
+
+    #[test]
+    fn proxy_unit_and_proc_exes_helpers() {
+        assert_eq!(
+            proxy_unit_for("orbit-agent.service").as_deref(),
+            Some("orbit-proxy.service")
+        );
+        assert_eq!(
+            proxy_unit_for("orbit-omega-agent.service").as_deref(),
+            Some("orbit-omega-proxy.service")
+        );
+        assert_eq!(proxy_unit_for("custom.service"), None);
+
+        let dir = std::env::temp_dir().join(format!("orbit-proc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("1234")).unwrap();
+        std::fs::create_dir_all(dir.join("self")).unwrap();
+        std::os::unix::fs::symlink("/opt/orbit-agent/v0/bin/orbit-agent", dir.join("1234/exe"))
+            .unwrap();
+        std::os::unix::fs::symlink("/opt/orbit-agent/v9/bin/orbit-agent", dir.join("self/exe"))
+            .unwrap();
+        assert_eq!(
+            proc_exes(&dir).unwrap(),
+            vec![PathBuf::from("/opt/orbit-agent/v0/bin/orbit-agent")]
+        );
+        assert!(proc_exes(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Fail closed: unreadable /proc skips pruning old agent versions.
+        let plan = plan();
+        seed_version(&plan.root, "v0-old");
+        let mut host = Fake::new(&plan, &["v2"]);
+        host.fail_running_exes = true;
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert!(plan.root.join("v0-old").is_dir());
         clean(&plan);
     }
 }

@@ -42,6 +42,8 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
         Step::RuntimeCheck { version_dir } => format!("check runtime {version_dir}"),
+        Step::RuntimePrune { root, .. } => format!("prune runtime {root}"),
+        Step::CaddyPrune { versions_dir, .. } => format!("prune caddy {versions_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
         Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
         Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
@@ -205,6 +207,28 @@ impl Run {
                 )?;
                 Ok(false)
             }
+            Step::RuntimePrune {
+                root,
+                current,
+                cache_dir,
+                keep_cache_files,
+            } => super::runtime::prune(
+                Path::new(root),
+                current,
+                Path::new(cache_dir),
+                keep_cache_files,
+            ),
+            Step::CaddyPrune {
+                versions_dir,
+                keep_version,
+                cache_dir,
+                keep_deb,
+            } => super::caddy::prune(
+                Path::new(versions_dir),
+                keep_version,
+                Path::new(cache_dir),
+                keep_deb,
+            ),
             Step::IncusInstall {
                 base,
                 client,

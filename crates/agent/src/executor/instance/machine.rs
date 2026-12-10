@@ -743,7 +743,7 @@ impl Machine for Container<'_> {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
             }
-            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name)?,
+            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, None)?,
             (Some(src), _) => copy_seed(
                 &self.ctx.roles,
                 self.id,
@@ -811,10 +811,16 @@ impl Machine for Container<'_> {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }
             instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+            if !instances::in_container() {
+                instances::prepare_pkg_cache(&self.project, &self.name);
+            }
             Ok(())
         } else {
             super::power::ensure_awake(self.ctx, self.id, None)?;
             instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+            if !instances::in_container() {
+                instances::prepare_pkg_cache(&self.project, &self.name);
+            }
             Ok(())
         }
     }
@@ -1184,11 +1190,18 @@ impl Machine for Container<'_> {
     }
 
     fn run_step(&mut self, step: &Step) -> Result<(), StepFailure> {
+        let pkg_cache = instances::dev_pkg_cache_supported(
+            &orbit_incus::Local::default(),
+            instances::in_container(),
+            &instances::pool(&self.ctx.roles, FLAVOR),
+        )
+        .map_err(StepFailure::Execution)?;
         StepCommand {
             id: self.id,
             instance_name: Some(&self.instance_name),
             application: &self.application,
             dev_env: Some(&self.ctx.roles.prefix),
+            pkg_cache,
         }
         .run(
             &self.project,

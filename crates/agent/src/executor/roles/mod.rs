@@ -314,6 +314,21 @@ pub enum Step {
     RuntimeCheck {
         version_dir: String,
     },
+    /// Best-effort cleanup of superseded runtime versions, unreferenced Vite+ homes, and stale
+    /// downloaded runtime parts after `current` has been flipped.
+    RuntimePrune {
+        root: String,
+        current: String,
+        cache_dir: String,
+        keep_cache_files: Vec<String>,
+    },
+    /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
+    CaddyPrune {
+        versions_dir: String,
+        keep_version: String,
+        cache_dir: String,
+        keep_deb: String,
+    },
     /// Incus from the pinned `.deb` files on a node without it, and on a nested node the drop-in that runs it without
     /// AppArmor ([`instances::incus_install`]).
     IncusInstall {
@@ -601,6 +616,39 @@ fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
     }
 }
 
+/// Whether `value` is exactly 12 lowercase ASCII hexadecimal characters (`[0-9a-f]{12}`).
+pub(crate) fn is_lower_hex_12(value: &str) -> bool {
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Reads `/proc/<pid>/exe` links under `proc_root`.
+/// Returns `Err` when `proc_root` itself cannot be read so callers fail closed instead of treating
+/// an unreadable `/proc` as "no running processes". Individual vanished or inaccessible PID entries
+/// are skipped.
+pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let entries = std::fs::read_dir(proc_root)?;
+    let mut exes = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
+            exes.push(exe);
+        }
+    }
+    Ok(exes)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -638,6 +686,14 @@ pub(crate) mod tests {
             | Step::Packages(_)
             | Step::WaitHttp { .. }
             | Step::RuntimeCheck { .. } => vec![],
+            Step::RuntimePrune {
+                root, cache_dir, ..
+            } => vec![root.clone(), cache_dir.clone()],
+            Step::CaddyPrune {
+                versions_dir,
+                cache_dir,
+                ..
+            } => vec![versions_dir.clone(), cache_dir.clone()],
             Step::User { name, home } => vec![name.clone(), home.clone()],
             Step::Dir(o) | Step::File { owned: o, .. } | Step::KeyFile { owned: o, .. } => {
                 vec![o.path.clone()]
@@ -659,12 +715,14 @@ pub(crate) mod tests {
             Step::InstanceHostFree(r) | Step::InstanceHostRemove(r) => vec![
                 r.project.clone(),
                 r.pool.clone(),
+                r.pkg_cache_volume.clone(),
                 r.folder.clone(),
                 r.guard_acl.clone(),
             ],
             Step::InstanceHost(h) => vec![
                 h.project.clone(),
                 h.pool.clone(),
+                h.pkg_cache_volume.clone(),
                 h.nested_source.clone(),
                 h.zfs_arc_conf.clone(),
                 h.egress.unit.clone(),
@@ -672,7 +730,14 @@ pub(crate) mod tests {
                 h.egress.binary.clone(),
                 h.guard_acl.clone(),
             ],
-            Step::InstanceImage(i) => vec![i.project.clone(), i.image.clone(), i.vp_home.clone()],
+            Step::InstanceImage(i) => {
+                vec![
+                    i.project.clone(),
+                    i.pool.clone(),
+                    i.image.clone(),
+                    i.vp_home.clone(),
+                ]
+            }
             Step::DatabaseRemove { prefix, .. } => {
                 vec![format!("{prefix}-db-*"), format!("{prefix}-*-data")]
             }

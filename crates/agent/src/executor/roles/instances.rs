@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use orbit_incus::{
     FileKind, FileOwner, FilePath, Local, NetworkRequest, PoolQuery, PoolRequest, ProfileRequest,
-    ProjectRequest,
+    ProjectRequest, VolumeRequest,
 };
 use serde_json::{Value, json};
 
@@ -37,6 +37,45 @@ pub const STOCK_IMAGE: &str = "images:ubuntu/26.04";
 
 /// The workspace inside every Instance container, owned by `agent` (Orbit's `InstanceHostIntent::Workspace`).
 pub const WORKSPACE: &str = "/srv/workspace";
+
+/// Where eligible containers mount the node-level shared package cache volume.
+pub const PKG_CACHE_MOUNT: &str = "/srv/orbit-cache";
+
+/// The Incus disk device name for the shared package cache volume.
+pub const PKG_CACHE_DEVICE: &str = "pkg-cache";
+
+/// The dedicated Incus profile in production (`<prefix>-releases`) that holds ONLY the shared
+/// package cache disk device, attached exclusively to `prepare-instance-<id>` containers.
+pub const PREPARE_PROFILE: &str = "prepare";
+
+/// Quota applied to `<prefix>-pkg-cache` on ZFS pools so shared caches stay bounded without
+/// deleting files inside active extracted Bun/pnpm/npm trees.
+pub const PKG_CACHE_SIZE: &str = "20GiB";
+
+/// Package manager cache subdirectories inside [`PKG_CACHE_MOUNT`].
+pub const PKG_CACHE_SUBDIRS: [&str; 4] = ["composer", "npm", "bun", "pnpm"];
+
+/// Environment variables pointing Composer, npm, Bun, and pnpm at [`PKG_CACHE_MOUNT`].
+/// Exported only where [`PKG_CACHE_MOUNT`] is mounted (development containers on idmapped-capable
+/// hosts and production preparation builds — never live production release containers).
+pub const PKG_CACHE_ENV: [(&str, &str); 4] = [
+    ("COMPOSER_CACHE_DIR", "/srv/orbit-cache/composer"),
+    ("NPM_CONFIG_CACHE", "/srv/orbit-cache/npm"),
+    ("BUN_INSTALL_CACHE_DIR", "/srv/orbit-cache/bun"),
+    ("pnpm_config_store_dir", "/srv/orbit-cache/pnpm"),
+];
+
+/// Maximum age in days for files retained in the shared package cache.
+const PKG_CACHE_MAX_AGE_DAYS: u32 = 30;
+
+/// Minimum interval in minutes between best-effort shared cache prune walks (24 hours).
+const PKG_CACHE_TRIM_INTERVAL_MINS: u32 = 1440;
+
+/// The node-level custom Incus storage volume holding shared Composer/Node/Bun/pnpm package caches
+/// (`<prefix>-pkg-cache`, e.g. `orbit-pkg-cache`).
+pub fn pkg_cache_volume(s: &Settings) -> String {
+    format!("{}-pkg-cache", s.prefix)
+}
 
 /// Orbit's minimum default ZFS ARC cap: 1 GiB (`task-container-host-system.yml`).
 pub const MIN_DEFAULT_ARC_MAX: u64 = 1_073_741_824;
@@ -163,14 +202,20 @@ fn container_proxy(proxy: Option<&str>) -> Option<&str> {
     proxy.filter(|p| orbit_host::plain_proxy(p))
 }
 
-/// The environment every process in a container gets besides its `PATH`: Vite+'s home and, when
-/// the node sets an egress proxy, lower/upper-case proxy variables and `NODE_USE_ENV_PROXY=1`
-/// (Orbit's `InstanceImage::environment` and `InstanceEgress::environment`).
-fn environment(vp_home: &str, proxy: Option<&str>) -> Vec<(&'static str, String)> {
+/// The environment every process in a container gets besides its `PATH`: Vite+'s home, optional
+/// shared package cache paths (only when `/srv/orbit-cache` is mounted in that container class),
+/// and, when the node sets an egress proxy, lower/upper-case proxy variables and
+/// `NODE_USE_ENV_PROXY=1` (Orbit's `InstanceImage::environment` and `InstanceEgress::environment`).
+fn environment(vp_home: &str, proxy: Option<&str>, pkg_cache: bool) -> Vec<(&'static str, String)> {
     let mut vars = vec![
         ("VP_HOME", vp_home.to_owned()),
         ("VP_NO_UPDATE_CHECK", "1".to_owned()),
     ];
+    if pkg_cache {
+        for (key, value) in PKG_CACHE_ENV {
+            vars.push((key, value.to_owned()));
+        }
+    }
     if let Some(proxy) = container_proxy(proxy)
         && let Some(host) = egress::proxy_host(proxy)
     {
@@ -197,29 +242,67 @@ fn assignments(path: &str, env: &[(&str, String)]) -> String {
     parts.join(" ")
 }
 
+/// Guarded shell exports for [`PKG_CACHE_ENV`] in `/etc/profile.d/90-<prefix>-runtime.sh`:
+/// only exports package cache variables when [`PKG_CACHE_MOUNT`] is actually mounted so
+/// interactive commands never fail if the mount is absent.
+fn pkg_cache_shell_guard(pkg_cache: bool) -> String {
+    if !pkg_cache {
+        return String::new();
+    }
+    let exports = PKG_CACHE_ENV
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("if [ -d {PKG_CACHE_MOUNT} ]; then\n    export {exports}\nfi\n")
+}
+
+/// The runtime environment files written for systemd units and login shells inside a container.
+fn runtime_env_files(
+    prefix: &str,
+    runtime: &str,
+    php_bin: &str,
+    path: &str,
+    vp_home: &str,
+    proxy: Option<&str>,
+    pkg_cache: bool,
+) -> [(String, String); 2] {
+    let systemd_env = environment(vp_home, proxy, pkg_cache);
+    let shell_env = environment(vp_home, proxy, false);
+    let shell_path = format!("{php_bin}:{runtime}/current/bin:$PATH");
+    [
+        (
+            format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf"),
+            format!(
+                "# Managed by Orbit.\n[Manager]\nDefaultEnvironment={}\n",
+                assignments(path, &systemd_env)
+            ),
+        ),
+        (
+            format!("/etc/profile.d/90-{prefix}-runtime.sh"),
+            format!(
+                "# Managed by Orbit.\nexport {}\n{}",
+                assignments(&shell_path, &shell_env),
+                pkg_cache_shell_guard(pkg_cache)
+            ),
+        ),
+    ]
+}
+
 /// The container files that name the node's egress proxy (`http://<gateway>:3128`): the runtime environment of systemd
 /// units and login shells, and apt's proxy. The image prepare script writes the same files when the image is built on
 /// a node; `instance.transfer_import` writes them for the destination node, whose bridge gateway may differ.
-pub fn node_bound_files(s: &Settings, proxy: &str) -> Vec<(String, String)> {
-    let runtime = runtime::root(s);
-    let env = environment(&vp_home(s), Some(proxy));
-    let shell_path = format!("{}:{runtime}/current/bin:$PATH", php_bin(s));
-    let mut files = vec![
-        (
-            format!("/etc/systemd/system.conf.d/90-{}-runtime.conf", s.prefix),
-            format!(
-                "# Managed by Orbit.\n[Manager]\nDefaultEnvironment={}\n",
-                assignments(&path(s), &env)
-            ),
-        ),
-        (
-            format!("/etc/profile.d/90-{}-runtime.sh", s.prefix),
-            format!(
-                "# Managed by Orbit.\nexport {}\n",
-                assignments(&shell_path, &env)
-            ),
-        ),
-    ];
+pub fn node_bound_files(s: &Settings, proxy: &str, pkg_cache: bool) -> Vec<(String, String)> {
+    let mut files = runtime_env_files(
+        &s.prefix,
+        &runtime::root(s),
+        &php_bin(s),
+        &path(s),
+        &vp_home(s),
+        Some(proxy),
+        pkg_cache,
+    )
+    .to_vec();
     if let Some(proxy) = container_proxy(Some(proxy)) {
         files.push((
             apt_egress_conf(s),
@@ -259,9 +342,12 @@ fn render_prepare_script(
     apt_egress_conf: &str,
     proxy: Option<&str>,
     fleet_root: Option<&str>,
+    pkg_cache: bool,
 ) -> String {
     let shared_vp_home = format!("{runtime}/current/vite-plus-home");
-    let env = environment(vp_home, proxy);
+    let systemd_env = environment(vp_home, proxy, pkg_cache);
+    let shell_env = environment(vp_home, proxy, false);
+    let shell_pkg_cache = pkg_cache_shell_guard(pkg_cache).replace('\n', "\\n");
     let shell_path = format!("{php_bin}:{runtime}/current/bin:$PATH");
     let apt_proxy = match container_proxy(proxy) {
         Some(proxy) => format!(
@@ -280,15 +366,19 @@ fn render_prepare_script(
             ("node_version", pins::NODE_VERSION),
             ("apt_proxy", &apt_proxy),
             ("fleet_root", &trust_lines(prefix, fleet_root)),
-            ("systemd_environment", &assignments(path, &env)),
-            ("shell_environment", &assignments(&shell_path, &env)),
+            ("systemd_environment", &assignments(path, &systemd_env)),
+            ("shell_environment", &assignments(&shell_path, &shell_env)),
+            ("shell_pkg_cache", &shell_pkg_cache),
         ],
     )
 }
 
 #[cfg(test)]
 pub fn prepare(s: &Settings, flavor: Flavor) -> String {
-    ImageBuild::from_settings(s, flavor).render_prepare(s.instance_proxy.as_deref().unwrap_or(""))
+    ImageBuild::from_settings(s, flavor).render_prepare(
+        s.instance_proxy.as_deref().unwrap_or(""),
+        flavor == Flavor::Development,
+    )
 }
 
 /// The two container no-DNS files written into the Instance image and converged onto existing
@@ -327,6 +417,7 @@ pub struct Bake {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageBuild {
     pub project: String,
+    pub pool: String,
     pub bridge: String,
     pub image: String,
     pub stock: String,
@@ -350,6 +441,7 @@ impl ImageBuild {
     pub fn from_settings(s: &Settings, flavor: Flavor) -> Self {
         Self {
             project: project(s, flavor),
+            pool: pool(s, flavor),
             bridge: bridge(s),
             image: image(s),
             stock: STOCK_IMAGE.to_owned(),
@@ -372,7 +464,9 @@ impl ImageBuild {
     }
 
     /// Renders the image prepare script with `proxy` (`http://<gateway>:3128`).
-    pub fn render_prepare(&self, proxy: &str) -> String {
+    /// Package cache environment variables are emitted only for development images when the node
+    /// supports idmapped mounts (`pkg_cache == true`).
+    pub fn render_prepare(&self, proxy: &str, pkg_cache: bool) -> String {
         render_prepare_script(
             &self.prefix,
             &self.runtime,
@@ -382,6 +476,7 @@ impl ImageBuild {
             &self.apt_egress_conf,
             Some(proxy),
             self.fleet_root.as_deref(),
+            self.flavor == Flavor::Development && pkg_cache,
         )
     }
 
@@ -411,13 +506,161 @@ fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
     args
 }
 
-/// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`).
+/// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`), then
+/// best-effort prunes superseded `<stable>-<12hex>` images in the same project not aliased as
+/// `stable` and not referenced by any container's `volatile.base_image`.
 pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let gateway = crate::executor::instance::incus::bridge_address(&build.bridge)?
         .ok_or_else(|| format!("bridge {} has no IPv4 address", build.bridge))?;
     let proxy = egress::origin(&gateway);
-    let prepare = build.render_prepare(&proxy);
-    runner::run_script(IMAGE, &image_args(build, prepare), None)
+    let local = Local::default();
+    let dev_pkg_cache = build.flavor == Flavor::Development
+        && dev_pkg_cache_supported(&local, in_container(), &build.pool)?;
+    let prepare = build.render_prepare(&proxy, dev_pkg_cache);
+    let changed = runner::run_script(IMAGE, &image_args(build, prepare), None)?;
+    let pruned = prune_old_images(&local, &build.project, &build.image);
+    Ok(changed || !pruned.is_empty())
+}
+
+/// Best-effort pruning of stale `<dir>/*.deb` files not in `keep`.
+fn prune_stale_debs(dir: &Path, keep: &BTreeSet<String>) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), error = %error, "failed reading deb cache directory for pruning");
+            return false;
+        }
+    };
+    let mut changed = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), error = %error, "failed reading deb cache directory entry");
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".deb") || keep.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "pruned stale incus deb");
+                changed = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), error = %error, "failed to prune stale incus deb");
+            }
+        }
+    }
+    changed
+}
+
+/// Best-effort pruning of older `<stable_alias>-*` images in `project` not aliased as `stable_alias`
+/// and not referenced by any container's `volatile.base_image`. Returns the fingerprints deleted.
+fn prune_old_images(local: &Local, project: &str, stable_alias: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let images_path = format!("/1.0/images?project={project}&recursion=1");
+    let images = match local.query::<Value>(&images_path, deadline) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %project,
+                code = error.code,
+                detail = %error.detail,
+                "cannot list incus images for pruning"
+            );
+            return Vec::new();
+        }
+    };
+    let Some(images) = images.as_array() else {
+        return Vec::new();
+    };
+    let instances_path = format!("/1.0/instances?project={project}&recursion=1");
+    let instances = match local.query::<Value>(&instances_path, deadline) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %project,
+                code = error.code,
+                detail = %error.detail,
+                "cannot list incus instances before pruning images"
+            );
+            return Vec::new();
+        }
+    };
+    let Some(instances) = instances.as_array() else {
+        tracing::warn!(
+            %project,
+            "unexpected non-array incus instances response before pruning images"
+        );
+        return Vec::new();
+    };
+    let in_use: BTreeSet<String> = instances
+        .iter()
+        .filter_map(|inst| {
+            inst.pointer("/config/volatile.base_image")
+                .or_else(|| inst.pointer("/expanded_config/volatile.base_image"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    let versioned_prefix = format!("{stable_alias}-");
+    let is_versioned = |name: &str| {
+        name.strip_prefix(&versioned_prefix)
+            .is_some_and(super::is_lower_hex_12)
+    };
+    let mut pruned = Vec::new();
+    for image in images {
+        let Some(fingerprint) = image
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let aliases: Vec<&str> = image
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|alias| alias.get("name").and_then(Value::as_str))
+            .collect();
+        if aliases.is_empty()
+            || aliases.contains(&stable_alias)
+            || !aliases.iter().all(|name| is_versioned(name))
+            || in_use.contains(fingerprint)
+        {
+            continue;
+        }
+        let target = format!("/1.0/images/{fingerprint}?project={project}");
+        match local.change::<Value>("DELETE", &target, None, None, deadline) {
+            Ok(()) => {
+                tracing::info!(%project, %fingerprint, "pruned superseded instance image");
+                pruned.push(fingerprint.to_owned());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %project,
+                    %fingerprint,
+                    code = error.code,
+                    detail = %error.detail,
+                    "failed to prune superseded instance image"
+                );
+            }
+        }
+    }
+    pruned
 }
 
 pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
@@ -442,6 +685,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         bridge: bridge(s),
         pool: pool(s, flavor),
         pool_owner: pool_owner(s),
+        pkg_cache_volume: pkg_cache_volume(s),
         nested_source: nested_pool_source(s, flavor),
         zfs_parent_dataset: s.zfs_parent_dataset.clone(),
         zfs_arc_max: s.zfs_arc_max,
@@ -463,12 +707,147 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
 
 /// Removes the flavor's project once it holds no container, the bridge once no project uses it, and the pool and its
 /// folder when the role made them ([`pool_owner`]) and nothing uses the pool. An operator's pool and Incus stay.
-/// Whether this node runs inside a container (a nested node).
-fn in_container() -> bool {
-    std::process::Command::new("systemd-detect-virt")
-        .args(["--container", "--quiet"])
-        .status()
-        .is_ok_and(|s| s.success())
+/// Whether this node runs inside a container (a nested node). Cached once per agent process.
+pub(crate) fn in_container() -> bool {
+    static NESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NESTED.get_or_init(|| {
+        std::process::Command::new("systemd-detect-virt")
+            .args(["--container", "--quiet"])
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Whether Incus server metadata (`GET /1.0`) and the storage pool driver support idmapped mounts
+/// (`security.shifted = "true"`) for sharing a custom volume across isolated development
+/// containers.
+///
+/// Nested nodes (`nested == true`) always return `false`. Real hosts require:
+/// - `api_extensions` to include `"storage_shifted"` when `api_extensions` is reported,
+/// - kernel idmapped-mount support: `environment.kernel_features.idmapped_mounts == "true"` when
+///   Incus populates that key (Incus 6.x), or Linux `>= 5.12` from `environment.kernel_version`
+///   when `kernel_features.idmapped_mounts` is omitted (Incus 7.x),
+/// - and a supported pool driver (`btrfs`, or `zfs` with OpenZFS >= 2.2 when version info is
+///   reported).
+pub(crate) fn supports_idmapped_mounts(
+    nested: bool,
+    server_info: Option<&Value>,
+    pool_driver: Option<&str>,
+) -> bool {
+    if nested {
+        return false;
+    }
+    let Some(server) = server_info else {
+        return false;
+    };
+    if let Some(extensions) = server.get("api_extensions").and_then(Value::as_array)
+        && !extensions
+            .iter()
+            .any(|ext| ext.as_str() == Some("storage_shifted"))
+    {
+        return false;
+    }
+    let kernel_ok = match server
+        .pointer("/environment/kernel_features/idmapped_mounts")
+        .and_then(Value::as_str)
+    {
+        Some(value) => value == "true",
+        None => server
+            .pointer("/environment/kernel_version")
+            .and_then(Value::as_str)
+            .and_then(parse_major_minor)
+            .is_some_and(|version| version >= (5, 12)),
+    };
+    if !kernel_ok {
+        return false;
+    }
+    match pool_driver {
+        Some("btrfs") => true,
+        Some("zfs") => zfs_supports_idmapped(server),
+        _ => false,
+    }
+}
+
+fn zfs_supports_idmapped(server: &Value) -> bool {
+    let Some(drivers) = server
+        .pointer("/environment/storage_supported_drivers")
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    let Some(zfs) = drivers.iter().find(|entry| {
+        entry
+            .get("Name")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+            == Some("zfs")
+    }) else {
+        return false;
+    };
+    let Some(version) = zfs
+        .get("Version")
+        .or_else(|| zfs.get("version"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    parse_major_minor(version).is_some_and(|(major, minor)| (major, minor) >= (2, 2))
+}
+
+fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
+    let core = version.split(['-', ' ', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Queries Incus `GET /1.0` to determine whether isolated development containers on a pool with
+/// `pool_driver` can safely mount a `security.shifted = "true"` package cache volume.
+///
+/// Fails closed with `Err` if Incus `GET /1.0` cannot be read, so transient socket/timeout errors
+/// never masquerade as "unsupported" and tear down the shared cache on running dev containers.
+pub(crate) fn dev_pkg_cache_supported_for_driver(
+    local: &Local,
+    nested: bool,
+    pool_driver: Option<&str>,
+) -> Result<bool, String> {
+    if nested {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let server = local
+        .query::<Value>("/1.0", deadline)
+        .map_err(|error| format!("read Incus server capabilities: {error}"))?;
+    Ok(supports_idmapped_mounts(nested, Some(&server), pool_driver))
+}
+
+/// Queries Incus `GET /1.0` and `/1.0/storage-pools/<pool>` to determine whether isolated
+/// development containers on `pool` can safely mount a `security.shifted = "true"` package cache
+/// volume.
+///
+/// Fails closed with `Err` if Incus `GET /1.0` or storage-pool inspection fails.
+pub(crate) fn dev_pkg_cache_supported(
+    local: &Local,
+    nested: bool,
+    pool: &str,
+) -> Result<bool, String> {
+    if nested {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let server = local
+        .query::<Value>("/1.0", deadline)
+        .map_err(|error| format!("read Incus server capabilities: {error}"))?;
+    let driver = local
+        .query_optional::<Value>(&format!("/1.0/storage-pools/{pool}"), deadline)
+        .map_err(|error| format!("read Incus storage pool {pool}: {error}"))?
+        .and_then(|doc| doc.get("driver").and_then(Value::as_str).map(str::to_owned));
+    Ok(supports_idmapped_mounts(
+        nested,
+        Some(&server),
+        driver.as_deref(),
+    ))
 }
 
 /// The drop-in [`nested_conf`] holds on a nested node: Incus without AppArmor, which cannot load a profile there.
@@ -529,17 +908,27 @@ pub fn incus_install(base: &str, client: &str, nested_conf: &str) -> Result<bool
         // An Incus that started before the drop-in takes it now.
         runner::command(&["systemctl", "try-restart", "incus.service"])?;
     }
+    if let Some(dir) = Path::new(base).parent() {
+        let keep: BTreeSet<String> = [base, client]
+            .into_iter()
+            .filter_map(|p| Path::new(p).file_name()?.to_str().map(str::to_owned))
+            .collect();
+        if prune_stale_debs(dir, &keep) {
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
-/// What a container host's removal acts on: its project, bridge, the pool and the role's owner key on it, the folder a
-/// nested node's pool lives in, and the guard ACL.
+/// What a container host's removal acts on: its project, bridge, the pool and the role's owner key on it, the shared
+/// package cache volume, the folder a nested node's pool lives in, and the guard ACL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removal {
     pub project: String,
     pub bridge: String,
     pub pool: String,
     pub owner: String,
+    pub pkg_cache_volume: String,
     pub folder: String,
     pub guard_acl: String,
 }
@@ -550,6 +939,7 @@ fn removal(s: &Settings, flavor: Flavor) -> Removal {
         bridge: bridge(s),
         pool: pool(s, flavor),
         owner: pool_owner(s),
+        pkg_cache_volume: pkg_cache_volume(s),
         folder: nested_pool_source(s, flavor),
         guard_acl: access::guard_acl(s),
     }
@@ -609,16 +999,21 @@ pub fn host_free(local: &orbit_incus::Local, r: &Removal) -> Result<(), String> 
     if pool["config"][&r.owner] != "true" {
         return Ok(());
     }
-    // The project's images and profiles go with the project; anything else keeps the pool.
+    // The project's images, profiles and shared package cache volume go with the project; anything else keeps the pool.
+    let pkg_cache_path = format!(
+        "/1.0/storage-pools/{}/volumes/custom/{}",
+        r.pool, r.pkg_cache_volume
+    );
     let own = |user: &str| {
         let Some((path, query)) = user.split_once('?') else {
             return false;
         };
         query == format!("project={}", r.project)
-            && ["/1.0/images/", "/1.0/profiles/"].iter().any(|collection| {
-                path.strip_prefix(collection)
-                    .is_some_and(|name| !name.is_empty())
-            })
+            && (path == pkg_cache_path
+                || ["/1.0/images/", "/1.0/profiles/"].iter().any(|collection| {
+                    path.strip_prefix(collection)
+                        .is_some_and(|name| !name.is_empty())
+                }))
     };
     let other = pool["used_by"]
         .as_array()
@@ -687,6 +1082,12 @@ fn host_remove_with(
                 None,
             )?;
         }
+        // Delete the dedicated `prepare` profile (production hosts) before deleting the shared
+        // package cache volume and project so nothing still references the volume or project.
+        let prepare = format!("/1.0/profiles/{PREPARE_PROFILE}?project={}", r.project);
+        if read(&prepare)?.is_some() {
+            change("DELETE", &prepare, None)?;
+        }
         // The default profile cannot be deleted; emptying it, under the ETag of its read, lets the project go.
         let profile = format!("/1.0/profiles/default?project={}", r.project);
         if let Some((_, etag)) = local
@@ -702,6 +1103,14 @@ fn host_remove_with(
                     deadline,
                 )
                 .map_err(crate::executor::instance::incus::incus_error)?;
+        }
+        // Once no profile references the shared package cache volume, delete it (if present) before the project.
+        let pkg_cache = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+            r.pool, r.pkg_cache_volume, r.project
+        );
+        if read(&pkg_cache)?.is_some() {
+            change("DELETE", &pkg_cache, None)?;
         }
         change("DELETE", &format!("/1.0/projects/{}", r.project), None)?;
         changed = true;
@@ -776,6 +1185,8 @@ pub struct Host {
     pub pool: String,
     /// The `user.*` key a pool the role makes carries ([`pool_owner`]).
     pub pool_owner: String,
+    /// The node-level custom storage volume for shared package caches ([`pkg_cache_volume`]).
+    pub pkg_cache_volume: String,
     /// The folder on the node's btrfs root a nested node's pool lives in.
     pub nested_source: String,
     /// Parent ZFS dataset from the Gateway on which a missing pool creates `<parent>/<pool>`.
@@ -813,6 +1224,7 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     [
         ("features.images", "true"),
         ("features.profiles", "true"),
+        ("features.storage.volumes", "true"),
         ("features.networks", "false"),
         ("restricted", "true"),
         ("restricted.networks.access", host.bridge.as_str()),
@@ -835,16 +1247,250 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     .collect()
 }
 
+/// Builds the [`VolumeRequest`] for the shared package cache custom volume.
+/// Isolated development containers (`shifted = true`) use `security.shifted = "true"` so multiple
+/// containers with disjoint isolated ID maps can share the volume concurrently via kernel idmapped
+/// mounts. Production preparation containers (`shifted = false`) share the default unprivileged
+/// ID map and omit `security.shifted`, matching each Instance's own `shared` volume.
+/// On ZFS pools, `quota` (`Some(PKG_CACHE_SIZE)`) bounds the shared volume cleanly via ZFS
+/// refquota; btrfs pools omit `size`.
+pub(crate) fn pkg_cache_volume_request(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    volume: &str,
+    shifted: bool,
+    quota: Option<&str>,
+) -> VolumeRequest {
+    let mut config = BTreeMap::new();
+    if shifted {
+        config.insert("security.shifted".into(), "true".into());
+    }
+    if let Some(size) = quota {
+        config.insert("size".into(), size.into());
+    }
+    VolumeRequest {
+        socket: socket.map(str::to_owned),
+        project: project.into(),
+        pool: pool.into(),
+        name: volume.into(),
+        timeout_ms: 120_000,
+        config,
+        ..VolumeRequest::default()
+    }
+}
+
+/// Ensures the node-level shared package cache custom storage volume exists in `project` on `pool`.
+pub(crate) fn ensure_pkg_cache_volume(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    volume: &str,
+    shifted: bool,
+    quota: Option<&str>,
+) -> Result<u32, String> {
+    let request = pkg_cache_volume_request(socket, project, pool, volume, shifted, quota);
+    orbit_incus::volume_ensure(&request).map_err(|f| format!("{}: {}", f.code, f.detail))
+}
+
+/// Ensures the node-level shared package cache custom storage volume exists in `project` on `pool`,
+/// reading `pool`'s driver so ZFS pools receive [`PKG_CACHE_SIZE`] while btrfs pools omit `size`.
+pub(crate) fn ensure_pkg_cache_volume_for_pool(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    volume: &str,
+    shifted: bool,
+) -> Result<u32, String> {
+    let driver = orbit_incus::pool_read(&PoolQuery {
+        pool: pool.into(),
+        timeout_ms: 30_000,
+        socket: socket.map(str::to_owned),
+    })
+    .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    .driver;
+    let quota = (driver == "zfs").then_some(PKG_CACHE_SIZE);
+    ensure_pkg_cache_volume(socket, project, pool, volume, shifted, quota)
+}
+
+/// Builds the dedicated production `prepare` Incus profile holding ONLY the shared `pkg-cache`
+/// disk device (`/srv/orbit-cache` -> `<prefix>-pkg-cache`).
+pub(crate) fn prepare_profile_request(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    volume: &str,
+) -> ProfileRequest {
+    let mut devices = BTreeMap::new();
+    devices.insert(
+        PKG_CACHE_DEVICE.into(),
+        BTreeMap::from([
+            ("type".into(), "disk".into()),
+            ("pool".into(), pool.into()),
+            ("source".into(), volume.into()),
+            ("path".into(), PKG_CACHE_MOUNT.into()),
+        ]),
+    );
+    ProfileRequest {
+        socket: socket.map(str::to_owned),
+        project: project.into(),
+        name: PREPARE_PROFILE.into(),
+        timeout_ms: 60_000,
+        devices,
+        ..ProfileRequest::default()
+    }
+}
+
+/// The production `prepare` profile for `host`: holds ONLY `pkg-cache` (`/srv/orbit-cache`),
+/// attached solely to `prepare-instance-<id>` containers so live release containers (`["default"]`)
+/// structurally never mount the shared package cache.
+pub fn prepare_profile(host: &Host) -> ProfileRequest {
+    prepare_profile_request(None, &host.project, &host.pool, &host.pkg_cache_volume)
+}
+
+/// Ensures the dedicated production `prepare` profile exists in `project`.
+pub(crate) fn ensure_prepare_profile(
+    socket: Option<&str>,
+    project: &str,
+    pool: &str,
+    volume: &str,
+) -> Result<u32, String> {
+    let request = prepare_profile_request(socket, project, pool, volume);
+    orbit_incus::profile_ensure(&request).map_err(|f| format!("{}: {}", f.code, f.detail))
+}
+
+/// Initializes `/srv/orbit-cache/{composer,npm,bun,pnpm}` once (guarded by `.initialized-v1` so
+/// subsequent wakes avoid redundant `install`/`setfacl` calls), then spawns a detached,
+/// non-blocking `flock -n /srv/orbit-cache/.prune.lock` pass (throttled every 24 hours, stamping
+/// `.last-prune` BEFORE cleanup) that prunes ONLY stale immutable Composer archive files
+/// (`*.zip`, `*.tar.gz`, `*.tgz`, `*.tar`) under `/srv/orbit-cache/composer/files/` older than
+/// 30 days and empty subdirectories there. Active extracted Bun/pnpm/npm trees are never mutated
+/// in place; their size is bounded by the ZFS volume quota.
+const PKG_CACHE_PREPARE_SCRIPT: &str = r#"cache=$1
+max_age_days=$2
+interval_mins=$3
+shift 3
+[ -d "$cache" ] || exit 0
+init_marker="$cache/.initialized-v1"
+needs_init=0
+if [ ! -f "$init_marker" ]; then
+    needs_init=1
+else
+    for sub in "$@"; do
+        if [ ! -d "$cache/$sub" ]; then
+            needs_init=1
+            break
+        fi
+    done
+fi
+if [ "$needs_init" -eq 1 ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        install -d -o agent -g www-data -m 2770 "$cache"
+        for sub in "$@"; do
+            install -d -o agent -g www-data -m 2770 "$cache/$sub"
+        done
+        if command -v setfacl >/dev/null 2>&1; then
+            setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache" || true
+            for sub in "$@"; do
+                setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache/$sub" || true
+            done
+        fi
+        : > "$init_marker" 2>/dev/null || true
+        chown agent:www-data "$init_marker" 2>/dev/null || true
+        chmod 0660 "$init_marker" 2>/dev/null || true
+    else
+        for sub in "$@"; do
+            mkdir -p "$cache/$sub"
+        done
+        : > "$init_marker" 2>/dev/null || true
+    fi
+fi
+stamp="$cache/.last-prune"
+if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
+    exit 0
+fi
+lock="$cache/.prune.lock"
+if command -v flock >/dev/null 2>&1; then
+    nohup flock -n "$lock" sh -eu -c '
+        cache=$1
+        max_age_days=$2
+        interval_mins=$3
+        stamp="$cache/.last-prune"
+        if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
+            exit 0
+        fi
+        : > "$stamp" 2>/dev/null || true
+        if [ "$(id -u)" -eq 0 ]; then
+            chown agent:www-data "$stamp" 2>/dev/null || true
+            chmod 0660 "$stamp" 2>/dev/null || true
+        fi
+        composer_files="$cache/composer/files"
+        if [ -d "$composer_files" ]; then
+            find "$composer_files" -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.tgz" -o -name "*.tar" \) -mtime +"$max_age_days" -delete 2>/dev/null || true
+            find "$composer_files" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+        fi
+    ' sh "$cache" "$max_age_days" "$interval_mins" </dev/null >/dev/null 2>&1 &
+fi"#;
+
+/// Best-effort helper to initialize `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
+/// container and kick off detached throttled Composer archive cleanup. Never fails the caller:
+/// errors are logged with `tracing::warn!` and ignored.
+pub(crate) fn prepare_pkg_cache(project: &str, name: &str) {
+    let _ = prepare_pkg_cache_with(project, name, |argv| {
+        crate::executor::instance::incus::exec(project, name, 30, argv)
+    });
+}
+
+/// Runs the package-cache preparation script through `exec_fn`, logging a warning and returning
+/// `false` on error instead of propagating failure.
+pub(crate) fn prepare_pkg_cache_with(
+    project: &str,
+    name: &str,
+    exec_fn: impl FnOnce(&[&str]) -> Result<String, String>,
+) -> bool {
+    let max_age = PKG_CACHE_MAX_AGE_DAYS.to_string();
+    let interval = PKG_CACHE_TRIM_INTERVAL_MINS.to_string();
+    let mut argv = vec![
+        "sh",
+        "-eu",
+        "-c",
+        PKG_CACHE_PREPARE_SCRIPT,
+        "sh",
+        PKG_CACHE_MOUNT,
+        &max_age,
+        &interval,
+    ];
+    argv.extend(PKG_CACHE_SUBDIRS);
+    match exec_fn(&argv) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(
+                %project,
+                container = %name,
+                %error,
+                "failed to prepare shared package cache; continuing"
+            );
+            false
+        }
+    }
+}
+
 /// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the
 /// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and, for development
 /// containers, the runtime folder read-only at its own path without an idmap (`shift: false`): its
-/// files are root's and world-readable, so the container reads them as `nobody`. Every container
-/// mounts the agent's Schedule run report folder read-only at its own path
+/// files are root's and world-readable, so the container reads them as `nobody`, plus — when
+/// `pkg_cache` is true on an idmapped-capable development host — the shared package cache volume at
+/// `/srv/orbit-cache` and its tool cache environment variables. Production release hosts and
+/// nested/non-idmapped development hosts never mount the shared cache volume or export its
+/// environment variables in the default profile (on production, only the dedicated `prepare`
+/// profile carries `pkg-cache`, attached solely to `prepare-instance-<id>`). Every container mounts
+/// the agent's Schedule run report folder read-only at its own path
 /// ([`crate::executor::schedules::reporter`]). Every session gets the runtime folder's `PATH`,
 /// Vite+ home, and `proxy` (`http://<gateway>:3128`) as its egress proxy.
-pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
+pub fn profile(host: &Host, proxy: Option<&str>, pkg_cache: bool) -> ProfileRequest {
+    let mount_pkg_cache = host.isolated && pkg_cache;
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
-    for (key, value) in environment(&host.vp_home, proxy) {
+    for (key, value) in environment(&host.vp_home, proxy, mount_pkg_cache) {
         config.insert(format!("environment.{key}"), value);
     }
     let device = |properties: &[(&str, &str)]| -> BTreeMap<String, String> {
@@ -874,6 +1520,24 @@ pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
         );
         host_sources.push(runtime.clone());
     }
+    let mut remove_config = Vec::new();
+    let mut remove_devices = Vec::new();
+    if mount_pkg_cache {
+        devices.insert(
+            PKG_CACHE_DEVICE.into(),
+            device(&[
+                ("type", "disk"),
+                ("pool", &host.pool),
+                ("source", &host.pkg_cache_volume),
+                ("path", PKG_CACHE_MOUNT),
+            ]),
+        );
+    } else {
+        remove_devices.push(PKG_CACHE_DEVICE.into());
+        for (key, _) in PKG_CACHE_ENV {
+            remove_config.push(format!("environment.{key}"));
+        }
+    }
     let reports = reporter::socket_folder(&host.egress.prefix);
     devices.insert(
         "schedule-reports".into(),
@@ -893,6 +1557,8 @@ pub fn profile(host: &Host, proxy: Option<&str>) -> ProfileRequest {
         config,
         devices,
         host_sources,
+        remove_config,
+        remove_devices,
         ..ProfileRequest::default()
     }
 }
@@ -1085,11 +1751,45 @@ pub fn converge(
         ..ProjectRequest::default()
     })
     .map_err(incus)?;
+    let local = Local::default();
+    let dev_pkg_cache = host.isolated
+        && dev_pkg_cache_supported_for_driver(&local, nested, Some(pool_now.driver.as_str()))?;
+    let pkg_cache_quota = (pool_now.driver == "zfs").then_some(PKG_CACHE_SIZE);
+    if !host.isolated {
+        changes += ensure_pkg_cache_volume(
+            None,
+            &host.project,
+            &host.pool,
+            &host.pkg_cache_volume,
+            false,
+            pkg_cache_quota,
+        )?;
+        changes += orbit_incus::profile_ensure(&prepare_profile(host)).map_err(incus)?;
+    } else if dev_pkg_cache {
+        changes += ensure_pkg_cache_volume(
+            None,
+            &host.project,
+            &host.pool,
+            &host.pkg_cache_volume,
+            true,
+            pkg_cache_quota,
+        )?;
+    } else {
+        tracing::info!(
+            project = %host.project,
+            pool = %host.pool,
+            nested,
+            driver = %pool_now.driver,
+            "skipping shared dev package cache: host or pool does not support idmapped mounts"
+        );
+    }
     let proxy = egress::origin(gateway);
     let reports = reporter::socket_folder(&host.egress.prefix);
     std::fs::create_dir_all(&reports).map_err(|e| format!("create {reports}: {e}"))?;
-    changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy))).map_err(incus)?;
-    let (existing, problems) = converge_existing_instances(host, dev_addresses)?;
+    changes +=
+        orbit_incus::profile_ensure(&profile(host, Some(&proxy), dev_pkg_cache)).map_err(incus)?;
+    let (existing, problems) =
+        converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses)?;
     if existing {
         changes += 1;
     }
@@ -1106,6 +1806,8 @@ pub fn converge(
 ///    ([`record_address_problems`]).
 fn converge_existing_instances(
     host: &Host,
+    proxy: &str,
+    dev_pkg_cache: bool,
     dev_addresses: Option<&BTreeMap<String, String>>,
 ) -> Result<(bool, Vec<String>), String> {
     let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
@@ -1124,6 +1826,29 @@ fn converge_existing_instances(
     let vp_homes = converge_existing_containers(items, &host.project, "Vite+ home", |name, _| {
         converge_vp_home(&host.egress.prefix, &host.project, name)
     });
+    let runtime_env = if host.isolated
+        && let Some(runtime) = host.runtime.as_deref()
+    {
+        converge_existing_containers(
+            items,
+            &host.project,
+            "runtime environment",
+            |name, running| {
+                converge_container_runtime_env(host, runtime, proxy, dev_pkg_cache, name, running)
+            },
+        )
+    } else {
+        Ok(false)
+    };
+    if dev_pkg_cache
+        && let Some(running) = items.iter().find_map(|item| {
+            (item.get("status").and_then(Value::as_str) == Some("Running"))
+                .then(|| item.get("name").and_then(Value::as_str))
+                .flatten()
+        })
+    {
+        prepare_pkg_cache(&host.project, running);
+    }
     let reporters = converge_existing_containers(
         items,
         &host.project,
@@ -1136,7 +1861,7 @@ fn converge_existing_instances(
         },
     );
     let Some(recorded) = dev_addresses else {
-        let changed = no_dns? | vp_homes?;
+        let changed = no_dns? | vp_homes? | runtime_env?;
         return reporters.map(|reported| (changed || reported, Vec::new()));
     };
     use crate::executor::instance::incus;
@@ -1148,7 +1873,7 @@ fn converge_existing_instances(
         |name, ip| incus::pin_address(None, &host.project, name, ip),
     );
     record_address_problems(&host.address_problems, &host.project, &pins)?;
-    let changed = no_dns? | vp_homes? | reporters?;
+    let changed = no_dns? | vp_homes? | runtime_env? | reporters?;
     let credentials = converge_existing_containers(
         items,
         &host.project,
@@ -1330,6 +2055,41 @@ fn converge_container_no_dns(
                 &["systemctl", "try-restart", "systemd-resolved.service"],
             );
         }
+    }
+    Ok(changed)
+}
+
+fn converge_container_runtime_env(
+    host: &Host,
+    runtime: &str,
+    proxy: &str,
+    pkg_cache: bool,
+    name: &str,
+    running: bool,
+) -> Result<bool, String> {
+    use crate::executor::instance::incus;
+
+    let php_bin = format!("{runtime}/current/php/{}/bin", pins::PHP_VERSION);
+    let mut changed = false;
+    let mut systemd_changed = false;
+    for (path, content) in runtime_env_files(
+        &host.egress.prefix,
+        runtime,
+        &php_bin,
+        &host.path,
+        &host.vp_home,
+        Some(proxy),
+        pkg_cache,
+    ) {
+        if incus::push_file_changed(&host.project, name, &path, 0, 0, "0644", content.as_bytes())? {
+            changed = true;
+            if path.contains("/systemd/system.conf.d/") {
+                systemd_changed = true;
+            }
+        }
+    }
+    if running && systemd_changed {
+        let _ = incus::exec(&host.project, name, 30, &["systemctl", "daemon-reload"]);
     }
     Ok(changed)
 }
@@ -1916,34 +2676,99 @@ mod tests {
         assert!(!bad.contains("secret"), "{bad}");
     }
 
-    /// The files a transfer rewrites are exactly what the image prepare script writes for the same proxy.
+    /// The files a transfer rewrites are exactly what the image prepare script writes for the same proxy,
+    /// both with shared package cache enabled (idmapped-capable dev node) and disabled (nested/unsupported node).
     #[test]
     fn node_bound_files_match_what_the_image_writes() {
         let mut s = settings("orbit-omega");
         let proxy = "http://10.253.0.1:3128";
         s.instance_proxy = Some(proxy.into());
-        let dir = std::env::temp_dir().join(format!("orbit-node-bound-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = prepare(&s, Flavor::Development);
-        let files = node_bound_files(&s, proxy);
-        assert_eq!(files.len(), 3);
-        for (path, content) in &files {
-            let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
-            // The prepare lines that write `path` (a printf, and apt's chmod), pointed at a local file.
-            let lines: String = script
-                .lines()
-                .filter(|l| l.starts_with("printf") && l.ends_with(&format!("> {path}")))
-                .map(|l| l.replace(&format!("> {path}"), &format!("> {}", local.display())) + "\n")
-                .collect();
-            assert!(!lines.is_empty(), "the image writes {path}");
-            let status = std::process::Command::new("sh")
-                .args(["-c", &lines])
-                .status()
-                .unwrap();
-            assert!(status.success());
-            assert_eq!(&std::fs::read_to_string(&local).unwrap(), content, "{path}");
+        for pkg_cache in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "orbit-node-bound-{pkg_cache}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let build = ImageBuild::from_settings(&s, Flavor::Development);
+            let script = build.render_prepare(proxy, pkg_cache);
+            let files = node_bound_files(&s, proxy, pkg_cache);
+            assert_eq!(files.len(), 3);
+            for (path, content) in &files {
+                let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
+                // The prepare lines that write `path` (a printf, and apt's chmod), pointed at a local file.
+                let lines: String = script
+                    .lines()
+                    .filter(|l| l.starts_with("printf") && l.ends_with(&format!("> {path}")))
+                    .map(|l| {
+                        l.replace(&format!("> {path}"), &format!("> {}", local.display())) + "\n"
+                    })
+                    .collect();
+                assert!(!lines.is_empty(), "the image writes {path}");
+                let status = std::process::Command::new("sh")
+                    .args(["-c", &lines])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                assert_eq!(&std::fs::read_to_string(&local).unwrap(), content, "{path}");
+            }
+            let profile_sh = &files
+                .iter()
+                .find(|(p, _)| p.ends_with("90-orbit-omega-runtime.sh"))
+                .unwrap()
+                .1;
+            if pkg_cache {
+                assert!(
+                    profile_sh.contains("if [ -d /srv/orbit-cache ]; then\n"),
+                    "{profile_sh}"
+                );
+                assert!(
+                    profile_sh.contains("pnpm_config_store_dir=/srv/orbit-cache/pnpm"),
+                    "{profile_sh}"
+                );
+                assert!(!profile_sh.contains("PNPM_STORE_DIR"), "{profile_sh}");
+                // Execute the profile snippet against a missing vs existing cache dir.
+                let present = dir.join("cache-present");
+                std::fs::create_dir_all(&present).unwrap();
+                let missing = dir.join("cache-missing");
+                for (cache_dir, expect_set) in [(&present, true), (&missing, false)] {
+                    let snippet = profile_sh.replace(PKG_CACHE_MOUNT, cache_dir.to_str().unwrap());
+                    let out = std::process::Command::new("sh")
+                        .args([
+                            "-eu",
+                            "-c",
+                            &format!(
+                                "{snippet}\nprintf '%s|%s|%s|%s' \"${{COMPOSER_CACHE_DIR:-}}\" \"${{NPM_CONFIG_CACHE:-}}\" \"${{BUN_INSTALL_CACHE_DIR:-}}\" \"${{pnpm_config_store_dir:-}}\""
+                            ),
+                        ])
+                        .env_remove("COMPOSER_CACHE_DIR")
+                        .env_remove("NPM_CONFIG_CACHE")
+                        .env_remove("BUN_INSTALL_CACHE_DIR")
+                        .env_remove("pnpm_config_store_dir")
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{:?}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let got = String::from_utf8_lossy(&out.stdout);
+                    if expect_set {
+                        assert_eq!(
+                            got,
+                            format!("{0}/composer|{0}/npm|{0}/bun|{0}/pnpm", cache_dir.display())
+                        );
+                    } else {
+                        assert_eq!(got, "|||");
+                    }
+                }
+            } else {
+                assert!(!profile_sh.contains(PKG_CACHE_MOUNT), "{profile_sh}");
+                for (key, _) in PKG_CACHE_ENV {
+                    assert!(!profile_sh.contains(key), "{profile_sh}");
+                }
+            }
+            std::fs::remove_dir_all(&dir).ok();
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2022,7 +2847,7 @@ mod tests {
     fn the_image_trusts_the_fleet_root_and_a_new_root_is_a_new_image() {
         let root = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
         let build = ImageBuild::from_settings(&with_root(root), Flavor::Development);
-        let p = build.render_prepare("http://10.253.0.1:3128");
+        let p = build.render_prepare("http://10.253.0.1:3128", true);
         assert!(p.contains(&format!(
             "printf '%s' '{root}' > /usr/local/share/ca-certificates/orbit-fleet-root.crt\nchmod 0644 /usr/local/share/ca-certificates/orbit-fleet-root.crt\nupdate-ca-certificates >/dev/null\n"
         )), "{p}");
@@ -2216,6 +3041,7 @@ exit 0
             bridge: bridge(&s),
             pool: pool(&s, f),
             owner: pool_owner(&s),
+            pkg_cache_volume: pkg_cache_volume(&s),
             folder: folder.display().to_string(),
             guard_acl: access::guard_acl(&s),
         };
@@ -2431,7 +3257,7 @@ exit 0
         assert_eq!(img.project, "orbit-releases");
         assert_eq!(img.image, "orbit-instance");
         assert_eq!(img.stock, STOCK_IMAGE);
-        let rendered = img.render_prepare("http://10.253.2.1:3128");
+        let rendered = img.render_prepare("http://10.253.2.1:3128", false);
         assert!(rendered.contains("http://10.253.2.1:3128"));
         assert!(rendered.contains("/etc/apt/apt.conf.d/90orbit-egress"));
         let Some(Step::InstanceHost(host)) = steps.get(steps.len() - 2) else {
@@ -2523,6 +3349,7 @@ exit 0
             bridge: "orbitinst0".into(),
             pool: "orbit-instances".into(),
             pool_owner: "user.orbit.instance-host".into(),
+            pkg_cache_volume: "orbit-pkg-cache".into(),
             nested_source: "/var/lib/orbit/instance-pool".into(),
             zfs_parent_dataset: None,
             zfs_arc_max: None,
@@ -2536,7 +3363,7 @@ exit 0
             isolated: true,
             address_problems: s.address_problems(),
         };
-        let real = profile(&host, Some("http://10.253.0.1:3128"));
+        let real = profile(&host, Some("http://10.253.0.1:3128"), true);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
         assert_eq!(real.devices["eth0"]["security.acls"], "orbit-instances");
         assert_eq!(
@@ -2577,18 +3404,75 @@ exit 0
         );
         assert_eq!(real.config["environment.VP_NO_UPDATE_CHECK"], "1");
         assert_eq!(real.config["environment.NODE_USE_ENV_PROXY"], "1");
+        // Idmapped-capable development containers mount the shared package cache and export all 4 tool cache vars.
+        assert_eq!(
+            real.devices[PKG_CACHE_DEVICE],
+            BTreeMap::from([
+                ("type".into(), "disk".into()),
+                ("pool".into(), "orbit-instances".into()),
+                ("source".into(), "orbit-pkg-cache".into()),
+                ("path".into(), PKG_CACHE_MOUNT.into()),
+            ])
+        );
+        for (key, value) in PKG_CACHE_ENV {
+            assert_eq!(
+                real.config
+                    .get(&format!("environment.{key}"))
+                    .map(String::as_str),
+                Some(value)
+            );
+        }
+        // Nested or non-idmapped development nodes omit the shared package cache device and env vars.
+        let nested_dev = profile(&host, Some("http://10.253.0.1:3128"), false);
+        assert!(!nested_dev.devices.contains_key(PKG_CACHE_DEVICE));
+        assert_eq!(nested_dev.remove_devices, vec![PKG_CACHE_DEVICE.to_owned()]);
+        for (key, _) in PKG_CACHE_ENV {
+            assert!(
+                !nested_dev
+                    .config
+                    .contains_key(&format!("environment.{key}"))
+            );
+            assert!(
+                nested_dev
+                    .remove_config
+                    .contains(&format!("environment.{key}"))
+            );
+        }
         let releases = Host {
             runtime: None,
+            isolated: false,
             ..host.clone()
         };
-        let release = profile(&releases, Some("http://10.253.0.1:3128"));
-        assert!(!release.devices.contains_key("runtime"));
-        assert_eq!(release.host_sources, ["/var/lib/orbit-schedule-reports"]);
+        // Production release default profile NEVER mounts the shared cache or exports its env vars,
+        // even if `pkg_cache = true` is passed.
+        for flag in [false, true] {
+            let release = profile(&releases, Some("http://10.253.0.1:3128"), flag);
+            assert!(!release.devices.contains_key("runtime"));
+            assert!(!release.devices.contains_key(PKG_CACHE_DEVICE));
+            for (key, _) in PKG_CACHE_ENV {
+                assert!(!release.config.contains_key(&format!("environment.{key}")));
+            }
+            assert_eq!(release.host_sources, ["/var/lib/orbit-schedule-reports"]);
+            assert_eq!(
+                release.devices["schedule-reports"],
+                real.devices["schedule-reports"]
+            );
+        }
+        // Production `prepare` profile holds ONLY the shared package cache disk device and no config.
+        let prep_prof = prepare_profile(&releases);
+        assert_eq!(prep_prof.name, PREPARE_PROFILE);
+        assert!(prep_prof.config.is_empty());
+        assert_eq!(prep_prof.devices.len(), 1);
         assert_eq!(
-            release.devices["schedule-reports"],
-            real.devices["schedule-reports"]
+            prep_prof.devices[PKG_CACHE_DEVICE],
+            BTreeMap::from([
+                ("type".into(), "disk".into()),
+                ("pool".into(), "orbit-instances".into()),
+                ("source".into(), "orbit-pkg-cache".into()),
+                ("path".into(), PKG_CACHE_MOUNT.into()),
+            ])
         );
-        let plain = profile(&host, None);
+        let plain = profile(&host, None, true);
         assert!(!plain.config.contains_key("environment.http_proxy"));
         assert!(!plain.config.contains_key("environment.NODE_USE_ENV_PROXY"));
         assert_eq!(
@@ -3335,5 +4219,718 @@ exit 0
                 "/opt/orbit-runtime/current/vite-plus-home/1.9.0".into()
             ))
         );
+    }
+
+    #[test]
+    fn prune_stale_debs_keeps_pinned_incus_debs_and_deletes_older_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let debs = dir.path().join("debs");
+        std::fs::create_dir_all(&debs).unwrap();
+        let keep_base = format!("incus-base_{}.deb", pins::INCUS_VERSION);
+        let keep_client = format!("incus-client_{}.deb", pins::INCUS_VERSION);
+        std::fs::write(debs.join(&keep_base), b"cur").unwrap();
+        std::fs::write(debs.join(&keep_client), b"cur").unwrap();
+        std::fs::write(debs.join("incus-base_6.0.0.deb"), b"old").unwrap();
+        std::fs::write(debs.join("incus-client_6.0.0.deb"), b"old").unwrap();
+        std::fs::write(debs.join("notes.txt"), b"keep").unwrap();
+
+        let keep = BTreeSet::from([keep_base.clone(), keep_client.clone()]);
+        assert!(prune_stale_debs(&debs, &keep));
+        assert!(debs.is_dir());
+        assert!(debs.join(&keep_base).is_file());
+        assert!(debs.join(&keep_client).is_file());
+        assert!(debs.join("notes.txt").is_file());
+        assert!(!debs.join("incus-base_6.0.0.deb").exists());
+        assert!(!debs.join("incus-client_6.0.0.deb").exists());
+        assert!(!prune_stale_debs(&debs, &keep));
+    }
+
+    #[test]
+    fn prune_old_images_deletes_only_unreferenced_superseded_instance_images() {
+        let fake = orbit_incus::fake::Fake::new();
+        let current_fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let used_old_fp = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unused_old_fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let failing_old_fp = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        let stock_fp = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let custom_suffix_fp = "1111111111111111111111111111111111111111111111111111111111111111";
+        let uppercase_fp = "2222222222222222222222222222222222222222222222222222222222222222";
+        let short_hex_fp = "3333333333333333333333333333333333333333333333333333333333333333";
+        let extra_alias_fp = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        fake.insert(
+            "/1.0/images?project=orbit-instances&recursion=1",
+            json!([
+                {
+                    "fingerprint": current_fp,
+                    "aliases": [
+                        {"name": "orbit-instance"},
+                        {"name": "orbit-instance-111111111111"}
+                    ]
+                },
+                {
+                    "fingerprint": used_old_fp,
+                    "aliases": [{"name": "orbit-instance-222222222222"}]
+                },
+                {
+                    "fingerprint": unused_old_fp,
+                    "aliases": [{"name": "orbit-instance-333333333333"}]
+                },
+                {
+                    "fingerprint": failing_old_fp,
+                    "aliases": [{"name": "orbit-instance-444444444444"}]
+                },
+                {
+                    "fingerprint": stock_fp,
+                    "aliases": []
+                },
+                {
+                    "fingerprint": custom_suffix_fp,
+                    "aliases": [{"name": "orbit-instance-custom-backup"}]
+                },
+                {
+                    "fingerprint": uppercase_fp,
+                    "aliases": [{"name": "orbit-instance-ABCDEF012345"}]
+                },
+                {
+                    "fingerprint": short_hex_fp,
+                    "aliases": [{"name": "orbit-instance-123456"}]
+                },
+                {
+                    "fingerprint": extra_alias_fp,
+                    "aliases": [
+                        {"name": "orbit-instance-555555555555"},
+                        {"name": "operator-keep"}
+                    ]
+                }
+            ]),
+        );
+        fake.insert(
+            "/1.0/instances?project=orbit-instances&recursion=1",
+            json!([
+                {
+                    "name": "instance-1",
+                    "config": {"volatile.base_image": used_old_fp}
+                }
+            ]),
+        );
+        for fp in [
+            unused_old_fp,
+            custom_suffix_fp,
+            uppercase_fp,
+            short_hex_fp,
+            extra_alias_fp,
+        ] {
+            fake.insert(
+                &format!("/1.0/images/{fp}?project=orbit-instances"),
+                json!({"fingerprint": fp}),
+            );
+        }
+        // Deliberately omit `failing_old_fp` doc so DELETE returns 404 (best-effort warn, no error).
+
+        let local = Local::at(&fake.socket());
+        let pruned = prune_old_images(&local, "orbit-instances", "orbit-instance");
+        assert_eq!(pruned, vec![unused_old_fp.to_owned()]);
+        assert!(
+            fake.doc(&format!(
+                "/1.0/images/{unused_old_fp}?project=orbit-instances"
+            ))
+            .is_none()
+        );
+        for kept in [custom_suffix_fp, uppercase_fp, short_hex_fp, extra_alias_fp] {
+            assert!(
+                fake.doc(&format!("/1.0/images/{kept}?project=orbit-instances"))
+                    .is_some(),
+                "unrelated or non-exact alias image {kept} must never be deleted"
+            );
+        }
+        let deleted_targets: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.method == "DELETE")
+            .map(|call| call.target)
+            .collect();
+        assert_eq!(
+            deleted_targets,
+            vec![
+                format!("/1.0/images/{unused_old_fp}?project=orbit-instances"),
+                format!("/1.0/images/{failing_old_fp}?project=orbit-instances"),
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_old_images_fails_closed_when_instance_list_errors_or_is_malformed() {
+        let unused_fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        for bad_instances in [None, Some(json!({"unexpected": true}))] {
+            let fake = orbit_incus::fake::Fake::new();
+            fake.insert(
+                "/1.0/images?project=orbit-instances&recursion=1",
+                json!([{
+                    "fingerprint": unused_fp,
+                    "aliases": [{"name": "orbit-instance-333333333333"}]
+                }]),
+            );
+            fake.insert(
+                &format!("/1.0/images/{unused_fp}?project=orbit-instances"),
+                json!({"fingerprint": unused_fp}),
+            );
+            if let Some(doc) = bad_instances {
+                fake.insert("/1.0/instances?project=orbit-instances&recursion=1", doc);
+            }
+            let local = Local::at(&fake.socket());
+            assert!(prune_old_images(&local, "orbit-instances", "orbit-instance").is_empty());
+            assert!(
+                fake.doc(&format!("/1.0/images/{unused_fp}?project=orbit-instances"))
+                    .is_some()
+            );
+            assert!(fake.calls().iter().all(|c| c.method == "GET"));
+        }
+    }
+
+    #[test]
+    fn supports_idmapped_mounts_gates_dev_pkg_cache_by_nesting_kernel_and_pool() {
+        let zfs_22 = json!({
+            "api_extensions": ["storage_shifted"],
+            "environment": {
+                "kernel_features": {"idmapped_mounts": "true"},
+                "storage_supported_drivers": [
+                    {"Name": "btrfs", "Version": "6.6.3"},
+                    {"Name": "zfs", "Version": "2.2.2-0ubuntu9"}
+                ]
+            }
+        });
+        // Incus 7.x omits `kernel_features.idmapped_mounts` and reports `kernel_version` + `storage_shifted`.
+        let incus_7 = json!({
+            "api_extensions": ["storage_shifted"],
+            "environment": {
+                "kernel_features": {},
+                "kernel_version": "7.0.0-44-generic",
+                "storage_supported_drivers": [
+                    {"Name": "btrfs", "Version": "6.17.1"},
+                    {"Name": "zfs", "Version": "2.4.1-1ubuntu5.1"}
+                ]
+            }
+        });
+        let old_kernel = json!({
+            "api_extensions": ["storage_shifted"],
+            "environment": {
+                "kernel_features": {},
+                "kernel_version": "5.4.0-100-generic",
+                "storage_supported_drivers": [
+                    {"Name": "btrfs", "Version": "5.4"}
+                ]
+            }
+        });
+        let no_ext = json!({
+            "api_extensions": ["other_ext"],
+            "environment": {
+                "kernel_features": {"idmapped_mounts": "true"},
+                "kernel_version": "6.8.0-45-generic"
+            }
+        });
+        let zfs_21 = json!({
+            "api_extensions": ["storage_shifted"],
+            "environment": {
+                "kernel_features": {"idmapped_mounts": "true"},
+                "storage_supported_drivers": [
+                    {"Name": "zfs", "Version": "2.1.5-1ubuntu6"}
+                ]
+            }
+        });
+        let no_idmap = json!({
+            "api_extensions": ["storage_shifted"],
+            "environment": {
+                "kernel_features": {"idmapped_mounts": "false"},
+                "kernel_version": "6.8.0-45-generic"
+            }
+        });
+
+        assert!(supports_idmapped_mounts(false, Some(&zfs_22), Some("zfs")));
+        assert!(supports_idmapped_mounts(
+            false,
+            Some(&zfs_22),
+            Some("btrfs")
+        ));
+        assert!(supports_idmapped_mounts(false, Some(&incus_7), Some("zfs")));
+        assert!(supports_idmapped_mounts(
+            false,
+            Some(&incus_7),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(true, Some(&incus_7), Some("zfs")));
+        assert!(!supports_idmapped_mounts(
+            true,
+            Some(&incus_7),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(
+            false,
+            Some(&old_kernel),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(
+            false,
+            Some(&no_ext),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(true, Some(&zfs_22), Some("zfs")));
+        assert!(!supports_idmapped_mounts(
+            true,
+            Some(&zfs_22),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(false, Some(&zfs_21), Some("zfs")));
+        assert!(!supports_idmapped_mounts(
+            false,
+            Some(&no_idmap),
+            Some("btrfs")
+        ));
+        assert!(!supports_idmapped_mounts(false, None, Some("zfs")));
+        assert!(!supports_idmapped_mounts(false, Some(&zfs_22), Some("dir")));
+        assert!(!supports_idmapped_mounts(false, Some(&zfs_22), None));
+
+        // End-to-end query via Fake Incus for both capable (Incus 7.x) and nested/unsupported nodes.
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert("/1.0", incus_7);
+        fake.insert(
+            "/1.0/storage-pools/orbit-instances",
+            json!({"name": "orbit-instances", "driver": "zfs", "config": {}}),
+        );
+        let local = Local::at(&fake.socket());
+        assert_eq!(
+            dev_pkg_cache_supported(&local, false, "orbit-instances"),
+            Ok(true)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported(&local, true, "orbit-instances"),
+            Ok(false)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported(&local, false, "missing-pool"),
+            Ok(false)
+        );
+        // Transient Incus socket errors fail closed with Err rather than falsely claiming unsupported.
+        let dead = Local::at("/nonexistent/orbit-test-incus.sock");
+        assert!(dev_pkg_cache_supported(&dead, false, "orbit-instances").is_err());
+        assert!(dev_pkg_cache_supported_for_driver(&dead, false, Some("zfs")).is_err());
+        assert_eq!(
+            dev_pkg_cache_supported(&dead, true, "orbit-instances"),
+            Ok(false)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported_for_driver(&dead, true, Some("zfs")),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn shared_pkg_cache_env_and_device_respect_dev_vs_prod_and_nested_boundary() {
+        let s = settings("orbit");
+        let dev_build = ImageBuild::from_settings(&s, Flavor::Development);
+        let prod_build = ImageBuild::from_settings(&s, Flavor::Production);
+        let dev_prepare = dev_build.render_prepare("http://10.253.0.1:3128", true);
+        let nested_dev_prepare = dev_build.render_prepare("http://10.253.0.1:3128", false);
+        let prod_prepare = prod_build.render_prepare("http://10.253.0.1:3128", true);
+        assert!(
+            PKG_CACHE_ENV
+                .iter()
+                .any(|(k, v)| *k == "pnpm_config_store_dir" && *v == "/srv/orbit-cache/pnpm")
+        );
+        assert!(!dev_prepare.contains("PNPM_STORE_DIR"));
+        assert!(dev_prepare.contains("if [ -d /srv/orbit-cache ]; then"));
+        for (key, value) in PKG_CACHE_ENV {
+            let assignment = format!("{key}={value}");
+            assert!(
+                dev_prepare.contains(&assignment),
+                "dev image missing {assignment}"
+            );
+            assert!(
+                !nested_dev_prepare.contains(key),
+                "nested dev image must not mention {key}"
+            );
+            assert!(
+                !prod_prepare.contains(key),
+                "prod image must not mention {key}"
+            );
+        }
+        assert!(!nested_dev_prepare.contains(PKG_CACHE_MOUNT));
+        assert!(!prod_prepare.contains(PKG_CACHE_MOUNT));
+    }
+
+    #[test]
+    fn ensure_pkg_cache_volume_creates_shifted_for_dev_plain_for_prod_and_quota_only_on_zfs() {
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            "/1.0/projects/orbit-instances",
+            json!({"name": "orbit-instances", "config": {"features.storage.volumes": "true"}}),
+        );
+        fake.insert(
+            "/1.0/projects/orbit-releases",
+            json!({"name": "orbit-releases", "config": {"features.storage.volumes": "true"}}),
+        );
+        fake.insert(
+            "/1.0/storage-pools/orbit-instances",
+            json!({"name": "orbit-instances", "driver": "zfs", "config": {}}),
+        );
+        fake.insert(
+            "/1.0/storage-pools/orbit-releases",
+            json!({"name": "orbit-releases", "driver": "btrfs", "config": {}}),
+        );
+
+        let socket = fake.socket();
+        assert_eq!(
+            ensure_pkg_cache_volume_for_pool(
+                Some(&socket),
+                "orbit-instances",
+                "orbit-instances",
+                "orbit-pkg-cache",
+                true,
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            ensure_pkg_cache_volume_for_pool(
+                Some(&socket),
+                "orbit-instances",
+                "orbit-instances",
+                "orbit-pkg-cache",
+                true,
+            ),
+            Ok(0)
+        );
+        let dev_vol = fake
+            .doc("/1.0/storage-pools/orbit-instances/volumes/custom/orbit-pkg-cache?project=orbit-instances")
+            .expect("dev pkg-cache volume");
+        assert_eq!(dev_vol["config"]["security.shifted"], "true");
+        assert_eq!(dev_vol["config"]["size"], PKG_CACHE_SIZE);
+
+        assert_eq!(
+            ensure_pkg_cache_volume_for_pool(
+                Some(&socket),
+                "orbit-releases",
+                "orbit-releases",
+                "orbit-pkg-cache",
+                false,
+            ),
+            Ok(1)
+        );
+        let prod_vol = fake
+            .doc("/1.0/storage-pools/orbit-releases/volumes/custom/orbit-pkg-cache?project=orbit-releases")
+            .expect("prod pkg-cache volume");
+        assert!(prod_vol["config"].get("security.shifted").is_none());
+        assert!(prod_vol["config"].get("size").is_none());
+    }
+
+    #[test]
+    fn host_removal_allows_and_deletes_prepare_profile_and_pkg_cache_volume_before_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (incus, r) = host_fixture(&dir.path().join("none"));
+        let local = orbit_incus::Local::at(&incus.socket());
+        let vol_target = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+            r.pool, r.pkg_cache_volume, r.project
+        );
+        let prep_target = format!("/1.0/profiles/{PREPARE_PROFILE}?project={}", r.project);
+        incus.insert(
+            &format!("/1.0/projects/{}", r.project),
+            json!({"name": r.project}),
+        );
+        incus.insert(&format!("/1.0/instances?project={}", r.project), json!([]));
+        incus.insert(
+            &format!("/1.0/storage-pools/{}", r.pool),
+            pool_doc(&r.owner, true, &[&vol_target, &prep_target]),
+        );
+        // The role's own shared package cache volume and `prepare` profile must not block host_free.
+        assert_eq!(host_free(&local, &r), Ok(()));
+
+        incus.insert(&format!("/1.0/images?project={}", r.project), json!([]));
+        incus.insert(
+            &prep_target,
+            json!({"name": PREPARE_PROFILE, "project": r.project, "config": {}, "devices": {"pkg-cache": {}}}),
+        );
+        incus.insert(
+            &format!("/1.0/profiles/default?project={}", r.project),
+            json!({"name": "default", "config": {}, "devices": {"pkg-cache": {}}}),
+        );
+        incus.insert(&vol_target, json!({"name": r.pkg_cache_volume}));
+        assert_eq!(host_remove_with(&local, &r, |_| Ok(false)), Ok(true));
+        let writes: Vec<(String, String)> = incus
+            .calls()
+            .into_iter()
+            .filter(|c| c.method != "GET")
+            .map(|c| (c.method, c.target))
+            .collect();
+        let del_prepare = writes
+            .iter()
+            .position(|(m, t)| m == "DELETE" && t == &prep_target)
+            .expect("delete prepare profile");
+        let put_profile = writes
+            .iter()
+            .position(|(m, t)| m == "PUT" && t.starts_with("/1.0/profiles/default"))
+            .expect("empty default profile");
+        let del_vol = writes
+            .iter()
+            .position(|(m, t)| m == "DELETE" && t == &vol_target)
+            .expect("delete pkg-cache volume");
+        let del_proj = writes
+            .iter()
+            .position(|(m, t)| m == "DELETE" && t == &format!("/1.0/projects/{}", r.project))
+            .expect("delete project");
+        assert!(
+            del_prepare < del_vol && put_profile < del_vol && del_vol < del_proj,
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_pkg_cache_with_swallows_errors_and_never_fails_caller() {
+        let mut saw_argv = false;
+        let ok = prepare_pkg_cache_with("orbit-instances", "instance-1", |argv| {
+            saw_argv = argv.contains(&PKG_CACHE_MOUNT) && argv.contains(&"pnpm");
+            Err("incus.operation_timeout: exec timed out".into())
+        });
+        assert!(saw_argv);
+        assert!(!ok);
+
+        assert!(prepare_pkg_cache_with(
+            "orbit-instances",
+            "instance-1",
+            |_| Ok(String::new())
+        ));
+    }
+
+    #[test]
+    fn pkg_cache_prepare_script_initializes_once_prunes_only_composer_archives_and_honors_flock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("orbit-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let wait_unlocked = || {
+            let lock = cache.join(".prune.lock");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lock)
+                {
+                    use std::os::unix::io::AsRawFd;
+                    // SAFETY: flock on a valid file descriptor is safe.
+                    let rc =
+                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    if rc == 0 {
+                        // SAFETY: release our test lock immediately.
+                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for detached prune lock");
+        };
+
+        let run = |interval_mins: &str| {
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-eu",
+                    "-c",
+                    PKG_CACHE_PREPARE_SCRIPT,
+                    "sh",
+                    cache.to_str().unwrap(),
+                    "30",
+                    interval_mins,
+                ])
+                .args(PKG_CACHE_SUBDIRS)
+                .output()
+                .expect("run pkg cache prepare script");
+            assert!(
+                out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Stamp must be written before any `find ... -delete` runs.
+        let stamp_pos = PKG_CACHE_PREPARE_SCRIPT
+            .find(": > \"$stamp\"")
+            .expect("writes stamp");
+        let delete_pos = PKG_CACHE_PREPARE_SCRIPT
+            .find("-delete")
+            .expect("runs prune");
+        assert!(stamp_pos < delete_pos, "stamp must precede cleanup");
+
+        // First run creates all 4 subdirs, `.initialized-v1`, and detached `.last-prune`.
+        run("1440");
+        for sub in PKG_CACHE_SUBDIRS {
+            assert!(cache.join(sub).is_dir(), "missing {sub}");
+        }
+        assert!(cache.join(".initialized-v1").is_file());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cache.join(".last-prune").is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_unlocked();
+        assert!(cache.join(".last-prune").is_file());
+
+        // Populate stale (>30d) files across Composer files, Composer repo, npm, bun, pnpm,
+        // plus a fresh Composer archive.
+        let old_archive_dir = cache.join("composer/files/old-vendor/pkg");
+        let fresh_archive_dir = cache.join("composer/files/new-vendor/pkg");
+        let composer_repo_dir = cache.join("composer/repo/https---repo.packagist.org");
+        let bun_tree = cache.join("bun/@scope/pkg@1.0.0");
+        let pnpm_tree = cache.join("pnpm/v3/files/ab");
+        let npm_tree = cache.join("npm/_cacache/content-v2/sha512");
+        for d in [
+            &old_archive_dir,
+            &fresh_archive_dir,
+            &composer_repo_dir,
+            &bun_tree,
+            &pnpm_tree,
+            &npm_tree,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let old_zip = old_archive_dir.join("stale.zip");
+        let old_targz = old_archive_dir.join("stale.tar.gz");
+        let fresh_zip = fresh_archive_dir.join("fresh.zip");
+        let old_repo_json = composer_repo_dir.join("packages.json");
+        let old_bun_file = bun_tree.join("index.js");
+        let old_pnpm_file = pnpm_tree.join("object");
+        let old_npm_file = npm_tree.join("blob");
+        for f in [
+            &old_zip,
+            &old_targz,
+            &fresh_zip,
+            &old_repo_json,
+            &old_bun_file,
+            &old_pnpm_file,
+            &old_npm_file,
+        ] {
+            std::fs::write(f, b"data").unwrap();
+        }
+        for old in [
+            &old_zip,
+            &old_targz,
+            &old_repo_json,
+            &old_bun_file,
+            &old_pnpm_file,
+            &old_npm_file,
+        ] {
+            let status = std::process::Command::new("touch")
+                .args(["-d", "40 days ago", old.to_str().unwrap()])
+                .status()
+                .expect("touch old file");
+            assert!(status.success());
+        }
+
+        // Within the throttle window, stale archives are not pruned yet.
+        run("1440");
+        wait_unlocked();
+        assert!(old_zip.is_file());
+
+        // Backdate `.last-prune`, hold `.prune.lock` exclusively, and verify non-blocking skip.
+        let backdate = || {
+            let status = std::process::Command::new("touch")
+                .args([
+                    "-d",
+                    "2 days ago",
+                    cache.join(".last-prune").to_str().unwrap(),
+                ])
+                .status()
+                .expect("backdate stamp");
+            assert!(status.success());
+        };
+        backdate();
+        let old_stamp_mtime = std::fs::metadata(cache.join(".last-prune"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        {
+            use std::os::unix::io::AsRawFd;
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(cache.join(".prune.lock"))
+                .unwrap();
+            // SAFETY: exclusive non-blocking flock held across the test run.
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            run("1440");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(old_zip.is_file(), "held lock must skip pruning");
+            assert_eq!(
+                std::fs::metadata(cache.join(".last-prune"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                old_stamp_mtime,
+                "held lock must not advance stamp"
+            );
+            // SAFETY: release lock.
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+        }
+
+        // With the lock free and stamp stale, ONLY stale Composer archives under `composer/files`
+        // (and empty dirs under `composer/files`) are pruned; Bun/pnpm/npm/repo trees stay intact.
+        run("1440");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old_zip.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_unlocked();
+        assert!(!old_zip.exists(), "stale composer .zip should be pruned");
+        assert!(
+            !old_targz.exists(),
+            "stale composer .tar.gz should be pruned"
+        );
+        assert!(
+            !old_archive_dir.exists(),
+            "empty composer/files subdir should be pruned"
+        );
+        assert!(fresh_zip.is_file(), "fresh composer archive must stay");
+        assert!(
+            old_repo_json.is_file(),
+            "composer repo metadata outside files/ must stay"
+        );
+        assert!(
+            old_bun_file.is_file(),
+            "live bun tree must never be mutated by mtime find"
+        );
+        assert!(
+            old_pnpm_file.is_file(),
+            "live pnpm store must never be mutated by mtime find"
+        );
+        assert!(
+            old_npm_file.is_file(),
+            "live npm cache must never be mutated by mtime find"
+        );
+        for sub in PKG_CACHE_SUBDIRS {
+            assert!(cache.join(sub).is_dir(), "top-level {sub} must stay");
+        }
+
+        // Missing mount directory is a clean no-op and never creates the directory.
+        let missing = dir.path().join("unmounted");
+        let out = std::process::Command::new("sh")
+            .args([
+                "-eu",
+                "-c",
+                PKG_CACHE_PREPARE_SCRIPT,
+                "sh",
+                missing.to_str().unwrap(),
+                "30",
+                "1440",
+            ])
+            .args(PKG_CACHE_SUBDIRS)
+            .output()
+            .expect("run unmounted");
+        assert!(out.status.success());
+        assert!(!missing.exists());
     }
 }
