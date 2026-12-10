@@ -32,6 +32,21 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: gateway-authority-required
+    batch: standing-fixture
+    read_only: true
+    covers: [refused, auth]
+    summary: DELETE /api/v1/nodes/app-dev/roles/websocket from app-prod without Gateway authority returns 403 node_access.required and starts no Operation, as role add does.
+    act:
+      - api:
+          method: DELETE
+          path: nodes/app-dev/roles/websocket
+          as: app-prod
+          body: {force: true}
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: websocket-role-remove
     batch: service-fleet
     exclusive: true

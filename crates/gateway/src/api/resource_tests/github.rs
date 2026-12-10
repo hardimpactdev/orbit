@@ -80,7 +80,7 @@ async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
         .app
         .request(Method::POST, "/mcp")
-        .header("host", "gw.example:8443")
+        .header("host", "gateway.orbit:8443")
         .json(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
         .await;
     serde_json::from_str(&res.text()).unwrap()
@@ -132,7 +132,7 @@ async fn mcp_serves_the_family_but_never_takes_a_key(app: Application) {
         body["data"]["url"]
             .as_str()
             .unwrap()
-            .starts_with("http://gw.example:8443/api/v1/github/app/register?state=")
+            .starts_with("http://gateway.orbit:8443/api/v1/github/app/register?state=")
     );
     let (body, error) = tool(
         &s,

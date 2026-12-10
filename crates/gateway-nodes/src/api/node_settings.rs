@@ -2,7 +2,8 @@
 //!
 //! - `PATCH /nodes/{node}` with `name`, `platform` or `wireguard_public_key`. A node's name is its agent's NATS identity
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
-//!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key.
+//!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
+//!   `wireguard_ip` or `wireguard_public_key` needs Gateway authority; a grant to the node is not enough.
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `gateway`,
 //!   `websocket`, or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]).
 //!
@@ -278,6 +279,11 @@ async fn update_node(
     // A value equal to the stored one is no change.
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
+    // A WireGuard key is the node's network identity. Like its address, only Gateway authority sets it: whoever
+    // holds the matching private key becomes the node.
+    if body.contains_key("wireguard_public_key") {
+        super::require_access(state, caller, &access::Scope::Gateway).await?;
+    }
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
     let address = match string(&body, "wireguard_ip")? {

@@ -1,5 +1,6 @@
 /**
- * Serves the HUD, proxies Gateway reads and same-origin realtime grant requests, and relays NATS WebSocket frames.
+ * Serves the HUD, proxies the Gateway reads of `apiAllowlist.ts` and same-origin realtime grant requests, and relays
+ * NATS WebSocket frames.
  *
  * Environment:
  *   ORBIT_GATEWAY_URL   the Gateway, e.g. https://gateway.example:8080 (required)
@@ -9,6 +10,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
+import { REALTIME_AUTH_PATH, isHudReadPath } from "./apiAllowlist";
 import { allowRealtimeAuth, relayUpstream } from "./natsRelay";
 
 const PORT = Number(process.env.PORT ?? "5207");
@@ -43,11 +45,15 @@ function forbiddenOrigin(): Response {
 }
 
 async function proxyApi(req: Request, url: URL): Promise<Response> {
-  const mint = req.method === "POST" && url.pathname === "/api/v1/realtime/auth";
-  if (mint && !allowRealtimeAuth(req, PUBLIC_ORIGIN)) {
-    return forbiddenOrigin();
-  }
-  if (!mint && req.method !== "GET" && req.method !== "HEAD") {
+  const mint = req.method === "POST" && url.pathname === REALTIME_AUTH_PATH;
+  if (mint) {
+    if (!allowRealtimeAuth(req, PUBLIC_ORIGIN)) return forbiddenOrigin();
+  } else if (!isHudReadPath(url.pathname)) {
+    return Response.json(
+      { error: { code: "hud.path_forbidden", message: "Orbit HUD does not proxy this path" } },
+      { status: 403 },
+    );
+  } else if (req.method !== "GET" && req.method !== "HEAD") {
     return Response.json({ error: { code: "hud.read_only", message: "Orbit HUD only reads" } }, { status: 405 });
   }
   const upstream = await fetch(`${GATEWAY_URL}${url.pathname}${url.search}`, {

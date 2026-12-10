@@ -19,5 +19,5 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "vite.config.ts", "server.ts", "natsRelay.ts", "natsRelay.test.ts", "proof/slice3/**/*.ts"]
+  "include": ["src", "vite.config.ts", "server.ts", "natsRelay.ts", "natsRelay.test.ts", "apiAllowlist.ts", "apiAllowlist.test.ts", "proof/slice3/**/*.ts"]
 }

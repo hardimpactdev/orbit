@@ -127,6 +127,101 @@ pub fn resolve_peer_ip(socket_ip: IpAddr, headers: &axum::http::HeaderMap) -> (I
     TrustedProxies::configured().resolve_peer(socket_ip, headers)
 }
 
+/// The DNS names the Gateway answers to: `localhost`, `gateway.<ORBIT_DOMAIN_SUFFIX>`, the release origin's host and
+/// the names in `ORBIT_GATEWAY_HOSTS`.
+///
+/// A browser sends the name in its address bar as `Host`. A page on another name that DNS rebinding points at the
+/// Gateway's address is same-origin to the browser, so its requests carry that foreign name. An IP literal cannot be
+/// rebound: the page then came from the Gateway's own address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayHosts(Vec<String>);
+
+impl Default for GatewayHosts {
+    /// The names of a Gateway with the default domain suffix.
+    fn default() -> Self {
+        Self::for_suffix("orbit")
+    }
+}
+
+impl GatewayHosts {
+    /// `localhost` and the Gateway's private name under `domain_suffix`.
+    pub fn for_suffix(domain_suffix: &str) -> Self {
+        Self(vec![
+            "localhost".to_owned(),
+            format!("gateway.{}", domain_suffix.to_ascii_lowercase()),
+        ])
+    }
+
+    /// The names for `domain_suffix` and those `ORBIT_GATEWAY_HOSTS` adds.
+    pub fn from_env(domain_suffix: &str) -> anyhow::Result<Self> {
+        let hosts = Self::for_suffix(domain_suffix);
+        match std::env::var("ORBIT_GATEWAY_HOSTS") {
+            Ok(value) => hosts.with_names(&value),
+            Err(std::env::VarError::NotPresent) => Ok(hosts),
+            Err(_) => anyhow::bail!("ORBIT_GATEWAY_HOSTS must be UTF-8"),
+        }
+    }
+
+    /// Adds a comma-separated list of DNS names. A name has no scheme, port or wildcard.
+    pub fn with_names(mut self, names: &str) -> anyhow::Result<Self> {
+        for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            anyhow::ensure!(
+                is_dns_name(name),
+                "ORBIT_GATEWAY_HOSTS contains {name}, which is not a DNS name such as gateway.example.com"
+            );
+            self = self.with(name);
+        }
+        Ok(self)
+    }
+
+    /// Adds one DNS name the Gateway is served at.
+    #[must_use]
+    pub fn with(mut self, name: &str) -> Self {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if !self.0.contains(&name) {
+            self.0.push(name);
+        }
+        self
+    }
+
+    pub fn configured() -> Self {
+        laravel::config().section::<Self>().clone()
+    }
+
+    /// Whether `authority`, a `Host` header or request authority (`host` or `host:port`), names the Gateway.
+    pub fn allows(&self, authority: &str) -> bool {
+        if authority.contains('@') {
+            return false;
+        }
+        let Ok(authority) = authority.parse::<axum::http::uri::Authority>() else {
+            return false;
+        };
+        let host = authority.host();
+        if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            return v6.parse::<std::net::Ipv6Addr>().is_ok();
+        }
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return true;
+        }
+        let name = host.strip_suffix('.').unwrap_or(host);
+        self.0.iter().any(|known| known.eq_ignore_ascii_case(name))
+    }
+}
+
+fn is_dns_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.len() <= 253
+        && name.parse::<IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 impl WireGuardNetwork {
     pub fn from_env() -> anyhow::Result<Self> {
         Self::parse(
@@ -242,6 +337,67 @@ mod tests {
         assert_eq!(
             trusted.resolve_peer(std::net::Ipv4Addr::LOCALHOST.into(), &empty),
             (std::net::Ipv4Addr::UNSPECIFIED.into(), true)
+        );
+    }
+
+    #[test]
+    fn gateway_hosts_allow_configured_names_and_ip_literals_only() {
+        let hosts = GatewayHosts::for_suffix("Orbit")
+            .with_names("gw.example.com, Gateway.Example.org.")
+            .unwrap();
+        for allowed in [
+            "gateway.orbit",
+            "GATEWAY.ORBIT:8080",
+            "gateway.orbit.",
+            "localhost:8080",
+            "gw.example.com",
+            "gateway.example.org:443",
+            "10.44.0.1:8080",
+            "127.0.0.1",
+            "[::1]:8080",
+            "[fd00::1]",
+        ] {
+            assert!(hosts.allows(allowed), "{allowed}");
+        }
+        for refused in [
+            "attacker.example:8080",
+            "gateway.orbit.attacker.example",
+            "notgateway.orbit",
+            "evil.gateway.orbit",
+            "orbit",
+            "10.44.0.1.attacker.example",
+            "2130706433",
+            "0x7f.0.0.1",
+            "127.1",
+            "user@gateway.orbit",
+            "gateway.orbit@attacker.example",
+            "[gateway.orbit]",
+            "gateway.orbit:8080:1",
+            "gateway.orbit/path",
+            "",
+        ] {
+            assert!(!hosts.allows(refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn gateway_host_names_are_dns_names() {
+        for invalid in [
+            "https://gateway.example.com",
+            "gateway.example.com:8080",
+            "*.example.com",
+            "10.44.0.1",
+            "-bad.example.com",
+            "a..b",
+        ] {
+            assert!(
+                GatewayHosts::default().with_names(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            GatewayHosts::default().with_names(" , ").unwrap(),
+            GatewayHosts::for_suffix("orbit")
         );
     }
 
@@ -385,9 +541,10 @@ const COLLECTIONS: &[&str] = &[
     "database-connections",
 ];
 
-/// Access needed for the matched API route. Changing grants, issuing NATS credentials, assigning roles and moving
-/// resources across nodes require Gateway authority. An action whose targets depend on validated
-/// inputs or records also admits a `Scope::Nodes` before using those targets.
+/// Access needed for the matched API route. Changing grants, issuing NATS credentials, assigning or removing roles,
+/// removing a node and moving resources across nodes require Gateway authority: a grant to one node does not decide
+/// that node's place in the fleet. An action whose targets depend on validated inputs or records also admits a
+/// `Scope::Nodes` before using those targets.
 pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope<'static> {
     let path = route.strip_prefix("/api/v1/").unwrap_or(route);
     let param = |name| {
@@ -410,6 +567,7 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
             Scope::Collection
         }
         "nodes/converge" | "nodes/{node}/roles" if method == Method::POST => Scope::Gateway,
+        "nodes/{node}" | "nodes/{node}/roles/{role}" if *method == Method::DELETE => Scope::Gateway,
         "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"

@@ -3,7 +3,8 @@
 //! - `POST /conn/environments` (`conn:environment:register`): a host Node registers its own Conn Server
 //!   (`environment_id`, `label`, `url`, and an `"Orbit Gateway"` admin session).
 //! - `DELETE /conn/environments/{environment}` (`conn:environment:unregister`): unregisters a host Node's Conn Server,
-//!   revoking its held sessions and logging out the Gateway's admin session.
+//!   revoking its held sessions and logging out the Gateway's admin session. When the server does not confirm a
+//!   revocation, the record and the unrevoked sessions stay (`502 conn.revoke_failed`) and a repeat finishes it.
 //! - `GET /conn/environments/{environment}/session` (`conn:environment:session`): reads or mints the calling node's
 //!   held bearer session for either an Instance's Conn Server or a host Node's Conn Server. The caller needs a direct
 //!   access grant to the serving node (or is the serving node itself).
@@ -245,14 +246,48 @@ async fn unregister(
             "serving_node": {"name": env.node},
         })));
     }
-    let rows = super::transaction(async || {
+    let marked = super::transaction(async || {
         cdb::mark_all_node_sessions_revoking(&env.node, Utc::now()).await?;
         Ok(cdb::all_node_sessions_for_serving(&env.node).await?)
     })
     .await?;
-    let _ = ops::revoke_node_sessions_locked(&env, &rows).await;
+    // An issue in flight settles before its session is revoked: each consumer's session lock is held until the end.
+    let _session_claims = state
+        .locks
+        .claim(
+            marked
+                .iter()
+                .map(|row| ops::node_session_key(&env.node, &row.consumer)),
+            None,
+        )
+        .await
+        .expect("an untimed node session claim waits until free");
+    let rows = cdb::all_node_sessions_for_serving(&env.node).await?;
+    // The record holds the only way to revoke these sessions. It stays, with every session the server has not
+    // confirmed gone, until a repeat of this request finishes the revocation.
+    if let Err(error) = ops::revoke_node_sessions_locked(&env, &rows).await {
+        tracing::warn!(node = %env.node, %error, "conn: revoking held sessions before unregistering failed");
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "conn.revoke_failed",
+            "Revoking the held Conn sessions failed. Repeat the request to finish revocation.",
+        ));
+    }
+    let removed = super::transaction(async || {
+        // Deleting the record deletes its session rows. A session issued since the revocation is still live.
+        if !cdb::all_node_sessions_for_serving(&env.node)
+            .await?
+            .is_empty()
+        {
+            return Err(ApiError::conflict(
+                "conn.session_pending",
+                "A Conn session was issued during the unregistration. Repeat the request.",
+            ));
+        }
+        Ok(cdb::delete_node_env(&env.node).await?)
+    })
+    .await?;
     ops::logout_host_admin_session(&env.url, &env.admin_session).await;
-    let removed = cdb::delete_node_env(&env.node).await?;
     Ok(data(json!({ "removed": removed })))
 }
 
