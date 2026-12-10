@@ -13,5 +13,5 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
-# The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]
+workspace = true

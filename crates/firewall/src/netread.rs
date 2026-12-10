@@ -405,6 +405,8 @@ mod kernel {
     const NETLINK_GENERIC: i32 = 16;
     const RTM_GETLINK: u16 = 18;
     const RTM_GETADDR: u16 = 22;
+    /// `AF_INET` as an address dump's one-byte family.
+    const AF_INET: u8 = 2;
     const RTM_GETROUTE: u16 = 26;
 
     static SEQ: AtomicU32 = AtomicU32::new(0x4e52_0000);
@@ -454,8 +456,7 @@ mod kernel {
                             .payload
                             .get(..4)
                             .and_then(|bytes| bytes.try_into().ok())
-                            .map(i32::from_ne_bytes)
-                            .unwrap_or_default();
+                            .map_or_default(i32::from_ne_bytes);
                         done = Some(if errno == 0 {
                             Ok(Some(()))
                         } else {
@@ -528,7 +529,7 @@ mod kernel {
     pub fn ipv4_address_owner(ip: Ipv4Addr, except: &str) -> Result<Option<String>, Failure> {
         let ip = ip.to_string();
         let mut owners = Vec::new();
-        for payload in route_dump(RTM_GETADDR, &[libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0])? {
+        for payload in route_dump(RTM_GETADDR, &[AF_INET, 0, 0, 0, 0, 0, 0, 0])? {
             if let Some((index, address)) =
                 address(&payload).map_err(|e| failed("network.read_failed", e))?
                 && address.family == "inet"

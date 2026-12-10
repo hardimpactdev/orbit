@@ -39,7 +39,7 @@ impl Netfilter for &Kernel {
             .borrow()
             .iter()
             .find(|t| t.table == table)
-            .map(|t| Live {
+            .map_or_default(|t| Live {
                 present: true,
                 comment: Some(t.comment.clone()),
                 rules: t
@@ -51,8 +51,7 @@ impl Netfilter for &Kernel {
                         exprs: r.exprs.clone(),
                     })
                     .collect(),
-            })
-            .unwrap_or_default())
+            }))
     }
 }
 
@@ -131,7 +130,7 @@ fn a_shared_host_refuses_allows_without_changing_the_table_or_file() {
     assert_eq!(error.code, "firewall.allow_unavailable");
     assert_eq!(fs::read(fw.dir.join(RULES_FILE)).unwrap(), before);
     assert_eq!(kernel.replaces.get(), 1);
-    let removed = fw.remove(identity("25", "tcp", "any")).unwrap();
+    let removed = fw.remove(&identity("25", "tcp", "any")).unwrap();
     assert_eq!(removed["removed"], true);
     assert!(kernel.tables.borrow().is_empty());
     fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
@@ -222,18 +221,18 @@ fn remove_takes_one_rule_and_the_last_takes_the_table() {
     fw.ensure(rule(Verdict::Deny, 2, "443", "any", "10.0.0.0/8"))
         .unwrap();
     let smtp_identity = identity("25", "tcp", "any");
-    let out = fw.remove(smtp_identity.clone()).unwrap();
+    let out = fw.remove(&smtp_identity).unwrap();
     assert_eq!(
         out,
         json!({"table": "orbit_firewall", "removed": true, "changed": true, "rules": 1})
     );
-    let out = fw.remove(smtp_identity).unwrap();
+    let out = fw.remove(&smtp_identity).unwrap();
     assert_eq!(
         (out["removed"].clone(), out["changed"].clone()),
         (json!(false), json!(false)),
         "already gone"
     );
-    fw.remove(identity("443", "any", "10.0.0.0/8")).unwrap();
+    fw.remove(&identity("443", "any", "10.0.0.0/8")).unwrap();
     assert!(kernel.tables.borrow().is_empty(), "no rules, no table");
     assert_eq!(kernel.removes.get(), 1);
     let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
@@ -288,7 +287,7 @@ fn the_agent_touches_only_its_own_table() {
     });
     let fw = firewall(&kernel);
     fw.ensure(smtp(Verdict::Deny, 1)).unwrap();
-    fw.remove(identity("25", "tcp", "any")).unwrap();
+    fw.remove(&identity("25", "tcp", "any")).unwrap();
     let tables = kernel.tables.borrow();
     assert_eq!(tables.len(), 1);
     assert_eq!(tables[0].comment, "theirs");
@@ -339,7 +338,7 @@ fn enforce_mode_keeps_default_drop_table_without_rules_and_syncs_policy_changes(
     // Adding then removing the only operator rule keeps the default-drop table present.
     fw.ensure(rule(Verdict::Allow, 1, "5432", "tcp", "198.51.100.4"))
         .unwrap();
-    let out = fw.remove(identity("5432", "tcp", "198.51.100.4")).unwrap();
+    let out = fw.remove(&identity("5432", "tcp", "198.51.100.4")).unwrap();
     assert_eq!(out["removed"], true);
     assert_eq!(out["rules"], 0);
     assert_eq!(
@@ -394,7 +393,7 @@ fn allows_repeat_only_ports_and_transports_open_to_any_source() {
         let out = fw
             .ensure(rule(
                 Verdict::Allow,
-                index as u64 + 1,
+                u64::try_from(index).expect("rule index") + 1,
                 port,
                 protocol,
                 "203.0.113.10",

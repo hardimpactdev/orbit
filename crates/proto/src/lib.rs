@@ -868,8 +868,11 @@ pub mod stream {
 ///
 /// The params are never in the clear: `sealed` is a box only the node's seal key opens, bound to
 /// the id, kind, node and expiry ([`Order::sealed`], [`Order::open`]).
+///
+/// An agent reads every order with the version it runs, the order that updates it included. A
+/// member a newer Gateway added is ignored; an order with `params` in the clear is refused.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ArrivedOrder")]
 pub struct Order {
     pub id: String,
     pub kind: String,
@@ -877,6 +880,34 @@ pub struct Order {
     pub sealed: String,
     /// The agent refuses the order after this time: the Gateway no longer waits for it.
     pub expires_at: DateTime<Utc>,
+}
+
+/// An [`Order`] as it arrives.
+#[derive(Deserialize)]
+struct ArrivedOrder {
+    id: String,
+    kind: String,
+    sealed: String,
+    expires_at: DateTime<Utc>,
+    /// Never sent. Its presence means a sender put the params in the clear.
+    #[serde(default)]
+    params: Option<serde::de::IgnoredAny>,
+}
+
+impl TryFrom<ArrivedOrder> for Order {
+    type Error = &'static str;
+
+    fn try_from(order: ArrivedOrder) -> Result<Self, Self::Error> {
+        if order.params.is_some() {
+            return Err("an order's params are sealed, never in the clear");
+        }
+        Ok(Self {
+            id: order.id,
+            kind: order.kind,
+            sealed: order.sealed,
+            expires_at: order.expires_at,
+        })
+    }
 }
 
 /// The agent's answer to one order, on the receipts stream.
@@ -957,7 +988,6 @@ impl ScheduleRunStatus {
 /// One ended run of a Schedule's service, on a Node or in an Instance. It replaces the old agent's
 /// `POST /schedules/{id}/complete`. Values never hold the command or its output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ScheduleRun {
     pub instance_id: Option<u64>,
     pub schedule_id: String,
@@ -989,7 +1019,6 @@ pub struct PowerNotice {
 
 /// A node checks an Instance's idle sleep policy before automatically sleeping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IdleSleepRequest {
     pub idle_instance_id: u64,
 }
@@ -1138,6 +1167,47 @@ impl ActionResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The Gateway and the agents upgrade apart, and a stored row outlives a rollback. A member
+    /// another version added is ignored: it never fails the order, the request or the row.
+    #[test]
+    fn wire_and_stored_types_ignore_members_another_version_added() {
+        fn read<T: serde::de::DeserializeOwned>(mut value: serde_json::Value) -> T {
+            value["added_later"] = json!({"any": "value"});
+            serde_json::from_value(value).expect("a member added later is ignored")
+        }
+
+        let order: Order = read(json!({
+            "id": "op.ping.0", "kind": "ping", "sealed": "box", "expires_at": "2026-12-07T12:00:00Z"
+        }));
+        assert_eq!(order.id, "op.ping.0");
+        let run: ScheduleRun = read(json!({
+            "instance_id": 3, "schedule_id": "nightly", "finished_at": "2026-12-07T12:00:00Z",
+            "status": "success", "result": "success", "exit_code": 0, "timer_state": null
+        }));
+        assert_eq!(run.schedule_id, "nightly");
+        let idle: IdleSleepRequest = read(json!({"idle_instance_id": 3}));
+        assert_eq!(idle.idle_instance_id, 3);
+        let settings: RoleSettings = read(json!({"caddy_http_port": 8080}));
+        assert_eq!(settings.caddy_http_port, Some(8080));
+        let check: HealthCheck = read(json!({"command": ["true"]}));
+        assert_eq!(check.command, ["true"]);
+
+        // A firewall rule is the exception: a member the agent ignored would widen the rule.
+        let rule = json!({
+            "id": 1, "action": "allow", "port": "443", "protocol": "tcp", "source": "any",
+            "added_later": "eth0"
+        });
+        assert!(serde_json::from_value::<firewall::FirewallRule>(rule).is_err());
+
+        let chunk: object::ReadRequest = read(json!({"name": "transfer-1", "after": 0}));
+        assert_eq!(chunk.name, "transfer-1");
+        let expand: storage::PoolExpandRequest = read(json!({"size": 1}));
+        assert_eq!(expand.size, 1);
+        let credential: github_credentials::Request =
+            read(json!({"instance_id": 3, "repository_path": null}));
+        assert_eq!(credential.instance_id, 3);
+    }
 
     #[test]
     fn login_users() {

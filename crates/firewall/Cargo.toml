@@ -18,5 +18,5 @@ tempfile.workspace = true
 libc.workspace = true
 zeroize.workspace = true
 
-# The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]
+workspace = true

@@ -15,7 +15,6 @@ pub const MAX_ARG_BYTES: usize = 4096;
 /// A Process's own health check: a command that exits 0 when the Process serves.
 /// It runs without a shell, on the node or in the container, and carries no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HealthCheck {
     pub command: Vec<String>,
     /// How long it may keep failing before the check fails: 1 to 120 seconds, 30 when left out.
@@ -128,12 +127,12 @@ mod tests {
             );
         }
 
-        assert!(
-            serde_json::from_value::<HealthCheck>(json!({
-                "command": ["true"],
-                "extra": 1
-            }))
-            .is_err()
-        );
+        // A member a newer version added is ignored: the check is stored and sent between versions.
+        let newer: HealthCheck = serde_json::from_value(json!({
+            "command": ["true"],
+            "added_later": 1
+        }))
+        .unwrap();
+        assert_eq!(newer.command, ["true"]);
     }
 }

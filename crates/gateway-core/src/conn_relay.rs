@@ -7,7 +7,7 @@ use std::{
 
 use async_nats::jetstream::Message;
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use orbit_extension::{AcceptedTaskTurn, HostResult, Refusal};
+use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
     rpc::{TaskMetrics, TaskMetricsReply, TaskTurn},
@@ -18,6 +18,9 @@ use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
 const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often JetStream delivers an observation that an extension keeps refusing, before the
+/// relay drops it. A refused observation must not hold the consumer's pending window.
+const HOOK_DELIVERIES: i64 = 5;
 
 pub async fn start(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
     let requests = state
@@ -242,13 +245,40 @@ struct PendingObservation {
 
 async fn apply_observation(pending: PendingObservation) -> (u64, u64, anyhow::Result<()>) {
     let result = async {
-        if let Some(node) = pending.message.subject.split('.').nth(2) {
-            observed(node, &pending.observation).await?;
+        let taken = match pending.message.subject.split('.').nth(2) {
+            Some(node) => deliver(node, &pending.observation).await?,
+            None => true,
+        };
+        let deliveries = pending
+            .message
+            .info()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .delivered;
+        match settle(taken, deliveries) {
+            Settle::Acknowledge => ack(&pending.message).await,
+            // JetStream delivers it again after the acknowledgement wait.
+            Settle::Redeliver => Ok(()),
         }
-        ack(&pending.message).await
     }
     .await;
     (pending.observation.instance_id, pending.sequence, result)
+}
+
+/// What the relay does with an observation after the extensions saw it.
+#[derive(Debug, PartialEq, Eq)]
+enum Settle {
+    Acknowledge,
+    Redeliver,
+}
+
+/// An observation every extension took is acknowledged. A refused one is delivered again, up to
+/// [`HOOK_DELIVERIES`] times, and is then dropped.
+fn settle(taken: bool, deliveries: i64) -> Settle {
+    if taken || deliveries >= HOOK_DELIVERIES {
+        Settle::Acknowledge
+    } else {
+        Settle::Redeliver
+    }
 }
 
 async fn ack(message: &Message) -> anyhow::Result<()> {
@@ -258,29 +288,137 @@ async fn ack(message: &Message) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Hands an observation from `node` to the enabled extensions. An extension's refusal is logged
+/// and is not an error here.
 pub async fn observed(node: &str, observation: &conn::Observation) -> anyhow::Result<()> {
+    deliver(node, observation).await.map(drop)
+}
+
+/// [`observed`], with whether every enabled extension took the observation.
+async fn deliver(node: &str, observation: &conn::Observation) -> anyhow::Result<bool> {
     let Ok(instance) = i64::try_from(observation.instance_id) else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(instance) = db::instances::get(instance)
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?
     else {
-        return Ok(());
+        return Ok(true);
     };
     if instance.node != node {
-        return Ok(());
+        return Ok(true);
     }
-    for slug in db::extensions::enabled()
+    let enabled = db::extensions::enabled()
         .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-    {
-        if let Some(extension) = extensions::registry().find(&slug) {
-            extension
-                .observe_conn(observation)
-                .await
-                .map_err(|error| anyhow::anyhow!("Conn observation for {slug}: {}", error.code))?;
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let registry = extensions::registry();
+    Ok(notify(
+        enabled.iter().filter_map(|slug| registry.find(slug)),
+        observation,
+    )
+    .await)
+}
+
+/// Gives the observation to each extension. One extension's refusal stays its own: it is logged,
+/// the other extensions still get the observation, and the relay goes on. Returns whether every
+/// extension took it.
+async fn notify<'a>(
+    extensions: impl Iterator<Item = &'a dyn Extension>,
+    observation: &conn::Observation,
+) -> bool {
+    let mut taken = true;
+    for extension in extensions {
+        if let Err(refusal) = extension.observe_conn(observation).await {
+            tracing::warn!(
+                extension = extension.slug(),
+                code = refusal.code,
+                instance = observation.instance_id,
+                event = %observation.event_id,
+                "extension refused a Conn observation"
+            );
+            taken = false;
         }
     }
-    Ok(())
+    taken
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::future::BoxFuture;
+
+    use super::*;
+
+    struct Hook {
+        slug: &'static str,
+        refuses: bool,
+        seen: AtomicUsize,
+    }
+
+    impl Hook {
+        fn new(slug: &'static str, refuses: bool) -> Self {
+            Self {
+                slug,
+                refuses,
+                seen: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Extension for Hook {
+        fn slug(&self) -> &'static str {
+            self.slug
+        }
+
+        fn description(&self) -> &'static str {
+            "A Conn observer."
+        }
+
+        fn observe_conn<'a>(
+            &'a self,
+            _observation: &'a conn::Observation,
+        ) -> BoxFuture<'a, HostResult<()>> {
+            self.seen.fetch_add(1, Ordering::SeqCst);
+            let refused = self
+                .refuses
+                .then(|| Refusal::new(500, "tasks.database", "The task store is unavailable."));
+            Box::pin(async move { refused.map_or(Ok(()), Err) })
+        }
+    }
+
+    /// A refusing hook used to end the consumer, and with it the Gateway. Now it costs one
+    /// redelivery: the relay returns, the next extension still sees the observation and the next
+    /// observation is delivered as usual.
+    #[tokio::test]
+    async fn a_refusing_extension_hook_does_not_end_the_relay() {
+        let observation = conn::Observation {
+            instance_id: 7,
+            event_id: "event-1".into(),
+            thread_id: "thread".into(),
+            project_id: "project".into(),
+            delegated: false,
+            occurred_at: chrono::Utc::now(),
+            initial: false,
+            event: conn::Event::TurnFailed {
+                run_id: "run".into(),
+                error_class: None,
+                error_code: None,
+            },
+        };
+        let (refusing, healthy) = (Hook::new("refusing", true), Hook::new("healthy", false));
+        let hooks = || [&refusing as &dyn Extension, &healthy].into_iter();
+
+        assert!(!notify(hooks(), &observation).await);
+        assert!(!notify(hooks(), &observation).await);
+        assert_eq!(refusing.seen.load(Ordering::SeqCst), 2);
+        assert_eq!(healthy.seen.load(Ordering::SeqCst), 2);
+        assert!(notify([&healthy as &dyn Extension].into_iter(), &observation).await);
+
+        // The refused observation comes back, and leaves the consumer after the last delivery.
+        assert_eq!(settle(false, 1), Settle::Redeliver);
+        assert_eq!(settle(false, HOOK_DELIVERIES - 1), Settle::Redeliver);
+        assert_eq!(settle(false, HOOK_DELIVERIES), Settle::Acknowledge);
+        assert_eq!(settle(true, 1), Settle::Acknowledge);
+    }
 }

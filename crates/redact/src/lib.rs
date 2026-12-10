@@ -8,8 +8,11 @@
 use regex::bytes::Regex;
 use std::sync::OnceLock;
 
+/// What stands in for a redacted value.
 pub const REDACTED: &str = "[REDACTED]";
+/// What stands in for an environment variable name that is not a valid name.
 pub const INVALID_ENVIRONMENT_NAME: &str = "[INVALID_ENVIRONMENT_NAME]";
+/// What stands in for a property name that is not a valid name.
 pub const INVALID_PROPERTY_NAME: &str = "[INVALID_PROPERTY_NAME]";
 
 const SECRET_WORDS: &[&str] = &[
@@ -112,7 +115,7 @@ pub fn is_numeric_metric_key(key: &str) -> bool {
         .is_some_and(|s| NUMERIC_METRIC_SUFFIXES.contains(&s))
 }
 
-/// Whether `key` is `environment` in snake_case (matching Orbit's `Str::snake($key) === 'environment'`).
+/// Whether `key` is `environment` in `snake_case` (matching Orbit's `Str::snake($key) === 'environment'`).
 pub fn is_environment_key(key: &str) -> bool {
     if key.chars().all(char::is_lowercase) {
         return key == "environment";
@@ -276,7 +279,7 @@ const MAX_TAIL_CHARS: usize = 1000;
 /// value inside an inserted marker.
 pub fn redact_values(text: &str, values: &[String]) -> String {
     // ends[start] = the furthest end of a value that starts at byte `start`.
-    let mut ends: std::collections::BTreeMap<usize, usize> = Default::default();
+    let mut ends = std::collections::BTreeMap::<usize, usize>::default();
     for value in values.iter().filter(|v| !v.is_empty()) {
         let mut from = 0;
         while let Some(found) = text[from..].find(value.as_str()) {
@@ -486,6 +489,15 @@ fn into_string(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into())
 }
 
+/// What becomes of a line the [`Redactor`] reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// The line is redacted and sent on.
+    Sent,
+    /// The line is dropped: only its PEM state counts.
+    Dropped,
+}
+
 /// Redacts a stream line by line. It carries the state of a PEM block that spans lines.
 #[derive(Debug, Default)]
 pub struct Redactor {
@@ -495,17 +507,18 @@ pub struct Redactor {
 impl Redactor {
     /// Returns the redacted line, or `None` when the line is part of a PEM block.
     pub fn line(&mut self, line: &str) -> Option<String> {
-        self.process(line, true)
+        self.process(line, Line::Sent)
     }
 
     /// Updates the PEM state for a line that is dropped without being sent.
     pub fn observe(&mut self, line: &str) {
         if self.pem_open || line.contains("-----") {
-            self.process(line, false);
+            self.process(line, Line::Dropped);
         }
     }
 
-    fn process(&mut self, line: &str, render: bool) -> Option<String> {
+    fn process(&mut self, line: &str, line_is: Line) -> Option<String> {
+        let render = line_is == Line::Sent;
         let p = patterns();
         if self.pem_open {
             if let Some(end) = p.end.find(line.as_bytes()) {
@@ -514,7 +527,7 @@ impl Redactor {
                 return if rest.is_empty() {
                     None
                 } else {
-                    self.process(rest, render)
+                    self.process(rest, line_is)
                 };
             }
             return None;

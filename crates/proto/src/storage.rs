@@ -6,7 +6,6 @@ use crate::role_settings::{MIN_RELEASE_POOL_SIZE_BYTES, is_incus_name};
 
 /// Request parameters for [`crate::action::NODE_POOL_EXPAND`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PoolExpandRequest {
     /// Incus storage pool name on the node. When omitted, defaults to the node's production
     /// release pool (`<prefix>-releases`, usually `orbit-releases`).

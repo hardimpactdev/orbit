@@ -6,6 +6,10 @@ use serde_json::json;
 use super::*;
 use crate::nft::Verdict as V;
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "every caller passes a json! literal"
+)]
 fn rule(extra: serde_json::Value) -> serde_json::Value {
     let mut r = json!({"comment": "orbit:x", "action": "accept"});
     r.as_object_mut()

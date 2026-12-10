@@ -127,7 +127,6 @@ pub fn seal(recipient: &str, plaintext: &[u8]) -> Result<String, SealError> {
 
 /// What a box binds the params to: every clear field of the order and the node it is for.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Binding {
     id: String,
     kind: String,
@@ -136,7 +135,6 @@ struct Binding {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Envelope {
     binding: Binding,
     params: Value,
@@ -216,6 +214,28 @@ mod tests {
             &key.public(),
         )
         .unwrap()
+    }
+
+    /// A newer Gateway may put more in the box than this agent knows. The agent ignores that and
+    /// still checks every field it knows, so an agent one version behind opens its orders.
+    #[test]
+    fn a_box_with_members_added_later_still_opens_only_for_its_order() {
+        let key = SealKey::generate();
+        let order = order(&key, &json!({}));
+        let envelope = json!({
+            "binding": {
+                "id": order.id, "kind": order.kind, "node": "a", "expires_at": order.expires_at,
+                "added_later": 1
+            },
+            "params": {"n": 1},
+            "added_later": true
+        });
+        let newer = Order {
+            sealed: seal(&key.public(), &serde_json::to_vec(&envelope).unwrap()).unwrap(),
+            ..order
+        };
+        assert_eq!(newer.open("a", &key).unwrap(), json!({"n": 1}));
+        assert_eq!(newer.open("b", &key), Err(SealError::Refused));
     }
 
     #[test]

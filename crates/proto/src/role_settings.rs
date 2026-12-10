@@ -27,7 +27,6 @@ pub const DEFAULT_MAILPIT_UI_PORT: u16 = 8025;
 /// Per-node role settings stored by the Gateway and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoleSettings {
     /// Caddy's HTTP port (default 80). When non-80, private Routes also answer on loopback HTTP so
     /// a front Caddy on the same host can terminate TLS and forward over localhost.

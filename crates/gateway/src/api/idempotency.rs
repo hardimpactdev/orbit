@@ -17,6 +17,9 @@
 //!   fingerprint match, and refuses with `409 operation.idempotency_conflict` when they differ.
 //! - Serializes concurrent in-flight requests sharing the same `(caller, key)` so a racing retry
 //!   replays the first admission instead of failing with a target conflict.
+//! - Stores the key in the transaction that records the Operation (`idb::admitting`). A key that
+//!   cannot be stored admits no Operation, and a Gateway that stops after the admission still has
+//!   the key, so a retry never starts a second Operation.
 //! - Keyed Operations are never pruned, so stored keys never expire and survive Gateway restarts.
 
 use std::collections::BTreeMap;
@@ -26,6 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use data_encoding::HEXLOWER;
 use futures::StreamExt as _;
+use laravel::http::Response;
 use laravel::http::{IntoResponse as _, Next, Request, middleware};
 use serde::Serialize;
 use serde_json::Value;
@@ -871,32 +875,100 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
         Err(err) => return ApiError::from(err).into_response(),
     }
 
-    let mut response = next.run(Request::from_http(http)).await.into_http();
-    if response.status() == StatusCode::ACCEPTED {
+    let receipt = Receipt {
+        caller,
+        scope,
+        key,
+        secret_verifier,
+    };
+    let known = fingerprint.clone();
+    let fingerprint_of = move |_: &Value| Some(known.clone());
+    receipt
+        .admit(next, http, fingerprint_of, move |body| {
+            super::accepted_operation_id(body)
+                .and_then(|id| id.parse().ok())
+                .map(|id| (id, fingerprint))
+        })
+        .await
+}
+
+/// A keyed request's receipt, before its handler ran.
+struct Receipt {
+    caller: String,
+    scope: &'static str,
+    key: String,
+    secret_verifier: Option<String>,
+}
+
+impl Receipt {
+    /// Runs the handler and stores the receipt with the Operation it records, in one transaction
+    /// (`idb::admitting`). `fingerprint_of` gives the request's fingerprint from that Operation's
+    /// input. `answered` reads the Operation and the fingerprint from a `202` answer: a handler
+    /// that answers with an Operation it did not record in this task gets its receipt here.
+    async fn admit(
+        self,
+        next: Next,
+        http: axum::http::Request<Body>,
+        fingerprint_of: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+        answered: impl FnOnce(&Value) -> Option<(Uuid, String)>,
+    ) -> Response {
+        // Encrypted before the handler runs: a verifier that cannot be stored admits nothing.
+        let verifier = match &self.secret_verifier {
+            Some(verifier) => match db::encrypt(verifier.clone()).await {
+                Ok(verifier) => Some(verifier),
+                Err(err) => return ApiError::from(err).into_response(),
+            },
+            None => None,
+        };
+        let pending = idb::Pending {
+            caller: self.caller.clone(),
+            scope: self.scope,
+            key: self.key.clone(),
+            fingerprint: Box::new(fingerprint_of),
+            secret_verifier: verifier,
+        };
+        let (response, admitted) =
+            idb::admitting(pending, next.run(Request::from_http(http))).await;
+        let response = response.into_http();
+        if response.status() != StatusCode::ACCEPTED {
+            return Response::from_http(response);
+        }
         let (parts, stream) = response.into_parts();
-        let resp_bytes = axum::body::to_bytes(stream, usize::MAX)
+        let bytes = axum::body::to_bytes(stream, usize::MAX)
             .await
             .unwrap_or_default();
-        if let Ok(body_json) = serde_json::from_slice::<Value>(&resp_bytes)
-            && let Some(op_id) =
-                super::accepted_operation_id(&body_json).and_then(|s| s.parse::<Uuid>().ok())
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+            && let Some((operation_id, fingerprint)) = answered(&body)
+            && admitted != Some(operation_id)
         {
             let record = idb::NewRecord {
-                caller: &caller,
-                scope,
-                key: &key,
+                caller: &self.caller,
+                scope: self.scope,
+                key: &self.key,
                 fingerprint: &fingerprint,
-                secret_verifier: secret_verifier.as_deref(),
-                operation_id: op_id,
+                secret_verifier: self.secret_verifier.as_deref(),
+                operation_id,
             };
-            if let Err(err) = idb::insert(&record, Utc::now()).await {
-                tracing::error!(%err, scope, "store idempotency key");
+            if let Err(err) = idb::store(&record, Utc::now()).await {
+                tracing::error!(%err, scope = self.scope, %operation_id, "store idempotency key");
+                return unrecorded(operation_id).into_response();
             }
         }
-        response = axum::http::Response::from_parts(parts, Body::from(resp_bytes));
+        Response::from_http(axum::http::Response::from_parts(parts, Body::from(bytes)))
     }
+}
 
-    laravel::http::Response::from_http(response)
+/// The answer when an Operation started and its key was not stored: the caller must not take the
+/// key as stored and send the request again.
+fn unrecorded(operation_id: Uuid) -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        format!(
+            "Operation {operation_id} started, but its Idempotency-Key was not stored. \
+             Read the Operation; do not send the request again."
+        ),
+    )
 }
 
 async fn handle_streaming(
@@ -933,33 +1005,22 @@ async fn handle_streaming(
         Err(err) => return ApiError::from(err).into_response(),
     }
 
-    let mut response = next.run(Request::from_http(http)).await.into_http();
-    if response.status() == StatusCode::ACCEPTED {
-        let (parts, stream) = response.into_parts();
-        let resp_bytes = axum::body::to_bytes(stream, usize::MAX)
-            .await
-            .unwrap_or_default();
-        if let Ok(body_json) = serde_json::from_slice::<Value>(&resp_bytes)
-            && let Some(op_id) = body_json["data"]["id"]
-                .as_str()
-                .and_then(|s| s.parse::<Uuid>().ok())
-            && let Some(dump_sha256) = body_json["data"]["input"]["dump"]["sha256"].as_str()
-        {
-            let fp = stream_fingerprint(endpoint, &target, &query, dump_sha256);
-            let record = idb::NewRecord {
-                caller: &caller,
-                scope,
-                key: &key,
-                fingerprint: &fp,
-                secret_verifier: None,
-                operation_id: op_id,
-            };
-            if let Err(err) = idb::insert(&record, Utc::now()).await {
-                tracing::error!(%err, scope, "store streaming idempotency key");
-            }
-        }
-        response = axum::http::Response::from_parts(parts, Body::from(resp_bytes));
-    }
-
-    laravel::http::Response::from_http(response)
+    // The upload is hashed while the handler reads it: the Operation's input holds the hash.
+    let fingerprint = move |input: &Value| {
+        let dump_sha256 = input["dump"]["sha256"].as_str()?;
+        Some(stream_fingerprint(endpoint, &target, &query, dump_sha256))
+    };
+    let receipt = Receipt {
+        caller,
+        scope,
+        key,
+        secret_verifier: None,
+    };
+    let fingerprint_of = fingerprint.clone();
+    receipt
+        .admit(next, http, fingerprint_of, move |body| {
+            let id = body["data"]["id"].as_str()?.parse().ok()?;
+            Some((id, fingerprint(&body["data"]["input"])?))
+        })
+        .await
 }
