@@ -190,6 +190,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: project.id,
                 node: "n1".into(),
+                worker_node: None,
                 name: idb::DEFAULT.into(),
                 branch: None,
                 root: None,

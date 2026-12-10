@@ -96,6 +96,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "project": p.slug,
         "project_id": i.project_id,
         "node": i.node,
+        "worker_node": i.worker_node,
         "name": i.name,
         "default": i.is_default(),
         "status": i.status,
@@ -827,6 +828,7 @@ async fn create_instance(
         let new = NewInstance {
             project_id: p.id,
             node: node.name.clone(),
+            worker_node: None,
             // The default follows the Project's default branch (the origin's, when the Project names none); a copy
             // its own branch, named after it unless the create names one, as in Orbit.
             branch: match (&c.branch, name == DEFAULT) {

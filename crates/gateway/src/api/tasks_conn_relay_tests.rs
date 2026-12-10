@@ -217,6 +217,7 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
         &db::instances::NewInstance {
             project_id: project,
             node: NODE.into(),
+            worker_node: None,
             name: name.into(),
             branch: Some("main".into()),
             root: None,

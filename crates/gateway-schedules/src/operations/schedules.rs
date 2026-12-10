@@ -154,7 +154,7 @@ fn place(
     params: Value,
 ) -> Result<Option<(String, Value)>, String> {
     if let Some(i) = i {
-        return Ok(placed(i, params).map(|p| (i.node.clone(), p)));
+        return Ok(placed(i, params).map(|p| (i.effective_worker_node().to_owned(), p)));
     }
     let node = s
         .node
@@ -383,7 +383,7 @@ pub async fn install_for_instance(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| laravel::Error::new(409, error))?;
         let op = super::record(
-            &i.node,
+            i.effective_worker_node(),
             INSTALL,
             json!({
                 "instance_id": i.id,
@@ -402,7 +402,7 @@ pub async fn install_for_instance(
     })?;
     let params = json!({"instance_id": i.id, "schedules": definitions});
     // The durable instance.create owns the order id and cancellation of this step.
-    let outcome = send_step(state, &i.node, INSTALL, step, params).await;
+    let outcome = send_step(state, i.effective_worker_node(), INSTALL, step, params).await;
     let (next, error) = match &outcome {
         Ok(_) => (status::ACTIVE, None),
         Err(e) => (

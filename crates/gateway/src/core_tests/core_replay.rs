@@ -232,6 +232,7 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
     let new_instance = |name: &str| instances::NewInstance {
         project_id: project,
         node: "dev".into(),
+        worker_node: None,
         name: name.into(),
         branch: Some("https://git:fixture-branch-secret@example.org".into()),
         root: None,

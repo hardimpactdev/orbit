@@ -410,6 +410,7 @@ pub mod tests {
             &idb::NewInstance {
                 project_id,
                 node: "n1".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: None,
                 root: None,

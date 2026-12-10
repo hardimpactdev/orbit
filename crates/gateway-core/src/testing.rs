@@ -223,6 +223,7 @@ pub async fn instance_on(node: &str, slug: &str, kind: &str, status: &str) -> i6
         &idb::NewInstance {
             project_id: p.id,
             node: node.into(),
+            worker_node: None,
             name: "default".into(),
             branch: Some("main".into()),
             root: None,

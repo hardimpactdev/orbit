@@ -735,6 +735,22 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN bun_version".to_owned(),
             "ALTER TABLE instances DROP COLUMN php_version".to_owned(),
             "ALTER TABLE instances DROP COLUMN bun_version".to_owned(),
+            "DROP TRIGGER nodes_delete_instances".to_owned(),
+            "DROP TRIGGER instances_insert_removing_node".to_owned(),
+            "DROP TRIGGER instances_update_removing_node".to_owned(),
+            "ALTER TABLE instances DROP COLUMN worker_node".to_owned(),
+            "CREATE TRIGGER nodes_delete_instances BEFORE DELETE ON nodes
+                WHEN EXISTS (SELECT 1 FROM instances WHERE node = OLD.name)
+                BEGIN SELECT RAISE(ABORT, 'node.has_instances'); END"
+                .to_owned(),
+            "CREATE TRIGGER instances_insert_removing_node BEFORE INSERT ON instances
+                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
+                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
+                .to_owned(),
+            "CREATE TRIGGER instances_update_removing_node BEFORE UPDATE OF node ON instances
+                WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
+                BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
+                .to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE github_webhook_deliveries".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
@@ -945,6 +961,68 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(nodes, 1);
+
+            // Verify the upgraded triggers guard `instances.worker_node` as well as `instances.node`.
+            for name in ["n2", "n3"] {
+                crate::db::insert_node(name, "10.0.0.2", &[], chrono::Utc::now())
+                    .await
+                    .unwrap();
+            }
+            crate::db::sql(
+                "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                 VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
+                 VALUES (10, 1, 'n1', 'n2', 'production', 'active', 'production', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let delete_worker = crate::db::sql("DELETE FROM nodes WHERE name = 'n2'")
+                .unwrap()
+                .statement()
+                .await;
+            assert!(
+                delete_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.has_instances")
+            );
+            crate::db::sql("INSERT INTO node_removals (node, created_at) VALUES ('n3', 't')")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            let insert_removing_worker = crate::db::sql(
+                "INSERT INTO instances (id, project_id, node, worker_node, name, status, kind, created_at, updated_at)
+                 VALUES (11, 1, 'n1', 'n3', 'staging', 'active', 'production', 't', 't')",
+            )
+            .unwrap()
+            .statement()
+            .await;
+            assert!(
+                insert_removing_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.removing")
+            );
+            let update_removing_worker =
+                crate::db::sql("UPDATE instances SET worker_node = 'n3' WHERE id = 10")
+                    .unwrap()
+                    .statement()
+                    .await;
+            assert!(
+                update_removing_worker
+                    .unwrap_err()
+                    .to_string()
+                    .contains("node.removing")
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

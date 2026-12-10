@@ -2143,6 +2143,7 @@ mod tests {
             &crate::db::instances::NewInstance {
                 project_id,
                 node: "web".into(),
+                worker_node: None,
                 name: "feature".into(),
                 branch: Some("feature".into()),
                 root: None,

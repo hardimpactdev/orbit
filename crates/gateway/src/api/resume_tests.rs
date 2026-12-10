@@ -1440,6 +1440,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             &idb::NewInstance {
                 project_id: pid,
                 node: "dst".into(),
+                worker_node: None,
                 name: "other".into(),
                 branch: Some("main".into()),
                 root: None,

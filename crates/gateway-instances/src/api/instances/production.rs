@@ -100,6 +100,8 @@ struct UpdateBody {
     php_version: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     bun_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    worker_node: Option<Value>,
 }
 
 /// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
@@ -151,10 +153,37 @@ fn check_shared_paths(paths: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `instance:update`: a production Instance's deployment branch and shared paths, any Instance's idle sleep exemption,
-/// and any Instance's PHP and Bun minor overrides (`null` takes the Project's). Touches no node: a production Instance
-/// and a Project's default take new minors with their next deploy, which first converges the node to serve them.
+/// Verifies `name` names an existing, non-removing node with an active `app-prod` role.
+async fn validate_production_node(field: &str, name: &str) -> ApiResult<db::Node> {
+    let n = db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::validation(field, format!("node {name} not found")))?;
+    if db::node_removal::claimed(&n.name).await? {
+        return Err(ApiError::conflict(
+            "node.removing",
+            format!("node {} is being removed", n.name),
+        ));
+    }
+    if !n
+        .roles
+        .iter()
+        .any(|r| r.role == "app-prod" && r.status == "active")
+    {
+        return Err(ApiError::conflict(
+            "instance.host_unavailable",
+            format!("node {} has no active app-prod role", n.name),
+        ));
+    }
+    Ok(n)
+}
+
+/// `instance:update`: a production Instance's deployment branch, shared paths and optional worker node, any Instance's
+/// idle sleep exemption, and any Instance's PHP and Bun minor overrides (`null` takes the Project's). Touches no node:
+/// a production Instance and a Project's default take new minors with their next deploy, which first converges the node
+/// to serve them.
 async fn update(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
@@ -164,10 +193,11 @@ async fn update(
         && b.never_sleep.is_none()
         && b.php_version.is_none()
         && b.bun_version.is_none()
+        && b.worker_node.is_none()
     {
         return Err(ApiError::validation(
             "body",
-            "provide branch, shared_paths, never_sleep, php_version or bun_version",
+            "provide branch, shared_paths, never_sleep, php_version, bun_version or worker_node",
         ));
     }
     let mut e = super::Errors::default();
@@ -206,6 +236,17 @@ async fn update(
             ));
         }
     };
+    let worker_node = match &b.worker_node {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if crate::api::valid_node_name(s) => Some(Some(s.clone())),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "worker_node",
+                "must be a valid node name or null",
+            ));
+        }
+    };
     crate::api::transaction(async move || {
         let i = find(&id).await?;
         if branch.is_some() || shared.is_some() {
@@ -218,6 +259,21 @@ async fn update(
             {
                 wake_auto_deploy_after_commit(i.id, AutoDeployWakeReason::PolicyChanged).await?;
             }
+        }
+        if let Some(requested_worker) = worker_node {
+            super::deploy_steps::production_deployable(&i)?;
+            if i.release_live.is_some() {
+                return Err(ApiError::conflict(
+                    "instance.worker_node_locked",
+                    "worker_node cannot be changed after a release is live",
+                ));
+            }
+            let normalized = requested_worker.filter(|w| w != &i.node);
+            if let Some(worker) = normalized.as_deref() {
+                crate::api::require_access(&state, &caller, &Scope::Nodes(&[worker])).await?;
+                validate_production_node("worker_node", worker).await?;
+            }
+            idb::set_worker_node(i.id, normalized.as_deref(), Utc::now()).await?;
         }
         if let Some(value) = never_sleep {
             idb::set_never_sleep(i.id, value, Utc::now()).await?;
@@ -241,6 +297,8 @@ struct CloneBody {
     node: Option<Value>,
     name: Option<Value>,
     domain: Option<Value>,
+    #[serde(default)]
+    worker_node: Option<Value>,
 }
 
 /// Orbit's production `.env` render: the Project's name, `production`, debug off, the Route's URL, and for a Laravel
@@ -282,6 +340,14 @@ async fn clone(
         }
         normalized
     });
+    let worker_node = match &body.worker_node {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::api::valid_node_name(s) => Some(s.clone()),
+        Some(_) => {
+            e.add("worker_node", "must be a valid node name");
+            None
+        }
+    };
     if let Some(n) = &name
         && (!valid_name(n) || n == DEFAULT)
     {
@@ -296,10 +362,15 @@ async fn clone(
         name.expect("validated"),
         domain.expect("validated"),
     );
+    let worker_node = worker_node.filter(|w| w != &node);
     crate::api::routes::assert_domain_available(&domain, &state.domain_suffix)?;
     let (instance, op) = crate::api::transaction(async || {
         let c = find(&candidate).await?;
-        crate::api::require_access(&state, &caller, &Scope::Nodes(&[&c.node, &node])).await?;
+        let mut scope_nodes = vec![c.node.as_str(), node.as_str()];
+        if let Some(worker) = worker_node.as_deref() {
+            scope_nodes.push(worker);
+        }
+        crate::api::require_access(&state, &caller, &Scope::Nodes(&scope_nodes)).await?;
         if c.is_production() || c.status != status::ACTIVE || c.container.is_none() {
             return Err(ApiError::conflict(
                 "instance.candidate_unavailable",
@@ -323,18 +394,9 @@ async fn clone(
                 ),
             ));
         }
-        let n = db::get_node(&node)
-            .await?
-            .ok_or_else(|| ApiError::validation("node", format!("node {node} not found")))?;
-        if !n
-            .roles
-            .iter()
-            .any(|r| r.role == "app-prod" && r.status == "active")
-        {
-            return Err(ApiError::conflict(
-                "instance.host_unavailable",
-                format!("node {} has no active app-prod role", n.name),
-            ));
+        let n = validate_production_node("node", &node).await?;
+        if let Some(worker) = worker_node.as_deref() {
+            validate_production_node("worker_node", worker).await?;
         }
         if idb::production_on(p.id, &n.name).await?.is_some() {
             return Err(ApiError::conflict(
@@ -355,6 +417,7 @@ async fn clone(
             &NewInstance {
                 project_id: p.id,
                 node: n.name.clone(),
+                worker_node: worker_node.clone(),
                 name: name.clone(),
                 branch: c.branch.clone(),
                 root: c.root.clone(),

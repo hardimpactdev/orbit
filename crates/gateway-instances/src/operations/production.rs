@@ -257,7 +257,7 @@ pub fn default_shared_paths(p: &Project, application_relative: &str) -> Vec<Stri
 fn target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
     jobs::InstanceTarget {
         instance_id: i.id,
-        node: i.node.clone(),
+        node: i.effective_worker_node().to_owned(),
         project_id: p.id,
         role: jobs::InstanceRole::Production,
         application: application(i, p),

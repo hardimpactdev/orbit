@@ -715,6 +715,7 @@ async fn held(slug: &str, name: &str, root: Option<&str>, routed: bool, producti
         &idb::NewInstance {
             project_id: p.id,
             node: "dev".into(),
+            worker_node: None,
             name: name.into(),
             branch: Some("main".into()),
             root: root.map(str::to_owned),

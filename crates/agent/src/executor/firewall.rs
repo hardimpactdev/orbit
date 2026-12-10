@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orbit_firewall::kernel::NodeNetfilter;
-use orbit_firewall::policy::{HostPolicy, LanDatabase, PolicyMode, Protocol, ServicePort};
+use orbit_firewall::policy::{
+    HostPolicy, LanDatabase, LanPeerPort, PolicyMode, Protocol, ServicePort,
+};
 use orbit_firewall::rules::{self, Verdict};
 use orbit_firewall::store::{Firewall, Netfilter, RULES_FILE};
 use orbit_proto::firewall::{
@@ -167,6 +169,7 @@ pub fn host_policy_for(
         bridge_input_ports,
         role_ports,
         lan_databases: Vec::new(),
+        lan_peers: Vec::new(),
     }
 }
 
@@ -327,6 +330,18 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
     }
 
+    fn lan_peers_path(&self) -> PathBuf {
+        Path::new(&self.roles.state).join("lan_peers.json")
+    }
+
+    fn lan_peers(&self) -> Result<std::collections::BTreeMap<String, LanPeerPort>, String> {
+        match fs::read(self.lan_peers_path()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn firewall(&self, mode: PolicyMode, ports: Option<TransportPorts>) -> Firewall<N> {
         let ports = ports.unwrap_or_else(|| TransportPorts::bootstrap(self.roles.agent_nats_port));
         let mut policy = host_policy_for(
@@ -341,6 +356,12 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
                     .lan_databases
                     .extend(records.into_values().collect::<BTreeSet<_>>()),
                 Err(error) => tracing::warn!(%error, "cannot read the LAN database policy"),
+            }
+            match self.lan_peers() {
+                Ok(records) => policy
+                    .lan_peers
+                    .extend(records.into_values().collect::<BTreeSet<_>>()),
+                Err(error) => tracing::warn!(%error, "cannot read the LAN peer policy"),
             }
             // The Gateway supplies the fleet port; the node's WireGuard config owns its local listener.
             match wireguard_listen_port(&self.wg_config) {
@@ -492,6 +513,53 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
         Ok(listener)
     }
+
+    fn set_lan_peer(
+        &self,
+        key: &str,
+        peer: Option<LanPeerPort>,
+    ) -> Result<Option<LanPeerPort>, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let mut records = self.lan_peers()?;
+        if peer.is_none() && !records.contains_key(key) {
+            return Ok(None);
+        }
+        let config = self.load()?;
+        if peer.is_some() && config.is_none_or(|config| config.mode != PolicyMode::Enforce) {
+            return Ok(None);
+        }
+        let config = config.ok_or("firewall.store_failed: firewall was not restored")?;
+        match peer {
+            Some(peer) => records.insert(key.to_owned(), peer),
+            None => records.remove(key),
+        };
+        let mut firewall = self.firewall(config.mode, config.transport_ports);
+        let previous = std::mem::take(&mut firewall.policy.lan_peers);
+        if config.mode == PolicyMode::Enforce {
+            firewall
+                .policy
+                .lan_peers
+                .extend(records.values().copied().collect::<BTreeSet<_>>());
+        }
+        firewall.sync().map_err(|error| error.to_string())?;
+        let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+        let saved = orbit_host::file_publish(
+            &self.lan_peers_path(),
+            &data,
+            orbit_host::FileMode {
+                owner: None,
+                mode: 0o600,
+            },
+        );
+        if let Err(error) = saved {
+            firewall.policy.lan_peers = previous;
+            firewall.sync().map_err(|rollback| {
+                format!("save LAN peer policy: {error}; restore: {rollback}")
+            })?;
+            return Err(format!("save LAN peer policy: {error}"));
+        }
+        Ok(peer)
+    }
 }
 
 /// Installs the scoped LAN policy before returning a listener the database can publish.
@@ -501,6 +569,23 @@ pub(super) fn set_lan_database(
     listener: Option<LanDatabase>,
 ) -> Result<Option<LanDatabase>, String> {
     HostFirewall::system(settings).set_lan_database(slug, listener)
+}
+
+/// Installs a scoped private-LAN `/32` input rule for `key` -> `peer`.
+pub(super) fn set_lan_peer(
+    settings: &roles::Settings,
+    key: &str,
+    peer: LanPeerPort,
+) -> Result<Option<LanPeerPort>, String> {
+    HostFirewall::system(settings).set_lan_peer(key, Some(peer))
+}
+
+/// Removes a previously registered private-LAN peer rule for `key`.
+#[allow(dead_code)]
+pub(super) fn remove_lan_peer(settings: &roles::Settings, key: &str) -> Result<(), String> {
+    HostFirewall::system(settings)
+        .set_lan_peer(key, None)
+        .map(drop)
 }
 
 fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {
@@ -693,6 +778,15 @@ pub(crate) mod tests {
             self.host(roles).configure(ports, || None)
         }
 
+        pub(crate) fn set_lan_peer(
+            &self,
+            roles: &roles::Settings,
+            key: &str,
+            peer: Option<LanPeerPort>,
+        ) -> Result<Option<LanPeerPort>, String> {
+            self.host(roles).set_lan_peer(key, peer)
+        }
+
         pub(crate) fn reboot(&self) {
             self.table.replace(None);
         }
@@ -784,6 +878,72 @@ pub(crate) mod tests {
         host.set_lan_database("pg", None).unwrap();
         host.configure(None, || Some(PolicyMode::Coexist)).unwrap();
         assert!(!has_lan_rule());
+    }
+
+    #[test]
+    fn lan_peer_rules_apply_persist_converge_and_remove_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        let peer = LanPeerPort {
+            source: "192.168.6.11".parse().unwrap(),
+            port: NonZeroU16::new(8444).unwrap(),
+        };
+        let has_peer_rule = || {
+            kernel.table.borrow().as_ref().is_some_and(|table| {
+                table
+                    .rules
+                    .iter()
+                    .any(|rule| rule.chain == "input" && rule.comment == "floor:lan-peer")
+            })
+        };
+
+        // Coexist mode leaves the table unchanged and does not fail.
+        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
+        assert_eq!(
+            host.set_lan_peer("incus-peer:worker-1", Some(peer))
+                .unwrap(),
+            None
+        );
+        assert!(!has_peer_rule());
+
+        // Enforce mode installs the input rule and persists lan_peers.json.
+        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+        assert_eq!(
+            host.set_lan_peer("incus-peer:worker-1", Some(peer))
+                .unwrap(),
+            Some(peer)
+        );
+        assert!(has_peer_rule());
+        assert!(host.lan_peers_path().exists());
+
+        // A later firewall converge reloads lan_peers.json and retains the rule.
+        host.configure(None, || None).unwrap();
+        assert!(has_peer_rule());
+
+        // A failing netfilter replace must not write the new peer to disk.
+        let other = LanPeerPort {
+            source: "192.168.6.12".parse().unwrap(),
+            port: NonZeroU16::new(8444).unwrap(),
+        };
+        kernel.fail_replace.set(true);
+        assert!(
+            host.set_lan_peer("incus-peer:worker-2", Some(other))
+                .is_err()
+        );
+        kernel.fail_replace.set(false);
+        assert!(
+            !host
+                .lan_peers()
+                .unwrap()
+                .contains_key("incus-peer:worker-2")
+        );
+
+        // Removing the peer withdraws the rule and clears it from disk.
+        host.set_lan_peer("incus-peer:worker-1", None).unwrap();
+        assert!(!has_peer_rule());
+        assert!(host.lan_peers().unwrap().is_empty());
     }
 
     #[test]
