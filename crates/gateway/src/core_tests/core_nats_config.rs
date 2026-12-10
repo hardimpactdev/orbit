@@ -36,9 +36,11 @@ async fn scoped_client(
     url: &str,
     ca: &Path,
     token: &str,
-    forbidden_subject: String,
-) -> async_nats::Client {
-    let (send, mut errors) = tokio::sync::mpsc::unbounded_channel();
+) -> (
+    async_nats::Client,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let (send, errors) = tokio::sync::mpsc::unbounded_channel();
     let client = ConnectOptions::with_token(token.into())
         .add_root_certificates(ca.into())
         .event_callback(move |event| {
@@ -50,17 +52,7 @@ async fn scoped_client(
         .connect(url)
         .await
         .unwrap();
-    let _denied = client.subscribe(forbidden_subject.clone()).await.unwrap();
-    client.flush().await.unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        error.contains("Subscription") && error.contains(&forbidden_subject),
-        "{error}"
-    );
-    client
+    (client, errors)
 }
 
 #[laravel::test(app = live_app)]
@@ -176,14 +168,30 @@ async fn live_nats_realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app
 
     let profile = orbit_proto::subject::profile_events(&s.subject_prefix, first, ">");
     let other_profile = orbit_proto::subject::profile_events(&s.subject_prefix, second, ">");
-    let hud_client = scoped_client(ws_url, &ca, &hud, profile.clone()).await;
-    let conn_client = scoped_client(ws_url, &ca, &conn, other_profile).await;
+    let (hud_client, hud_errors) = scoped_client(ws_url, &ca, &hud).await;
+    let (conn_client, conn_errors) = scoped_client(ws_url, &ca, &conn).await;
     let fleet = orbit_proto::subject::events_all(&s.subject_prefix);
     let mut hud_events = hud_client.subscribe(fleet.clone()).await.unwrap();
     let mut conn_events = conn_client.subscribe(fleet).await.unwrap();
-    let mut conn_profile = conn_client.subscribe(profile).await.unwrap();
-    hud_client.flush().await.unwrap();
-    conn_client.flush().await.unwrap();
+    let mut conn_profile = conn_client.subscribe(profile.clone()).await.unwrap();
+
+    // The denial confirms that the server processed this client's earlier subscriptions
+    // before the Gateway publishes from its separate connection.
+    for (client, mut errors, forbidden_subject) in [
+        (&hud_client, hud_errors, profile),
+        (&conn_client, conn_errors, other_profile),
+    ] {
+        let _denied = client.subscribe(forbidden_subject.clone()).await.unwrap();
+        client.flush().await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), errors.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            error.contains("Subscription") && error.contains(&forbidden_subject),
+            "{error}"
+        );
+    }
     let fleet_event = orbit_proto::subject::events(&s.subject_prefix, "node.updated");
     let profile_event =
         orbit_proto::subject::profile_events(&s.subject_prefix, first, "conn.profile.updated");
