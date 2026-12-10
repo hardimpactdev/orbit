@@ -65,7 +65,7 @@ async fn run() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(default_ipc_socket);
 
-    let mut saved = config::load(&state_dir);
+    let mut saved = config::load(&state_dir)?;
     if let Ok(n) = std::env::var("ORBIT_NODE")
         && !n.is_empty()
     {
@@ -466,7 +466,7 @@ mod tests {
             auto_maintain: true,
         };
         config::save(&dir_str, &cfg).unwrap();
-        assert_eq!(config::load(&dir_str), cfg);
+        assert_eq!(config::load(&dir_str).unwrap(), cfg);
 
         let wg = wireguard::WireGuardManager::new(&dir);
         wg.import(

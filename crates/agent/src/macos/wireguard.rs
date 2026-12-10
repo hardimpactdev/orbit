@@ -1,6 +1,7 @@
 //! WireGuard profile store and tunnel controller for macOS nodes (max 1 active Orbit network).
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,9 +50,14 @@ impl WireGuardManager {
         validate_config(config_text)?;
         fs::create_dir_all(&self.dir).map_err(|e| format!("create wireguard dir: {e}"))?;
         let path = self.conf_path(id);
-        fs::write(&path, config_text).map_err(|e| format!("write {}: {e}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("set permissions of {}: {e}", path.display()))?;
+        let mut temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o600))
+            .tempfile_in(&self.dir)
+            .map_err(|e| format!("create temporary WireGuard config: {e}"))?;
+        temp.write_all(config_text.as_bytes())
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        temp.persist(&path)
+            .map_err(|e| format!("replace {}: {e}", path.display()))?;
         if let Some(display) = name.map(str::trim).filter(|s| !s.is_empty()) {
             let _ = fs::write(self.meta_path(id), display);
         }
@@ -265,6 +271,26 @@ mod tests {
                 "accepted {unsafe_line:?}"
             );
         }
+    }
+
+    #[test]
+    fn imports_create_and_replace_private_config_files() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let wg = WireGuardManager::new(dir.path());
+        let path = wg.conf_path("home");
+        wg.import("home", None, SAFE).unwrap();
+        let first = fs::metadata(&path).unwrap();
+        assert_eq!(first.mode() & 0o777, 0o600);
+
+        // A re-import must never write new key material into an older, readable inode.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let replacement = SAFE.replace("PrivateKey = x", "PrivateKey = z");
+        wg.import("home", None, &replacement).unwrap();
+        let second = fs::metadata(&path).unwrap();
+        assert_ne!(first.ino(), second.ino());
+        assert_eq!(second.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
     }
 
     #[test]
