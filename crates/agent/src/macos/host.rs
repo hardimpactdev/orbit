@@ -732,10 +732,31 @@ pub fn parse_bun_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem
     items
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[94m` emitted by `vp` even on pipes).
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Parses `vp ls -g` and `vp outdated -g` into global Vite+ [`ToolItem`] records.
 pub fn parse_vp_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem> {
+    let clean_list = strip_ansi(list_output);
+    let clean_outdated = strip_ansi(outdated_output);
     let mut latest_by_pkg: BTreeMap<String, String> = BTreeMap::new();
-    for line in outdated_output.lines() {
+    for line in clean_outdated.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 3 {
             continue;
@@ -748,7 +769,7 @@ pub fn parse_vp_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem>
     }
 
     let mut items = Vec::new();
-    for line in list_output.lines() {
+    for line in clean_list.lines() {
         let Some(first) = line.split_whitespace().next() else {
             continue;
         };

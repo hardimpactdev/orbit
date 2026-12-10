@@ -614,14 +614,14 @@ bun outdated v1.4.0 (34cbb9a40)
         let vp_ls = "\
 Package                             Node version   Binaries
 ---                                 ---            ---
-@anthropic-ai/claude-code@2.1.322   26.12.1        claude
-corepack@0.36.0                     26.13.1        corepack
+\x1b[94m@anthropic-ai/claude-code@2.1.322\x1b[39m   26.12.1        claude
+\x1b[94mcorepack@0.36.0                  \x1b[39m   26.13.1        corepack
 note: Run `vp env clean`
 ";
         let vp_out = "\
 Package                     Current   Latest
 ---                         ---       ---
-@anthropic-ai/claude-code   2.1.322   2.1.341
+\x1b[94m@anthropic-ai/claude-code\x1b[39m   2.1.322   2.1.341
 ";
         let vp = host::parse_vp_tools(vp_ls, vp_out);
         assert_eq!(vp.len(), 2);
