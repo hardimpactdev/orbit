@@ -25,6 +25,23 @@ pub const ROUTER_SET: &str = "cluster.router_set";
 pub const ROUTER_UNSET: &str = "cluster.router_unset";
 pub const ACTIVATE: &str = "cluster.activate";
 pub const DEACTIVATE: &str = "cluster.deactivate";
+pub const NODE_ADD: &str = "cluster.node_add";
+pub const NODE_REMOVE: &str = "cluster.node_remove";
+
+#[derive(Clone, Copy)]
+pub enum MembershipChange {
+    Add,
+    Remove,
+}
+
+impl MembershipChange {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Add => NODE_ADD,
+            Self::Remove => NODE_REMOVE,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Change {
@@ -330,10 +347,14 @@ async fn stage(
     filters(state, plan, &excluded, &both).await?;
     let (config, probes) = plan.router_config(router)?;
     configure(state, plan.cluster.id, &router.name, Some(config)).await?;
+    probe_router(state, &router.name, &probes).await
+}
+
+async fn probe_router(state: &AppState, router: &str, probes: &[Probe]) -> Result<(), JobError> {
     for chunk in probes.chunks(32) {
         send_action(
             state,
-            &router.name,
+            router,
             action::CLUSTER_ROUTER_PROBE,
             json!(Probes {
                 probes: chunk.to_vec()
@@ -556,4 +577,189 @@ pub async fn job(state: AppState, id: i64, node: String, change: Change) -> JobR
         Change::Set | Change::Activate => serve(&state, &plan, router, change).await,
         Change::Unset | Change::Deactivate => withdraw(&state, &plan, router, change).await,
     }
+}
+
+async fn record_membership(
+    id: i64,
+    member: &str,
+    change: MembershipChange,
+    dns: Option<&ClusterAnswer>,
+) -> Result<(), JobError> {
+    if let Some(answer) = dns {
+        vpn::validate_cluster_dns(answer)?;
+    }
+    // A concurrent VPN refresh must see the membership and its DNS answer in the same snapshot.
+    db::transaction(async |_| {
+        let now = Utc::now();
+        match change {
+            MembershipChange::Add => clusters::add_member(id, member, now).await?,
+            MembershipChange::Remove => clusters::remove_member(id, member, now).await?,
+        }
+        if let Some(answer) = dns {
+            db::vpn::set_cluster_answer(answer, now).await?;
+        } else {
+            db::vpn::delete_cluster_answer(id).await?;
+        }
+        let updated = clusters::get(id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Cluster disappeared during membership change"))?;
+        crate::realtime::cluster_changed(&updated, crate::realtime::ClusterChange::Updated).await
+    })
+    .await
+    .map_err(db_error)
+}
+
+fn restored(error: JobError, recovery: JobResult) -> JobError {
+    match recovery {
+        Ok(_) => error,
+        Err(restore) => error.map_message(|message| {
+            format!("{message}; restoring Caddy configuration failed: {restore}")
+        }),
+    }
+}
+
+pub async fn node_add_job(state: AppState, id: i64, router: String, member: String) -> JobResult {
+    let mut candidate = Plan::load(id).await?;
+    let (original, _) = candidate.router_config(candidate.node(&router)?)?;
+    let node = db::get_node(&member)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| JobError::coded("node.not_found", "The joining Node was removed."))?;
+    let has_lan = node.lan_ip.is_some();
+    candidate.nodes.insert(member.clone(), node);
+    candidate.routes.extend(
+        clusters::node_private_routes(&member)
+            .await
+            .map_err(db_error)?,
+    );
+    candidate.routes.sort_unstable();
+    let has_routes = candidate.routes_on(&member);
+    if candidate.uses_dns() || has_lan {
+        vpn::cluster_dns_ready().await?;
+    }
+    let router_node = candidate.node(&router)?;
+    let dns = candidate
+        .uses_dns()
+        .then(|| candidate.dns(router_node))
+        .transpose()?;
+    let (config, probes) = candidate.router_config(router_node)?;
+    if has_routes {
+        apply_pki(&state, &member, action::PKI_RENEW).await?;
+    }
+    let staged = async {
+        configure(&state, id, &router, Some(config)).await?;
+        if has_routes {
+            probe_router(&state, &router, &probes).await?;
+        }
+        cancel::wait(std::future::ready(Ok(()))).await
+    }
+    .await;
+
+    cancel::settling(async {
+        let committed = match staged {
+            Ok(()) => record_membership(id, &member, MembershipChange::Add, dns.as_ref()).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = committed {
+            return Err(restored(
+                error,
+                configure(&state, id, &router, Some(original)).await,
+            ));
+        }
+        if dns.is_some() {
+            vpn::publish_cluster_dns(&state).await?;
+        }
+        if has_routes {
+            grace().await;
+            configure(
+                &state,
+                id,
+                &member,
+                Some(Config {
+                    member_sources: sources([router_node]),
+                    ..Config::default()
+                }),
+            )
+            .await?;
+        }
+        Ok(json!({"cluster_id": id, "node": member, "router": router}))
+    })
+    .await
+}
+
+pub async fn node_remove_job(
+    state: AppState,
+    id: i64,
+    router: String,
+    member: String,
+) -> JobResult {
+    let mut after = Plan::load(id).await?;
+    let used_dns = after.uses_dns();
+    let has_routes = after.routes_on(&member);
+    let previous_dns = has_routes
+        .then(|| after.dns(after.node(&router)?))
+        .transpose()?;
+    after.nodes.remove(&member);
+    after.routes.retain(|(_, owner)| owner != &member);
+    let router_node = after.node(&router)?;
+    let (config, _) = after.router_config(router_node)?;
+    let dns = after
+        .uses_dns()
+        .then(|| after.dns(router_node))
+        .transpose()?;
+    if used_dns || dns.is_some() {
+        vpn::cluster_dns_ready().await?;
+    }
+    if has_routes {
+        configure(&state, id, &member, None).await?;
+    } else {
+        cancel::wait(std::future::ready(Ok(()))).await?;
+    }
+
+    cancel::settling(async {
+        if let Err(error) =
+            record_membership(id, &member, MembershipChange::Remove, dns.as_ref()).await
+        {
+            if has_routes {
+                return Err(restored(
+                    error,
+                    configure(
+                        &state,
+                        id,
+                        &member,
+                        Some(Config {
+                            member_sources: sources([router_node]),
+                            ..Config::default()
+                        }),
+                    )
+                    .await,
+                ));
+            }
+            return Err(error);
+        }
+        if let Some(previous_dns) = previous_dns.as_ref() {
+            if let Err(error) = vpn::publish_cluster_dns(&state).await {
+                // Both paths must stay open because the hub may have applied the new zone.
+                // Restore membership so future Router updates also keep serving this Node.
+                return Err(
+                    match record_membership(id, &member, MembershipChange::Add, Some(previous_dns))
+                        .await
+                    {
+                        Ok(()) => error,
+                        Err(restore) => error.map_message(|message| {
+                            format!("{message}; restoring Cluster membership failed: {restore}")
+                        }),
+                    },
+                );
+            }
+            // Keep the old Router proxies through the TTL for clients that cached its address.
+            grace().await;
+        }
+        configure(&state, id, &router, Some(config)).await?;
+        if !has_routes && (used_dns || dns.is_some()) {
+            vpn::publish_cluster_dns(&state).await?;
+        }
+        Ok(json!({"cluster_id": id, "node": member, "router": router}))
+    })
+    .await
 }

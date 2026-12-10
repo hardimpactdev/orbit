@@ -2930,7 +2930,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Adds an enrolled Node to one Cluster. Repeating the same membership returns the current record. An active Cluster needs Router coordination if its members serve private Routes. Requires Gateway authority.",
+        "description": "Adds an enrolled Node to one Cluster. An inactive or unrouted Cluster returns the updated Cluster. An active Cluster with a Router stages and verifies any joining private Routes, then switches private DNS and limits direct member access. Existing membership returns the current Cluster. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -2961,6 +2961,16 @@
               }
             }
           },
+          "202": {
+            "description": "Orbit is adding the Node to the active routed Cluster. Returns a `cluster.node_add` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -2968,7 +2978,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2988,7 +2998,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Detaches a member Node with explicit force consent. Clear the Router before detaching its Node. An active Cluster with a Router requires Router coordination. Requires Gateway authority.",
+        "description": "Detaches a member Node with explicit force consent. Clear the Router before detaching its Node. An inactive or unrouted Cluster returns the updated Cluster. An active Cluster with a Router restores direct access and private DNS for the departing Node’s Routes before removing them from the Router. Requires Gateway authority.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3040,6 +3050,16 @@
               }
             }
           },
+          "202": {
+            "description": "Orbit is removing the Node from the active routed Cluster. Returns a `cluster.node_remove` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
@@ -3047,7 +3067,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_change_required`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
             "content": {
               "application/json": {
                 "schema": {

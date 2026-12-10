@@ -55,7 +55,7 @@ cases:
   - id: legacy-multi-label-host-rewrites-host-and-tls-name
     batch: legacy-router
     exclusive: true
-    covers: [legacy-forwarding, tls, multi-label, active-unset-refusal]
+    covers: [legacy-forwarding, tls, multi-label, active-unset-refusal, live-membership]
     timeout: 600
     summary: The active Router serves a multi-label old domain over Fleet TLS and forwards to the same name with the old label removed.
     setup:
@@ -91,6 +91,41 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-dev'
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: cluster.node_add}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.node, equals: app-dev}
+      - api:
+          method: GET
+          path: 'clusters/${cluster}'
+          expect:
+            status: 200
+            json:
+              - {path: data.state, equals: active}
+              - {path: data.nodes, contains: app-dev}
+      - api:
+          method: DELETE
+          path: 'clusters/${cluster}/nodes/app-dev'
+          body: {force: true}
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: cluster.node_remove}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.node, equals: app-dev}
+      - api:
+          method: GET
+          path: 'clusters/${cluster}'
+          expect:
+            status: 200
+            json:
+              - {path: data.state, equals: active}
+              - {path: data.nodes, equals: [app-prod]}
     expect:
       - node_sh:
           on: app-prod

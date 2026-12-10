@@ -255,6 +255,12 @@ async fn require_private_domain(domain: &str, suffix: &str, node: &str) -> ApiRe
 
 /// Keep the Router's private hostname and member set consistent with the Cluster record.
 pub async fn guard_private_routing(node: &str) -> ApiResult<bool> {
+    if db::clusters::membership_busy(node).await? {
+        return Err(ApiError::conflict(
+            "cluster.router_busy",
+            "The Node's Cluster membership is changing.",
+        ));
+    }
     if let Some(cluster) = db::clusters::for_member(node).await? {
         if cluster
             .router_status
@@ -1123,6 +1129,9 @@ async fn target_set(
                 ApiError::not_found(format!("instance {} not found", body.instance_id))
             })?;
         check_target(&route, &target).await?;
+        if route.publication == "private" {
+            guard_private_routing(&route.node).await?;
+        }
         ensure_route_free(&state, route.id)?;
         let mut touched = vec![target.id];
         touched.extend(route.instance_id.filter(|&previous| previous != target.id));
