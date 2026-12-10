@@ -27,7 +27,7 @@ sequenceDiagram
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
-  %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every node when absent) and `full`; the Operation's node is `*`
+  %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
   %%> Requirements:
@@ -41,9 +41,10 @@ sequenceDiagram
     GW--xC: Refused<br/>404 not_found
   else invalid body, key, unassigned role, or no node
     %% path: unassigned-role
-    GW--xC: Refused<br/>422 validation.failed
+    GW--xC: Refused<br/>422 validation.failed · operation.kind_unavailable
     %%> Result:
     %%> - invalid JSON body or unknown field, invalid `Idempotency-Key`, unknown or unassigned role (single-node), or no node to converge (multi-node); message `The request data is invalid.` with per-field `details`
+    %%> - a named node that is not a managed Linux node, such as an operator device, answers `422 operation.kind_unavailable`
   else singleton role held by another node
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
@@ -57,9 +58,12 @@ sequenceDiagram
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    Note over GW: Compare each node's state<br/>roles · Tools · host
+    Note over GW: Compare each node's state, record the plan<br/>roles · Tools · host
     %%> What it does:
+    %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
     %%> - a role matches when its last apply used its current steps and nothing has drifted
+    %%> - every role is applied again when the node's role settings, certificates, or PHP and Bun runtime set differ from what the node reports
+    %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when its heartbeat reports the desired runtime version and the confirmed binary digest
     %%> - compares the Fleet Root CA digest when the Gateway has a root and the node's fresh report includes the digest or `missing`
@@ -68,17 +72,21 @@ sequenceDiagram
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent
       %%> What it does:
-      %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `not converged`
+      %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `node.converge_held` (`not converged`)
     end
     alt everything matches and the listener is configured
       %% path: unchanged
-      Note over GW: Skip the node<br/>no order sent
+      Note over GW: Skip the node's roles and Tools<br/>no node.converge or tool.converge order
       %%> Result:
       %%> - the node's status is `unchanged`; its roles become `active`
+      %%> - an online node still gets the VPN step below
     else items differ or listener needs configuration, each node in parallel
       %% path: converge
       GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order
+      Note over N: Turn unattended apt upgrades off<br/>host maintenance
+      %%> What it does:
+      %%> - runs first on every `node.converge` order, also on a node with no roles, so a background upgrade never changes a package under a role
       opt Fleet Root CA differs or full requests a trust check
         Note over N: Converge Fleet Root CA<br/>Linux system trust store
         %%> - installs the Gateway's current Fleet Root CA PEM, including on nodes with no roles
@@ -92,6 +100,9 @@ sequenceDiagram
         %%> - records the steps' digest in the role mark only after success
         %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container with no address yet is skipped; a container on another address is listed in the role's `problems` with `instance.address_changed` and drifts the role, without failing it
       end
+      Note over N: Reconcile the firewall<br/>host policy · transport ports
+      %%> What it does:
+      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration
@@ -102,6 +113,15 @@ sequenceDiagram
         %%> What it does:
         %%> - configures the private websocket listener and includes `registry` in `result.nodes.<node>`
       end
+      opt the Instance bridge address changed under a database server
+        Note over GW,N: Bind database servers again<br/>database_server.create
+        %%> What it does:
+        %%> - a node whose fresh report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
+        %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
+      end
+      opt app-dev converges or its Mailpit Route differs
+        Note over GW,N: Publish the node's Mailpit Route<br/>route.caddy_converge
+      end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
         B->>N: Pull tool.converge order
@@ -110,12 +130,23 @@ sequenceDiagram
         %%> What it does:
         %%> - records each Tool's result. For an agent swap, waits for the presence put that reports it
       end
-      %% not built yet: WireGuard hub and peer network phase during node:converge
-      opt recorded network in scope
-        Note over GW,N: Converge VPN hub & peer network (being built)
-        %%> Status:
-        %%> - being built: converging WireGuard hub and peer configuration during `node:converge`
-      end
+    end
+    opt VPN hub is converged
+      %% path: vpn
+      GW->>B: Publish node.wireguard_converge order<br/>orbit.agent.{node}.orders
+      B->>N: Pull node.wireguard_converge order
+      %%> What it does:
+      %%> - sends the node its WireGuard peer configuration: address, hub endpoint, and split DNS
+      %%> - sent when the node's reported peer input or public key differs from the recorded one; `full` always sends it
+      N-->>B: Publish receipt<br/>public key
+      B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      Note over GW,B: Update the hub's peer list and private DNS<br/>vpn.converge
+      %%> What it does:
+      %%> - records a new public key and publishes the hub's peer list and private DNS records with `vpn.converge`
+      %%> - the hub node itself gets `vpn.converge` instead of a peer order
+      %%> Result:
+      %%> - `result.nodes.<node>.vpn` holds the outcome, or `skipped` with `vpn.inactive` (no converged hub), `vpn.unchanged`, `vpn.peer_unmanaged`, or `vpn.peer_address_missing`
+      %%> - an unchanged node gets this step only while it is online
     end
     opt Each successful Linux node with WireGuard and either an enabled host selection or a ready Metrics stack with no selection
       GW->>B: Metrics post-converge hook · metrics.exporter_converge

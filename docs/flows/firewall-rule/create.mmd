@@ -15,7 +15,7 @@ sequenceDiagram
   %%> - optionally the `source` address or CIDR, the `protocol` and a `label`
   %%> Not accepted:
   %%> - service names such as `smtp` as the port
-  Note over GW: Validate, record the rule
+  Note over GW: Validate the request<br/>node · port · source · protected ports
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the port and source are valid (`422 validation_failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
@@ -25,15 +25,12 @@ sequenceDiagram
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source
   %%> - a repeat of an active or failed rule reuses its record and checks the node in a new Operation; a new label replaces the old one
-  alt allow repeats protected access
-    %% path: protected
-    Note over GW: Skipped — already applied<br/>rule_exists
-    %%> What it does:
-    %%> - the ports lie inside one protected port; a range extending beyond it takes the operator-rule path
+  alt refused
+    %% path: refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Result:
-    %%> - records a succeeded Operation without a rule, order or node contact
-    GW-->>C: 202 Accepted<br/>succeeded Operation
-  else operator rule
+    %%> - no rule and no Operation is recorded, and the node is not contacted
+  else admitted
     %% path: rule
     Note over GW: Record the rule<br/>provisioning · firewall.allow or firewall.deny
     %%> Result:
@@ -45,12 +42,13 @@ sequenceDiagram
     %%> - `id`, `port`, `protocol`, `source`; the label stays in the Gateway
     %%> How:
     %%> - one order on the node's JetStream consumer, its params sealed to the node's key
-    Note over N: Plan the table<br/>rules file · narrow-first order
+    Note over N: Plan the table<br/>host policy · rules file · narrow-first order
     %%> What it does:
     %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
-    %%> - adds the rule to the node's rules, or finds it already there
+    %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard, or a role's port, with no deny rule over it) adds no rule: the node keeps its rules and answers `protected: true`
+    %%> - any other rule is added to the node's rules, or found already there
     %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
-    %%> - renders the whole `inet orbit_firewall` table: one line per protocol on the input hook, and one on the forward hook for a container's published port
+    %%> - renders the whole `inet orbit_firewall` table from the host policy and the rules: one line per protocol on the input hook, and one on the forward hook for a container's published port
     alt changes needed
       Note over N: Replace the table<br/>one netlink batch
       %%> What it does:
@@ -63,13 +61,23 @@ sequenceDiagram
     Note over N: Check the table<br/>read it back
     %%> Failure:
     %%> - a table that differs from the one loaded fails with `firewall.verify_failed`
-    alt table matches
+    alt table matches, the rule is in it
+      %% path: applied
       N-->>GW: Receipt: applied<br/>changed
       Note over GW: Rule active<br/>read the table · drift
       %%> Result:
       %%> - the rule becomes `active` and the Operation succeeds; `changed: false` reports `outcome: rule_exists`
       %%> - the Gateway reads the table back with `firewall.list` and records each rule's drift
+    else table matches, the node's policy already allows it
+      %% path: protected
+      N-->>GW: Receipt: protected<br/>protected: true
+      Note over GW: Remove the record<br/>rule_exists · protected
+      %%> Result:
+      %%> - the Gateway deletes the `provisioning` record, because Orbit's own access needs no rule
+      %%> - the Operation succeeds with `rule_id: null`, `outcome: rule_exists` and `protected: true`
+      %%> - the Gateway reads the table back with `firewall.list` and records each rule's drift
     else refused, apply or check fails, node offline
+      %% path: failed
       N--xGW: Receipt: failed<br/>firewall.*
       %%> Result:
       %%> - the rule is marked `failed` with `error_code` (`firewall_rule.*`, or `node.offline`), so the list shows the failure, and the Operation fails

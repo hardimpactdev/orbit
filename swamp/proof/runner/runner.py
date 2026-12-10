@@ -634,8 +634,6 @@ def command_slice5(args):
                      scope={'host': args.host, 'clone': socket.gethostname(), 'partial': bool(args.suite)})
 
 
-# Operations documented only for test-only extensions in OpenAPI.
-IGNORED_OPENAPI_OPS = frozenset({'probe-ping', 'probe-caller'})
 # Distinct Operation-level proof aliases backed by an existing OpenAPI endpoint.
 OPERATION_PROOF_ALIASES = frozenset({'database:write'})
 
@@ -691,8 +689,6 @@ def validate_suite(proof_root=PROOF_ROOT, batches_file=BATCHES, openapi_path=Non
                 if method.lower() not in ('get', 'post', 'put', 'patch', 'delete'):
                     continue
                 op_id = details.get('operationId', '')
-                if op_id in IGNORED_OPENAPI_OPS:
-                    continue
                 ep = {
                     'op_id': op_id,
                     'method': method.upper(),

@@ -5,7 +5,7 @@ commands:
   - project:show
   - project:update
   - project:destroy
-chart: project/manage
+chart: project/create
 target: gateway
 sources: [gateway]
 baseline: [operations]

@@ -14,6 +14,8 @@ python3 swamp/proof/runner/runner.py validate
 
 CI enforces both checks on every pull request touching `swamp/` or `docs/openapi.json`, requiring 100% OpenAPI operation coverage with zero obsolete commands.
 
+- **A proof follows its flow chart.** Each spec's `chart:` names the operation's chart under `docs/flows/` (`<family>/<command>`), drawn before the operation was built. `python3 docs/flows/check.py` refuses a spec whose chart does not exist. `docs/flows/uncharted.txt` lists the specs that had no chart when the check was added; that list only shrinks.
+
 ## Layout
 
 - `swamp/proof/batches.yaml` — shared proof batches for the inner fleet (`fresh-fleet`, `enrolled-nodes`, `no-grant`, `prod-fleet`, `service-fleet`, `standing-fixture`, `core-canary`).

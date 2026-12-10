@@ -16296,42 +16296,6 @@
         }
       }
     },
-    "/api/v1/probe": {
-      "get": {
-        "operationId": "probe-ping",
-        "summary": "Check the probe extension",
-        "description": "Available in test builds with the probe extension enabled.",
-        "tags": [
-          "Extensions"
-        ],
-        "responses": {
-          "200": {
-            "description": "The probe extension answers."
-          },
-          "409": {
-            "description": "The probe extension is disabled."
-          }
-        }
-      }
-    },
-    "/api/v1/probe/caller": {
-      "get": {
-        "operationId": "probe-caller",
-        "summary": "Show the probe caller",
-        "description": "Available in test builds with the probe extension enabled.",
-        "tags": [
-          "Extensions"
-        ],
-        "responses": {
-          "200": {
-            "description": "The caller identity seen by the extension."
-          },
-          "409": {
-            "description": "The probe extension is disabled."
-          }
-        }
-      }
-    },
     "/api/v1/extensions": {
       "get": {
         "operationId": "extension-list",

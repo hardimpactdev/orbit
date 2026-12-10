@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Check the flow charts: `python3 docs/flows/check.py`.
+
+Fails when:
+
+- docs/flows-data.js is not what `docs/flows/build.py` writes now;
+- a page places a chart that has no `docs/flows/<path>.mmd`;
+- a chart has a line the renderer (docs/flow.js) does not draw: an arrow outside its `ARROWS` list, an unknown
+  statement, a participant that is not declared, an unbalanced block, or a lane tone or icon it has no style for;
+- a Swamp proof spec (`swamp/proof/<family>/*.cases.yaml`) names a chart that does not exist, unless
+  docs/flows/uncharted.txt lists the spec. A listed spec whose chart exists fails too, so the list only shrinks.
+
+The renderer draws a subset of Mermaid's sequenceDiagram. A line it does not match is dropped without an error in the
+browser, so this check is the only place such a line is caught.
+"""
+import re
+import sys
+from pathlib import Path
+
+import build
+
+DOCS = build.DOCS
+FLOWS = build.FLOWS
+ROOT = DOCS.parent
+PROOFS = ROOT / 'swamp' / 'proof'
+UNCHARTED = FLOWS / 'uncharted.txt'
+
+BLOCKS = ('alt', 'loop', 'opt', 'par')
+PARTICIPANT = re.compile(r'^participant\s+(\w+)(?:\s+as\s+(.+))?$')
+BLOCK = re.compile(rf'^({"|".join(BLOCKS)})\b')
+SECTION = re.compile(r'^(else|and)\b')
+NOTE = re.compile(r'^Note\s+over\s+([\w,\s]+):\s*(.+)$')
+LANE = re.compile(r'^%%\s*lane\s+(\w+)\s+(.*)$')
+# Any Mermaid message, whatever its arrow: `A <arrow> B: text`. Tried only after the renderer's own arrows.
+OTHER_MESSAGE = re.compile(r'^\w+?\s*((?:<<)?--?(?:>>|>|x|\)|/\||\\|\|/|\\\\)?)\s*\w+\s*:')
+CHART = re.compile(r'^chart:\s*(\S+)\s*$', re.M)
+
+
+def renderer_arrows(source: str) -> list[str]:
+    """The arrows docs/flow.js draws, from its `ARROWS` list."""
+    match = re.search(r'const ARROWS = \[([^\]]*)\];', source)
+    if not match:
+        raise SystemExit('docs/flow.js: no `const ARROWS = [...]` list')
+    arrows = re.findall(r"'([^']+)'", match.group(1))
+    if not arrows:
+        raise SystemExit('docs/flow.js: the ARROWS list is empty')
+    return arrows
+
+
+def renderer_icons(source: str) -> set[str]:
+    """The lane icons docs/flow.js draws: the keys of the path table in its `icon` function."""
+    start = source.index('function icon(')
+    table = source[start:source.index('}[name];', start)]
+    return set(re.findall(r'^\s+(\w+): `', table, re.M))
+
+
+def stylesheet_tones(css: str) -> set[str]:
+    """The tone variables both the light and the dark theme define: the names on each theme's `--gray:` line."""
+    themes = [set(re.findall(r'--([a-z0-9-]+):', line)) for line in css.splitlines() if '--gray:' in line]
+    if len(themes) != 2:
+        raise SystemExit('docs/flow.css: expected one tone line (`--gray:` ...) for each of the two themes')
+    return themes[0] & themes[1]
+
+
+def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str]) -> list[str]:
+    """What the renderer would drop or draw wrong in one chart."""
+    name = path.relative_to(ROOT).as_posix()
+    problems: list[str] = []
+    message = re.compile(rf'^(\w+)\s*({"|".join(map(re.escape, arrows))})\s*(\w+)\s*:\s*(.+)$')
+    participants: list[str] = []
+    lanes: dict[str, tuple[int, dict[str, str]]] = {}
+    open_blocks: list[int] = []
+    started = False
+
+    def problem(number: int, text: str) -> None:
+        problems.append(f'{name}:{number}: {text}')
+
+    def known(number: int, ident: str) -> None:
+        if ident not in participants:
+            problem(number, f'participant {ident} is not declared')
+
+    for number, raw in enumerate(path.read_text().splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if match := LANE.match(line):
+            options = dict(pair.split('=', 1) for pair in match.group(2).split() if '=' in pair)
+            if len(options) != len(match.group(2).split()):
+                problem(number, 'a lane option is not key=value')
+            lanes[match.group(1)] = (number, options)
+            continue
+        if line.startswith('%%'):
+            continue
+        if line == 'sequenceDiagram':
+            if started:
+                problem(number, 'sequenceDiagram appears twice')
+            started = True
+            continue
+        if not started:
+            problem(number, 'the first statement must be sequenceDiagram')
+            started = True
+        if line == 'autonumber':
+            continue
+        if match := PARTICIPANT.match(line):
+            if match.group(1) in participants:
+                problem(number, f'participant {match.group(1)} is declared twice')
+            participants.append(match.group(1))
+            continue
+        if BLOCK.match(line):
+            open_blocks.append(number)
+            continue
+        if SECTION.match(line):
+            if not open_blocks:
+                problem(number, f'`{line.split()[0]}` outside a block')
+            continue
+        if line == 'end':
+            if open_blocks:
+                open_blocks.pop()
+            else:
+                problem(number, '`end` closes no block')
+            continue
+        if match := NOTE.match(line):
+            for ident in match.group(1).split(','):
+                known(number, ident.strip())
+            continue
+        if match := message.match(line):
+            known(number, match.group(1))
+            known(number, match.group(3))
+            continue
+        if match := OTHER_MESSAGE.match(line):
+            problem(number, f'arrow `{match.group(1)}` is not drawn by docs/flow.js (it draws {" ".join(arrows)})')
+            continue
+        problem(number, f'docs/flow.js does not draw this line: {line}')
+
+    for number in open_blocks:
+        problem(number, 'block is never closed with `end`')
+    if not started:
+        problems.append(f'{name}: no sequenceDiagram')
+    if not participants:
+        problems.append(f'{name}: no participant')
+    for ident, (number, options) in lanes.items():
+        known(number, ident)
+        tone = options.get('tone')
+        if tone is not None and tone not in tones:
+            problem(number, f'tone `{tone}` has no --{tone} variable in docs/flow.css for both themes')
+        icon = options.get('icon')
+        if icon is not None and icon not in icons:
+            problem(number, f'icon `{icon}` is not drawn by docs/flow.js')
+    return problems
+
+
+def check_placements(charts: set[str]) -> list[str]:
+    problems = []
+    for name, pages in build.placements().items():
+        if name not in charts:
+            where = ', '.join(page.relative_to(ROOT).as_posix() for page in pages)
+            problems.append(f'{where}: places chart {name}, but docs/flows/{name}.mmd does not exist')
+    return problems
+
+
+def uncharted() -> list[str]:
+    """The proof specs listed as having no chart yet, as paths under swamp/proof."""
+    if not UNCHARTED.is_file():
+        return []
+    return [line.strip() for line in UNCHARTED.read_text().splitlines() if line.strip() and not line.startswith('#')]
+
+
+def check_proofs(charts: set[str]) -> list[str]:
+    """Each proof spec names an existing chart, or docs/flows/uncharted.txt lists it."""
+    problems = []
+    listed = uncharted()
+    specs = sorted(PROOFS.glob('*/*.cases.yaml'))
+    names = {spec.relative_to(PROOFS).as_posix() for spec in specs}
+    if listed != sorted(set(listed)):
+        problems.append('docs/flows/uncharted.txt: keep the list sorted, each spec once')
+    for entry in listed:
+        if entry not in names:
+            problems.append(f'docs/flows/uncharted.txt: {entry} is not a proof spec; remove the line')
+    for spec in specs:
+        rel = spec.relative_to(PROOFS).as_posix()
+        where = f'swamp/proof/{rel}'
+        match = CHART.search(spec.read_text())
+        if not match:
+            problems.append(f'{where}: no `chart:`')
+            continue
+        chart = match.group(1).strip('"\'')
+        if chart in charts:
+            if rel in listed:
+                problems.append(f'docs/flows/uncharted.txt: {rel} now has chart {chart}; remove the line')
+        elif rel not in listed:
+            problems.append(
+                f'{where}: chart {chart} does not exist: draw docs/flows/{chart}.mmd before the operation is built'
+            )
+    return problems
+
+
+def main() -> int:
+    renderer = (DOCS / 'flow.js').read_text()
+    arrows = renderer_arrows(renderer)
+    icons = renderer_icons(renderer)
+    tones = stylesheet_tones((DOCS / 'flow.css').read_text())
+    sources = sorted(FLOWS.rglob('*.mmd'))
+    charts = {source.relative_to(FLOWS).with_suffix('').as_posix() for source in sources}
+
+    problems = []
+    for source in sources:
+        problems += check_chart(source, arrows, icons, tones)
+    problems += check_placements(charts)
+    problems += check_proofs(charts)
+    if not problems and build.main(['--check']) != 0:
+        return 1
+    for line in problems:
+        print(line, file=sys.stderr)
+    if problems:
+        print(f'docs/flows/check.py: {len(problems)} problem(s)', file=sys.stderr)
+        return 1
+    placed = set(build.placements())
+    print(
+        f'docs/flows: {len(charts)} chart(s) drawn by docs/flow.js ({" ".join(arrows)}), '
+        f'{len(charts - placed)} not placed on a page, {len(uncharted())} proof spec(s) without a chart'
+    )
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

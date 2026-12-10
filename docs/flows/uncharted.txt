@@ -1,0 +1,40 @@
+# Proof specs (paths under swamp/proof) whose `chart:` names a chart that is not drawn yet.
+# docs/flows/check.py refuses any other proof spec without a chart, and refuses a line here once its
+# chart exists. Draw the chart, then remove the line. Never add a line for a new operation: its chart
+# comes before its implementation and its proof.
+ai-router/setup.cases.yaml
+ai-router/task-guard.cases.yaml
+analytics/manage.cases.yaml
+cluster/create.cases.yaml
+cluster/router-set.cases.yaml
+cluster/router-unset.cases.yaml
+conn/environment-register.cases.yaml
+conn/profile.cases.yaml
+database/update.cases.yaml
+database/write.cases.yaml
+document/entries.cases.yaml
+document/storage.cases.yaml
+factory/ci-runners.cases.yaml
+factory/insights.cases.yaml
+gateway/release-automation.cases.yaml
+gateway/release-deploy.cases.yaml
+gateway/trust-and-openapi.cases.yaml
+instance/analytics-disable.cases.yaml
+instance/mailpit-setup.cases.yaml
+instance/node-service-attach.cases.yaml
+instance/node-service-detach.cases.yaml
+instance/seed-archive.cases.yaml
+node/credentials.cases.yaml
+node/doctor.cases.yaml
+node/maintenance.cases.yaml
+node/pool-expand.cases.yaml
+node/self-enroll.cases.yaml
+node/settings.cases.yaml
+node/whoami.cases.yaml
+operation/cancel.cases.yaml
+task/lifecycle.cases.yaml
+task/model-price.cases.yaml
+tool/pin.cases.yaml
+vault/manage.cases.yaml
+vpn/manage.cases.yaml
+websocket/sync.cases.yaml

@@ -2,13 +2,28 @@
 
 Rules for the main orchestrator, every slice/review/docs orchestrator, and every worker agent. `AGENTS.md` and `docs/design/architecture-charter.md` apply first.
 
+## Feature workflow
+
+Every feature and every behavior change goes through the four stages in `AGENTS.md` ("Feature workflow"), in this order: **Discuss → Get the Mermaid flowchart right → Implement → Prove via a reproducible Swamp workflow.** The orchestrator owns the order; nothing below changes it.
+
+| Stage | Who | Output | Done when |
+| --- | --- | --- | --- |
+| 1. Discuss | Orchestrator with Nick (`grill-with-docs` skill) | The agreed behavior: terms, ownership, normal use, failure, recovery, removal | No open question is left for the chart |
+| 2. Get the Mermaid flowchart right | Orchestrator or a docs worker | `docs/flows/<family>/<command>.mmd`, rebuilt with `python3 docs/flows/build.py` | `python3 docs/flows/check.py` passes and the chart is agreed |
+| 3. Implement | Implementation workers | Code and focused tests that follow the chart | The branch passed the merge gate and one blockers-only review pass |
+| 4. Prove | Proof lane | `swamp/proof/<family>/<command>.cases.yaml`, run with the `proof-verify` Swamp workflow on a fan-out clone | The workflow run passes; its verdict is the evidence |
+
+- **No worker starts stage 3 without a chart.** A worker brief names the chart it implements. A worker that finds the chart wrong stops that part, reports it, and the chart is corrected (stage 2) before the code.
+- **A feature is done at stage 4, not at stage 3.** A landed branch with no passing proof is an implementation milestone, not a finished feature.
+- **Questions belong to stages 1 and 2.** From stage 3 on, workers do not ask: they follow the chart, the Charter and first principles, and note decisions in the hand-back.
+
 ## Nimble slice flow
 
 Optimize for steady, correct slice delivery — **never let verification overhead freeze implementation**:
 
 - Advance slices in panel order (Slices 1 → 6 and Extensions) and finish open blockers in earlier slices first. Keep implementation moving while review polish and fan-out proofs run.
-- A slice's **implementation milestone** is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed).
-- **Fan-out proofs run asynchronously** through [`dev/fanout/fanout-proof.sh`](fanout/fanout-proof.sh). Update proof clones with `omega-clone.sh runtime` or `omega-host-copy.sh --runtime`. Run a full `omega-base.sh refresh` only when OS packages or base image layers change.
+- A slice's **implementation milestone** (stage 3) is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed). The slice's features are done when their stage 4 proofs pass.
+- **Fan-out proofs (stage 4) run asynchronously** through the `proof-verify` Swamp workflow, which drives [`dev/fanout/fanout-proof.sh`](fanout/fanout-proof.sh). Update proof clones with `omega-clone.sh runtime` or `omega-host-copy.sh --runtime`. Run a full `omega-base.sh refresh` only when OS packages or base image layers change.
 - **No mid-slice architectural resets:** `docs/design/architecture-charter.md` is locked. Implement straight through on the Charter stack.
 - **Never hold an orchestrator turn open with an in-session `schedule` cron or polling loop:** Dispatch work to sub-orchestrators or workers and **end your turn cleanly** so Conn can wake you immediately when sub-orchestrators finish or when Nick messages you. Holding a turn open with a recurring native `schedule` watchdog blocks all incoming user messages and subagent completions in the queue.
 
@@ -23,7 +38,7 @@ Optimize for steady, correct slice delivery — **never let verification overhea
 The biggest waste in multi-agent Rust work is making every worker run `--workspace` tests, rebase repeatedly onto a moving `main`, and fight over Linux build slots. Split the work cleanly:
 
 ### Workers (target: 15–30 min end-to-end)
-- **Right-sized tasks:** One coherent workstream per worker touching 1–2 crates with explicit file/crate scope, contract, and targeted test command. Do not bundle unrelated cleanups, doc rewrites, or live-fleet rollouts into an implementation task.
+- **Right-sized tasks:** One coherent workstream per worker touching 1–2 crates with explicit file/crate scope, the flow chart it implements (`docs/flows/<family>/<command>.mmd`), contract, and targeted test command. Do not bundle unrelated cleanups, doc rewrites, or live-fleet rollouts into an implementation task.
 - **Targeted checks only:** Workers run:
   1. `cargo fmt --all -- --check` (direct, no build slot)
   2. `dev/cargo.sh test -p <touched-crate> <filter>` while iterating
@@ -69,8 +84,9 @@ Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce
 
 ## Proofs and docs
 
-- **Proofs (async lane):** Run targeted tests on fan-out clones with `dev/fanout/fanout-proof.sh --host <host> <clone> <label> -- cargo test --locked -p <crate> <filter>`. File a targeted fix card on the affected slice for a product bug. Fix outdated proof cases in the proof lane while feature work continues.
-- **Docs (batched):** Docs belong to the docs orchestrator (or a single slice-end docs pass on Nick's Mac). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
+- **Proofs (stage 4, async lane):** A feature's proof is its Swamp proof cases (`swamp/proof/<family>/<command>.cases.yaml`), run with the reproducible `proof-verify` Swamp workflow from the repository root: `swamp workflow run proof-verify --repo-dir swamp --input host=<host> --input clone=<clone> --input command=<family>:<command>`. The workflow checks the host, prints the plan, and runs the cases on the fan-out clone through `dev/fanout/fanout-proof.sh`. A targeted `cargo test` on a clone (`dev/fanout/fanout-proof.sh --host <host> <clone> <label> -- cargo test --locked -p <crate> <filter>`) helps debugging, but it is not the proof. File a targeted fix card on the affected slice for a product bug. Fix outdated proof cases in the proof lane while feature work continues.
+- **Flow charts (stage 2, before implementation):** The chart in `docs/flows/` is drawn and agreed before a worker implements it. After any chart or placement edit, run `python3 docs/flows/build.py` and `python3 docs/flows/check.py`.
+- **Docs (batched):** Prose pages belong to the docs orchestrator (or a single slice-end docs pass on Nick's Mac). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
 
 ## Stop points
 
@@ -80,6 +96,6 @@ Stop and report to Nick before any step that mutates the running old Orbit or hi
 
 Every worker hand-back stays brief and structured:
 - Branch name and commit SHA(s)
-- Touched crates and contract satisfied (confirming Charter Hard Invariants)
+- Touched crates, the flow chart implemented, and contract satisfied (confirming Charter Hard Invariants)
 - Targeted checks run and results
 - Any user-facing contract change for the docs pass (or "none")

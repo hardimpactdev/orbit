@@ -11,6 +11,19 @@ pub fn registry() -> &'static Registry {
 
 pub(crate) mod schedule;
 
+/// The switch slugs of the extensions that only test builds register. `docs/openapi.json` never describes their
+/// routes; each supplies its own MCP input.
+#[cfg(test)]
+pub(crate) const TEST_ONLY: [&str; 2] = ["probe", "probe-dependent"];
+
+/// Whether a route belongs to an extension that only test builds register.
+#[cfg(test)]
+pub(crate) fn is_test_only(operation: &orbit_extension::Operation) -> bool {
+    operation
+        .extension
+        .is_some_and(|slug| TEST_ONLY.contains(&slug))
+}
+
 pub async fn reconcile_runtime(slug: &str) {
     if let Some(extension) = registry().find(slug)
         && let Err(error) = extension.reconcile_runtime().await

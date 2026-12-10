@@ -5,7 +5,7 @@ commands:
   - instance:setup-step:create
   - instance:setup-step:update
   - instance:setup-step:destroy
-chart: instance/setup-step
+chart: instance/setup-step-list
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]

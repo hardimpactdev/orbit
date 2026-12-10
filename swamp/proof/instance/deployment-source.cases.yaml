@@ -3,7 +3,7 @@ command: instance:deployment-source:head
 commands:
   - instance:deployment-source:commits
   - instance:deployment-source:checks
-chart: instance/deployment-source
+chart: instance/deployment-source-head
 target: app-prod
 sources: [gateway]
 baseline: [operations]

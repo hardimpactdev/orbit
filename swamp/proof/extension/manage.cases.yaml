@@ -4,7 +4,7 @@ command: extension:list
 commands:
   - extension:enable
   - extension:disable
-chart: extension/manage
+chart: extension/list
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]

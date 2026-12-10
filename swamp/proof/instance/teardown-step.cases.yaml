@@ -5,7 +5,7 @@ commands:
   - instance:teardown-step:create
   - instance:teardown-step:update
   - instance:teardown-step:destroy
-chart: instance/teardown-step
+chart: instance/teardown-step-list
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]

@@ -3,7 +3,7 @@ command: instance:auto-deploy:enable
 commands:
   - instance:auto-deploy:disable
   - instance:auto-deploy:policy:update
-chart: instance/auto-deploy
+chart: instance/auto-deploy-enable
 target: app-prod
 sources: [gateway]
 baseline: [operations]

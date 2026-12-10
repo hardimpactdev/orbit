@@ -1,6 +1,6 @@
 # Swamp proof cases for `realtime` family: `realtime:show` (`GET /api/v1/realtime`).
 command: realtime:show
-chart: node/realtime-show
+chart: realtime/show
 target: gateway
 sources: [gateway, app-prod]
 baseline: [operations]
