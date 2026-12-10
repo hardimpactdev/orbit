@@ -44,7 +44,8 @@ struct ReverbApp<'a> {
 impl Registry {
     fn withdraw(dir: &Path) -> anyhow::Result<()> {
         // Reverb retains its provider when the file is absent or invalid. Publish a valid
-        // empty registry to revoke all app credentials while the watcher is disconnected.
+        // empty registry to revoke all app credentials. Only a stopping or starting agent and
+        // the websocket role's removal do this: a lost connection keeps the last registry.
         Self {
             epoch: "disconnected".into(),
             revision: 1,
@@ -257,54 +258,69 @@ async fn watch_connection(
     node: &str,
     seal: &SealKey,
     dir: &Path,
-    mut reconnect: watch::Receiver<(u64, bool)>,
+    reconnect: watch::Receiver<(u64, bool)>,
     (enabled, ready): (&watch::Receiver<bool>, &watch::Sender<bool>),
 ) -> anyhow::Result<()> {
-    let topic = wire::snapshot_subject(subject_prefix, node);
-    let prefix = wire::subject(subject_prefix, "");
-    loop {
-        let _ = reconnect.wait_for(|(_, connected)| *connected).await?;
-        let mut changes = client.subscribe(format!("{prefix}>")).await?;
+    let topic = &wire::snapshot_subject(subject_prefix, node);
+    let prefix = &wire::subject(subject_prefix, "");
+    each_connection(reconnect, ready, |connection| async move {
         // Subscribe first so changes after the snapshot remain queued.
-        let connected = async {
-            client.flush().await?;
-            let mut registry = snapshot(client, &topic, seal).await?;
-            if !reconnect.has_changed()? {
-                registry.write_if_enabled(dir, enabled)?;
-                ready.send_replace(true);
-            }
-            loop {
-                let Some(msg) = changes.next().await else {
-                    anyhow::bail!("websocket KV subscription ended")
-                };
-                let Some(key) = msg.subject.strip_prefix(&prefix) else {
-                    continue;
-                };
-                match registry.update(node, seal, key, &msg)? {
-                    Update::Ignore => {}
-                    Update::Write => registry.write_if_enabled(dir, enabled)?,
-                    Update::Snapshot => {
-                        registry = snapshot(client, &topic, seal).await?;
-                        registry.write_if_enabled(dir, enabled)?;
-                    }
+        let mut changes = client.subscribe(format!("{prefix}>")).await?;
+        client.flush().await?;
+        let mut registry = snapshot(client, topic, seal).await?;
+        if !connection.has_changed()? {
+            registry.write_if_enabled(dir, enabled)?;
+            ready.send_replace(true);
+        }
+        loop {
+            let Some(msg) = changes.next().await else {
+                anyhow::bail!("websocket KV subscription ended")
+            };
+            let Some(key) = msg.subject.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            match registry.update(node, seal, key, &msg)? {
+                Update::Ignore => {}
+                Update::Write => registry.write_if_enabled(dir, enabled)?,
+                Update::Snapshot => {
+                    registry = snapshot(client, topic, seal).await?;
+                    registry.write_if_enabled(dir, enabled)?;
                 }
             }
-        };
+        }
+    })
+    .await
+}
+
+/// Runs `session` once per NATS connection, and again after every connection change. A session
+/// gets the connection state it started under, so it can tell a snapshot taken across a change.
+///
+/// A lost connection, a dropped update and a failed session leave `apps.json` as the last session
+/// wrote it. Reverb then keeps serving the apps it knows until the next snapshot replaces them, so
+/// a NATS blip disconnects no app. `ready` is false until that snapshot is written.
+async fn each_connection<F>(
+    mut reconnect: watch::Receiver<(u64, bool)>,
+    ready: &watch::Sender<bool>,
+    mut session: impl FnMut(watch::Receiver<(u64, bool)>) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    loop {
+        let _ = reconnect.wait_for(|(_, connected)| *connected).await?;
         // Reconnecting starts a fresh snapshot even when both transitions were coalesced.
         let mut changed = reconnect.clone();
         tokio::select! {
             biased;
             res = changed.changed() => { res?; }
-            res = connected => { return res; }
+            res = session(reconnect.clone()) => { return res; }
         }
         ready.send_replace(false);
-        let role = enabled.borrow();
-        if *role {
-            Registry::withdraw(dir)?;
-        }
     }
 }
 
+/// Revokes every app credential Reverb holds. For an agent that starts or stops, never for a lost
+/// connection.
 pub(crate) fn withdraw(settings: &crate::executor::roles::Settings) -> anyhow::Result<()> {
     let dir = websocket::apps_dir(settings);
     let dir = Path::new(&dir);
@@ -326,14 +342,10 @@ pub(crate) async fn run(
         let seal = &seal;
         let ready = &ready;
         async move {
-            // Canceling the observer (role removal) also clears readiness.
+            // Canceling the observer (role removal) also clears readiness. A failed watch keeps
+            // the registry it wrote: the retry's snapshot replaces it.
             let _reset = ResetReady(ready);
-            let result = watch_registry(config, seal, enabled.clone(), ready).await;
-            let role = enabled.borrow();
-            if *role {
-                withdraw(&config.roles)?;
-            }
-            result
+            watch_registry(config, seal, enabled, ready).await
         }
     })
     .await;
@@ -450,6 +462,72 @@ mod tests {
         let fresh: serde_json::Value = serde_json::from_slice(&fs::read(&apps).unwrap()).unwrap();
         assert_eq!(fresh["apps"], serde_json::json!([]));
         assert!(!path.path().join("apps.json.tmp").exists());
+    }
+
+    /// A disconnect, a dropped update and a failed watch each end the session. None of them
+    /// empties `apps.json`: the registry of the last session stays until the next one replaces it.
+    #[tokio::test]
+    async fn a_connection_blip_keeps_the_last_registry_until_the_next_snapshot() {
+        let path = tempfile::tempdir().unwrap();
+        let apps = path.path().join("apps.json");
+        let served = || {
+            let file: serde_json::Value =
+                serde_json::from_slice(&fs::read(&apps).unwrap()).unwrap();
+            let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+            (text(&file["epoch"]), text(&file["apps"][0]["key"]))
+        };
+        let of_session = |session: i64| ("test-epoch".to_owned(), format!("session-{session}"));
+        let (connection, reconnect) = watch::channel((0_u64, false));
+        let (ready, mut readiness) = watch::channel(false);
+        let (written, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+        let dir = path.path();
+        let mut session = 0;
+        let watcher = each_connection(reconnect, &ready, |_| {
+            session += 1;
+            let (session, written, ready) = (session, written.clone(), &ready);
+            async move {
+                // The fourth session stands for a watch that fails before its snapshot.
+                anyhow::ensure!(session < 4, "snapshot failed");
+                Registry {
+                    epoch: "test-epoch".into(),
+                    revision: session,
+                    apps: BTreeMap::from([("chat".into(), app(&format!("session-{session}")))]),
+                }
+                .write(dir)?;
+                ready.send_replace(true);
+                written.send(session)?;
+                std::future::pending().await
+            }
+        });
+        let events = async {
+            track_connection(&connection, Event::Connected);
+            assert_eq!(sessions.recv().await, Some(1));
+            assert_eq!(served(), of_session(1));
+
+            // The blip ends the session. No session runs while the node is disconnected.
+            track_connection(&connection, Event::Disconnected);
+            readiness.wait_for(|ready| !*ready).await.unwrap();
+            assert_eq!(served(), of_session(1));
+            track_connection(&connection, Event::Connected);
+            assert_eq!(sessions.recv().await, Some(2));
+            assert_eq!(served(), of_session(2));
+
+            // A dropped update starts a new session too, and keeps the registry meanwhile.
+            track_connection(&connection, Event::SlowConsumer(0));
+            assert_eq!(sessions.recv().await, Some(3));
+            assert_eq!(served(), of_session(3));
+
+            track_connection(&connection, Event::Disconnected);
+            track_connection(&connection, Event::Connected);
+            std::future::pending::<()>().await;
+        };
+        let failed = tokio::select! {
+            biased;
+            res = watcher => res.unwrap_err(),
+            () = events => unreachable!(),
+        };
+        assert_eq!(failed.to_string(), "snapshot failed");
+        assert_eq!(served(), of_session(3));
     }
 
     #[tokio::test]
@@ -599,11 +677,12 @@ mod tests {
         assert_eq!(wait_write("test-epoch", 1).await["apps"][0]["key"], "first");
         revision.store(2, std::sync::atomic::Ordering::SeqCst);
         client.force_reconnect().await.unwrap();
-        assert_eq!(
-            wait_write("disconnected", 1).await["apps"],
-            serde_json::json!([])
-        );
-        assert!(!*readiness.borrow());
+        tokio::time::timeout(Duration::from_secs(5), readiness.wait_for(|ready| !*ready))
+            .await
+            .unwrap()
+            .unwrap();
+        // The reconnect's snapshot is held back: Reverb still has the apps from before the blip.
+        assert_eq!(wait_write("test-epoch", 1).await["apps"][0]["key"], "first");
         release_replay.notify_one();
         tokio::time::timeout(Duration::from_secs(5), readiness.wait_for(|ready| *ready))
             .await
