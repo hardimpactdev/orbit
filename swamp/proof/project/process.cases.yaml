@@ -5,7 +5,7 @@ commands:
   - project:process:show
   - project:process:update
   - project:process:destroy
-chart: project/process
+chart: project-process/list
 target: gateway
 sources: [gateway]
 baseline: [operations]

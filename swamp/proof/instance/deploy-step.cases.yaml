@@ -4,7 +4,7 @@ commands:
   - instance:deploy-step:create
   - instance:deploy-step:update
   - instance:deploy-step:destroy
-chart: instance/deploy-step
+chart: instance/deploy-step-list
 target: app-prod
 sources: [gateway]
 baseline: [operations]

@@ -1,5 +1,5 @@
 command: realtime:auth
-chart: node/realtime-auth
+chart: realtime/auth
 target: gateway
 sources: [gateway, app-prod]
 baseline: [operations]

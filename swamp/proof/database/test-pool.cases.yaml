@@ -5,7 +5,7 @@ commands:
   - database:test-pool:lease
   - database:test-pool:release
   - database:test-pool:cleanup
-chart: database/test-pool
+chart: database/test-pool-show
 target: app-dev
 sources: [gateway]
 baseline: [operations]

@@ -12,7 +12,7 @@ commands:
   - github:app:webhook:delete
   - github:app:webhook:catchup
   - github:webhook
-chart: github/app
+chart: github/app-show
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]
