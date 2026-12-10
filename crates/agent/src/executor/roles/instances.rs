@@ -1315,12 +1315,15 @@ fn runtime_mount_problems(
 /// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
 fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let state = local
-        .query::<Value>(
+    let Some(state) = local
+        .query_optional::<Value>(
             &format!("/1.0/instances/{name}/state?project={project}"),
             deadline,
         )
-        .map_err(|f| format!("{}: {}", f.code, f.detail))?;
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    else {
+        return Ok(None);
+    };
     let Some(pid) = state
         .get("pid")
         .and_then(Value::as_u64)
@@ -1330,7 +1333,11 @@ fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Optio
     };
     match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
         Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
     }
 }

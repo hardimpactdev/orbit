@@ -893,7 +893,7 @@ fn prune_with(
     incus_socket: &Path,
     incus_dir: &Path,
 ) -> Result<bool, String> {
-    let paths = match super::proc_paths(proc_root) {
+    let paths = match super::proc_paths(proc_root, root) {
         Ok(paths) => paths,
         Err(error) => {
             tracing::warn!(

@@ -717,42 +717,68 @@ pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std:
     Ok(exes)
 }
 
-/// Every path a process under `proc_root` names: its executable and working folder, its command-line arguments, each
-/// value of its environment (split at `:`), its memory-mapped files and its open files. A process loading files through
-/// a link (a Vite+ home's bundled Node) names them here though its executable lies elsewhere. Fails like [`proc_exes`].
-pub(crate) fn proc_paths(proc_root: &std::path::Path) -> std::io::Result<Vec<String>> {
-    let lossy = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
+/// Every path under `prefix` that a process under `proc_root` names: its executable and working folder, its
+/// command-line arguments, each value of its environment (split at `:`), its memory-mapped files and its open files.
+/// A process loading files through a link (a Vite+ home's bundled Node) names them here though its executable lies
+/// elsewhere. Filtering by `prefix` while scanning avoids buffering unrelated host paths, and `maps` is decoded lossy
+/// so a non-UTF-8 mapped filename never aborts pruning. Fails like [`proc_exes`].
+pub(crate) fn proc_paths(
+    proc_root: &std::path::Path,
+    prefix: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let prefix_str = prefix.to_string_lossy();
+    let keep = |raw: &str| raw.starts_with(prefix_str.as_ref());
     let mut paths = Vec::new();
     for pid in proc_pids(proc_root)? {
         for link in ["exe", "cwd"] {
-            paths.extend(proc_entry(pid.join(link), std::fs::read_link)?.map(lossy));
+            if let Some(path) = proc_entry(pid.join(link), std::fs::read_link)? {
+                let s = path.to_string_lossy();
+                if keep(&s) {
+                    paths.push(s.into_owned());
+                }
+            }
         }
         if let Some(cmdline) = proc_entry(pid.join("cmdline"), std::fs::read)? {
-            paths.extend(
-                cmdline
-                    .split(|b| *b == 0)
-                    .map(|arg| String::from_utf8_lossy(arg).into_owned()),
-            );
+            for arg in cmdline.split(|b| *b == 0) {
+                let s = String::from_utf8_lossy(arg);
+                if keep(&s) {
+                    paths.push(s.into_owned());
+                }
+            }
         }
         if let Some(environ) = proc_entry(pid.join("environ"), std::fs::read)? {
             for var in environ.split(|b| *b == 0) {
                 let var = String::from_utf8_lossy(var);
                 if let Some((_, value)) = var.split_once('=') {
-                    paths.extend(value.split(':').map(str::to_owned));
+                    for part in value.split(':') {
+                        if keep(part) {
+                            paths.push(part.to_owned());
+                        }
+                    }
                 }
             }
         }
-        if let Some(maps) = proc_entry(pid.join("maps"), std::fs::read_to_string)? {
-            paths.extend(
-                maps.lines()
-                    .filter_map(|line| line.find(" /").map(|at| line[at + 1..].to_owned())),
-            );
+        if let Some(maps) = proc_entry(pid.join("maps"), std::fs::read)? {
+            for line in maps.split(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(line);
+                if let Some(at) = line.find(" /") {
+                    let path = line[at + 1..].trim_end_matches('\r');
+                    if keep(path) {
+                        paths.push(path.to_owned());
+                    }
+                }
+            }
         }
         if let Some(fds) = proc_entry(pid.join("fd"), |dir| {
             std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()
         })? {
             for fd in fds {
-                paths.extend(proc_entry(fd.path(), std::fs::read_link)?.map(lossy));
+                if let Some(path) = proc_entry(fd.path(), std::fs::read_link)? {
+                    let s = path.to_string_lossy();
+                    if keep(&s) {
+                        paths.push(s.into_owned());
+                    }
+                }
             }
         }
     }

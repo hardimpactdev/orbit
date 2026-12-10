@@ -720,17 +720,22 @@ fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(),
         ActionError::coded(format!("params.runtime.{field}"), message)
     })?;
     let root = super::roles::runtime::root(s);
-    let served = selection
+    let php_minor = selection
         .php
-        .iter()
-        .map(|m| super::roles::runtime::php_bin(&root, m))
-        .chain(
-            selection
-                .bun
-                .iter()
-                .map(|m| super::roles::runtime::bun_bin(&root, m)),
-        )
-        .find(|dir| !Path::new(dir).is_dir());
+        .as_deref()
+        .unwrap_or(orbit_proto::runtimes::php().default);
+    let served = [
+        super::roles::runtime::shared_bin(&root),
+        super::roles::runtime::php_bin(&root, php_minor),
+    ]
+    .into_iter()
+    .chain(
+        selection
+            .bun
+            .iter()
+            .map(|m| super::roles::runtime::bun_bin(&root, m)),
+    )
+    .find(|dir| !Path::new(dir).is_dir());
     match served {
         Some(dir) => Err(ActionError::from(format!(
             "instance.runtime_unavailable: the node does not serve {dir} yet"
