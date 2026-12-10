@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% command: metrics:discovery
+  %% kind: metrics.discovery
+  autonumber
+  participant P as Prometheus
+  participant G as Gateway · HTTP SD
+  participant A as orbit-agent
+  participant N as node_exporter · 9100
+  participant D as cAdvisor · 19102
+  participant C as Caddy · 19101
+  participant F as FrankenPHP · guest
+  P->>G: GET /api/v1/metrics/discovery over WireGuard
+  Note over G: Omit disabled exporter selections
+  opt Online host exporter with a Caddy metrics listener
+    G->>A: Read listener and awake routed Instance IDs
+    A-->>G: Current Caddy paths
+  end
+  G-->>P: Target groups with job, node and metrics path labels
+  P->>N: GET /metrics over WireGuard
+  opt Registered cAdvisor Process
+    P->>D: GET /metrics over WireGuard
+  end
+  alt Caddy metrics listener on the target host node
+    P->>C: GET /metrics over WireGuard
+    opt Awake routed Instance
+      P->>C: GET /frankenphp/:id over WireGuard
+      C->>F: GET /metrics on guest port 19180
+      F-->>C: Prometheus text
+      C-->>P: Prometheus text
+    end
+  else Online node using the scrape relay
+    P->>G: GET /api/v1/metrics/scrape/:node/:source
+    G->>A: Read Caddy or awake Instance metrics
+    A-->>G: Prometheus text
+    G-->>P: Prometheus text
+  end

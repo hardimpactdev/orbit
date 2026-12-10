@@ -73,6 +73,8 @@ pub struct Metrics {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Server {
     pub listen: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_https: Option<AutomaticHttps>,
     pub routes: Vec<Route>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies: Option<TrustedProxies>,
@@ -80,6 +82,11 @@ pub struct Server {
     pub trusted_proxies_strict: Option<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<TlsConnectionPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AutomaticHttps {
+    pub disable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -149,6 +156,10 @@ pub struct RemoteIp {
 pub enum Handler {
     /// An empty vars handler continues to the original request's next handler.
     Vars {},
+    Metrics {},
+    Rewrite {
+        uri: String,
+    },
     Subroute {
         routes: Vec<Route>,
     },

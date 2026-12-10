@@ -353,6 +353,12 @@ pub mod action {
     /// Instance's swapped upstream and each production Instance's live release. A development Route goes whole to the
     /// container's FrankenPHP, which proxies `/__orbit/vite` to the dev server itself.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
+    /// Installs and converges the node's native metrics exporter.
+    pub const METRICS_EXPORTER_CONVERGE: &str = "metrics.exporter_converge";
+    /// Removes the node's Orbit-managed native metrics configuration.
+    pub const METRICS_EXPORTER_REMOVE: &str = "metrics.exporter_remove";
+    /// Applies just the metrics-only Caddy listener when the scraper changes.
+    pub const METRICS_CADDY_CONFIGURE: &str = "metrics.caddy_configure";
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
     pub const ROUTE_CADDY_SWITCH: &str = "route.caddy_switch";
     pub const ROUTE_INGRESS_WATCH: &str = "route.ingress_watch";
@@ -567,6 +573,9 @@ pub mod action {
         CLUSTER_CADDY_CONFIGURE,
         CLUSTER_ROUTER_PROBE,
         ROUTE_CADDY_CONVERGE,
+        METRICS_EXPORTER_CONVERGE,
+        METRICS_EXPORTER_REMOVE,
+        METRICS_CADDY_CONFIGURE,
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,
         ROUTE_INGRESS_WATCH,

@@ -253,6 +253,11 @@ impl Client {
         ))
     }
 
+    /// Checks whether the Docker Engine answers on this client's Unix socket.
+    pub async fn reachable(&self) -> bool {
+        self.0.ping().await.is_ok()
+    }
+
     /// Pulls a reference if absent.
     ///
     /// # Errors

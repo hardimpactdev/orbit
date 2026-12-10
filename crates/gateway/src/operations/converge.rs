@@ -165,6 +165,12 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
             Err(err) => failures.push(err.map_message(|text| format!("{}: {text}", target.node))),
         }
     }
+    join_all(
+        nodes
+            .keys()
+            .map(|node| orbit_gateway_core::extensions::node_converged(node)),
+    )
+    .await;
     if let Some(first) = failures.first() {
         let detail = failures
             .iter()

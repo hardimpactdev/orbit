@@ -20,6 +20,7 @@ pub(super) struct Stack {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ExporterMode {
+    Host,
     Docker,
     External,
 }
@@ -31,6 +32,8 @@ pub(super) struct Exporters {
     pub enabled: bool,
     pub mode: ExporterMode,
     pub port: u16,
+    pub docker_available: bool,
+    pub caddy_metrics_port: Option<u16>,
 }
 
 fn exporter_row(row: &Row) -> HostResult<Exporters> {
@@ -48,6 +51,7 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .map_err(|_| storage_error())?
             .as_str()
         {
+            "host" => ExporterMode::Host,
             "docker" => ExporterMode::Docker,
             "external" => ExporterMode::External,
             _ => return Err(storage_error()),
@@ -57,11 +61,18 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .map_err(|_| storage_error())?
             .try_into()
             .map_err(|_| storage_error())?,
+        docker_available: row.try_get(6).map_err(|_| storage_error())?,
+        caddy_metrics_port: row
+            .try_get::<Option<i64>>(7)
+            .map_err(|_| storage_error())?
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| storage_error())?,
     })
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port FROM metrics_exporters ORDER BY node")
+    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters ORDER BY node")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -71,7 +82,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled, mode, port FROM metrics_exporters WHERE node = ?1")
+    db.query("SELECT node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port FROM metrics_exporters WHERE node = ?1")
         .bind(node)
         .select_one()
         .await
@@ -83,19 +94,25 @@ pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Op
 
 pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> HostResult<()> {
     db.query(
-        "INSERT INTO metrics_exporters (node, deployment, address, enabled, mode, port)
-         VALUES (?1, ?2, ?3, 1, ?4, ?5)
-         ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = 1,
-             mode = excluded.mode, port = excluded.port",
+        "INSERT INTO metrics_exporters
+            (node, deployment, address, enabled, mode, port, docker_available, caddy_metrics_port)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = excluded.enabled,
+             mode = excluded.mode, port = excluded.port, docker_available = excluded.docker_available,
+             caddy_metrics_port = excluded.caddy_metrics_port",
     )
     .bind(&selected.node)
     .bind(&selected.deployment)
     .bind(selected.address.to_string())
+    .bind(selected.enabled)
     .bind(match selected.mode {
+        ExporterMode::Host => "host",
         ExporterMode::Docker => "docker",
         ExporterMode::External => "external",
     })
     .bind(i64::from(selected.port))
+    .bind(selected.docker_available)
+    .bind(selected.caddy_metrics_port.map(i64::from))
     .statement()
     .await
     .map_err(|_| storage_error())?;
@@ -111,8 +128,10 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
     Ok(())
 }
 
-pub(super) async fn remove_exporters(db: &Connection, node: &str) -> HostResult<()> {
-    db.query("DELETE FROM metrics_exporters WHERE node = ?1")
+pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
+    db.query(
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = ?1",
+    )
         .bind(node)
         .statement()
         .await

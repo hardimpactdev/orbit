@@ -436,6 +436,15 @@ impl Call for WebMetrics {
     type Reply = String;
 }
 
+/// Reads the configured Caddy listener and its awake web targets.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CaddyMetricsDiscovery;
+
+impl Call for CaddyMetricsDiscovery {
+    const KIND: &'static str = kind::CADDY_METRICS_DISCOVERY;
+    type Reply = Option<crate::metrics::CaddyMetricsTargets>;
+}
+
 /// The private HTTP listener in a FrankenPHP guest.
 pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
@@ -449,6 +458,7 @@ pub mod kind {
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const NODE_METRICS: &str = "node.metrics";
     pub const WEB_METRICS: &str = "web.metrics";
+    pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
     pub const FIREWALL_LIST: &str = "firewall.list";
     pub const PROCESS_LOGS: &str = "process.logs";
@@ -466,6 +476,7 @@ pub mod kind {
         DOCKER_PROCESS_STATE,
         NODE_METRICS,
         WEB_METRICS,
+        CADDY_METRICS_DISCOVERY,
         WEBSOCKET_HEALTH,
         FIREWALL_LIST,
         PROCESS_LOGS,
@@ -504,6 +515,14 @@ pub trait Handler: Send + Sync + 'static {
 
     fn web_metrics(&self, _: WebMetrics) -> impl Future<Output = Result<String, String>> + Send {
         std::future::ready(Err("rpc.unknown: no web.metrics handler".into()))
+    }
+
+    fn caddy_metrics_discovery(
+        &self,
+        _: CaddyMetricsDiscovery,
+    ) -> impl Future<Output = Result<Option<crate::metrics::CaddyMetricsTargets>, String>> + Send
+    {
+        std::future::ready(Err("rpc.unknown: no metrics.caddy_discovery handler".into()))
     }
 
     fn cancel_order(&self, _: CancelOrder) -> Result<CancelOrderReply, String> {
@@ -629,6 +648,11 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
                 return refused("web.metrics_too_large: the scrape exceeds the node reply limit");
             }
             reply
+        }
+
+        kind::CADDY_METRICS_DISCOVERY => {
+            let call = decode!(CaddyMetricsDiscovery);
+            encode(&Answer::from(handler.caddy_metrics_discovery(call).await))
         }
 
         CancelOrder::KIND => run!(CancelOrder, cancel_order),

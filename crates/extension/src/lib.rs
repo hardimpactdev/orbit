@@ -14,7 +14,10 @@ pub use orbit_proto::docker::{DockerStartup, HOST_ROOT, HostInspection};
 pub use orbit_proto::health_check::HealthCheck;
 pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
 pub use orbit_proto::instance::AgentHomeFile;
-pub use orbit_proto::metrics::{MetricsRead, NodeMetrics};
+pub use orbit_proto::metrics::{
+    CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
+    ExporterConverged, MetricsRead, NODE_EXPORTER_PORT, NodeMetrics,
+};
 pub mod live;
 mod rotation;
 
@@ -214,6 +217,11 @@ pub trait Extension: Send + Sync + 'static {
         &'a self,
         _targets: &'a [DatabaseCredentialTarget],
     ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Notifies an enabled extension after a node successfully joins or converges.
+    fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

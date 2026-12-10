@@ -105,6 +105,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::NODE_SETUP
         | action::ROLE_ADD
         | action::ROLE_REMOVE
+        | action::METRICS_EXPORTER_CONVERGE
         | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
         | action::TOOL_CONVERGE
@@ -154,7 +155,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
-        action::WEBSOCKET_LISTENER => WEBSOCKET_LISTENER_TIMEOUT,
+        action::WEBSOCKET_LISTENER | action::METRICS_EXPORTER_REMOVE => WEBSOCKET_LISTENER_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -162,7 +163,9 @@ pub fn action_timeout(kind: &str) -> Duration {
 /// How long the Gateway waits for the answer to a call ([`orbit_proto::rpc`]).
 pub fn call_timeout(kind: &str) -> Duration {
     match kind {
-        rpc::kind::WEBSOCKET_HEALTH | rpc::kind::DOCKER_PROCESS_STATE => Duration::from_secs(4),
+        rpc::kind::WEBSOCKET_HEALTH
+        | rpc::kind::DOCKER_PROCESS_STATE
+        | rpc::kind::CADDY_METRICS_DISCOVERY => Duration::from_secs(4),
         rpc::kind::NODE_METRICS => Duration::from_millis(800),
         rpc::kind::WEB_METRICS => Duration::from_secs(8),
         <rpc::DependencyScan as rpc::Call>::KIND => Duration::from_secs(10),

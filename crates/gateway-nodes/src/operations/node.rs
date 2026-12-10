@@ -27,7 +27,9 @@ pub async fn node_add(
     let roles = target.roles.clone();
     let mut joined = false;
     let res = add_node(&state, target, started, check_in_deadline, &mut joined).await;
-    if res.is_err() {
+    if res.is_ok() {
+        crate::extensions::node_converged(&name).await;
+    } else {
         let revoked = crate::db::transaction(async |_| {
             db::fail_pending_roles(&name, &roles).await?;
             // Presence intake can commit a check-in as the wait expires. Check under the same transaction as

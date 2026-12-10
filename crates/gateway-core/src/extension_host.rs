@@ -8,8 +8,9 @@ use laravel::{
     db::{Connection, Row},
 };
 use orbit_extension::{
-    ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialKind,
-    DatabaseCredentialTarget, DockerProcess, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
+    CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
+    DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
+    ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts,
     OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
     RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, WebMetrics, live::PendingEvent,
@@ -30,6 +31,26 @@ pub struct GatewayHost<S> {
 }
 
 impl<S> GatewayHost<S> {
+    async fn metrics_order(
+        &self,
+        node: &str,
+        kind: &str,
+        params: serde_json::Value,
+    ) -> HostResult<serde_json::Value> {
+        outside_transaction()?;
+        // A resumed node lifecycle reads current Metrics placement again and sends fresh intent.
+        crate::operations::send_order(&self.state, node, kind, params, Uuid::new_v4().to_string())
+            .await
+            .map_err(|error| {
+                let code = match error.code() {
+                    "action.unknown" => "metrics.agent_upgrade_required",
+                    orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+                    _ => "metrics.exporter_action_failed",
+                };
+                Refusal::conflict(code, orbit_redact::redact_credentials(error.message()))
+            })
+    }
+
     pub fn new(state: Arc<AppState>, resources: S) -> Self {
         Self { state, resources }
     }
@@ -732,6 +753,80 @@ impl<S: Resources> Host for GatewayHost<S> {
                         503,
                         "process.runtime_unavailable",
                         "Docker state is unavailable.",
+                    )
+                })
+        })
+    }
+
+    fn metrics_exporter_converge<'a>(
+        &'a self,
+        node: &'a str,
+        input: ExporterConverge,
+    ) -> BoxFuture<'a, HostResult<ExporterConverged>> {
+        Box::pin(async move {
+            let result = self
+                .metrics_order(
+                    node,
+                    orbit_proto::action::METRICS_EXPORTER_CONVERGE,
+                    serde_json::json!(input),
+                )
+                .await?;
+            serde_json::from_value(result).map_err(|_| {
+                Refusal::conflict(
+                    "metrics.exporter_action_failed",
+                    "The agent sent an invalid exporter receipt.",
+                )
+            })
+        })
+    }
+
+    fn metrics_exporter_remove<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            self.metrics_order(
+                node,
+                orbit_proto::action::METRICS_EXPORTER_REMOVE,
+                serde_json::json!({}),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn metrics_caddy_configure<'a>(
+        &'a self,
+        node: &'a str,
+        listener: Option<CaddyMetricsListener>,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(async move {
+            let result = self
+                .metrics_order(
+                    node,
+                    orbit_proto::action::METRICS_CADDY_CONFIGURE,
+                    serde_json::json!({"caddy_metrics": listener}),
+                )
+                .await?;
+            result["caddy_metrics_configured"].as_bool().ok_or_else(|| {
+                Refusal::conflict(
+                    "metrics.exporter_action_failed",
+                    "The agent sent an invalid Caddy metrics receipt.",
+                )
+            })
+        })
+    }
+
+    fn metrics_caddy_targets<'a>(
+        &'a self,
+        node: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::operations::call(&self.state, node, &orbit_proto::rpc::CaddyMetricsDiscovery)
+                .await
+                .map_err(|_| {
+                    Refusal::new(
+                        503,
+                        "metrics.discovery_unavailable",
+                        "The node's Caddy metrics paths are unavailable.",
                     )
                 })
         })

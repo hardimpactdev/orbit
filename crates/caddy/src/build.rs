@@ -13,14 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use orbit_proto::ingress::RestrictedProxy;
 
 use super::config::{
-    Admin, AdminConfig, Apps, Automation, CertificateAuthority, Config, FileCaPool, Handler,
-    HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics, NetworkProxy, Pki,
-    Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, Regexp, RemoteIp, ResponseMatcher,
-    ReverseProxy, Route, Server, SniMatcher, Storage, Tls, TlsConnectionPolicy, Transport,
-    TransportTls, TrustedProxies, Upstream,
+    Admin, AdminConfig, Apps, AutomaticHttps, Automation, CertificateAuthority, Config, FileCaPool,
+    Handler, HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics,
+    NetworkProxy, Pki, Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, Regexp, RemoteIp,
+    ResponseMatcher, ReverseProxy, Route, Server, SniMatcher, Storage, Tls, TlsConnectionPolicy,
+    Transport, TransportTls, TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
-use super::state::{Authority, Listener, State};
+use super::state::{Authority, Listener, MetricsListener, State};
 
 /// The server of the node's sites on the HTTPS port.
 pub const SITES: &str = "orbit";
@@ -28,6 +28,8 @@ pub const SITES: &str = "orbit";
 pub const LOOPBACK_HTTP: &str = "orbit_http";
 /// Reverb's listener for Instances (websocket role).
 pub const WEBSOCKET: &str = "websocket";
+/// The scraper-only HTTP listener for Caddy and FrankenPHP.
+pub const METRICS: &str = "orbit_metrics";
 /// The certificate authority of private sites: the node's intermediate under the Fleet Root CA.
 pub const AUTHORITY: &str = "orbit";
 /// One hour in nanoseconds, Caddy's duration unit.
@@ -216,6 +218,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     servers.insert(
         SITES.to_owned(),
         Server {
+            automatic_https: None,
             listen: vec![format!(":{}", base.https_port)],
             routes: https,
             trusted_proxies_strict,
@@ -227,6 +230,7 @@ pub fn config(base: &Base, state: &State) -> Config {
         servers.insert(
             LOOPBACK_HTTP.to_owned(),
             Server {
+                automatic_https: None,
                 listen: vec![format!(":{}", base.http_port)],
                 routes: loopback,
                 trusted_proxies_strict,
@@ -245,6 +249,9 @@ pub fn config(base: &Base, state: &State) -> Config {
                 .push(tls_names(vec![listener.hostname.clone()]));
         }
         servers.insert(WEBSOCKET.to_owned(), server);
+    }
+    if let Some(listener) = state.metrics_listener {
+        servers.insert(METRICS.to_owned(), metrics_server(state, listener));
     }
     // Public names first: a private wildcard never takes a public name it covers.
     let mut policies = Vec::new();
@@ -396,6 +403,58 @@ fn cluster_route(
         }],
         terminal: true,
         ..Route::default()
+    }
+}
+
+fn metrics_server(state: &State, listener: MetricsListener) -> Server {
+    let path = |path: String, handle| Route {
+        matches: vec![Matcher {
+            path: vec![path],
+            ..Matcher::default()
+        }],
+        handle,
+        terminal: true,
+        ..Route::default()
+    };
+    let mut routes = vec![
+        refuse_sources(vec![format!("{}/32", listener.scraper)], None),
+        path("/metrics".into(), vec![Handler::Metrics {}]),
+    ];
+    routes.extend(state.metrics_instances().into_iter().map(|(id, ip)| {
+        let port = orbit_proto::rpc::FRANKENPHP_METRICS_PORT;
+        path(
+            format!("/frankenphp/{id}"),
+            vec![
+                Handler::Rewrite {
+                    uri: "/metrics".into(),
+                },
+                Handler::ReverseProxy(Box::new(ReverseProxy {
+                    upstreams: vec![Upstream {
+                        dial: format!("{ip}:{port}"),
+                    }],
+                    ..ReverseProxy::default()
+                })),
+            ],
+        )
+    }));
+    routes.push(Route {
+        handle: vec![Handler::StaticResponse {
+            status_code: Some(404),
+            abort: false,
+            headers: BTreeMap::new(),
+            body: None,
+        }],
+        terminal: true,
+        ..Route::default()
+    });
+    Server {
+        // Caddy starts before WireGuard, so the socket must survive boot without its address.
+        listen: vec![format!(":{}", listener.port)],
+        automatic_https: Some(AutomaticHttps { disable: true }),
+        routes,
+        trusted_proxies: None,
+        trusted_proxies_strict: None,
+        tls_connection_policies: Vec::new(),
     }
 }
 
@@ -690,6 +749,7 @@ fn transport(dial: &Dial, long: bool) -> Transport {
 fn listener_server(listener: &Listener) -> Server {
     let group = || Some("websocket".to_owned());
     Server {
+        automatic_https: None,
         listen: listener
             .binds
             .iter()
