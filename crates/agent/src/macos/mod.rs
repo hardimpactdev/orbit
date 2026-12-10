@@ -4,6 +4,7 @@
 pub mod config;
 pub mod host;
 pub mod ipc;
+mod metrics;
 pub mod nats;
 pub mod wireguard;
 

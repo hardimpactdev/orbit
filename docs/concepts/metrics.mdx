@@ -9,11 +9,13 @@ description: "Prometheus and Grafana with native node exporters, HTTP Service Di
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `prometheus-node-exporter` on WireGuard port `9100`. Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. Installation requires an online Linux agent. |
+| `host` (default) | Native `node_exporter` on WireGuard port `9100` on online Linux and macOS nodes. On Linux, Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
 | `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
-When the Metrics stack is ready, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To move a Docker selection to host mode or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
+On Linux, Orbit runs the Debian package as a systemd service. On macOS, Orbit installs `node_exporter` through Homebrew and runs it as a launchd job bound to the node's WireGuard address. If WireGuard is still coming up, launchd's `KeepAlive` restarts the exporter with a five-second throttle.
+
+When the Metrics stack is ready, a self-enrolled macOS node joins host-mode discovery after its first agent check-in and a successful scrape probe. On Linux, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To move a Docker selection to host mode or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 

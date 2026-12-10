@@ -587,11 +587,24 @@ pub async fn take_put(
             && k.version == hb.version
             && (stable_runtime(&hb).is_none() || stable_runtime(&k) == stable_runtime(&hb))
     });
-    if !admitted && !admit(&hb).await {
-        return None;
-    }
+    let seal = if admitted {
+        SealKeyRecord::Same
+    } else {
+        admit(&hb).await?
+    };
     let node = hb.node.clone();
     let came_online = state.presence.put(hb, at);
+    if seal == SealKeyRecord::Recorded {
+        match db::get_node(&node).await {
+            Ok(Some(record)) if record.platform == "macos" && record.agent => {
+                // Linux dispatches convergence after setup and role application.
+                let node = node.clone();
+                laravel::task::spawn(async move { crate::extensions::node_converged(&node).await });
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(%node, %err, "read node after first check-in"),
+        }
+    }
     Some((node, left, came_online))
 }
 
@@ -603,29 +616,28 @@ fn stable_runtime(hb: &Heartbeat) -> Option<&str> {
         .flatten()
 }
 
-/// Whether the Gateway takes a put from `hb.node`: the node is known and holds a NATS key. Records its seal key when
-/// it has none, and its agent version when it changed.
-async fn admit(hb: &Heartbeat) -> bool {
+/// Admits known nodes with a NATS key and records their initial seal key and changed agent version.
+async fn admit(hb: &Heartbeat) -> Option<SealKeyRecord> {
     match db::admit_presence(&hb.node, &hb.seal_key, &hb.version, stable_runtime(hb)).await {
         Ok(Some(SealKeyRecord::Recorded)) => {
             tracing::info!(node = %hb.node, "seal key recorded");
-            true
+            Some(SealKeyRecord::Recorded)
         }
         Ok(Some(SealKeyRecord::Different)) => {
             tracing::warn!(
                 node = %hb.node,
                 "heartbeat carries another seal key than the one recorded; orders stay sealed to the recorded key (issue new credentials to change it)"
             );
-            true
+            Some(SealKeyRecord::Different)
         }
-        Ok(Some(SealKeyRecord::Same | SealKeyRecord::Unknown)) => true,
+        Ok(Some(seal)) => Some(seal),
         Ok(None) => {
             tracing::debug!(node = %hb.node, "heartbeat from unknown or unkeyed node ignored");
-            false
+            None
         }
         Err(err) => {
             tracing::error!(%err, node = %hb.node, "admit heartbeat");
-            false
+            None
         }
     }
 }

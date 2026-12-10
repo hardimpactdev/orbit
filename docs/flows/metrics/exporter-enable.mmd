@@ -10,22 +10,30 @@ sequenceDiagram
   G-->>C: 202 Accepted · Operation ID
   alt host (default)
     G->>N: Sealed metrics.exporter_converge order
-    Note over N: Install prometheus-node-exporter without recommends<br/>Enable the systemd service on WireGuard port 9100
-    opt Metrics stack ready and node serves Routes
-      Note over N: Load orbit_metrics in Caddy via its admin socket<br/>Allow only the scraper's WireGuard IP on port 19101
+    alt Linux
+      Note over N: Install prometheus-node-exporter<br/>Enable the systemd service on WireGuard port 9100
+      opt Metrics stack ready and node serves Routes
+        Note over N: Load orbit_metrics in Caddy via its admin socket<br/>Allow only the scraper's WireGuard IP on port 19101
+      end
+      N->>D: Ping Docker socket
+    else macOS
+      Note over N: Install Homebrew node_exporter<br/>Load Orbit's launchd job on WireGuard port 9100
+      Note over N: KeepAlive retries every 5 seconds if WireGuard is still coming up
     end
-    N->>D: Ping Docker socket
     N-->>G: Journaled receipt · Docker and Caddy availability
+    G->>N: Probe HTTP /metrics on WireGuard with a short startup retry window
+    N-->>G: Prometheus or OpenMetrics text
+    Note over G: Record the host exporter selection
     opt Docker is reachable
       G->>N: Reconcile Docker Processes through sealed orders
       N->>D: Keep or create cAdvisor on port 19102
-      N->>D: Remove the legacy Docker node_exporter if present
+      N->>D: Remove the Docker node_exporter if present
     end
   else external
     G->>N: Probe HTTP /metrics on the registered WireGuard address
     N-->>G: Prometheus or OpenMetrics text
   else docker
-    G->>N: Converge legacy node_exporter and cAdvisor Processes
+    G->>N: Converge node_exporter and cAdvisor Processes on Linux
     N->>D: Reconcile both containers
   end
-  Note over G: Record the exporter selection and settle the Operation
+  Note over G: Settle the Operation

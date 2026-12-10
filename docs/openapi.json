@@ -13999,7 +13999,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Host mode (default) installs the native prometheus-node-exporter on an online Linux node's WireGuard address, port 9100 by default. It runs cAdvisor on port 19102 when Docker is reachable. When Metrics is ready, host-mode nodes that serve Routes get a Caddy listener on port 19101 for direct Caddy and FrankenPHP scrapes. External mode probes an independently managed node_exporter, including on nodes without an online Orbit agent. Docker mode retains the legacy node_exporter and cAdvisor Processes. An older agent fails host enrollment with metrics.agent_upgrade_required and preserves the existing selection.",
+        "description": "Host mode (default) installs node_exporter on an online Linux or macOS node's WireGuard address, port 9100 by default. Linux uses systemd and runs cAdvisor on port 19102 when Docker is reachable. With a ready Metrics stack, Linux nodes that serve Routes get a Caddy listener on port 19101 for direct Caddy and FrankenPHP scrapes. macOS uses the Homebrew package and an Orbit launchd job with KeepAlive and a five-second throttle. With a ready Metrics stack, a self-enrolled macOS node without a selection joins host mode after its first agent check-in. The Gateway verifies /metrics before saving host or external selections and retries briefly for a starting host service. External mode registers an independently managed node_exporter, including on nodes without an online Orbit agent. Docker mode manages node_exporter and cAdvisor Processes on Linux. An older agent fails host enrollment with metrics.agent_upgrade_required and preserves the existing selection.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14067,7 +14067,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Withdraws scrape targets and keeps the existing selection with enabled set to false. Node convergence preserves the disabled selection until it is explicitly enabled again. For host mode, stops and disables the native service, removes its Orbit drop-in, clears the Caddy metrics listener, and keeps the system package. Destroys managed exporter Docker Processes. An external exporter continues to run independently.",
+        "description": "Withdraws scrape targets and keeps the existing selection with enabled set to false. Node convergence preserves the disabled selection until it is explicitly enabled again. Host mode stops the native service and keeps its package installed. Linux removes the systemd drop-in and clears the Caddy metrics listener. macOS unloads and removes Orbit's launchd job. The Operation also destroys any managed exporter Docker Processes. An external exporter continues to run independently.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14111,7 +14111,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Disabled selections remain visible with enabled set to false and both exporter states set to missing. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process when available. External mode reports cAdvisor as missing.",
+            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Disabled selections remain visible with enabled set to false and both exporter states set to missing. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process when available on Linux. Both macOS host mode and external mode report cAdvisor as missing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -20926,7 +20926,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Enables the Orbit agent on the calling macOS WireGuard peer and issues a fresh per-node NATS nkey seed (returned once).",
+        "description": "Enables the Orbit agent on the calling macOS WireGuard peer and issues a fresh per-node NATS nkey seed (returned once). With a ready Metrics stack, the first agent check-in enrolls the node in host mode if it has no existing exporter selection.",
         "responses": {
           "200": {
             "description": "The enrolled node identity and its new NATS credentials, shown only here.",
