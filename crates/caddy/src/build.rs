@@ -631,10 +631,13 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
         transport: Some(transport),
         headers: Some(ProxyHeaders {
             request: HeaderOperations {
-                set: BTreeMap::from([(
-                    orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
-                    vec![CLIENT_IP.into()],
-                )]),
+                set: BTreeMap::from([
+                    ("Host".into(), vec![auth.gateway.to_string()]),
+                    (
+                        orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
+                        vec![CLIENT_IP.into()],
+                    ),
+                ]),
                 delete: ["Authorization", "Cookie", "Origin", "Sec-Fetch-Site"]
                     .into_iter()
                     .map(str::to_owned)

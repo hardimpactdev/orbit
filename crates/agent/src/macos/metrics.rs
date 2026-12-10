@@ -3,7 +3,7 @@
 use std::{
     env, fs,
     io::{self, Write as _},
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _, lchown},
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -24,12 +24,21 @@ const FORMULA: &str = "node_exporter";
 const HOMEBREW_LABEL: &str = "homebrew.mxcl.node_exporter";
 const LABEL: &str = "dev.hardimpact.orbit.node-exporter";
 const PLIST: &str = "dev.hardimpact.orbit.node-exporter.plist";
+const STDOUT_LOG: &str = "node-exporter.log";
+const STDERR_LOG: &str = "node-exporter.err.log";
 const PLIST_MODE: u32 = 0o644;
+const LOG_DIR_MODE: u32 = 0o755;
 const UNLOAD_POLL_ATTEMPTS: usize = 10;
 const UNLOAD_POLL_DELAY: Duration = Duration::from_millis(150);
 const BOOTSTRAP_ATTEMPTS: usize = 5;
 const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
 static EXPORTER: Mutex<()> = Mutex::new(());
+
+struct ServiceUser {
+    name: String,
+    uid: u32,
+    gid: u32,
+}
 
 pub(super) fn converge(ctx: &MacContext, params: &Value) -> Result<Value, ActionError> {
     let input = ExporterConverge::deserialize(params).map_err(invalid)?;
@@ -60,14 +69,23 @@ pub(super) fn converge(ctx: &MacContext, params: &Value) -> Result<Value, Action
     let primary_uid = primary_user.and_then(host::user_uid).filter(|&uid| uid > 0);
     stop_homebrew_service(primary_user, primary_uid)?;
 
+    // launchd drops privileges to UserName before opening StandardOutPath/StandardErrorPath on
+    // modern macOS, so the system LaunchDaemon needs an exporter-owned subdirectory under
+    // /Library/Logs/Orbit while /Library/Logs/Orbit itself remains root-owned.
     let logs = if host::is_root() {
-        Path::new("/Library/Logs/Orbit")
+        Path::new("/Library/Logs/Orbit/node-exporter")
     } else {
         Path::new(&ctx.state_dir)
     };
-    fs::create_dir_all(logs)
-        .map_err(|err| failed(format!("create exporter log directory: {err}")))?;
-    let plist = plist_contents(&input, &binary, logs, user.as_deref());
+    let owner = user.as_ref().map(|u| (u.uid, u.gid));
+    prepare_log_dir(logs, owner)
+        .map_err(|err| failed(format!("prepare exporter log directory: {err}")))?;
+    let plist = plist_contents(
+        &input,
+        &binary,
+        logs,
+        user.as_ref().map(|u| u.name.as_str()),
+    );
     service.apply(&plist)?;
     Ok(json!(ExporterConverged {
         docker_available: false,
@@ -145,8 +163,8 @@ fn stop_homebrew_service(
     Ok(())
 }
 
-fn service_user(primary_user: Option<&str>) -> Result<String, ActionError> {
-    let lookup = |user: &str| host::user_uid(user).is_some_and(|uid| uid > 0);
+fn service_user(primary_user: Option<&str>) -> Result<ServiceUser, ActionError> {
+    let lookup = |user: &str| host::user_ids(user).filter(|&(uid, _)| uid > 0);
     if let Some(user) = primary_user {
         // Restrict sudo and launchd to an existing, unprivileged local username.
         let mut bytes = user.bytes();
@@ -154,19 +172,89 @@ fn service_user(primary_user: Option<&str>) -> Result<String, ActionError> {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
             && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
-        if !safe || !lookup(user) {
+        let Some((uid, gid)) = safe.then(|| lookup(user)).flatten() else {
             return Err(invalid(
                 "the exporter requires an unprivileged primary user",
             ));
-        }
-        return Ok(user.into());
+        };
+        return Ok(ServiceUser {
+            name: user.into(),
+            uid,
+            gid,
+        });
     }
     // Darwin usually names the nobody account without a leading underscore.
     ["_nobody", "nobody"]
         .into_iter()
-        .find(|user| lookup(user))
-        .map(str::to_owned)
+        .find_map(|user| {
+            lookup(user).map(|(uid, gid)| ServiceUser {
+                name: user.to_owned(),
+                uid,
+                gid,
+            })
+        })
         .ok_or_else(|| failed("no unprivileged nobody account found for the exporter"))
+}
+
+fn prepare_log_dir(logs: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    if let Some((uid, gid)) = owner {
+        if let Some(parent) = logs.parent() {
+            fs::create_dir_all(parent)?;
+            let parent_meta = fs::symlink_metadata(parent)?;
+            if !parent_meta.is_dir() || parent_meta.uid() != 0 || parent_meta.mode() & 0o022 != 0 {
+                return Err(io::Error::other(
+                    "expected a root-owned, non-writable directory above exporter logs",
+                ));
+            }
+        }
+        match fs::create_dir(logs) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        if !fs::symlink_metadata(logs)?.is_dir() {
+            return Err(io::Error::other(
+                "expected a real directory for exporter logs",
+            ));
+        }
+        fs::set_permissions(logs, fs::Permissions::from_mode(LOG_DIR_MODE))?;
+        lchown(logs, Some(uid), Some(gid))?;
+    } else {
+        fs::create_dir_all(logs)?;
+        if !fs::symlink_metadata(logs)?.is_dir() {
+            return Err(io::Error::other(
+                "expected a real directory for exporter logs",
+            ));
+        }
+    }
+    for name in [STDOUT_LOG, STDERR_LOG] {
+        sanitize_log_file(&logs.join(name), owner.map(|(uid, _)| uid))?;
+    }
+    Ok(())
+}
+
+/// Validates an existing exporter log file without ever changing its ownership as root.
+///
+/// In root mode the exporter user owns the log directory, so calling `lchown` on an existing
+/// file would let a hard link turn root-owned files over to the exporter user. Instead, unlink
+/// any hard-linked or differently owned regular file so launchd creates a fresh file as the user.
+fn sanitize_log_file(path: &Path, expected_uid: Option<u32>) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            if let Some(uid) = expected_uid
+                && (metadata.uid() != uid || metadata.nlink() != 1)
+            {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "expected a regular exporter log file at {}",
+            path.display()
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 struct Service {
@@ -314,8 +402,8 @@ fn plist_contents(
 ) -> String {
     let binary = xml_escape(binary);
     let bind = format!("--web.listen-address={}:{}", input.wireguard_ip, input.port);
-    let stdout = xml_escape(&logs.join("node-exporter.log").to_string_lossy());
-    let stderr = xml_escape(&logs.join("node-exporter.err.log").to_string_lossy());
+    let stdout = xml_escape(&logs.join(STDOUT_LOG).to_string_lossy());
+    let stderr = xml_escape(&logs.join(STDERR_LOG).to_string_lossy());
     let user = user.map_or_else(String::new, |user| {
         format!(
             "  <key>UserName</key><string>{}</string>\n",
@@ -374,7 +462,7 @@ mod tests {
         let system = plist_contents(
             &input,
             binary,
-            Path::new("/Library/Logs/Orbit"),
+            Path::new("/Library/Logs/Orbit/node-exporter"),
             Some("nick"),
         );
         assert!(
@@ -388,7 +476,7 @@ mod tests {
         assert!(system.contains("<key>KeepAlive</key><true/>"));
         assert!(system.contains("<key>ThrottleInterval</key><integer>5</integer>"));
         assert!(system.contains("<key>UserName</key><string>nick</string>"));
-        assert!(system.contains("/Library/Logs/Orbit/node-exporter.log"));
+        assert!(system.contains("/Library/Logs/Orbit/node-exporter/node-exporter.log"));
 
         let user = plist_contents(&input, binary, Path::new("/state & logs"), None);
         assert!(!user.contains("<key>UserName</key>"));
@@ -419,6 +507,54 @@ mod tests {
 
         fs::remove_file(&service.plist).unwrap();
         service.remove().unwrap();
+    }
+
+    #[test]
+    fn log_dir_preserves_user_mode_and_refuses_symlinks_and_unlinks_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_parent = dir.path().join("real-parent");
+        fs::create_dir(&real_parent).unwrap();
+        let symlink_parent = dir.path().join("symlink-parent");
+        symlink(&real_parent, &symlink_parent).unwrap();
+
+        let logs = symlink_parent.join("state");
+        fs::create_dir(&logs).unwrap();
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_log_dir(&logs, None).unwrap();
+        assert_eq!(fs::metadata(&logs).unwrap().mode() & 0o7777, 0o700);
+
+        let target = dir.path().join("unrelated.log");
+        fs::write(&target, b"keep").unwrap();
+        symlink(&target, logs.join(STDOUT_LOG)).unwrap();
+        assert!(prepare_log_dir(&logs, None).is_err());
+        fs::remove_file(logs.join(STDOUT_LOG)).unwrap();
+
+        // A hard-linked log file in root mode must be unlinked, never chowned.
+        let hard = logs.join(STDOUT_LOG);
+        fs::hard_link(&target, &hard).unwrap();
+        assert_eq!(fs::symlink_metadata(&target).unwrap().nlink(), 2);
+        let uid = fs::symlink_metadata(&target).unwrap().uid();
+        sanitize_log_file(&hard, Some(uid)).unwrap();
+        assert!(!hard.exists());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        // A regular file owned by another uid is unlinked rather than chowned.
+        let wrong_owner = logs.join(STDERR_LOG);
+        fs::write(&wrong_owner, b"old").unwrap();
+        sanitize_log_file(&wrong_owner, Some(uid.wrapping_add(1))).unwrap();
+        assert!(!wrong_owner.exists());
+
+        // A single-link regular file owned by the expected uid is left alone.
+        fs::write(&wrong_owner, b"mine").unwrap();
+        sanitize_log_file(&wrong_owner, Some(uid)).unwrap();
+        assert_eq!(fs::read(&wrong_owner).unwrap(), b"mine");
+
+        let real_dir = dir.path().join("other");
+        fs::create_dir(&real_dir).unwrap();
+        let symlink_logs = dir.path().join("symlink-logs");
+        symlink(&real_dir, &symlink_logs).unwrap();
+        assert!(prepare_log_dir(&symlink_logs, None).is_err());
     }
 
     #[test]
