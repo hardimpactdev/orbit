@@ -3,13 +3,19 @@
 //! Ported from Orbit's `operations.idempotency_key`, `idempotency_fingerprint`, and
 //! `idempotency_secret_verifier` (ADR 0229). Keyed Operations are never pruned, so stored keys never
 //! expire and survive Gateway restarts.
+//!
+//! A keyed request stores its receipt in the transaction that records its Operation
+//! ([`admitting`]). A Gateway that stops after it admitted the Operation therefore still has the
+//! key, and a receipt that cannot be stored admits no Operation: a retry never starts a second one.
+
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Encrypted, Result, encrypt, sql, time, ts};
+use super::{Encrypted, Operation, Result, encrypt, sql, time, ts};
 
 /// A pending receipt for a synchronous Cluster command.
 #[derive(Clone)]
@@ -138,16 +144,21 @@ pub async fn has_other_websocket_key(
     Ok(found.is_some())
 }
 
-/// Records an `Idempotency-Key` receipt. Returns `false` when `(caller, scope, key)` already exists.
-pub async fn insert(new: &NewRecord<'_>, now: DateTime<Utc>) -> Result<bool> {
+/// Records the receipt of a request whose answer names an Operation the request's own task did
+/// not record ([`admitting`] returned another Operation, or none). Points the key at that
+/// Operation, also when the request recorded another one first.
+pub async fn store(new: &NewRecord<'_>, now: DateTime<Utc>) -> Result<()> {
     let verifier = match new.secret_verifier {
         Some(v) => Some(encrypt(v.to_owned()).await?),
         None => None,
     };
-    let added = sql("INSERT INTO operation_idempotency_keys
+    sql("INSERT INTO operation_idempotency_keys
             (caller, scope, key, fingerprint, secret_verifier, operation_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT (caller, scope, key) DO NOTHING")?
+         ON CONFLICT (caller, scope, key) DO UPDATE SET
+            fingerprint = excluded.fingerprint,
+            secret_verifier = excluded.secret_verifier,
+            operation_id = excluded.operation_id")?
     .bind(new.caller)
     .bind(new.scope)
     .bind(new.key)
@@ -157,5 +168,102 @@ pub async fn insert(new: &NewRecord<'_>, now: DateTime<Utc>) -> Result<bool> {
     .bind(ts(now))
     .update()
     .await?;
-    Ok(added > 0)
+    Ok(())
+}
+
+/// A request's fingerprint, given the input of the Operation it admits. A streamed upload is known
+/// only by the hash its Operation records. `None` leaves the receipt to [`store`].
+pub type FingerprintOf = Box<dyn Fn(&Value) -> Option<String> + Send + Sync>;
+
+/// The receipt of a keyed request, before the request admitted its Operation.
+pub struct Pending {
+    pub caller: String,
+    pub scope: &'static str,
+    pub key: String,
+    pub fingerprint: FingerprintOf,
+    pub secret_verifier: Option<Encrypted<String>>,
+}
+
+struct Admission {
+    pending: Pending,
+    /// The Operation that took the receipt.
+    admitted: Mutex<Option<Uuid>>,
+}
+
+tokio::task_local! {
+    /// The receipt of the keyed request this task serves.
+    static ADMISSION: Admission;
+}
+
+/// Runs a keyed request's handler. The first Operation the handler records takes `pending` as its
+/// receipt, in one transaction ([`super::insert_operation`]). Returns that Operation's id, or
+/// `None` when the handler recorded none.
+pub async fn admitting<T>(pending: Pending, handler: impl Future<Output = T>) -> (T, Option<Uuid>) {
+    let admission = Admission {
+        pending,
+        admitted: Mutex::new(None),
+    };
+    ADMISSION
+        .scope(admission, async {
+            let answer = handler.await;
+            (answer, ADMISSION.with(Admission::admitted))
+        })
+        .await
+}
+
+impl Admission {
+    fn admitted(&self) -> Option<Uuid> {
+        *self.admitted.lock().expect("admitted Operation")
+    }
+}
+
+/// Whether this task serves a keyed request that has yet to record its Operation.
+pub(super) fn awaits_operation() -> bool {
+    ADMISSION
+        .try_with(|admission| admission.admitted().is_none())
+        .unwrap_or(false)
+}
+
+/// Gives the current request's receipt to `op`, which the caller just inserted. An error must
+/// roll that insert back: the Operation never runs without its key.
+pub(super) async fn admit(op: &Operation) -> Result<()> {
+    let Ok(Some(insert)) = ADMISSION.try_with(|admission| admission.take(op)) else {
+        return Ok(());
+    };
+    let stored = async { insert?.insert().await }.await;
+    if stored.is_err() {
+        let _ = ADMISSION.try_with(|admission| {
+            *admission.admitted.lock().expect("admitted Operation") = None;
+        });
+    }
+    stored.map(drop)
+}
+
+impl Admission {
+    /// Marks `op` as the Operation that takes the receipt and returns the receipt's insert. `None`
+    /// when another Operation took it, or when the fingerprint is not known from `op`'s input.
+    fn take(&self, op: &Operation) -> Option<Result<laravel::db::Query<'static>>> {
+        let mut admitted = self.admitted.lock().expect("admitted Operation");
+        if admitted.is_some() {
+            return None;
+        }
+        let pending = &self.pending;
+        let fingerprint = (pending.fingerprint)(&op.input)?;
+        *admitted = Some(op.id);
+        Some(
+            sql("INSERT INTO operation_idempotency_keys
+                    (caller, scope, key, fingerprint, secret_verifier, operation_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
+            .map(|insert| {
+                insert
+                    .bind(&pending.caller)
+                    .bind(pending.scope)
+                    .bind(&pending.key)
+                    .bind(fingerprint)
+                    .bind(&pending.secret_verifier)
+                    .bind(op.id.to_string())
+                    .bind(ts(op.created_at))
+            }),
+        )
+    }
 }

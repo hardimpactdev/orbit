@@ -736,6 +736,18 @@ pub struct Operation {
 }
 
 pub async fn insert_operation(op: &Operation) -> Result<()> {
+    if idempotency::awaits_operation() && !crate::locks::in_transaction() {
+        // The Operation and its Idempotency-Key commit together, or neither does.
+        transaction(async |_| store_operation(op).await).await?;
+    } else {
+        store_operation(op).await?;
+    }
+    crate::operations::hold(op).await?;
+    realtime::created(Record::Operation(op.id)).await
+}
+
+/// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
+async fn store_operation(op: &Operation) -> Result<()> {
     sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -752,8 +764,7 @@ pub async fn insert_operation(op: &Operation) -> Result<()> {
     .bind(&op.error_code)
     .insert()
     .await?;
-    crate::operations::hold(op).await?;
-    realtime::created(Record::Operation(op.id)).await
+    idempotency::admit(op).await
 }
 
 /// Claims a queued Operation before its runner can send orders. A superseded one cannot start.

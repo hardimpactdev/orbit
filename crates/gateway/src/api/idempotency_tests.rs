@@ -556,6 +556,104 @@ async fn invalid_or_duplicate_header_is_refused_before_target_lookup(app: Applic
     );
 }
 
+/// A key that cannot be stored admits no Operation. Before, the Operation started, the failed
+/// insert was only logged, and the retry started a second Operation.
+#[laravel::test(app = crate::app::testing)]
+async fn a_key_that_cannot_be_stored_admits_no_operation(app: Application) {
+    let s = state(&app).await;
+    setup_database_server().await;
+    db::sql(
+        "CREATE TRIGGER refuse_keys BEFORE INSERT ON operation_idempotency_keys
+         BEGIN SELECT RAISE(ABORT, 'no space left'); END",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+
+    let create = || {
+        keyed(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            "db-create-unstored",
+            Some(json!({"slug": "shop", "server": "pg"})),
+        )
+    };
+    let (status, refused) = create().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+    assert_eq!(operation_count().await, 0);
+    assert!(ddb::get_database("shop").await.unwrap().is_none());
+
+    db::sql("DROP TRIGGER refuse_keys")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, first) = create().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let (status, replay) = create().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], first["data"]["id"]);
+    assert_eq!(operation_count().await, 1);
+}
+
+/// The key commits with its Operation. A Gateway that stops right after the admission, before the
+/// middleware sees the answer, still replays the Operation; a rolled-back admission leaves no key.
+#[laravel::test(app = crate::app::testing)]
+async fn an_operation_and_its_key_commit_in_one_transaction(app: Application) {
+    let _s = state(&app).await;
+    let pending = |key: &str| idb::Pending {
+        caller: "10.0.0.2@1".into(),
+        scope: "database.create",
+        key: key.into(),
+        fingerprint: Box::new(|_| Some("fingerprint".into())),
+        secret_verifier: None,
+    };
+    let operation = || db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "db".into(),
+        kind: "database.create".into(),
+        input: json!({}),
+        status: db::Status::Running,
+        result: None,
+        error: None,
+        error_code: None,
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+
+    // The handler's future ends at the admission: nothing after it runs, as in a crash.
+    let op = operation();
+    let (stored, admitted) = idb::admitting(pending("crash-key"), db::insert_operation(&op)).await;
+    stored.unwrap();
+    assert_eq!(admitted, Some(op.id));
+    let receipt = idb::find("10.0.0.2@1", "database.create", "crash-key")
+        .await
+        .unwrap()
+        .expect("the key is stored with the Operation");
+    assert_eq!(receipt.operation_id, op.id);
+    assert_eq!(receipt.fingerprint, "fingerprint");
+
+    let rolled_back = operation();
+    let (failed, _) = idb::admitting(
+        pending("rolled-back-key"),
+        db::transaction(async |_| {
+            db::insert_operation(&rolled_back).await?;
+            Err::<(), _>(laravel::Error::msg("the admission failed"))
+        }),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(db::get_operation(rolled_back.id).await.unwrap().is_none());
+    assert!(
+        idb::find("10.0.0.2@1", "database.create", "rolled-back-key")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn failed_request_does_not_reserve_the_idempotency_key(app: Application) {
     let s = state(&app).await;
