@@ -7,7 +7,7 @@ struct OrbitMacApp: App {
     var body: some Scene {
         MenuBarExtra {
             Group {
-                if state.isEnrolled {
+                if state.showFlyout {
                     FlyoutView(state: state)
                 } else {
                     OnboardingView(state: state)

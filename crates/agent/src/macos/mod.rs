@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::state::STATE_INTERVAL_SECS;
-use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc};
+use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc, subject};
 use tokio::sync::{Notify, watch};
 
 use crate::credentials;
@@ -153,7 +153,9 @@ async fn run() -> anyhow::Result<()> {
     let seal_public = seal.public();
 
     let flag = nats_connected.clone();
+    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let client = async_nats::ConnectOptions::with_nkey(seed)
+        .custom_inbox_prefix(subject::inbox(&node))
         .name(format!("orbit-agent-{node}"))
         .retry_on_initial_connect()
         .event_callback(move |ev| {
@@ -242,33 +244,59 @@ async fn run() -> anyhow::Result<()> {
         }
     });
 
-    let rpc_loop = tokio::spawn({
+    let _rpc_loop = tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
         let seal = Arc::clone(&seal);
         let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx)));
         async move {
-            if let Err(err) = rpc::serve(client, &prefix, &node, seal, handler).await {
-                tracing::error!(%err, "macOS RPC server stopped");
+            loop {
+                if let Err(err) = rpc::serve(
+                    client.clone(),
+                    &prefix,
+                    &node,
+                    Arc::clone(&seal),
+                    Arc::clone(&handler),
+                )
+                .await
+                {
+                    tracing::error!(%err, "macOS RPC server stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     });
 
-    let orders_loop = tokio::spawn(nats::run_orders(
-        client.clone(),
-        subject_prefix,
-        Arc::clone(&seal),
-        Arc::clone(&ctx),
-        Arc::clone(&changed),
-        Arc::clone(&shutdown),
-    ));
+    let _orders_loop = tokio::spawn({
+        let client = client.clone();
+        let prefix = subject_prefix;
+        let seal = Arc::clone(&seal);
+        let ctx = Arc::clone(&ctx);
+        let changed = Arc::clone(&changed);
+        let shutdown = Arc::clone(&shutdown);
+        async move {
+            loop {
+                if let Err(err) = nats::run_orders(
+                    client.clone(),
+                    prefix.clone(),
+                    Arc::clone(&seal),
+                    Arc::clone(&ctx),
+                    Arc::clone(&changed),
+                    Arc::clone(&shutdown),
+                )
+                .await
+                {
+                    tracing::warn!(%err, "macOS order loop stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    });
 
     tokio::select! {
         _ = presence_loop => {}
         _ = state_loop => {}
-        _ = rpc_loop => {}
-        _ = orders_loop => {}
         _ = shutdown.notified() => tracing::info!("node removed; shutting down"),
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }

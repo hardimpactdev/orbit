@@ -19,6 +19,8 @@ final class OrbitState {
     var updatingTools: Set<String> = []
     var busyProcesses: Set<String> = []
     var connectingNetworkId: String?
+    var hasBeenEnrolled = false
+    var showingOnboardingDone = false
 
     let client: AgentClient
     let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
@@ -26,11 +28,13 @@ final class OrbitState {
 
     init(client: AgentClient = AgentClient()) {
         self.client = client
+        startPolling()
     }
 
     var daemonRunning: Bool { status != nil }
     var isOnline: Bool { status?.online ?? false }
     var isEnrolled: Bool { status?.enrolled ?? false }
+    var showFlyout: Bool { (isEnrolled || hasBeenEnrolled) && !showingOnboardingDone }
     var autoMaintain: Bool { status?.autoMaintain ?? true }
     var outdatedTools: [ToolItem] { tools.filter(\.outdated) }
     var installedTools: [ToolItem] { tools.filter { !$0.outdated } }
@@ -62,6 +66,9 @@ final class OrbitState {
             let s = try await Task.detached { [client] in try client.status() }.value
             let hadTools = !tools.isEmpty
             status = s
+            if s.enrolled {
+                hasBeenEnrolled = true
+            }
             lastError = nil
             if !hadTools {
                 await scanTools()
@@ -188,6 +195,7 @@ final class OrbitState {
         try await Task.detached { [client] in
             try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: user)
         }.value
+        showingOnboardingDone = true
         await refresh()
     }
 
