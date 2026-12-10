@@ -110,10 +110,12 @@ async fn run() -> anyhow::Result<()> {
         wireguard: wg,
         enroll_tx,
     });
+    // Bind before anything else depends on the socket: a socket that cannot be locked down stops the daemon.
+    let listener = ipc::bind(&socket_path)?;
     tokio::spawn({
         let s = ipc_state.clone();
         async move {
-            if let Err(err) = ipc::run(socket_path, s).await {
+            if let Err(err) = ipc::serve(listener, s).await {
                 tracing::error!(%err, "local IPC stopped");
             }
         }

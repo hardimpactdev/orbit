@@ -1,7 +1,11 @@
 //! macOS Homebrew & `brew services` observers, resource metrics, and maintenance executors.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
+use std::mem::MaybeUninit;
+use std::os::unix::fs::MetadataExt as _;
 use std::process::{Command, Output};
+use std::ptr;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -10,9 +14,42 @@ use serde::{Deserialize, Serialize};
 pub const BREW_PATH: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-pub fn is_root() -> bool {
+pub fn effective_uid() -> u32 {
     // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    unsafe { libc::geteuid() == 0 }
+    unsafe { libc::geteuid() }
+}
+
+pub fn is_root() -> bool {
+    effective_uid() == 0
+}
+
+/// The uid of the user at the console: macOS gives `/dev/console` to the user of the active login session, and to
+/// root at the login window.
+pub fn console_uid() -> Option<u32> {
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid())
+}
+
+/// The uid of the local account `name`, or `None` when the Mac has none.
+pub fn user_uid(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    let mut record = MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
+    let mut found: *mut libc::passwd = ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and the length passed is the length of `buffer`.
+    let status = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &raw mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null `found` points at `record`, which `getpwnam_r` filled.
+    Some(unsafe { (*found).pw_uid })
 }
 
 /// Resolves a user's `PATH`, adding `~/.bun/bin` ahead of `BREW_PATH` when available.

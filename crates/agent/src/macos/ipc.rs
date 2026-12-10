@@ -1,17 +1,19 @@
 //! Local Unix-socket IPC (`Orbit.app` ↔ `orbit-agent` LaunchDaemon on macOS).
 
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::managed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, watch};
 
 use super::config::{self, SavedConfig};
@@ -90,40 +92,146 @@ struct IpcRequest {
     params: Value,
 }
 
-pub async fn run(socket_path: PathBuf, state: Arc<IpcState>) -> anyhow::Result<()> {
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
-    }
-    if let Some(parent) = socket_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let listener = UnixListener::bind(&socket_path)?;
-    // Allow the logged-in user's Orbit.app to connect to the root LaunchDaemon socket.
-    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666));
-    tracing::info!(path = %socket_path.display(), "local IPC listening");
+/// The macOS `admin` group. Its members may administer the Mac.
+const ADMIN_GID: u32 = 80;
 
+/// The local accounts that may drive the daemon over the socket.
+///
+/// Every method changes or reads privileged state (the node's enrollment, root `wg-quick` tunnels, Homebrew
+/// upgrades), so the daemon serves a connection only when its peer is root, the daemon's own account, the user at
+/// the console or the enrolled primary user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerPolicy {
+    daemon: u32,
+    console: Option<u32>,
+    owner: Option<u32>,
+}
+
+impl PeerPolicy {
+    fn current(state: &IpcState) -> Self {
+        Self {
+            daemon: host::effective_uid(),
+            console: host::console_uid(),
+            owner: state
+                .saved_clone()
+                .primary_user
+                .as_deref()
+                .and_then(host::user_uid),
+        }
+    }
+
+    fn allows(self, peer: u32) -> bool {
+        peer == 0 || peer == self.daemon || self.console == Some(peer) || self.owner == Some(peer)
+    }
+}
+
+/// Binds the IPC socket and limits who may open it. An error here must stop the daemon: a socket left with other
+/// permissions would let any local account reach the root daemon.
+pub fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    match std::fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("remove stale {}", socket_path.display()));
+        }
+    }
+    let listener = UnixListener::bind(socket_path)
+        .with_context(|| format!("bind {}", socket_path.display()))?;
+    if let Err(err) = restrict_socket(socket_path, host::is_root()) {
+        drop(listener);
+        let _ = std::fs::remove_file(socket_path);
+        return Err(err);
+    }
+    tracing::info!(path = %socket_path.display(), "local IPC listening");
+    Ok(listener)
+}
+
+/// The root LaunchDaemon's socket is `root:admin` mode `0660`, so `Orbit.app` of an administrator can connect. A
+/// daemon started by a developer keeps the socket to that account (`0600`).
+fn restrict_socket(socket_path: &Path, root_daemon: bool) -> anyhow::Result<()> {
+    let mode = if root_daemon {
+        std::os::unix::fs::chown(socket_path, Some(0), Some(ADMIN_GID))
+            .with_context(|| format!("set owner of {}", socket_path.display()))?;
+        0o660
+    } else {
+        0o600
+    };
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("set permissions of {}", socket_path.display()))
+}
+
+pub async fn serve(listener: UnixListener, state: Arc<IpcState>) -> anyhow::Result<()> {
+    serve_with(listener, state, PeerPolicy::current).await
+}
+
+async fn serve_with(
+    listener: UnixListener,
+    state: Arc<IpcState>,
+    policy: fn(&IpcState) -> PeerPolicy,
+) -> anyhow::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
-            let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let resp = match serde_json::from_str::<IpcRequest>(&line) {
-                    Ok(req) => handle(state.clone(), req).await,
-                    Err(e) => json!({"ok": false, "error": format!("invalid json: {e}")}),
-                };
-                if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-                    bytes.push(b'\n');
-                    if writer.write_all(&bytes).await.is_err() {
-                        break;
+            let policy = {
+                let s = state.clone();
+                tokio::task::spawn_blocking(move || policy(&s)).await
+            };
+            let allowed = match (&policy, stream.peer_cred()) {
+                (Ok(policy), Ok(cred)) => {
+                    let allowed = policy.allows(cred.uid());
+                    if !allowed {
+                        tracing::warn!(uid = cred.uid(), "refused local IPC peer");
                     }
+                    allowed
                 }
+                (_, Err(err)) => {
+                    tracing::warn!(%err, "could not read local IPC peer credentials");
+                    false
+                }
+                (Err(err), _) => {
+                    tracing::warn!(%err, "could not read the local IPC peer policy");
+                    false
+                }
+            };
+            if allowed {
+                serve_peer(stream, state).await;
+            } else {
+                refuse_peer(stream).await;
             }
         });
+    }
+}
+
+async fn refuse_peer(mut stream: UnixStream) {
+    let resp =
+        json!({"ok": false, "error": "unauthorized: this account may not control orbit-agent"});
+    if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+        bytes.push(b'\n');
+        let _ = stream.write_all(&bytes).await;
+    }
+}
+
+async fn serve_peer(stream: UnixStream, state: Arc<IpcState>) {
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(req) => handle(state.clone(), req).await,
+            Err(e) => json!({"ok": false, "error": format!("invalid json: {e}")}),
+        };
+        if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -375,5 +483,113 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             Ok(json!({ "active": null }))
         }
         other => Err(format!("unknown ipc method: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+
+    fn state(dir: &Path) -> Arc<IpcState> {
+        let (enroll_tx, _) = watch::channel(None);
+        Arc::new(IpcState {
+            state_dir: dir.to_string_lossy().into_owned(),
+            started_at: Utc::now(),
+            saved: Mutex::new(SavedConfig::default()),
+            nats_connected: Arc::new(AtomicBool::new(false)),
+            nats_handle: Arc::new(RwLock::new(None)),
+            changed: Arc::new(Notify::new()),
+            activity: Mutex::new(Vec::new()),
+            wireguard: WireGuardManager::new(dir),
+            enroll_tx,
+        })
+    }
+
+    /// Sends one unknown method and returns the daemon's whole answer, read to the end of the connection.
+    async fn call(socket: &Path) -> Vec<Value> {
+        let mut stream = UnixStream::connect(socket).await.unwrap();
+        stream.write_all(b"{\"method\":\"nope\"}\n").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let mut answers = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            answers.push(serde_json::from_str(&line).unwrap());
+        }
+        answers
+    }
+
+    #[test]
+    fn only_root_the_daemon_the_console_user_and_the_owner_may_connect() {
+        let policy = PeerPolicy {
+            daemon: 0,
+            console: Some(501),
+            owner: Some(502),
+        };
+        assert!(policy.allows(0));
+        assert!(policy.allows(501));
+        assert!(policy.allows(502));
+        assert!(!policy.allows(503));
+
+        let dev = PeerPolicy {
+            daemon: 501,
+            console: None,
+            owner: None,
+        };
+        assert!(dev.allows(501));
+        assert!(!dev.allows(502));
+
+        // The owner's uid comes from the account database; an unknown owner authorizes nobody.
+        assert_eq!(host::user_uid("root"), Some(0));
+        assert_eq!(host::user_uid("orbit-no-such-account"), None);
+    }
+
+    #[tokio::test]
+    async fn the_socket_is_private_and_refuses_an_unauthorized_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = host::effective_uid();
+
+        // A developer's daemon: the socket belongs to that account alone, and its own connections are served.
+        let socket = dir.path().join("own.sock");
+        let listener = bind(&socket).unwrap();
+        if me != 0 {
+            assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        }
+        tokio::spawn(serve(listener, state(dir.path())));
+        let answers = call(&socket).await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["error"], "unknown ipc method: nope");
+
+        // Root passes every policy, so only another account can show the refusal.
+        if me == 0 {
+            return;
+        }
+        let socket = dir.path().join("other.sock");
+        let listener = bind(&socket).unwrap();
+        tokio::spawn(serve_with(listener, state(dir.path()), |_| PeerPolicy {
+            daemon: 0,
+            console: None,
+            owner: None,
+        }));
+        let answers = call(&socket).await;
+        assert_eq!(
+            answers.len(),
+            1,
+            "a refused peer gets one answer and no dispatch"
+        );
+        assert_eq!(answers[0]["ok"], false);
+        assert!(
+            answers[0]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("unauthorized:")
+        );
+    }
+
+    #[test]
+    fn a_socket_whose_permissions_cannot_be_set_fails_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(restrict_socket(&dir.path().join("missing.sock"), false).is_err());
     }
 }
