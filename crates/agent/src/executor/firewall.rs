@@ -696,7 +696,7 @@ pub(crate) mod tests {
 
     use orbit_firewall::Failure;
     use orbit_firewall::nft::{Expr, Ruleset, Verdict as NftVerdict};
-    use orbit_firewall::store::{Live, LiveRule};
+    use orbit_firewall::store::Live;
 
     use super::*;
 
@@ -729,15 +729,8 @@ pub(crate) mod tests {
                 .map(|table| Live {
                     present: true,
                     comment: Some(table.comment.clone()),
-                    rules: table
-                        .rules
-                        .iter()
-                        .map(|r| LiveRule {
-                            chain: r.chain.clone(),
-                            comment: r.comment.clone(),
-                            exprs: r.exprs.clone(),
-                        })
-                        .collect(),
+                    chains: table.chains.clone(),
+                    rules: table.rules.clone(),
                 })
                 .unwrap_or_default())
         }

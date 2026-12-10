@@ -29,6 +29,8 @@ pub const MSG_GETTABLE: u16 = 1;
 pub const MSG_DELTABLE: u16 = 2;
 /// `NFT_MSG_NEWCHAIN`.
 pub const MSG_NEWCHAIN: u16 = 3;
+/// `NFT_MSG_GETCHAIN`.
+pub const MSG_GETCHAIN: u16 = 4;
 /// `NFT_MSG_NEWRULE`.
 pub const MSG_NEWRULE: u16 = 6;
 /// `NFT_MSG_GETRULE`.
@@ -101,7 +103,7 @@ codes! {
         STATE = 0;
         /// `NFT_CT_STATUS` (host-order u32 bitmask).
         STATUS = 2;
-        /// `NFT_CT_PROTOCOL` (1 byte; needs a direction).
+        /// `NFT_CT_PROTOCOL` (1 byte, shared by both directions).
         PROTOCOL = 10;
         /// `NFT_CT_PROTO_DST` (2 bytes, network order; needs a direction).
         PROTO_DST = 12;
@@ -480,9 +482,18 @@ pub enum Dumped {
         /// The comment, when it has one.
         comment: Option<String>,
     },
+    /// A chain and the table that owns it (Linux may dump every chain in the family).
+    Chain {
+        /// The table.
+        table: String,
+        /// The chain and its base-chain attributes.
+        chain: Chain,
+    },
     /// A rule: its chain, handle, comment, the packets of its first counter, and its expressions as far as this crate
     /// reads them back.
     Rule {
+        /// The table.
+        table: String,
         /// The chain.
         chain: String,
         /// The handle.
@@ -505,23 +516,28 @@ fn data_value(attrs: &[(u16, &[u8])], kind: u16) -> Result<Vec<u8>, &'static str
 /// One expression read back, in the IR [`expr`] writes. An expression this crate does not write is [`Expr::Other`].
 fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
     let num = |kind| nl::find(data, kind).and_then(nl::be32).unwrap_or(0);
+    // Linux dumps aligned data registers as NFT_REG_1..4. Each aliases four REG32 slots.
+    let reg = |kind| match num(kind) {
+        legacy @ 1..=4 => REG32 + (legacy - 1) * 4,
+        other => other,
+    };
     Ok(match name {
         "meta" => match num(2) {
             6 => Expr::Meta {
                 key: MetaKey::IIFNAME,
-                dreg: num(1),
+                dreg: reg(1),
             },
             7 => Expr::Meta {
                 key: MetaKey::OIFNAME,
-                dreg: num(1),
+                dreg: reg(1),
             },
             15 => Expr::Meta {
                 key: MetaKey::NFPROTO,
-                dreg: num(1),
+                dreg: reg(1),
             },
             16 => Expr::Meta {
                 key: MetaKey::L4PROTO,
-                dreg: num(1),
+                dreg: reg(1),
             },
             _ => Expr::Other("meta".to_owned()),
         },
@@ -534,7 +550,7 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 _ => return Ok(Expr::Other("cmp".to_owned())),
             };
             Expr::Cmp {
-                sreg: num(1),
+                sreg: reg(1),
                 op,
                 data: data_value(data, 3)?,
             }
@@ -546,14 +562,14 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 _ => return Ok(Expr::Other("payload".to_owned())),
             };
             Expr::Payload {
-                dreg: num(1),
+                dreg: reg(1),
                 base,
                 offset: num(3),
                 len: num(4),
             }
         }
-        "bitwise" => Expr::Bitwise {
-            reg: num(2),
+        "bitwise" if reg(1) == reg(2) && num(6) == 0 => Expr::Bitwise {
+            reg: reg(2),
             mask: data_value(data, 4)?,
             xor: data_value(data, 5)?,
         },
@@ -569,7 +585,7 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 _ => return Ok(Expr::Other("ct".to_owned())),
             };
             Expr::Ct {
-                dreg: num(1),
+                dreg: reg(1),
                 key,
                 direction: nl::find(data, 3).and_then(|d| d.first().copied()),
             }
@@ -605,6 +621,36 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
             name: text(TABLE_NAME),
             comment: nl::find(&attrs, TABLE_USERDATA).and_then(comment_of),
         }),
+        MSG_NEWCHAIN => {
+            let base = if let Some(hook) = nl::find(&attrs, CHAIN_HOOK) {
+                let hook = nl::attrs(hook)?;
+                let number = nl::find(&hook, HOOK_HOOKNUM)
+                    .and_then(nl::be32)
+                    .ok_or("missing chain hook")?;
+                let priority = nl::find(&hook, HOOK_PRIORITY)
+                    .and_then(nl::be32)
+                    .ok_or("missing chain priority")?;
+                let drop = match nl::find(&attrs, CHAIN_POLICY).and_then(nl::be32) {
+                    Some(0) => true,
+                    Some(1) => false,
+                    _ => return Err("invalid chain policy"),
+                };
+                Some((
+                    Hook(number),
+                    i32::from_ne_bytes(priority.to_ne_bytes()),
+                    drop,
+                ))
+            } else {
+                None
+            };
+            Some(Dumped::Chain {
+                table: text(CHAIN_TABLE),
+                chain: Chain {
+                    name: text(CHAIN_NAME),
+                    base,
+                },
+            })
+        }
         MSG_NEWRULE => {
             let mut packets = None;
             let mut exprs = Vec::new();
@@ -622,6 +668,7 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
                 }
             }
             Some(Dumped::Rule {
+                table: text(RULE_TABLE),
                 chain: text(RULE_CHAIN),
                 handle: nl::find(&attrs, RULE_HANDLE)
                     .and_then(nl::be64)
@@ -706,6 +753,13 @@ mod tests {
         };
         let (buf, _) = replace_batch("t", Some(&ruleset), 1);
         let messages = nl::messages(&buf).unwrap();
+        assert_eq!(
+            parse(messages[4].kind, messages[4].payload).unwrap(),
+            Some(Dumped::Chain {
+                table: "t".into(),
+                chain: ruleset.chains[0].clone()
+            })
+        );
         let attrs = nl::attrs(&messages[4].payload[4..]).unwrap();
         let hook = nl::attrs(nl::find(&attrs, CHAIN_HOOK).unwrap()).unwrap();
         assert_eq!(nl::find(&hook, HOOK_HOOKNUM), Some(&2u32.to_be_bytes()[..]));
@@ -719,6 +773,29 @@ mod tests {
             "NF_DROP"
         );
         assert_eq!(nl::find(&attrs, CHAIN_TYPE), Some(&b"filter\0"[..]));
+    }
+
+    #[test]
+    fn kernel_register_aliases_round_trip_and_a_different_bitwise_source_does_not() {
+        let mask = [0xff, 0xff, 0, 0];
+        let bitwise = |source| {
+            let mut w = Writer::new();
+            w.be32(1, source);
+            w.be32(2, 1); // Linux dumps NFT_REG32_00 as NFT_REG_1.
+            w.be32(3, 4);
+            data(&mut w, 4, &mask);
+            data(&mut w, 5, &[0; 4]);
+            w.be32(6, 0); // NFT_BITWISE_BOOL
+            decode("bitwise", &nl::attrs(&w.finish()).unwrap()).unwrap()
+        };
+        let expected = Expr::Bitwise {
+            reg: REG32,
+            mask: mask.to_vec(),
+            xor: vec![0; 4],
+        };
+        assert_eq!(bitwise(1), expected);
+        assert_eq!(bitwise(REG32), expected);
+        assert_ne!(bitwise(REG32 + 1), expected);
     }
 
     #[test]
@@ -761,6 +838,7 @@ mod tests {
         assert_eq!(
             parse(message.kind, message.payload).unwrap(),
             Some(Dumped::Rule {
+                table: "t".into(),
                 chain: "input".into(),
                 handle: 42,
                 comment: Some("orbit:x".into()),

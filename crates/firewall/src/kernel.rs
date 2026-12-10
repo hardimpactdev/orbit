@@ -125,13 +125,25 @@ impl Netfilter for NodeNetfilter {
             }
         }
         if live.present {
+            for dumped in Self::dump(nft::MSG_GETCHAIN, nft::FAMILY_INET, Some(table))? {
+                if let Dumped::Chain {
+                    table: owner,
+                    chain,
+                } = dumped
+                    && owner == table
+                {
+                    live.chains.push(chain);
+                }
+            }
             for dumped in Self::dump(nft::MSG_GETRULE, nft::FAMILY_INET, Some(table))? {
                 if let Dumped::Rule {
+                    table: owner,
                     chain,
                     comment,
                     exprs,
                     ..
                 } = dumped
+                    && owner == table
                 {
                     live.rules.push(LiveRule {
                         chain,
@@ -149,6 +161,49 @@ impl Netfilter for NodeNetfilter {
 mod tests {
     use super::*;
     use crate::{policy, rules};
+
+    #[test]
+    #[ignore = "requires permission to create a disposable network namespace"]
+    fn kernel_readback_detects_drift_and_preserves_a_healthy_table() {
+        // SAFETY: unshare takes only flags and changes the calling test thread's namespace.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = policy::HostPolicy::enforce();
+        policy.wireguard_interface = Some("wg0".into());
+        policy.incus_bridge = Some("incus0".into());
+        policy.role_ports.push(policy::ServicePort {
+            label: "https".into(),
+            protocol: policy::Protocol::Tcp,
+            port: 443,
+        });
+        let firewall = crate::store::Firewall {
+            netfilter: NodeNetfilter,
+            table: "test_firewall".into(),
+            dir: dir.path().into(),
+            policy,
+        };
+        let rules = [rules::FirewallRule {
+            id: 1,
+            action: rules::Verdict::Allow,
+            port: "2000:2010".into(),
+            protocol: rules::Transport::Any,
+            source: "2001:db8::/64".into(),
+        }];
+        let (input, forward) = rules::table_rules(&rules);
+        let mut changed =
+            policy::render_with_policy(&firewall.table, &input, &forward, &firewall.policy)
+                .unwrap();
+        // Another inet table can have chains with the same names.
+        let other = policy::render("other_table", &[], &[]).unwrap();
+        firewall.netfilter.replace(&other).unwrap();
+        assert!(firewall.converge(&rules).unwrap());
+        assert!(!firewall.converge(&rules).unwrap());
+        changed.chains[1].base.as_mut().unwrap().2 = false;
+        firewall.netfilter.replace(&changed).unwrap();
+        assert!(firewall.converge(&rules).unwrap());
+        assert!(!firewall.converge(&rules).unwrap());
+    }
 
     #[test]
     #[ignore = "requires CAP_NET_ADMIN in a disposable network namespace"]

@@ -17,23 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Failure;
-use crate::nft::{Expr, Ruleset};
+pub use crate::nft::Rule as LiveRule;
+use crate::nft::{Chain, Ruleset};
 use crate::policy;
 use crate::rules::{self, FirewallRule, Identity, Verdict};
 
 /// The rules file's name.
 pub const RULES_FILE: &str = "rules.json";
-
-/// One rule of the live table: its chain, its comment and its expressions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveRule {
-    /// The chain.
-    pub chain: String,
-    /// The comment.
-    pub comment: String,
-    /// The expressions, as far as [`crate::nft`] reads them back.
-    pub exprs: Vec<Expr>,
-}
 
 /// What the kernel holds of one table, read back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,6 +32,8 @@ pub struct Live {
     pub present: bool,
     /// The table's comment.
     pub comment: Option<String>,
+    /// Its chains, including the hook, priority and policy of each base chain.
+    pub chains: Vec<Chain>,
     /// Its rules, chain by chain, in order.
     pub rules: Vec<LiveRule>,
 }
@@ -278,19 +270,21 @@ fn load(dir: &Path) -> Result<Option<Stored>, Failure> {
     Ok(Some(stored))
 }
 
-/// Whether the live table is this ruleset: the same comment (the hash of its rules) and the same rules by chain and
-/// comment, in order.
+/// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.
+/// The decoder represents a counter by its presence, independent of packet and byte totals.
 fn matches(live: &Live, ruleset: &Ruleset) -> bool {
     live.present
         && live.comment.as_deref() == Some(ruleset.comment.as_str())
-        && live
-            .rules
-            .iter()
-            .map(|r| (r.chain.as_str(), r.comment.as_str()))
-            .eq(ruleset
-                .rules
-                .iter()
-                .map(|r| (r.chain.as_str(), r.comment.as_str())))
+        && live.chains.len() == ruleset.chains.len()
+        && live.rules.len() == ruleset.rules.len()
+        && ruleset.chains.iter().all(|chain| {
+            live.chains.contains(chain)
+                && live
+                    .rules
+                    .iter()
+                    .filter(|r| r.chain == chain.name)
+                    .eq(ruleset.rules.iter().filter(|r| r.chain == chain.name))
+        })
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
