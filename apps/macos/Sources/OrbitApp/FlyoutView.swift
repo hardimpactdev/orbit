@@ -157,19 +157,18 @@ struct FlyoutView: View {
 
     @ViewBuilder
     private var overviewContent: some View {
-        // Resources row: equal spacing across all 4 stats (Status, CPU, Mem, Disk)
+        // Resources row: equal, airy spacing across all 4 stats (Status, CPU, Mem, Disk)
         HStack(spacing: 0) {
             statusStat
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("CPU", value: state.status?.metrics?.cpuPct ?? 0)
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("Mem", value: state.status?.metrics?.memPct ?? 0)
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("Disk", value: state.status?.metrics?.diskPct ?? 0)
         }
         .padding(.vertical, 12)
-        .padding(.leading, 15)
-        .padding(.trailing, 12)
+        .padding(.horizontal, 14)
 
         hairline
 
@@ -288,28 +287,28 @@ struct FlyoutView: View {
                 Text("Status")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.orbitSecondary)
-                ZStack(alignment: .leading) {
-                    Text("Connecting").opacity(0)
-                    Text(label).foregroundStyle(Color.orbitPrimary)
-                }
-                .font(.system(size: 13))
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.orbitPrimary)
+                    .lineLimit(1)
             }
+            .frame(minWidth: 38, alignment: .leading)
         }
     }
 
     private func meterRing(_ label: String, value: Int) -> some View {
         let high = value >= 85
         let color = high ? Color.orbitWarning : Color.orbitMeter
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             ZStack {
                 Circle()
-                    .stroke(Color.kitTile, lineWidth: 2.5)
+                    .stroke(Color.kitTile, lineWidth: 2.2)
                 Circle()
                     .trim(from: 0, to: CGFloat(min(max(value, 0), 100)) / 100.0)
-                    .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-            .frame(width: 21.5, height: 21.5)
+            .frame(width: 17.5, height: 17.5)
 
             VStack(alignment: .leading, spacing: 0) {
                 Text(label)
