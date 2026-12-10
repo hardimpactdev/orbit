@@ -1559,13 +1559,15 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         assert_eq!(body["error"]["code"], "tool.package_invalid");
     }
 
-    // Adopting observed mas + brew packages succeeds and records ownership.
+    // Adopting observed mas, brew, composer, and scoped bun packages succeeds and records ownership.
     report(
         &state,
         "mac1",
         &[
             ("mas", "1663047912", "5.10.5"),
             ("brew", "postgresql@17", "17.2"),
+            ("composer", "laravel/pint", "1.27.0"),
+            ("bun", "@google/gemini-cli", "0.40.1"),
         ],
     );
     let (status, body) = post(
@@ -1587,6 +1589,41 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["tool"]["package"], "postgresql@17");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "composer", "package": "laravel/pint"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["manager"], "composer");
+    assert_eq!(body["data"]["tool"]["package"], "laravel/pint");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "bun", "package": "@google/gemini-cli"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["manager"], "bun");
+    assert_eq!(body["data"]["tool"]["package"], "@google/gemini-cli");
+
+    for (mgr, bad) in [("composer", "no-vendor"), ("bun", "@missing-pkg")] {
+        let (status, body) = post(
+            &state,
+            "/api/v1/tools",
+            json!({"node": "mac1", "manager": mgr, "package": bad}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{mgr}/{bad}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "tool.package_invalid");
+    }
 
     // Installing a new mas app starts a tool.install Operation.
     let (status, body) = post(

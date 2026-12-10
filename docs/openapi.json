@@ -10067,14 +10067,16 @@
                       "apt",
                       "brew",
                       "brew-cask",
-                      "mas"
+                      "mas",
+                      "composer",
+                      "bun"
                     ]
                   },
                   "package": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9+._@/-]*$"
+                    "pattern": "^[A-Za-z0-9@][A-Za-z0-9+._@/-]*$"
                   },
                   "desired_version": {
                     "type": [
@@ -10252,7 +10254,8 @@
                                   "vp",
                                   "brew",
                                   "brew-cask",
-                                  "mas"
+                                  "mas",
+                                  "bun"
                                 ]
                               },
                               "scan_state": {
@@ -10674,15 +10677,17 @@
                       "agent",
                       "brew",
                       "brew-cask",
-                      "mas"
+                      "mas",
+                      "composer",
+                      "bun"
                     ],
-                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, and `mas` run on macOS."
+                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, `mas`, `composer`, and `bun` run on macOS."
                   },
                   "package": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 128,
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9+._@/-]*$"
+                    "pattern": "^[A-Za-z0-9@][A-Za-z0-9+._@/-]*$"
                   },
                   "desired_version": {
                     "type": [
@@ -10821,6 +10826,7 @@
                                   "brew",
                                   "brew-cask",
                                   "mas",
+                                  "bun",
                                   "release"
                                 ]
                               },
@@ -25354,7 +25360,9 @@
               "agent",
               "brew",
               "brew-cask",
-              "mas"
+              "mas",
+              "composer",
+              "bun"
             ],
             "description": "Tool Manager."
           },

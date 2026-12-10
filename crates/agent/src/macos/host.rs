@@ -15,27 +15,43 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Resolves a user's `PATH`, adding `~/.bun/bin` ahead of `BREW_PATH` when available.
+fn user_path(primary_user: Option<&str>) -> String {
+    let home = if is_root() {
+        primary_user
+            .filter(|u| !u.is_empty() && !u.contains('/'))
+            .map(|u| format!("/Users/{u}"))
+    } else {
+        std::env::var("HOME").ok().filter(|h| !h.is_empty())
+    };
+    match home {
+        Some(h) => format!("{h}/.bun/bin:{BREW_PATH}"),
+        None => BREW_PATH.to_owned(),
+    }
+}
+
 /// Runs `program` as `primary_user` when running as root, or directly in non-root dev mode.
 pub fn user_command(primary_user: Option<&str>, program: &str, args: &[&str]) -> Command {
+    let path = user_path(primary_user);
     if is_root()
         && let Some(user) = primary_user.filter(|u| !u.is_empty())
     {
         let mut cmd = Command::new("sudo");
-        cmd.args([
-            "-H",
-            "-u",
-            user,
-            "env",
-            &format!("PATH={BREW_PATH}"),
-            program,
-        ]);
+        cmd.args(["-H", "-u", user, "env", &format!("PATH={path}"), program]);
         cmd.args(args);
         return cmd;
     }
     let mut cmd = Command::new(program);
-    cmd.env("PATH", BREW_PATH);
+    cmd.env("PATH", path);
     cmd.args(args);
     cmd
+}
+
+/// Runs `cmd` and returns stdout even when the command exits non-zero (e.g. `outdated` checks).
+fn run_stdout_lossy(mut cmd: Command) -> String {
+    cmd.output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 pub fn run_output(mut cmd: Command) -> Result<String, String> {
@@ -73,9 +89,47 @@ pub fn valid_mas_id(id: &str) -> bool {
         && id.bytes().any(|b| b != b'0')
 }
 
-/// Finds `program` in `BREW_PATH` and returns its full path when installed.
-pub fn find_program(program: &str) -> Option<String> {
-    BREW_PATH.split(':').find_map(|dir| {
+/// Composer global package name (`vendor/package`).
+pub fn valid_composer_package(pkg: &str) -> bool {
+    let Some((vendor, name)) = pkg.split_once('/') else {
+        return false;
+    };
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+    };
+    pkg.len() <= 128 && !name.contains('/') && segment_ok(vendor) && segment_ok(name)
+}
+
+/// Bun/npm global package name (`pkg` or `@scope/pkg`).
+pub fn valid_bun_package(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 128 || pkg.contains("..") {
+        return false;
+    }
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+    };
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let Some((scope, name)) = rest.split_once('/') else {
+            return false;
+        };
+        !name.contains('/') && segment_ok(scope) && segment_ok(name)
+    } else {
+        !pkg.contains('/') && segment_ok(pkg)
+    }
+}
+
+/// Finds `program` in `BREW_PATH` (plus `~/.bun/bin` for `primary_user`) and returns its full path.
+pub fn find_program_for_user(primary_user: Option<&str>, program: &str) -> Option<String> {
+    user_path(primary_user).split(':').find_map(|dir| {
         let candidate = std::path::Path::new(dir).join(program);
         candidate
             .is_file()
@@ -112,6 +166,8 @@ impl ToolItem {
         match self.kind.as_str() {
             "cask" => "brew-cask",
             "mas" => "mas",
+            "composer" => "composer",
+            "bun" => "bun",
             _ => "brew",
         }
     }
@@ -306,14 +362,14 @@ pub fn scan_brew_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, Stri
     let outdated_json = run_output(user_command(
         primary_user,
         "brew",
-        &["outdated", "--json=v2"],
+        &["outdated", "--greedy", "--json=v2"],
     ))?;
     parse_brew_tools(&installed_json, &outdated_json)
 }
 
 /// Scans Mac App Store apps via `mas` when installed; returns `Ok(None)` when `mas` is absent.
 pub fn scan_mas_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program("mas").is_none() {
+    if find_program_for_user(primary_user, "mas").is_none() {
         return Ok(None);
     }
     let list_out = run_output(user_command(primary_user, "mas", &["list"]))?;
@@ -322,13 +378,51 @@ pub fn scan_mas_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>
     Ok(Some(parse_mas_tools(&list_out, &outdated_out)))
 }
 
-/// Scans Homebrew (`formula`, `cask`) and Mac App Store (`mas`) tools together.
+/// Scans direct global Composer packages when `composer` is installed; returns `Ok(None)` when absent.
+pub fn scan_composer_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "composer").is_none() {
+        return Ok(None);
+    }
+    let show_json = run_output(user_command(
+        primary_user,
+        "composer",
+        &["global", "show", "--direct", "--format=json"],
+    ))?;
+    let outdated_json = run_stdout_lossy(user_command(
+        primary_user,
+        "composer",
+        &["global", "outdated", "--direct", "--format=json"],
+    ));
+    Ok(Some(parse_composer_tools(&show_json, &outdated_json)?))
+}
+
+/// Scans direct global Bun packages when `bun` is installed; returns `Ok(None)` when absent.
+pub fn scan_bun_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "bun").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_output(user_command(primary_user, "bun", &["pm", "ls", "-g"]))?;
+    let outdated_out = run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"]));
+    Ok(Some(parse_bun_tools(&list_out, &outdated_out)))
+}
+
+/// Scans Homebrew (`formula`, `cask`), Mac App Store (`mas`), Composer (`composer`), and Bun (`bun`).
 pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
     let mut items = scan_brew_tools(primary_user)?;
     match scan_mas_tools(primary_user) {
         Ok(Some(mas_items)) => items.extend(mas_items),
         Ok(None) => {}
         Err(err) => tracing::warn!(%err, "mas tool scan failed; keeping Homebrew inventory"),
+    }
+    match scan_composer_tools(primary_user) {
+        Ok(Some(composer_items)) => items.extend(composer_items),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%err, "composer tool scan failed; skipping"),
+    }
+    match scan_bun_tools(primary_user) {
+        Ok(Some(bun_items)) => items.extend(bun_items),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%err, "bun tool scan failed; skipping"),
     }
     items.sort_by(|a, b| {
         a.name
@@ -337,6 +431,123 @@ pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(items)
+}
+
+#[derive(Deserialize)]
+struct ComposerPackageList {
+    #[serde(default)]
+    installed: Vec<ComposerPackageEntry>,
+}
+
+#[derive(Deserialize)]
+struct ComposerPackageEntry {
+    name: String,
+    version: String,
+    #[serde(default)]
+    latest: Option<String>,
+}
+
+/// Parses `composer global show --direct --format=json` and `composer global outdated --direct --format=json`.
+pub fn parse_composer_tools(show_json: &str, outdated_json: &str) -> Result<Vec<ToolItem>, String> {
+    let trimmed = show_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let installed: ComposerPackageList =
+        serde_json::from_str(trimmed).map_err(|e| format!("parse composer show: {e}"))?;
+    let outdated: BTreeMap<String, String> =
+        serde_json::from_str::<ComposerPackageList>(outdated_json.trim())
+            .map(|list| {
+                list.installed
+                    .into_iter()
+                    .filter_map(|p| Some((p.name, p.latest?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let mut items = Vec::with_capacity(installed.installed.len());
+    for pkg in installed.installed {
+        if !valid_composer_package(&pkg.name) || pkg.version.is_empty() {
+            continue;
+        }
+        let latest = outdated
+            .get(&pkg.name)
+            .cloned()
+            .unwrap_or_else(|| pkg.version.clone());
+        let is_out = outdated
+            .get(&pkg.name)
+            .is_some_and(|l| l.trim_start_matches('v') != pkg.version.trim_start_matches('v'));
+        items.push(ToolItem {
+            name: pkg.name,
+            kind: "composer".into(),
+            package: None,
+            current: pkg.version,
+            latest,
+            outdated: is_out,
+            needs_quit: false,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(items)
+}
+
+/// Parses `bun pm ls -g` and `bun outdated -g` into global Bun [`ToolItem`] records.
+pub fn parse_bun_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem> {
+    let mut latest_by_pkg: BTreeMap<String, String> = BTreeMap::new();
+    for line in outdated_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') || !trimmed.ends_with('|') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cols.len() < 4 || cols[0].eq_ignore_ascii_case("package") || cols[0].starts_with('-') {
+            continue;
+        }
+        let pkg = cols[0];
+        let latest = cols[3];
+        if valid_bun_package(pkg) && !latest.is_empty() {
+            latest_by_pkg.insert(pkg.to_owned(), latest.to_owned());
+        }
+    }
+
+    let mut items = Vec::new();
+    for line in list_output.lines() {
+        let trimmed = line.trim();
+        let Some(entry) = trimmed
+            .strip_prefix("├── ")
+            .or_else(|| trimmed.strip_prefix("└── "))
+        else {
+            continue;
+        };
+        let Some((pkg, ver)) = entry.rsplit_once('@') else {
+            continue;
+        };
+        let pkg = pkg.trim();
+        let ver = ver.trim();
+        if !valid_bun_package(pkg) || ver.is_empty() {
+            continue;
+        }
+        let latest = latest_by_pkg
+            .get(pkg)
+            .cloned()
+            .unwrap_or_else(|| ver.to_owned());
+        let is_out = latest != ver;
+        items.push(ToolItem {
+            name: pkg.to_owned(),
+            kind: "bun".into(),
+            package: None,
+            current: ver.to_owned(),
+            latest,
+            outdated: is_out,
+            needs_quit: false,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
 }
 
 /// Parses `mas list` (`<id>  <name>  (<version>)`) and `mas outdated` (`<id>  <name>  (<cur> -> <new>)`).
@@ -561,6 +772,8 @@ pub fn resolve_managed_upgrades(
                 "brew" | "formula" => "brew",
                 "brew-cask" | "cask" => "brew-cask",
                 "mas" => "mas",
+                "composer" => "composer",
+                "bun" => "bun",
                 other => return Err(format!("unsupported macOS tool manager: {other}")),
             };
             managed
@@ -638,11 +851,15 @@ pub fn installed_tool_version(
     let items = match manager {
         "brew" | "brew-cask" => scan_brew_tools(primary_user).ok()?,
         "mas" => scan_mas_tools(primary_user).ok()??,
+        "composer" => scan_composer_tools(primary_user).ok()??,
+        "bun" => scan_bun_tools(primary_user).ok()??,
         _ => return None,
     };
     let expected_kind = match manager {
         "brew-cask" => "cask",
         "mas" => "mas",
+        "composer" => "composer",
+        "bun" => "bun",
         _ => "formula",
     };
     items
@@ -686,7 +903,7 @@ pub fn upgrade_tool(
             run_output(user_command(
                 primary_user,
                 "brew",
-                &["upgrade", "--cask", package],
+                &["upgrade", "--cask", "--greedy", package],
             ))
         }
         "mas" => {
@@ -694,6 +911,26 @@ pub fn upgrade_tool(
                 return Err(format!("invalid mas app id: {package}"));
             }
             run_output(user_command(primary_user, "mas", &["upgrade", package]))
+        }
+        "composer" => {
+            if !valid_composer_package(package) {
+                return Err(format!("invalid composer package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "composer",
+                &["global", "update", package],
+            ))
+        }
+        "bun" => {
+            if !valid_bun_package(package) {
+                return Err(format!("invalid bun package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "bun",
+                &["update", "-g", "--latest", package],
+            ))
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -722,7 +959,7 @@ pub fn install_tool(
             run_output(user_command(
                 primary_user,
                 "brew",
-                &["install", "--cask", package],
+                &["install", "--cask", "--adopt", package],
             ))
         }
         "mas" => {
@@ -730,6 +967,22 @@ pub fn install_tool(
                 return Err(format!("invalid mas app id: {package}"));
             }
             run_output(user_command(primary_user, "mas", &["install", package]))
+        }
+        "composer" => {
+            if !valid_composer_package(package) {
+                return Err(format!("invalid composer package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "composer",
+                &["global", "require", package],
+            ))
+        }
+        "bun" => {
+            if !valid_bun_package(package) {
+                return Err(format!("invalid bun package: {package}"));
+            }
+            run_output(user_command(primary_user, "bun", &["add", "-g", package]))
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -779,6 +1032,26 @@ pub fn remove_tool(
             };
             let _ = &mut cmd;
             run_output(cmd)
+        }
+        "composer" => {
+            if !valid_composer_package(package) {
+                return Err(format!("invalid composer package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "composer",
+                &["global", "remove", package],
+            ))
+        }
+        "bun" => {
+            if !valid_bun_package(package) {
+                return Err(format!("invalid bun package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "bun",
+                &["remove", "-g", package],
+            ))
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
