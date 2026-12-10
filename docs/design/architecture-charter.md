@@ -63,7 +63,7 @@ Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`, PHP Gateway, An
   - Production capacity checks real RSS + ZFS headroom (never hardcoded `limits.memory = "8GiB"` × 3).
   - `instance:create` attaches databases *before* running setup steps, while keeping `seed-<commit>` clean of live credentials.
   - No Ansible-era 540s setup-step sum cap or `rebalance` payload.
-  - One dev `/opt/orbit-runtime` (`shift: false`); bake immutable production runtimes into the `app-prod` base image (no mutable `/opt/orbit-production-runtime/current`, no host `npm ci` + vendored lockfile).
+  - One `/opt/orbit-runtime` per node, mounted read-only (`readonly: true`, `shift: false`, never `security.shifted`) into development and production containers alike, with version-named tool folders and live minor links (`php/<minor>`, `bun/<minor>`) for the minors the node's Instances select; no runtime baked into the `app-prod` image, no separate `/opt/orbit-production-runtime`, no host `npm ci` + vendored lockfile.
   - No mandatory 10s dev `NRestarts` sleep, no double 50k-file SHA-256 `digest()` on ZFS clones, no dead 600s `ss` drain loop after `systemctl disable --now`.
 
 ## Slice 3–6 & Extensions Locked Decisions (8–15)

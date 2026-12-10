@@ -290,6 +290,7 @@ pub(crate) mod tests {
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
                 role_settings: None,
+                runtimes: None,
                 pki: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),

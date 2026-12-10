@@ -93,31 +93,31 @@ pub struct File {
     pub only_over: Option<&'static str>,
 }
 
-/// Every node-bound file of a container on the node whose bridge gateway is `gateway` and whose Mailpit listens on
-/// `smtp_port`. `web` is the Instance's web server, when it serves web pages. `pkg_cache` controls whether shared
-/// package cache variables are emitted (true only on idmapped-capable development hosts).
+/// Every node-bound file of a container that runs `selection` on the node whose bridge gateway is `gateway` and whose
+/// Mailpit listens on `smtp_port`. `web` is the Instance's web server, when it serves web pages. `pkg_cache` controls
+/// whether shared package cache variables are emitted (true only on idmapped-capable development hosts).
 pub fn files(
     s: &Settings,
+    selection: &instances::Selection,
     gateway: &str,
     smtp_port: u16,
     web: Option<&Web>,
     pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
-    let mut files: Vec<File> = instances::node_bound_files(s, &egress::origin(gateway), pkg_cache)
-        .into_iter()
-        .map(|(path, content)| File {
-            path,
-            content,
-            only_over: None,
-        })
-        .collect();
+    let mut files: Vec<File> =
+        instances::node_bound_files(s, selection, &egress::origin(gateway), pkg_cache)
+            .into_iter()
+            .map(|(path, content)| File {
+                path,
+                content,
+                only_over: None,
+            })
+            .collect();
     if let Some(web) = web {
-        let path = instances::path(s);
-        let php_bin = instances::php_bin(s);
         let names = Names {
             prefix: &s.prefix,
-            path: &path,
-            php_bin: &php_bin,
+            path: "",
+            php_bin: "",
         };
         files.push(File {
             path: names.web_config(),
@@ -179,7 +179,15 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
         instances::in_container(),
         &instances::pool(&s, super::FLAVOR),
     )?;
-    for file in files(&s, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
+    let selection = super::selection(project, name)?;
+    for file in files(
+        &s,
+        &selection,
+        &gateway,
+        s.mailpit_smtp_port,
+        web,
+        pkg_cache,
+    )? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?
                 .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
@@ -214,8 +222,9 @@ mod tests {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
         };
-        let a = files(&s, "10.10.0.1", 1025, Some(&web), true).unwrap();
-        let b = files(&s, "10.20.0.1", 2025, Some(&web), true).unwrap();
+        let sel = instances::legacy_selection();
+        let a = files(&s, &sel, "10.10.0.1", 1025, Some(&web), true).unwrap();
+        let b = files(&s, &sel, "10.20.0.1", 2025, Some(&web), true).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
@@ -277,12 +286,27 @@ mod tests {
         );
         // An Instance without web pages has no FrankenPHP configuration to write.
         assert!(
-            !paths(&files(&s, "10.20.0.1", 2025, None, true).unwrap())
+            !paths(&files(&s, &sel, "10.20.0.1", 2025, None, true).unwrap())
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );
         // Nested / non-idmapped nodes emit no package cache env vars in runtime files.
-        let nested = files(&s, "10.20.0.1", 2025, None, false).unwrap();
+        let nested = files(&s, &sel, "10.20.0.1", 2025, None, false).unwrap();
+        // The runtime environment names the container's own minors.
+        let bun = instances::Selection {
+            php: None,
+            bun: Some("1.4".into()),
+        };
+        let shell = files(&s, &bun, "10.20.0.1", 2025, None, false)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.path.ends_with("90-orbit-omega-runtime.sh"))
+            .unwrap()
+            .content;
+        assert!(
+            shell.contains("export PATH=/opt/orbit-omega-runtime/bun/1.4/bin:/opt/orbit-omega-runtime/bin:$PATH"),
+            "{shell}"
+        );
         for f in &nested {
             assert!(
                 !f.content.contains(instances::PKG_CACHE_MOUNT),

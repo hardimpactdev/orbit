@@ -150,6 +150,23 @@ struct CreateBody {
     instructions: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     mail: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    php_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    bun_version: Option<Value>,
+}
+
+/// The PHP and Bun minor members of a create or update: each is absent (`None`), cleared (`Some(None)`) or a pinned
+/// minor.
+fn check_runtime(
+    e: &mut Errors,
+    php: &Option<Value>,
+    bun: &Option<Value>,
+) -> (Option<Option<String>>, Option<Option<String>>) {
+    (
+        e.runtime_minor("php_version", orbit_proto::runtimes::php(), php),
+        e.runtime_minor("bun_version", orbit_proto::runtimes::bun(), bun),
+    )
 }
 
 fn check_mail(e: &mut Errors, value: &Option<Value>) -> Option<DevelopmentMail> {
@@ -186,6 +203,11 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
         .flatten()
         .filter(|i| rules::check_instructions(&mut e, i));
     let mail = check_mail(&mut e, &b.mail).unwrap_or_default();
+    // A Project runs the default PHP minor and no Bun unless it names others.
+    let (php_version, bun_version) = check_runtime(&mut e, &b.php_version, &b.bun_version);
+    let php_version =
+        php_version.unwrap_or_else(|| Some(orbit_proto::runtimes::php().default.to_owned()));
+    let bun_version = bun_version.flatten();
     let generic = kind == Some(ProjectType::Generic);
     let mut repository_url = None;
     let mut source_access = rules::GITHUB_APP;
@@ -250,6 +272,8 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
             node: node.map(str::to_owned),
             instructions: instructions.map(str::to_owned),
             mail,
+            php_version,
+            bun_version,
         },
         code.is_some(),
     ))
@@ -275,6 +299,13 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             }
             if body.mail.is_none() {
                 fields.mail = same.mail;
+            }
+            // Omitted runtime minors match whatever is stored.
+            if body.php_version.is_none() {
+                fields.php_version.clone_from(&same.php_version);
+            }
+            if body.bun_version.is_none() {
+                fields.bun_version.clone_from(&same.bun_version);
             }
             if same != fields {
                 return Err(ApiError::conflict(
@@ -420,6 +451,10 @@ struct UpdateBody {
     instructions: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     mail: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    php_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    bun_version: Option<Value>,
 }
 
 impl UpdateBody {
@@ -443,6 +478,8 @@ impl UpdateBody {
             && self.name.is_none()
             && self.instructions.is_none()
             && self.mail.is_none()
+            && self.php_version.is_none()
+            && self.bun_version.is_none()
     }
 }
 
@@ -453,6 +490,14 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
     let stored_kind: ProjectType = p.kind.parse().expect("stored type is valid");
     if let Some(mail) = check_mail(&mut e, &b.mail) {
         f.mail = mail;
+    }
+    // `null` means the Project's Instances need no PHP, or no Bun; each Instance takes the change at its next deploy.
+    let (php_version, bun_version) = check_runtime(&mut e, &b.php_version, &b.bun_version);
+    if let Some(php) = php_version {
+        f.php_version = php;
+    }
+    if let Some(bun) = bun_version {
+        f.bun_version = bun;
     }
 
     if let Some(c) = e.optional_str("code", &b.code) {

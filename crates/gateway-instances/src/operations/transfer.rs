@@ -244,6 +244,10 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
                 import["conn"] =
                     super::instances::conn_publication(&i, &plan.destination, port).await?;
             }
+            // The destination serves the Instance's PHP and Bun minors before its container starts there.
+            let selection = super::instances::runtime_selection(&i).await?;
+            crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
+                .await?;
             let out = send_step(
                 state,
                 &plan.destination,

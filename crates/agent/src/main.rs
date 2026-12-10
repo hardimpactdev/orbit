@@ -101,6 +101,7 @@ impl Config {
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
                 role_settings: None,
+                runtimes: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
@@ -535,6 +536,7 @@ mod tests {
                 zfs_parent_dataset: None,
                 zfs_arc_max: None,
                 role_settings: None,
+                runtimes: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 wireguard_interface: None,

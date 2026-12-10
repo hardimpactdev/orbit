@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, identifier) in [
         ("caddy", "CADDY_VERSION"),
         ("node", "NODE_VERSION"),
+        ("composer", "COMPOSER_VERSION"),
         ("vp", "VITE_PLUS_VERSION"),
         ("conn-server", "CONN_SERVER_VERSION"),
         ("incus", "INCUS_VERSION"),
@@ -24,6 +25,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .ok_or("reverb image")?;
     writeln!(constants, "pub const REVERB_IMAGE: &str = {image:?};")?;
+    for (name, identifier) in [("php", "PHP"), ("bun", "BUN")] {
+        let catalog = recipe
+            .catalog(name)
+            .ok_or_else(|| format!("Core YAML pins no {name} minors"))?;
+        writeln!(
+            constants,
+            "pub const {identifier}_DEFAULT: &str = {:?};",
+            catalog.default
+        )?;
+        writeln!(constants, "pub const {identifier}_MINORS: &[Minor] = &[")?;
+        for (minor, pin) in catalog.minors {
+            writeln!(
+                constants,
+                "    Minor {{ minor: {minor:?}, version: {:?}, artifact: Artifact {{ url: {:?}, sha256: {:?} }} }},",
+                pin.version, pin.url, pin.sha256
+            )?;
+        }
+        writeln!(constants, "];")?;
+    }
     for (identifier, pin) in recipe
         .packages
         .values()

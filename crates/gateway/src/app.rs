@@ -325,6 +325,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             Box::pin(crate::api::websockets::apply_on(state, node))
         }),
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
+        converge_runtimes: Some(operations::converge::converge_runtimes),
         publish_mailpit: Some(|state, node| {
             Box::pin(async move {
                 crate::api::routes::mailpit::Desired::new(state, node)?
@@ -716,6 +717,10 @@ mod tests {
             "ALTER TABLE tools DROP COLUMN confirmed_intent".to_owned(),
             "ALTER TABLE tools DROP COLUMN pinned".to_owned(),
             "ALTER TABLE instance_deploy_steps DROP COLUMN inputs".to_owned(),
+            "ALTER TABLE projects DROP COLUMN php_version".to_owned(),
+            "ALTER TABLE projects DROP COLUMN bun_version".to_owned(),
+            "ALTER TABLE instances DROP COLUMN php_version".to_owned(),
+            "ALTER TABLE instances DROP COLUMN bun_version".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE github_webhook_deliveries".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),

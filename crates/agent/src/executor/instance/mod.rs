@@ -706,6 +706,88 @@ fn bridge_gateway(s: &Settings) -> Result<String, String> {
     incus::bridge_address(&bridge)?.ok_or_else(|| format!("bridge {bridge} has no IPv4 address"))
 }
 
+/// The PHP and Bun minors container `name` runs with, as its Incus configuration records them
+/// ([`instances::selection_of`]).
+pub(crate) fn selection(project: &str, name: &str) -> Result<instances::Selection, String> {
+    let present =
+        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    Ok(instances::selection_of(&present.config))
+}
+
+/// Refuses a selection with a minor that is not pinned or that the node does not serve yet: the Gateway converges the
+/// node's runtimes before it sends an Instance a new minor.
+fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(), ActionError> {
+    selection.validate().map_err(|(field, message)| {
+        ActionError::coded(format!("params.runtime.{field}"), message)
+    })?;
+    let root = super::roles::runtime::root(s);
+    let served = selection
+        .php
+        .iter()
+        .map(|m| super::roles::runtime::php_bin(&root, m))
+        .chain(
+            selection
+                .bun
+                .iter()
+                .map(|m| super::roles::runtime::bun_bin(&root, m)),
+        )
+        .find(|dir| !Path::new(dir).is_dir());
+    match served {
+        Some(dir) => Err(ActionError::from(format!(
+            "instance.runtime_unavailable: the node does not serve {dir} yet"
+        ))
+        .with_code("instance.runtime_unavailable")),
+        None => Ok(()),
+    }
+}
+
+/// Records `selection` on container `name`: its Incus configuration, which names the minors and gives every Incus
+/// session and lifecycle step their `PATH`, and its runtime environment files for systemd units and login shells. A
+/// running container's systemd reloads when its environment changed. Answers whether anything changed.
+pub(crate) fn record_selection(
+    s: &Settings,
+    flavor: Flavor,
+    project: &str,
+    name: &str,
+    selection: &instances::Selection,
+) -> Result<bool, ActionError> {
+    check_selection(s, selection)?;
+    let present =
+        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    let mut changed = orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
+        socket: None,
+        project: project.into(),
+        instance: name.into(),
+        config: instances::selection_config(s, selection),
+        timeout_ms: 60_000,
+    })
+    .map_err(incus::incus_error)?
+        > 0;
+    let gateway = bridge_gateway(s)?;
+    let pkg_cache = flavor == Flavor::Development
+        && instances::dev_pkg_cache_supported(
+            &orbit_incus::Local::default(),
+            instances::in_container(),
+            &instances::pool(s, flavor),
+        )?;
+    let mut systemd = false;
+    for (path, content) in instances::node_bound_files(
+        s,
+        selection,
+        &super::roles::egress::origin(&gateway),
+        pkg_cache,
+    ) {
+        if incus::push_file_changed(project, name, &path, 0, 0, "0644", content.as_bytes())? {
+            changed = true;
+            systemd |= path.contains("/systemd/system.conf.d/");
+        }
+    }
+    if systemd && present.status == "Running" {
+        incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+    }
+    Ok(changed)
+}
+
 /// Shell script that waits up to 30s until EVERY listed systemd unit is active (`systemctl is-active` with multiple
 /// arguments returns 0 if ANY one unit is active, so each unit must be checked individually).
 const WAIT_ACTIVE_SCRIPT: &str = r#"

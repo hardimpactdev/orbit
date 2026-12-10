@@ -67,6 +67,9 @@ pub struct Settings {
     pub zfs_arc_max: Option<u64>,
     /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
+    /// The PHP and Bun minors the Gateway last sent for the node's app roles (persisted under `<state>/runtimes.json`).
+    /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
+    pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
@@ -160,13 +163,18 @@ impl Settings {
         out
     }
 
-    /// Loads `<state>/role-settings.json` and `<state>/pki.json` when present: replaces every `RoleSettings`-owned field
-    /// from the first and the PKI from the second. Fields already populated (for example from
-    /// [`Self::with_role_settings`]) stay.
+    /// Loads `<state>/role-settings.json`, `<state>/pki.json` and `<state>/runtimes.json` when present: replaces every
+    /// `RoleSettings`-owned field from the first, the PKI from the second and the runtime set from the third. Fields
+    /// already populated (for example from [`Self::with_role_settings`]) stay.
     pub fn effective(&self) -> Self {
         let mut out = self.clone();
         if out.pki.is_none() {
             out.pki = std::fs::read(self.pki_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        if out.runtimes.is_none() {
+            out.runtimes = std::fs::read(self.runtimes_path())
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
@@ -206,6 +214,34 @@ impl Settings {
         }
         let mut out = self.clone();
         out.pki = pki;
+        Ok(out)
+    }
+
+    /// Where the agent persists the Gateway-sent [`orbit_proto::runtimes::NodeRuntimes`] across restarts.
+    pub fn runtimes_path(&self) -> String {
+        format!("{}/runtimes.json", self.state)
+    }
+
+    /// The PHP and Bun minors the node serves: the Gateway's last set, else the default PHP minor alone.
+    pub fn runtimes(&self) -> orbit_proto::runtimes::NodeRuntimes {
+        self.runtimes.clone().unwrap_or_default()
+    }
+
+    /// Records `runtimes` as the node's runtime set (validated against the pinned minors), or keeps the recorded set
+    /// when the Gateway sent none.
+    pub fn with_runtimes(
+        &self,
+        runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
+    ) -> Result<Self, String> {
+        let Some(runtimes) = runtimes else {
+            return Ok(self.effective());
+        };
+        runtimes.validate()?;
+        let bytes =
+            serde_json::to_vec(&runtimes).map_err(|e| format!("encode the runtimes: {e}"))?;
+        write_private(&self.state, &self.runtimes_path(), &bytes)?;
+        let mut out = self.clone();
+        out.runtimes = Some(runtimes);
         Ok(out)
     }
 
@@ -310,17 +346,18 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
-    /// Checks the built runtime before its version is made current.
+    /// Checks an unpacked PHP build (`<root>/php/<patch>`) of `minor` before its minor link flips to it.
     RuntimeCheck {
-        version_dir: String,
+        php_dir: String,
+        minor: String,
     },
-    /// Best-effort cleanup of superseded runtime versions, unreferenced Vite+ homes, and stale
-    /// downloaded runtime parts after `current` has been flipped.
+    /// Best-effort cleanup of what the runtime folder no longer serves once every live link has flipped: unserved
+    /// minors, superseded patches and tool versions, the earlier layout's versions, unreferenced Vite+ homes and stale
+    /// downloads ([`runtime::prune`]).
     RuntimePrune {
         root: String,
-        current: String,
         cache_dir: String,
-        keep_cache_files: Vec<String>,
+        keep: Box<runtime::Layout>,
     },
     /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
     CaddyPrune {
@@ -442,7 +479,7 @@ impl Owned {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Caddy,
-    /// `/opt/<prefix>-runtime`, the runtime folder development containers mount and release images copy.
+    /// `/opt/<prefix>-runtime`, the runtime folder every Instance container mounts read-only.
     Runtime,
     /// `/var/cache/<prefix>/runtime-parts`, the downloads the runtime folder builds from.
     RuntimeCache,
@@ -672,6 +709,7 @@ pub(crate) mod tests {
             zfs_parent_dataset: None,
             zfs_arc_max: None,
             role_settings: None,
+            runtimes: None,
             pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
@@ -791,7 +829,7 @@ pub(crate) mod tests {
         let steps = install("app-dev", &s);
         assert!(steps.contains(&Step::Link {
             path: "/opt/orbit-runtime/current".into(),
-            target: runtime::version(),
+            target: runtime::view(),
         }));
     }
 
@@ -830,7 +868,7 @@ pub(crate) mod tests {
                 },
             ]
         );
-        // app-prod builds its release image from the same runtime folder, so the folder stays.
+        // app-prod's release containers mount the same runtime folder, so the folder stays.
         assert!(!with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));

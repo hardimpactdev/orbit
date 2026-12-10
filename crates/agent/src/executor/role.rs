@@ -62,6 +62,18 @@ pub(crate) fn resolve_settings(
     Ok(base.with_role_settings(&rs))
 }
 
+/// Parses optional `params.runtimes`: the PHP and Bun minors the Gateway sums for the node's Instances.
+pub(crate) fn parse_runtimes(
+    params: &Value,
+) -> Result<Option<orbit_proto::runtimes::NodeRuntimes>, String> {
+    match params.get("runtimes") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => orbit_proto::runtimes::NodeRuntimes::deserialize(val)
+            .map(Some)
+            .map_err(|e| format!("invalid runtimes: {e}")),
+    }
+}
+
 /// Parses `KEY=VALUE` lines from a systemd `EnvironmentFile` (such as `/etc/<prefix>/agent.env`).
 /// Blank lines and `#` comments are skipped; matching surrounding single or double quotes around
 /// `VALUE` are stripped.
@@ -165,15 +177,19 @@ pub fn seed_role_settings_if_missing(
     Ok(true)
 }
 
-/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}}`. Installs and starts what the role needs. The PKI replaces
-/// the node's as the settings do: a node the Gateway sends none serves no sites and keeps none.
+/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}}`. Installs and
+/// starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
+/// sites and keeps none. The runtime set replaces the node's when sent.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
     let ports = super::firewall::parse_ports(params)?;
     let pki = parse_pki(params)?;
+    let runtimes = parse_runtimes(params)?;
     let _lock = lock(&ctx.roles)?;
-    let s = resolve_settings(&ctx.roles, requested)?.with_pki(pki)?;
+    let s = resolve_settings(&ctx.roles, requested)?
+        .with_runtimes(runtimes)?
+        .with_pki(pki)?;
     let steps = apply(
         &s,
         role,

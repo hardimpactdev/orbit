@@ -231,6 +231,7 @@ async fn plan(
         "processes": jobs::instance_params(&prepared.records),
         "schedules": schedules::release_definitions(i, p).await?,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
+        "runtime": super::instances::runtime_selection(i).await?,
     }))
 }
 
@@ -336,6 +337,8 @@ async fn release(
     commit: &str,
     routes: Vec<Value>,
 ) -> Result<(jobs::InstancePlan, JobResult), JobError> {
+    // The node serves the release's PHP and Bun minors before its preparation container records them.
+    crate::operations::ensure_runtimes(state, &i.node).await?;
     // Only a deploy fetches, so only a deploy mints: a rollback never asks GitHub. Before the Processes are prepared, so
     // a failed mint leaves none behind.
     let source_token =

@@ -55,6 +55,20 @@ impl Errors {
         s
     }
 
+    /// A `php_version` or `bun_version` member when present: `Some(None)` for `null`, `Some(Some(minor))` for a
+    /// minor `catalog` pins; adds an error for anything else.
+    pub fn runtime_minor(
+        &mut self,
+        field: &str,
+        catalog: orbit_proto::runtimes::Catalog<'_>,
+        v: &Option<Value>,
+    ) -> Option<Option<String>> {
+        let v = v.as_ref()?;
+        orbit_proto::runtimes::field(catalog, v)
+            .map_err(|m| self.add(field, m))
+            .ok()
+    }
+
     pub fn parse<T: FromStr<Err = String>>(&mut self, field: &str, s: &str) -> Option<T> {
         s.parse().map_err(|m| self.add(field, m)).ok()
     }

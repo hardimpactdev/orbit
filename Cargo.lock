@@ -3878,6 +3878,7 @@ dependencies = [
  "curve25519-dalek",
  "futures",
  "jsonc-parser",
+ "orbit-core-yaml",
  "semver",
  "serde",
  "serde_json",

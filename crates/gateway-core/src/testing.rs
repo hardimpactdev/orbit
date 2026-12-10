@@ -213,6 +213,8 @@ pub async fn instance_on(node: &str, slug: &str, kind: &str, status: &str) -> i6
         node: None,
         instructions: None,
         mail: orbit_proto::DevelopmentMail::default(),
+        php_version: Some("8.5".into()),
+        bun_version: None,
     };
     let p = crate::db::projects::insert_project(&f, Utc::now())
         .await

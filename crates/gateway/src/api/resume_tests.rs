@@ -378,6 +378,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: crate::pki::reported("n").await,
+            runtimes: None,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
             apt_repositories: Default::default(),

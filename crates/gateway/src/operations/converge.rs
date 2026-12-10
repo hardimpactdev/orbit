@@ -69,6 +69,76 @@ impl Target {
     }
 }
 
+/// Converges `node`'s app roles when the PHP and Bun minors it last reported differ from the ones its Instances run
+/// ([`crate::converge::runtimes`]) and `arriving` runs, so an Instance create, deploy or transfer finds every minor it
+/// selects. A node that reports the same set, or holds no app role, gets nothing.
+pub fn converge_runtimes<'a>(
+    state: &'a AppState,
+    node: &'a str,
+    arriving: Option<&'a orbit_proto::runtimes::Selection>,
+) -> futures::future::BoxFuture<'a, JobResult> {
+    Box::pin(async move {
+        let Some(n) = db::get_node(node).await.map_err(db_err)? else {
+            return Err("node was removed".into());
+        };
+        let Some(mut runtimes) = crate::converge::runtimes(&n).await.map_err(db_err)? else {
+            return Ok(json!({"runtimes": "unchanged"}));
+        };
+        if let Some(arriving) = arriving {
+            runtimes.php.extend(arriving.php.clone());
+            runtimes.bun.extend(arriving.bun.clone());
+        }
+        let digest = runtimes.digest();
+        let roles: Vec<String> = n
+            .roles
+            .iter()
+            .filter(|r| {
+                r.status != "removing" && crate::converge::APP_ROLES.contains(&r.role.as_str())
+            })
+            .map(|r| r.role.clone())
+            .collect();
+        // The node serves the set once it reports it and its app roles are in sync: an agent upgrade that changed the
+        // runtime folder's layout converges the roles before an Instance names a path in it. Without a fresh report
+        // there is nothing to compare (the node's own online check refuses the order), and an agent that reports no
+        // set predates versioned runtimes.
+        let Some(report) = state.node_states.fresh(node, Utc::now()) else {
+            return Ok(json!({"runtimes": "unchanged"}));
+        };
+        if report.runtimes.is_none()
+            || (report.runtimes.as_deref() == Some(digest.as_str())
+                && roles
+                    .iter()
+                    .all(|role| report.roles.get(role).is_some_and(|r| r.in_sync())))
+        {
+            return Ok(json!({"runtimes": "unchanged"}));
+        }
+        let scope = roles.clone();
+        let target = Target::of(&n, Some(&scope));
+        let mut params = role_params(&target, &roles, false, &state.domain_suffix).await?;
+        params["runtimes"] = json!(runtimes);
+        let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
+        if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
+            && fresh.node == node
+        {
+            state.node_states.record_receipt(fresh, Utc::now());
+        }
+        for role in &roles {
+            let outcome = &res["roles"][role];
+            if outcome["status"] == "failed" {
+                return Err(JobError::from_parts(
+                    format!(
+                        "role {role}: {}",
+                        outcome["error"].as_str().unwrap_or("failed")
+                    ),
+                    outcome["error_code"].as_str().map(str::to_owned),
+                    None,
+                ));
+            }
+        }
+        Ok(json!({"runtimes": "converged", "roles": res["roles"]}))
+    })
+}
+
 /// Whether a node's work changes its agent Tool.
 fn changes_agent(work: &Plan) -> bool {
     work.tools
@@ -290,6 +360,9 @@ async fn prepare(
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
+        runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
+            .await
+            .map_err(db_err)?,
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     let heartbeat = state.presence.online_heartbeat(&target.node);
@@ -473,6 +546,12 @@ pub(crate) async fn role_params(
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
     if let Some(pki) = node_pki(&node, domain).await? {
         params["pki"] = json!(pki);
+    }
+    if let Some(runtimes) = orbit_gateway_core::converge::runtimes(&node)
+        .await
+        .map_err(db_err)?
+    {
+        params["runtimes"] = json!(runtimes);
     }
     let db_servers = db::databases::list_servers_on_node(&target.node)
         .await

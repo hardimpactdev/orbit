@@ -53,6 +53,7 @@ pub(super) fn view(
     state: &AppState,
     n: db::Node,
     tools: &[db::tools::Tool],
+    runtimes: Option<String>,
     conn: Option<&db::conn::NodeEnvironmentSummary>,
     detail: bool,
 ) -> Value {
@@ -63,11 +64,9 @@ pub(super) fn view(
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, now));
     let heartbeat = state.presence.online_heartbeat(&n.name);
-    let items = converge::items(
-        &converge::desired(&n, tools),
-        fresh.map(|(s, _)| s),
-        heartbeat.as_ref(),
-    );
+    let mut desired = converge::desired(&n, tools);
+    desired.runtimes = runtimes;
+    let items = converge::items(&desired, fresh.map(|(s, _)| s), heartbeat.as_ref());
     let mut out = json!({
         "name": n.name,
         "host": n.host,
@@ -629,7 +628,7 @@ async fn add_without_agent(
     crate::vpn::refresh(state).await;
     Ok((
         StatusCode::CREATED,
-        data(view(state, node, &[], None, false)),
+        data(view(state, node, &[], None, None, false)),
     )
         .into_response())
 }
@@ -672,10 +671,11 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     // The node's seal key is gone; its next presence put records the one its agent holds now.
     state.presence.forget(&node);
     let tools = db::tools::list(&updated.name).await?;
+    let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
-        view(&state, updated, &tools, conn.as_ref(), false),
+        view(&state, updated, &tools, runtimes, conn.as_ref(), false),
         &nats_seed,
     ))
 }
@@ -786,6 +786,7 @@ async fn list(
             .collect();
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
+        let runtimes = converge::runtimes_digest(&n).await?;
         let detail = access
             .as_ref()
             .is_none_or(|nodes| nodes.binary_search(&n.name).is_ok());
@@ -796,7 +797,7 @@ async fn list(
         } else {
             None
         };
-        views.push(view(&state, n, &tools, conn, detail));
+        views.push(view(&state, n, &tools, runtimes, conn, detail));
     }
     Ok(page(views, next))
 }
@@ -808,6 +809,7 @@ async fn show(
 ) -> ApiResult {
     let n = find_node(&node).await?;
     let tools = db::tools::list(&n.name).await?;
+    let runtimes = converge::runtimes_digest(&n).await?;
     let (can_access, accessible_by) = db::access::grants_of(&n.name).await?;
     let conn = if let Some(env) = db::conn::node_env_summary(&n.name).await?
         && (access::allows(&caller.node, &n.name).await?
@@ -817,7 +819,7 @@ async fn show(
     } else {
         None
     };
-    let mut node = view(&state, n, &tools, conn.as_ref(), true);
+    let mut node = view(&state, n, &tools, runtimes, conn.as_ref(), true);
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
     Ok(data(node))
 }

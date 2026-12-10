@@ -102,6 +102,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .collect(),
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
+        runtimes: Some(s.runtimes().digest()),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface()),
@@ -202,6 +203,7 @@ fn content(state: &NodeState) -> String {
         &state.reserved,
         &state.apt_repositories,
         &state.role_settings,
+        &state.runtimes,
         &state.firewall,
         &state.wireguard_peer,
         &state.instance_power,
@@ -224,6 +226,7 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
     let mut paths = vec![
         super::packages::DPKG_STATUS.to_string(),
         s.role_settings_path(),
+        s.runtimes_path(),
         "/etc/apt/sources.list.d".to_owned(),
         "/etc/apt/keyrings".to_owned(),
     ];

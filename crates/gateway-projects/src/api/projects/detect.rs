@@ -10,8 +10,10 @@ use super::rules::ProjectType;
 
 const PHP_UNSUPPORTED: &str = "app-dev.php_version_unsupported";
 
-/// The PHP versions an Instance runs, newest first. Omega's runtime carries one static build (`pins::PHP_VERSION`).
-pub const PHP_VERSIONS: [&str; 1] = [orbit_proto::DEV_PHP_VERSION];
+/// The PHP minors an Instance can run, newest first: the minors Core YAML pins.
+pub fn php_versions() -> Vec<&'static str> {
+    orbit_proto::runtimes::php().names()
+}
 
 /// The facts a source read records (Orbit's `php_version`, `is_laravel` and `source_profile_error`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,10 +197,10 @@ pub fn classify(
 /// constraint takes the newest.
 pub fn select_php(constraint: Option<&str>) -> Option<&'static str> {
     let Some(c) = constraint else {
-        return Some(PHP_VERSIONS[0]);
+        return php_versions().first().copied();
     };
     let parsed = parse_constraint(c)?;
-    PHP_VERSIONS.into_iter().find(|v| {
+    php_versions().into_iter().find(|v| {
         let mut parts = v.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
         let version = [parts.next().unwrap_or(0), parts.next().unwrap_or(0), 0, 0];
         parsed

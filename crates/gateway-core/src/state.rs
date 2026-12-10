@@ -392,6 +392,7 @@ pub struct Hooks {
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
+    pub converge_runtimes: Option<ConvergeRuntimes>,
 }
 
 use crate::db;
@@ -408,6 +409,13 @@ pub type ResolveBootstrapAgent =
 pub type SettleRelease =
     for<'a> fn(&'a mut db::Operation, JobResult) -> BoxFuture<'a, db::Result<()>>;
 pub type RebindBridge = for<'a> fn(&'a AppState, &'a str) -> BoxFuture<'a, JobResult>;
+/// Converges a node's app roles when the PHP and Bun minors it serves differ from the ones its Instances run, and the
+/// given Instance arriving on it (a transfer's destination) runs.
+pub type ConvergeRuntimes = for<'a> fn(
+    &'a AppState,
+    &'a str,
+    Option<&'a orbit_proto::runtimes::Selection>,
+) -> BoxFuture<'a, JobResult>;
 pub type PublishMailpit =
     for<'a> fn(&'a AppState, &'a db::Node) -> BoxFuture<'a, Result<(), JobError>>;
 pub type WithdrawMailpit =

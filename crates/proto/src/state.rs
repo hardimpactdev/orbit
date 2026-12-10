@@ -47,6 +47,9 @@ pub struct NodeState {
     /// The [`crate::pki::NodePki::digest`] of the Caddy PKI the node holds, when it holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pki: Option<String>,
+    /// The [`crate::runtimes::NodeRuntimes::digest`] of the PHP and Bun minors the node's app roles install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<String>,
     /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +174,7 @@ mod tests {
             apt_repositories: BTreeMap::new(),
             role_settings: None,
             pki: None,
+            runtimes: None,
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),

@@ -306,8 +306,10 @@ async fn verify(
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, Utc::now()));
     let heartbeat = state.presence.online_heartbeat(&node.name);
+    let mut desired = converge::desired(node, &tools);
+    desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
     let items = converge::items(
-        &converge::desired(node, &tools),
+        &desired,
         fresh.map(|(report, _)| report),
         heartbeat.as_ref(),
     );
