@@ -41,7 +41,7 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
-        Step::RuntimeCheck { version_dir } => format!("check runtime {version_dir}"),
+        Step::RuntimeCheck { php_dir, .. } => format!("check runtime {php_dir}"),
         Step::RuntimePrune { root, .. } => format!("prune runtime {root}"),
         Step::CaddyPrune { versions_dir, .. } => format!("prune caddy {versions_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
@@ -200,24 +200,19 @@ impl Run {
                 self.mark(dest, changed);
                 Ok(changed)
             }
-            Step::RuntimeCheck { version_dir } => {
-                super::runtime::verify_tree(
-                    Path::new(version_dir),
+            Step::RuntimeCheck { php_dir, minor } => {
+                super::runtime::verify_php(
+                    Path::new(php_dir),
+                    minor,
                     &orbit_host::NodeSystem::new(),
                 )?;
                 Ok(false)
             }
             Step::RuntimePrune {
                 root,
-                current,
                 cache_dir,
-                keep_cache_files,
-            } => super::runtime::prune(
-                Path::new(root),
-                current,
-                Path::new(cache_dir),
-                keep_cache_files,
-            ),
+                keep,
+            } => super::runtime::prune(Path::new(root), Path::new(cache_dir), keep),
             Step::CaddyPrune {
                 versions_dir,
                 keep_version,

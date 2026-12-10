@@ -301,6 +301,7 @@ mod tests {
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,
+                runtimes: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {
@@ -400,6 +401,46 @@ mod tests {
         );
         let params = role_params(&["websocket"]).await;
         assert!(params.get("instances").is_none(), "{params}");
+
+        // A node with an app role serves the default PHP minor and every minor its Instances run, whatever their
+        // status: a Project created before the runtime columns runs PHP 8.5.
+        assert_eq!(params["runtimes"], json!({"php": ["8.5"], "bun": []}));
+        let bun = orbit_proto::runtimes::bun().default;
+        db::instances::set_runtime(5, None, Some(bun), Utc::now())
+            .await
+            .unwrap();
+        let params = role_params(&["app-dev"]).await;
+        assert_eq!(params["runtimes"], json!({"php": ["8.5"], "bun": [bun]}));
+        // The drift record compares the same set the converge sends.
+        let n1_node = db::get_node("n1").await.unwrap().unwrap();
+        assert_eq!(
+            crate::converge::runtimes_digest(&n1_node).await.unwrap(),
+            Some(
+                serde_json::from_value::<orbit_proto::runtimes::NodeRuntimes>(
+                    params["runtimes"].clone()
+                )
+                .unwrap()
+                .digest()
+            )
+        );
+        // A node without an app role is sent and compares no runtime set.
+        node("n3", &[("websocket", "active")]).await;
+        let n3_node = db::get_node("n3").await.unwrap().unwrap();
+        let n3 = target(&n3_node);
+        let params = crate::operations::converge::role_params(
+            &n3,
+            &["websocket".to_owned()],
+            false,
+            "orbit",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(params.get("runtimes").is_none(), "{params}");
+        assert_eq!(
+            crate::converge::runtimes_digest(&n3_node).await.unwrap(),
+            None
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

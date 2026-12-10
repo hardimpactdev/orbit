@@ -94,6 +94,9 @@ struct CreateParams {
     mail: mail::Mail,
     /// The Instance's Conn Server: the node address and port it is published on, its label and project title.
     conn: super::conn::Conn,
+    /// The PHP and Bun minors the Instance runs with; none runs the default PHP minor and no Bun.
+    #[serde(default)]
+    runtime: Option<instances::Selection>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -147,6 +150,9 @@ struct DeployParams {
     /// retakes. Secrets.
     #[serde(default)]
     attachments: Option<super::attach::Attachments>,
+    /// The PHP and Bun minors the Instance runs with from this deploy on; none keeps what the container records.
+    #[serde(default)]
+    runtime: Option<instances::Selection>,
 }
 
 fn check_url(url: &str) -> Result<(), ActionError> {
@@ -273,6 +279,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
+    m.runtime = Some(p.runtime.unwrap_or_else(instances::default_selection));
     let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
@@ -324,6 +331,10 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.processes = p.processes;
     if !incus::exists(&m.project, &m.name)? {
         return Err(format!("container {} not found", m.name).into());
+    }
+    // A new selection takes effect before the deploy renders and restarts the units.
+    if let Some(selection) = &p.runtime {
+        super::record_selection(&ctx.roles, FLAVOR, &m.project, &m.name, selection)?;
     }
     let plan = phases::DeployPlan {
         instance_id: p.instance_id,
@@ -431,6 +442,8 @@ struct Container<'a> {
     step_records_pruned: bool,
     /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
     prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+    /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
+    runtime: Option<instances::Selection>,
 }
 
 impl Drop for Container<'_> {
@@ -469,6 +482,7 @@ impl<'a> Container<'a> {
             config_cache: None,
             step_records_pruned: false,
             prefetched: None,
+            runtime: None,
         }
     }
 
@@ -788,6 +802,16 @@ impl Machine for Container<'_> {
                 &src.snapshot,
             )?,
         };
+        // A copy carries its default's minors; every container records its own before its first start.
+        if let Some(selection) = &self.runtime {
+            super::record_selection(
+                &self.ctx.roles,
+                FLAVOR,
+                &self.project,
+                &self.name,
+                selection,
+            )?;
+        }
         Ok(from.to_owned())
     }
 
@@ -1258,8 +1282,9 @@ impl Machine for Container<'_> {
     fn start_units(&mut self) -> Result<Value, ActionError> {
         let s = &self.ctx.roles;
         let (project, name) = (&self.project, &self.name);
-        let path = instances::path(s);
-        let php_bin = instances::php_bin(s);
+        let rt = super::runtime(project, name)?;
+        let path = instances::path_for(s, &rt);
+        let php_bin = instances::web_bin(s, &rt);
         let n = Names {
             prefix: &s.prefix,
             path: &path,

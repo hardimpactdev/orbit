@@ -102,6 +102,7 @@ impl Config {
                 zfs_arc_max: None,
                 release_pool_size: None,
                 role_settings: None,
+                runtimes: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
@@ -534,6 +535,7 @@ mod tests {
                 zfs_arc_max: None,
                 release_pool_size: None,
                 role_settings: None,
+                runtimes: None,
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 wireguard_interface: None,

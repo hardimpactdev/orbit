@@ -61,6 +61,7 @@ impl MacContext {
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
             role_settings: None,
+            runtimes: None,
             pki: None,
             bridge_address: None,
             firewall: None,

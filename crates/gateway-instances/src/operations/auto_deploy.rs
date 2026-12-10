@@ -1164,6 +1164,8 @@ mod tests {
             node: None,
             instructions: None,
             mail: orbit_proto::DevelopmentMail::default(),
+            php_version: Some("8.5".into()),
+            bun_version: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

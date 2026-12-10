@@ -399,6 +399,14 @@ pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult
         return Err(format!("role {role}: node was removed").into());
     };
     let mut params = json!({"role": role, "settings": record.settings});
+    // An app role installs the PHP and Bun minors the node's Instances run.
+    if orbit_gateway_core::converge::APP_ROLES.contains(&role) {
+        params["runtimes"] = json!(
+            orbit_gateway_core::db::instances::node_runtimes(node)
+                .await
+                .map_err(|e| format!("role {role}: {e}"))?
+        );
+    }
     // The role being added counts: its Caddy needs the PKI from its first install.
     let roles = record
         .roles

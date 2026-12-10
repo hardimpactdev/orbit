@@ -80,6 +80,10 @@ pub struct Instance {
     pub power: String,
     /// Effective idle sleep exemption, including the default for attached Node services.
     pub never_sleep: bool,
+    /// The Instance's PHP minor override; `None` takes its Project's.
+    pub php_version: Option<String>,
+    /// The Instance's Bun minor override; `None` takes its Project's.
+    pub bun_version: Option<String>,
 }
 
 /// Automatic deployment policy for production and development default Instances. The deployment history
@@ -145,7 +149,8 @@ macro_rules! columns {
         concat!("id, project_id, node, name, branch, root, domain, status, container, address, starting_commit, \
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
-         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!())
+         auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!(), ", \
+         php_version, bun_version")
     };
 }
 
@@ -192,7 +197,66 @@ fn row(r: &Row) -> Result<Instance> {
         },
         power: r.try_get(27)?,
         never_sleep: r.try_get::<i64>(28)? != 0,
+        php_version: r.try_get(29)?,
+        bun_version: r.try_get(30)?,
     })
+}
+
+/// Sets the Instance's PHP and Bun minor overrides; `None` takes the Project's minor.
+pub async fn set_runtime(
+    id: i64,
+    php_version: Option<&str>,
+    bun_version: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET php_version = ?2, bun_version = ?3, updated_at = ?4 WHERE id = ?1")?
+        .bind(id)
+        .bind(php_version)
+        .bind(bun_version)
+        .bind(ts(now))
+        .update()
+        .await?;
+    realtime::updated(Record::Instance(id)).await
+}
+
+/// The PHP and Bun minors Instance `id` runs with: its overrides, else its Project's.
+pub async fn selection(id: i64) -> Result<Option<orbit_proto::runtimes::Selection>> {
+    sql(
+        "SELECT COALESCE(i.php_version, p.php_version), COALESCE(i.bun_version, p.bun_version)
+         FROM instances AS i JOIN projects AS p ON p.id = i.project_id WHERE i.id = ?1",
+    )?
+    .bind(id)
+    .select_one()
+    .await?
+    .map(|r| {
+        Ok(orbit_proto::runtimes::Selection {
+            php: r.try_get(0)?,
+            bun: r.try_get(1)?,
+        })
+    })
+    .transpose()
+}
+
+/// The PHP and Bun minors node `node` serves: the default PHP minor and the minors every Instance it holds runs with,
+/// whatever the Instance's status, so a retained or sleeping Instance keeps its runtime.
+pub async fn node_runtimes(node: &str) -> Result<orbit_proto::runtimes::NodeRuntimes> {
+    let rows = sql(
+        "SELECT COALESCE(i.php_version, p.php_version), COALESCE(i.bun_version, p.bun_version)
+         FROM instances AS i JOIN projects AS p ON p.id = i.project_id WHERE i.node = ?1",
+    )?
+    .bind(node)
+    .select()
+    .await?;
+    let selections = rows
+        .iter()
+        .map(|r| {
+            Ok(orbit_proto::runtimes::Selection {
+                php: r.try_get(0)?,
+                bun: r.try_get(1)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(orbit_proto::runtimes::NodeRuntimes::serving(&selections))
 }
 
 /// Sets the Instance's idle sleep override. A missing value follows its service-based default.
@@ -814,6 +878,8 @@ pub mod tests {
             node: None,
             instructions: None,
             mail: orbit_proto::DevelopmentMail::default(),
+            php_version: Some("8.5".into()),
+            bun_version: None,
         };
         insert_project(&f, Utc::now())
             .await
@@ -1030,5 +1096,53 @@ mod unit_tests {
         }
         crate::db::projects::delete_project(p).await.unwrap();
         assert!(setup_steps(p).await.unwrap().is_empty());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_instance_runs_its_override_else_its_project_and_a_node_serves_them_all(
+        _app: laravel::Application,
+    ) {
+        use orbit_proto::runtimes::{NodeRuntimes, Selection};
+        let bun = orbit_proto::runtimes::bun().default.to_owned();
+        db::insert_node("n1", "h", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        db::insert_node("n2", "h", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        // A node without Instances serves the default PHP minor alone.
+        assert_eq!(node_runtimes("n1").await.unwrap(), NodeRuntimes::default());
+
+        let pid = project("shop").await;
+        let mut first = new(pid, "default", None);
+        first.node = "n1".into();
+        let a = insert(&first, Utc::now()).await.unwrap();
+        let mut second = new(pid, "feature", None);
+        second.node = "n1".into();
+        let b = insert(&second, Utc::now()).await.unwrap();
+        assert_eq!(
+            selection(a.id).await.unwrap(),
+            Some(Selection {
+                php: Some("8.5".into()),
+                bun: None
+            })
+        );
+        // An override wins over the Project's minor; `None` takes the Project's again.
+        set_runtime(b.id, None, Some(&bun), Utc::now())
+            .await
+            .unwrap();
+        let b = get(b.id).await.unwrap().unwrap();
+        assert_eq!(b.bun_version.as_deref(), Some(bun.as_str()));
+        assert_eq!(
+            selection(b.id).await.unwrap().unwrap().bun.as_deref(),
+            Some(bun.as_str())
+        );
+        let served = node_runtimes("n1").await.unwrap();
+        assert_eq!(served.php, ["8.5".to_owned()].into());
+        assert_eq!(served.bun, [bun.clone()].into());
+        // Another node's Instances do not count.
+        assert_eq!(node_runtimes("n2").await.unwrap(), NodeRuntimes::default());
+        set_runtime(b.id, None, None, Utc::now()).await.unwrap();
+        assert_eq!(node_runtimes("n1").await.unwrap(), NodeRuntimes::default());
     }
 }

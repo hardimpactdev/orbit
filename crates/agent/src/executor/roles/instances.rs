@@ -6,9 +6,10 @@
 //! `zfs_parent_dataset` configured makes `<zfs_parent_dataset>/<pool>` as a ZFS Incus pool tagged
 //! with [`pool_owner`], and caps the ZFS ARC (`zfs_arc_max`). A nested node without
 //! `zfs_parent_dataset` gets a btrfs pool in [`nested_pool_source`], which the role makes on the
-//! node's btrfs root and removes with the role. Development containers get the node's runtime
-//! folder read-only at the same path; production release containers carry a copy of it in their
-//! image instead. Containers reach the internet only through the node's egress proxy on the
+//! node's btrfs root and removes with the role. Every container, development and production, gets
+//! the node's runtime folder read-only at the same path, so all of them share one copy of each
+//! runtime's executable pages; a container's `PATH` names the PHP and Bun minors it selects
+//! ([`Selection`]). Containers reach the internet only through the node's egress proxy on the
 //! bridge's gateway address.
 //!
 //! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build
@@ -162,19 +163,122 @@ pub fn image(s: &Settings) -> String {
     format!("{}-instance", s.prefix)
 }
 
-/// The PHP build's folder in the runtime folder, as containers see it: mounted from the node in a development
-/// container, part of the image in a release container, at the same path.
-pub fn php_bin(s: &Settings) -> String {
-    format!("{}/current/php/{}/bin", runtime::root(s), pins::PHP_VERSION)
+pub use orbit_proto::runtimes::Selection;
+
+/// The system part of every container's `PATH`, after the runtime folder's.
+const SYSTEM_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The minors a new container records unless its Instance names others: the default PHP minor and no Bun.
+pub fn default_selection() -> Selection {
+    Selection {
+        php: Some(pins::PHP_DEFAULT.to_owned()),
+        bun: None,
+    }
 }
 
-/// The `PATH` of every process in a container: the runtime folder's PHP and programs first.
+/// The runtime a container runs, as its Incus configuration records it ([`selection_config`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Runtime {
+    /// A container that records no selection: one made before containers recorded their minors, or the project's
+    /// default profile and image before a container records its own. It runs the default PHP minor through the runtime
+    /// folder's `current/...` paths, which both the earlier whole-version layout and the view of the versioned layout
+    /// serve, so it keeps working between an agent upgrade and the converge that builds the new layout.
+    Legacy,
+    /// A container that records its PHP and Bun minors.
+    Selected(Selection),
+}
+
+impl Runtime {
+    /// The runtime `config` records: [`Runtime::Legacy`] when it holds neither selection key.
+    pub fn of(config: &BTreeMap<String, String>) -> Self {
+        let php = config.get(runtime::SELECTION_PHP_KEY);
+        let bun = config.get(runtime::SELECTION_BUN_KEY);
+        if php.is_none() && bun.is_none() {
+            return Self::Legacy;
+        }
+        let minor = |value: Option<&String>| value.filter(|v| *v != "off").cloned();
+        Self::Selected(Selection {
+            php: minor(php),
+            bun: minor(bun),
+        })
+    }
+
+    /// The runtime folder's part of the container's `PATH`, under `root`: the PHP minor, the Bun minor, then the shared
+    /// programs.
+    pub fn dirs(&self, root: &str) -> Vec<String> {
+        match self {
+            Self::Legacy => vec![
+                format!("{root}/current/php/{}/bin", pins::PHP_DEFAULT),
+                format!("{root}/current/bin"),
+            ],
+            Self::Selected(selection) => selection
+                .php
+                .iter()
+                .map(|minor| runtime::php_bin(root, minor))
+                .chain(
+                    selection
+                        .bun
+                        .iter()
+                        .map(|minor| runtime::bun_bin(root, minor)),
+                )
+                .chain([runtime::shared_bin(root)])
+                .collect(),
+        }
+    }
+
+    /// The folder holding the FrankenPHP the container serves with: its PHP minor's, else the default minor's, which
+    /// the node always serves.
+    pub fn web_bin(&self, root: &str) -> String {
+        match self {
+            Self::Legacy => format!("{root}/current/php/{}/bin", pins::PHP_DEFAULT),
+            Self::Selected(selection) => runtime::php_bin(root, selection.web_php()),
+        }
+    }
+
+    /// The PHP minor on the container's `PATH` and the folder of its binaries, when it runs PHP.
+    pub fn php(&self, root: &str) -> Option<(&str, String)> {
+        match self {
+            Self::Legacy => Some((pins::PHP_DEFAULT, self.web_bin(root))),
+            Self::Selected(selection) => selection
+                .php
+                .as_deref()
+                .map(|minor| (minor, runtime::php_bin(root, minor))),
+        }
+    }
+}
+
+/// The Incus configuration that records `selection` on a container and gives every process it runs (Incus sessions,
+/// lifecycle steps) the selection's `PATH`.
+pub fn selection_config(s: &Settings, selection: &Selection) -> BTreeMap<String, String> {
+    let minor = |m: &Option<String>| m.clone().unwrap_or_else(|| "off".to_owned());
+    BTreeMap::from([
+        (runtime::SELECTION_PHP_KEY.to_owned(), minor(&selection.php)),
+        (runtime::SELECTION_BUN_KEY.to_owned(), minor(&selection.bun)),
+        (
+            "environment.PATH".to_owned(),
+            path_for(s, &Runtime::Selected(selection.clone())),
+        ),
+    ])
+}
+
+/// The runtime folder's part of a container's `PATH` ([`Runtime::dirs`]).
+pub fn runtime_dirs(s: &Settings, rt: &Runtime) -> Vec<String> {
+    rt.dirs(&runtime::root(s))
+}
+
+/// The `PATH` of every process in a container that runs `rt`: its runtime folder parts first.
+pub fn path_for(s: &Settings, rt: &Runtime) -> String {
+    format!("{}:{SYSTEM_PATH}", runtime_dirs(s, rt).join(":"))
+}
+
+/// The folder holding the FrankenPHP a container that runs `rt` serves with ([`Runtime::web_bin`]).
+pub fn web_bin(s: &Settings, rt: &Runtime) -> String {
+    rt.web_bin(&runtime::root(s))
+}
+
+/// The `PATH` the project's default profile and the image give a container until it records its own selection.
 pub fn path(s: &Settings) -> String {
-    format!(
-        "{}:{}/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        php_bin(s),
-        runtime::root(s)
-    )
+    path_for(s, &Runtime::Legacy)
 }
 
 fn incus_deb(s: &Settings, name: &str) -> String {
@@ -183,7 +287,7 @@ fn incus_deb(s: &Settings, name: &str) -> String {
 
 /// The writable Vite+ home inside every Instance container (Orbit's `/var/lib/orbit/vite-plus-home`).
 /// Links `bin`, `current`, the `vp` version folder, `config.json`, and the bundled Node.js release under
-/// `js_runtime/node/<version>` to the read-only runtime folder's `current/vite-plus-home`, keeping `cache`,
+/// `js_runtime/node/<version>` to the read-only runtime folder's `vite-plus-home`, keeping `cache`,
 /// `package_manager`, and `js_runtime/node` writable by `agent` and `www-data` so `vp` can install project-pinned
 /// Node.js versions when they differ from the bundled runtime.
 pub fn vp_home(s: &Settings) -> String {
@@ -257,19 +361,20 @@ fn pkg_cache_shell_guard(pkg_cache: bool) -> String {
     format!("if [ -d {PKG_CACHE_MOUNT} ]; then\n    export {exports}\nfi\n")
 }
 
-/// The runtime environment files written for systemd units and login shells inside a container.
+/// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
+/// folder's part of its `PATH` ([`runtime_dirs`]).
 fn runtime_env_files(
     prefix: &str,
-    runtime: &str,
-    php_bin: &str,
-    path: &str,
+    dirs: &str,
     vp_home: &str,
     proxy: Option<&str>,
     pkg_cache: bool,
 ) -> [(String, String); 2] {
     let systemd_env = environment(vp_home, proxy, pkg_cache);
     let shell_env = environment(vp_home, proxy, false);
-    let shell_path = format!("{php_bin}:{runtime}/current/bin:$PATH");
+    let path = format!("{dirs}:{SYSTEM_PATH}");
+    let path = path.as_str();
+    let shell_path = format!("{dirs}:$PATH");
     [
         (
             format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf"),
@@ -289,15 +394,19 @@ fn runtime_env_files(
     ]
 }
 
-/// The container files that name the node's egress proxy (`http://<gateway>:3128`): the runtime environment of systemd
-/// units and login shells, and apt's proxy. The image prepare script writes the same files when the image is built on
-/// a node; `instance.transfer_import` writes them for the destination node, whose bridge gateway may differ.
-pub fn node_bound_files(s: &Settings, proxy: &str, pkg_cache: bool) -> Vec<(String, String)> {
+/// The container files that name the node's egress proxy (`http://<gateway>:3128`) and the container's runtime
+/// selection: the runtime environment of systemd units and login shells, and apt's proxy. The image prepare script
+/// writes the same files for the default selection when the image is built on a node; `instance.transfer_import` writes
+/// them for the destination node, whose bridge gateway may differ.
+pub fn node_bound_files(
+    s: &Settings,
+    rt: &Runtime,
+    proxy: &str,
+    pkg_cache: bool,
+) -> Vec<(String, String)> {
     let mut files = runtime_env_files(
         &s.prefix,
-        &runtime::root(s),
-        &php_bin(s),
-        &path(s),
+        &runtime_dirs(s, rt).join(":"),
         &vp_home(s),
         Some(proxy),
         pkg_cache,
@@ -331,24 +440,25 @@ fn trust_lines(prefix: &str, root: Option<&str>) -> String {
     }
 }
 
-/// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`).
+/// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`). `dirs` is the
+/// runtime folder's part of the default `PATH` ([`runtime_dirs`]).
 #[allow(clippy::too_many_arguments)]
 fn render_prepare_script(
     prefix: &str,
-    runtime: &str,
-    php_bin: &str,
-    path: &str,
+    shared_vp_home: &str,
+    dirs: &str,
     vp_home: &str,
     apt_egress_conf: &str,
     proxy: Option<&str>,
     fleet_root: Option<&str>,
     pkg_cache: bool,
 ) -> String {
-    let shared_vp_home = format!("{runtime}/current/vite-plus-home");
+    let path = format!("{dirs}:{SYSTEM_PATH}");
+    let path = path.as_str();
     let systemd_env = environment(vp_home, proxy, pkg_cache);
     let shell_env = environment(vp_home, proxy, false);
     let shell_pkg_cache = pkg_cache_shell_guard(pkg_cache).replace('\n', "\\n");
-    let shell_path = format!("{php_bin}:{runtime}/current/bin:$PATH");
+    let shell_path = format!("{dirs}:$PATH");
     let apt_proxy = match container_proxy(proxy) {
         Some(proxy) => format!(
             "printf '// Managed by Orbit.\\nAcquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '{proxy}' '{proxy}' > {apt_egress_conf}\nchmod 0644 {apt_egress_conf}\n",
@@ -361,7 +471,7 @@ fn render_prepare_script(
             ("prefix", prefix),
             ("workspace", WORKSPACE),
             ("vp_home", vp_home),
-            ("shared_vp_home", &shared_vp_home),
+            ("shared_vp_home", shared_vp_home),
             ("vp_version", pins::VITE_PLUS_VERSION),
             ("node_version", pins::NODE_VERSION),
             ("apt_proxy", &apt_proxy),
@@ -400,16 +510,6 @@ pub fn container_no_dns_files(prefix: &str) -> [(String, &'static str, &'static 
     ]
 }
 
-/// The runtime version a production image carries: `<root>/<version>`, its Vite+ home, and `current` pointing at it.
-/// Each release container is a copy of the image it was built from, so it keeps this version through every later
-/// converge, and so does a rollback to it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bake {
-    pub root: String,
-    pub version: String,
-    pub vite_plus_home: String,
-}
-
 /// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
 /// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the embedded
 /// `prepare` and `build_script` templates so `check::plan_digest` changes whenever the image
@@ -423,13 +523,12 @@ pub struct ImageBuild {
     pub stock: String,
     pub prefix: String,
     pub flavor: Flavor,
-    pub runtime: String,
-    pub php_bin: String,
-    pub path: String,
+    /// The runtime folder's live Vite+ home, which the image's writable home links into.
+    pub shared_vp_home: String,
+    /// The runtime folder's part of the image's default `PATH` ([`Runtime::Legacy`]).
+    pub runtime_dirs: String,
     pub vp_home: String,
     pub apt_egress_conf: String,
-    /// The runtime the image carries: production only. A development image mounts the node's folder instead.
-    pub bake: Option<Bake>,
     /// The Fleet Root CA certificate (PEM) the image trusts, from the node's PKI. Its SHA-256 is part of the image's
     /// name, so a new root builds a new image.
     pub fleet_root: Option<String>,
@@ -447,16 +546,10 @@ impl ImageBuild {
             stock: STOCK_IMAGE.to_owned(),
             prefix: s.prefix.clone(),
             flavor,
-            runtime: runtime::root(s),
-            php_bin: php_bin(s),
-            path: path(s),
+            shared_vp_home: format!("{}/current/vite-plus-home", runtime::root(s)),
+            runtime_dirs: runtime_dirs(s, &Runtime::Legacy).join(":"),
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
-            bake: (flavor == Flavor::Production).then(|| Bake {
-                root: runtime::root(s),
-                version: runtime::version(),
-                vite_plus_home: runtime::vite_plus_home(s),
-            }),
             fleet_root: s.effective().pki.map(|p| p.root),
             prepare: PREPARE,
             build_script: IMAGE,
@@ -469,9 +562,8 @@ impl ImageBuild {
     pub fn render_prepare(&self, proxy: &str, pkg_cache: bool) -> String {
         render_prepare_script(
             &self.prefix,
-            &self.runtime,
-            &self.php_bin,
-            &self.path,
+            &self.shared_vp_home,
+            &self.runtime_dirs,
             &self.vp_home,
             &self.apt_egress_conf,
             Some(proxy),
@@ -489,21 +581,16 @@ impl ImageBuild {
     }
 }
 
-/// The image build script's arguments: `project stable stock prepare`, then the baked runtime's
-/// `root version vite-plus-home` or three empty strings, then the SHA-256 of the Fleet Root CA the image trusts.
+/// The image build script's arguments: `project stable stock prepare`, then the SHA-256 of the Fleet Root CA the image
+/// trusts.
 fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
-    let mut args = vec![
+    vec![
         build.project.clone(),
         build.image.clone(),
         build.stock.clone(),
         prepare,
-    ];
-    match &build.bake {
-        Some(b) => args.extend([b.root.clone(), b.version.clone(), b.vite_plus_home.clone()]),
-        None => args.extend([String::new(), String::new(), String::new()]),
-    }
-    args.push(build.fleet_root_sha256());
-    args
+        build.fleet_root_sha256(),
+    ]
 }
 
 /// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`), then
@@ -693,7 +780,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         release_pool_size: (flavor == Flavor::Production)
             .then_some(s.release_pool_size)
             .flatten(),
-        runtime: (flavor == Flavor::Development).then(|| runtime::root(s)),
+        runtime: runtime::root(s),
         path: path(s),
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
@@ -1163,9 +1250,9 @@ fn mounted(folder: &Path) -> Result<bool, String> {
     Ok(mount_point_in(&info, folder))
 }
 
-/// Whether `mountinfo` names `folder` as a mount point. The kernel writes a space, tab, newline or backslash in a path
-/// as its octal escape.
-fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
+/// The mount points in `mountinfo`, each with its per-mount options. The kernel writes a space, tab, newline or
+/// backslash in a path as its octal escape.
+fn mount_points(mountinfo: &str) -> impl Iterator<Item = (String, &str)> {
     let unescape = |field: &str| {
         field
             .replace("\\040", " ")
@@ -1173,10 +1260,89 @@ fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
             .replace("\\012", "\n")
             .replace("\\134", "\\")
     };
-    mountinfo
-        .lines()
-        .filter_map(|line| line.split(' ').nth(4))
-        .any(|point| Path::new(&unescape(point)) == folder)
+    mountinfo.lines().filter_map(move |line| {
+        let mut fields = line.split(' ').skip(4);
+        Some((unescape(fields.next()?), fields.next()?))
+    })
+}
+
+/// Whether `mountinfo` names `folder` as a mount point.
+fn mount_point_in(mountinfo: &str, folder: &Path) -> bool {
+    mount_points(mountinfo).any(|(point, _)| Path::new(&point) == folder)
+}
+
+/// Whether `mountinfo` (a container's init process's `/proc/<pid>/mountinfo`, read from the node) mounts `folder`
+/// read-only.
+pub(crate) fn read_only_mount_in(mountinfo: &str, folder: &Path) -> bool {
+    mount_points(mountinfo).any(|(point, options)| {
+        Path::new(&point) == folder && options.split(',').any(|option| option == "ro")
+    })
+}
+
+/// Each running or frozen container in `items` that does not mount `runtime` read-only, as a problem naming it. Incus
+/// saves a profile even when hot-plugging its new disk into one running container fails, so a later converge finds the
+/// profile in place while that container lacks the mount. `mountinfo` reads a container's init process's
+/// `/proc/<pid>/mountinfo` from the node, which needs no exec into a frozen container; `None` means the container has
+/// no init process any more.
+fn runtime_mount_problems(
+    items: &[Value],
+    project: &str,
+    runtime: &str,
+    mut mountinfo: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(
+            item.get("status").and_then(Value::as_str),
+            Some("Running" | "Frozen")
+        ) {
+            continue;
+        }
+        match mountinfo(name) {
+            Ok(Some(info)) if read_only_mount_in(&info, Path::new(runtime)) => {}
+            Ok(Some(_)) => problems.push(format!(
+                "{project}/{name}: instance.runtime_unmounted: the runtime folder {runtime} is not mounted read-only; restart the container to mount it"
+            )),
+            Ok(None) => {}
+            Err(error) => problems.push(format!(
+                "{project}/{name}: read the runtime folder's mount: {error}"
+            )),
+        }
+    }
+    problems
+}
+
+/// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
+fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(state) = local
+        .query_optional::<Value>(
+            &format!("/1.0/instances/{name}/state?project={project}"),
+            deadline,
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    else {
+        return Ok(None);
+    };
+    let Some(pid) = state
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+    else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        Ok(info) => Ok(Some(info)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
+    }
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -1202,9 +1368,8 @@ pub struct Host {
     /// Orbit defaults to 5 GiB when creating a missing pool and leaves an existing pool's size
     /// unchanged. Always `None` for `app-dev`.
     pub release_pool_size: Option<u64>,
-    /// The runtime folder development containers mount read-only at its own path. Release containers mount none: their
-    /// image carries the runtime ([`Bake`]).
-    pub runtime: Option<String>,
+    /// The runtime folder every container, development and production, mounts read-only at its own path.
+    pub runtime: String,
     /// The `PATH` of every process a container session starts.
     pub path: String,
     /// The writable Vite+ home inside every container ([`vp_home`]).
@@ -1483,9 +1648,11 @@ pub(crate) fn prepare_pkg_cache_with(
 }
 
 /// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the
-/// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and, for development
-/// containers, the runtime folder read-only at its own path without an idmap (`shift: false`): its
-/// files are root's and world-readable, so the container reads them as `nobody`, plus — when
+/// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and, for development and
+/// production containers alike, the runtime folder read-only at its own path without an idmap
+/// (`shift: false`, never `security.shifted`, so it works on nested nodes and pools without
+/// idmapped mounts): its files are root's and world-readable, so the container reads them as
+/// `nobody`, and every container shares the node's page cache of each runtime binary, plus — when
 /// `pkg_cache` is true on an idmapped-capable development host — the shared package cache volume at
 /// `/srv/orbit-cache` and its tool cache environment variables. Production release hosts and
 /// nested/non-idmapped development hosts never mount the shared cache volume or export its
@@ -1513,20 +1680,8 @@ pub fn profile(host: &Host, proxy: Option<&str>, pkg_cache: bool) -> ProfileRequ
         ),
         ("eth0".into(), access::nic(&host.bridge, &host.guard_acl)),
     ]);
-    let mut host_sources = Vec::new();
-    if let Some(runtime) = &host.runtime {
-        devices.insert(
-            "runtime".into(),
-            device(&[
-                ("type", "disk"),
-                ("source", runtime),
-                ("path", runtime),
-                ("readonly", "true"),
-                ("shift", "false"),
-            ]),
-        );
-        host_sources.push(runtime.clone());
-    }
+    devices.insert(RUNTIME_DEVICE.into(), runtime_device(&host.runtime));
+    let mut host_sources = vec![host.runtime.clone()];
     let mut remove_config = Vec::new();
     let mut remove_devices = Vec::new();
     if mount_pkg_cache {
@@ -1568,6 +1723,23 @@ pub fn profile(host: &Host, proxy: Option<&str>, pkg_cache: bool) -> ProfileRequ
         remove_devices,
         ..ProfileRequest::default()
     }
+}
+
+/// The default profile's disk device of the runtime folder.
+pub const RUNTIME_DEVICE: &str = "runtime";
+
+/// The runtime folder's disk device: read-only at its own path, without an idmap.
+pub fn runtime_device(runtime: &str) -> BTreeMap<String, String> {
+    [
+        ("type", "disk"),
+        ("source", runtime),
+        ("path", runtime),
+        ("readonly", "true"),
+        ("shift", "false"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .collect()
 }
 
 /// The first `/24` of `10.253.0.0/16` that no address or route of the node touches, as `10.253.<n>`.
@@ -1836,15 +2008,31 @@ fn converge_existing_instances(
     let vp_homes = converge_existing_containers(items, &host.project, "Vite+ home", |name, _| {
         converge_vp_home(&host.egress.prefix, &host.project, name)
     });
-    let runtime_env = if host.isolated
-        && let Some(runtime) = host.runtime.as_deref()
-    {
+    let runtime_env = if host.isolated {
+        let runtimes: BTreeMap<&str, Runtime> = items
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?;
+                let config = item
+                    .get("config")
+                    .and_then(Value::as_object)
+                    .map(|config| {
+                        config
+                            .iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((name, Runtime::of(&config)))
+            })
+            .collect();
         converge_existing_containers(
             items,
             &host.project,
             "runtime environment",
             |name, running| {
-                converge_container_runtime_env(host, runtime, proxy, dev_pkg_cache, name, running)
+                let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
+                converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)
             },
         )
     } else {
@@ -1859,6 +2047,13 @@ fn converge_existing_instances(
     {
         prepare_pkg_cache(&host.project, running);
     }
+    // Every running or frozen container got the read-only runtime folder from the profile.
+    let mount_problems = runtime_mount_problems(items, &host.project, &host.runtime, |name| {
+        container_mountinfo(&local, &host.project, name)
+    });
+    for problem in &mount_problems {
+        tracing::warn!(%problem, "container without the runtime folder");
+    }
     let reporters = converge_existing_containers(
         items,
         &host.project,
@@ -1872,7 +2067,7 @@ fn converge_existing_instances(
     );
     let Some(recorded) = dev_addresses else {
         let changed = no_dns? | vp_homes? | runtime_env?;
-        return reporters.map(|reported| (changed || reported, Vec::new()));
+        return reporters.map(|reported| (changed || reported, mount_problems));
     };
     use crate::executor::instance::incus;
     let pins = pin_running_addresses(
@@ -1906,10 +2101,9 @@ fn converge_existing_instances(
             )
         },
     )?;
-    Ok((
-        changed || credentials || pins.pinned,
-        pins.problems.into_values().collect(),
-    ))
+    let mut problems: Vec<String> = pins.problems.into_values().collect();
+    problems.extend(mount_problems);
+    Ok((changed || credentials || pins.pinned, problems))
 }
 
 /// What [`pin_running_addresses`] found.
@@ -2069,9 +2263,10 @@ fn converge_container_no_dns(
     Ok(changed)
 }
 
+/// Writes a development container's runtime environment for the runtime it records ([`Runtime::of`]).
 fn converge_container_runtime_env(
     host: &Host,
-    runtime: &str,
+    rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
     name: &str,
@@ -2079,14 +2274,11 @@ fn converge_container_runtime_env(
 ) -> Result<bool, String> {
     use crate::executor::instance::incus;
 
-    let php_bin = format!("{runtime}/current/php/{}/bin", pins::PHP_VERSION);
     let mut changed = false;
     let mut systemd_changed = false;
     for (path, content) in runtime_env_files(
         &host.egress.prefix,
-        runtime,
-        &php_bin,
-        &host.path,
+        &rt.dirs(&host.runtime).join(":"),
         &host.vp_home,
         Some(proxy),
         pkg_cache,
@@ -2243,8 +2435,18 @@ fn converge_vp_home_in(
 ) -> Result<bool, String> {
     let lib = format!("/var/lib/{prefix}");
     let home = format!("{lib}/vite-plus-home");
+    // Through `current/`, which both the earlier whole-version layout and the versioned layout's view serve.
     let shared_home = format!("/opt/{prefix}-runtime/current/vite-plus-home");
     let shared_node_dir = format!("{shared_home}/js_runtime/node");
+    // Links this agent manages, under either the `current/` path or the versioned layout's live link.
+    let managed = |target: &str, part: &str| {
+        [
+            format!("/opt/{prefix}-runtime/current/vite-plus-home/{part}"),
+            format!("/opt/{prefix}-runtime/vite-plus-home/{part}"),
+        ]
+        .iter()
+        .any(|prefix| target.starts_with(prefix.as_str()))
+    };
 
     let vp_version = if fs.kind(&format!("{shared_home}/current"))? == Some(FileKind::Symlink) {
         fs.read_symlink(&format!("{shared_home}/current"))?
@@ -2296,7 +2498,6 @@ fn converge_vp_home_in(
     changed |= ensure_dir_entry(fs, &js_runtime, writable_dir, true)?;
     changed |= ensure_dir_entry(fs, &node_dir, writable_dir, true)?;
 
-    let shared_prefix = format!("{shared_home}/");
     let wanted_top = ["bin", "current", vp_version.as_str(), "config.json"];
     for entry in fs.list(&home)? {
         if wanted_top.contains(&entry.as_str())
@@ -2308,7 +2509,7 @@ fn converge_vp_home_in(
         if fs.kind(&path)? == Some(FileKind::Symlink)
             && fs
                 .read_symlink(&path)?
-                .is_some_and(|target| target.starts_with(&shared_prefix))
+                .is_some_and(|target| managed(&target, ""))
         {
             fs.delete_file(&path)?;
             changed = true;
@@ -2329,7 +2530,7 @@ fn converge_vp_home_in(
         if fs.kind(&path)? == Some(FileKind::Symlink)
             && fs
                 .read_symlink(&path)?
-                .is_some_and(|target| target.starts_with(&shared_node_prefix))
+                .is_some_and(|target| managed(&target, "js_runtime/node/"))
         {
             fs.delete_file(&path)?;
             changed = true;
@@ -2998,13 +3199,18 @@ mod tests {
     #[test]
     fn containers_find_the_runtime_php_first() {
         let s = settings("orbit-omega");
-        assert!(path(&s).starts_with(
-            "/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:"
-        ));
-        let p = prepare(&s, Flavor::Development);
-        assert!(
-            p.contains("DefaultEnvironment=PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:")
+        // Until a container records its own selection it runs the default PHP minor through `current/...`.
+        assert_eq!(
+            path(&s),
+            "/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         );
+        let p = prepare(&s, Flavor::Development);
+        assert!(p.contains(
+            "DefaultEnvironment=PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:"
+        ));
+        assert!(p.contains(
+            "export PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:$PATH"
+        ));
         assert!(p.contains("install -d -o agent -g www-data -m 2770 /srv/workspace"));
         assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
         assert!(p.contains("VP_HOME=/var/lib/orbit-omega/vite-plus-home VP_NO_UPDATE_CHECK=1"));
@@ -3089,7 +3295,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let build = ImageBuild::from_settings(&s, Flavor::Development);
             let script = build.render_prepare(proxy, pkg_cache);
-            let files = node_bound_files(&s, proxy, pkg_cache);
+            let files = node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache);
             assert_eq!(files.len(), 3);
             for (path, content) in &files {
                 let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
@@ -3253,7 +3459,7 @@ mod tests {
         assert!(p.find("update-ca-certificates").unwrap() < p.find("apt-get clean").unwrap());
         assert!(!p.contains("KEY") && !p.contains("INTERMEDIATE"));
         let args = image_args(&build, String::new());
-        assert_eq!(args[7], orbit_proto::pki::sha256_hex(root.as_bytes()));
+        assert_eq!(args[4], orbit_proto::pki::sha256_hex(root.as_bytes()));
         // A new root changes the plan, so the role converges and builds again.
         let other = ImageBuild::from_settings(&with_root("OTHER"), Flavor::Production);
         let again = ImageBuild::from_settings(&with_root(root), Flavor::Production);
@@ -3262,8 +3468,8 @@ mod tests {
         };
         assert_ne!(digest(other.clone()), digest(again.clone()));
         assert_ne!(
-            image_args(&other, String::new())[7],
-            image_args(&again, String::new())[7]
+            image_args(&other, String::new())[4],
+            image_args(&again, String::new())[4]
         );
         // Without a PKI the image installs no root.
         let bare = prepare(&settings("orbit"), Flavor::Development);
@@ -3353,9 +3559,6 @@ exit 0
                 "orbit-instance",
                 STOCK_IMAGE,
                 "true",
-                "",
-                "",
-                "",
                 fleet_root,
             ])
             .env("PATH", path)
@@ -3662,40 +3865,194 @@ exit 0
             panic!("{steps:?}")
         };
         assert_eq!(host.project, "orbit-releases");
-        // Release containers mount no runtime: the image carries the version it was built with.
-        assert_eq!(host.runtime, None);
+        // Release containers mount the node's runtime folder read-only, as development containers do.
+        assert_eq!(host.runtime, "/opt/orbit-runtime");
+        let prof = profile(host, Some("http://10.253.2.1:3128"), false);
         assert_eq!(
-            img.bake,
-            Some(Bake {
-                root: "/opt/orbit-runtime".into(),
-                version: runtime::version(),
-                vite_plus_home: runtime::vite_plus_home(&s),
-            })
+            prof.devices[RUNTIME_DEVICE],
+            runtime_device("/opt/orbit-runtime")
+        );
+        assert_eq!(prof.devices[RUNTIME_DEVICE]["readonly"], "true");
+        assert_eq!(prof.devices[RUNTIME_DEVICE]["shift"], "false");
+        assert!(!prof.devices[RUNTIME_DEVICE].contains_key("security.shifted"));
+    }
+
+    /// No image carries the runtime: development and production image builds take the same arguments.
+    #[test]
+    fn no_image_bakes_the_runtime() {
+        let s = settings("orbit");
+        for flavor in [Flavor::Development, Flavor::Production] {
+            let build = ImageBuild::from_settings(&s, flavor);
+            let args = image_args(&build, "prepare".into());
+            assert_eq!(args.len(), 5);
+            assert_eq!(args[4], "");
+            assert_eq!(
+                build.shared_vp_home,
+                "/opt/orbit-runtime/current/vite-plus-home"
+            );
+        }
+        assert!(IMAGE.contains(r#""$stock" "$prepare" "$fleet_root""#));
+        assert!(!IMAGE.contains("tar -C /"));
+    }
+
+    /// A container records its PHP and Bun minors in its Incus configuration and its `PATH` names them first.
+    #[test]
+    fn a_container_records_its_selection_and_its_path_follows_it() {
+        let s = settings("orbit");
+        let sel = Selection {
+            php: Some("8.5".into()),
+            bun: Some("1.4".into()),
+        };
+        let config = selection_config(&s, &sel);
+        assert_eq!(config["user.orbit.runtime.php"], "8.5");
+        assert_eq!(config["user.orbit.runtime.bun"], "1.4");
+        assert_eq!(
+            config["environment.PATH"],
+            "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bun/1.4/bin:/opt/orbit-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        );
+        let rt = Runtime::of(&config);
+        assert_eq!(rt, Runtime::Selected(sel.clone()));
+        assert_eq!(web_bin(&s, &rt), "/opt/orbit-runtime/php/8.5/bin");
+
+        // PHP off: no PHP on the PATH, and FrankenPHP still serves from the default minor.
+        let off = Selection {
+            php: None,
+            bun: Some("1.4".into()),
+        };
+        let config = selection_config(&s, &off);
+        assert_eq!(config["user.orbit.runtime.php"], "off");
+        assert!(!config["environment.PATH"].contains("/php/"));
+        let rt = Runtime::of(&config);
+        assert_eq!(rt, Runtime::Selected(off.clone()));
+        assert_eq!(rt.php("/opt/orbit-runtime"), None);
+        assert_eq!(
+            web_bin(&s, &rt),
+            format!("/opt/orbit-runtime/php/{}/bin", pins::PHP_DEFAULT)
+        );
+        // Every key passes the Incus client's closed list.
+        for (key, value) in &config {
+            assert!(orbit_incus::config_admitted(key, value), "{key}={value}");
+        }
+
+        // A container from before containers recorded a selection runs the default PHP minor through `current/...`.
+        assert_eq!(Runtime::of(&BTreeMap::new()), Runtime::Legacy);
+        assert_eq!(path(&s), path_for(&s, &Runtime::Legacy));
+        assert_eq!(
+            web_bin(&s, &Runtime::Legacy),
+            format!("/opt/orbit-runtime/current/php/{}/bin", pins::PHP_DEFAULT)
         );
     }
 
-    /// A production image build copies the runtime version in and names it in the image digest; a development image
-    /// build carries none.
+    /// The node reads each running or frozen container's mount table from its init process and names one whose runtime
+    /// folder is missing or writable; a stopped container mounts it at its next start.
     #[test]
-    fn only_the_release_image_bakes_the_runtime() {
-        let s = settings("orbit");
-        let dev = ImageBuild::from_settings(&s, Flavor::Development);
-        assert_eq!(dev.bake, None);
-        let args = image_args(&dev, "prepare".into());
-        assert_eq!(&args[4..], ["", "", "", ""]);
-        let prod = ImageBuild::from_settings(&s, Flavor::Production);
-        let args = image_args(&prod, "prepare".into());
-        assert_eq!(
-            &args[4..],
-            [
-                "/opt/orbit-runtime".to_owned(),
-                runtime::version(),
-                runtime::vite_plus_home(&s),
-                String::new(),
-            ]
+    fn a_live_container_without_the_read_only_runtime_mount_is_a_problem() {
+        let mounted = concat!(
+            "1460 1300 0:52 / / rw,relatime shared:1 - zfs fast/orbit-instances/containers/instance-1 rw\n",
+            "1461 1460 259:2 /opt/orbit-runtime /opt/orbit-runtime ro,relatime shared:2 - ext4 /dev/nvme0n1p2 rw\n",
+            "1462 1460 0:60 / /var/lib/orbit-schedule-reports ro,relatime - tmpfs tmpfs rw\n",
         );
-        assert!(IMAGE.contains(r#""$stock" "$prepare" "$version" "$fleet_root""#));
-        assert!(IMAGE.contains(r#"ln -sfn "$version" "$runtime/current""#));
+        let writable = mounted.replace(
+            "/opt/orbit-runtime ro,relatime",
+            "/opt/orbit-runtime rw,relatime",
+        );
+        let absent = "1460 1300 0:52 / / rw,relatime shared:1 - zfs pool rw\n";
+        let runtime = Path::new("/opt/orbit-runtime");
+        assert!(read_only_mount_in(mounted, runtime));
+        assert!(!read_only_mount_in(&writable, runtime));
+        assert!(!read_only_mount_in(absent, runtime));
+        assert!(!read_only_mount_in(
+            mounted,
+            Path::new("/opt/orbit-runtime/php")
+        ));
+
+        let items = vec![
+            json!({"name": "instance-1", "status": "Running"}),
+            json!({"name": "instance-2", "status": "Frozen"}),
+            json!({"name": "instance-3", "status": "Stopped"}),
+            json!({"name": "instance-4", "status": "Running"}),
+            json!({"name": "instance-5", "status": "Running"}),
+        ];
+        let mut read = Vec::new();
+        let problems =
+            runtime_mount_problems(&items, "orbit-releases", "/opt/orbit-runtime", |name| {
+                read.push(name.to_owned());
+                match name {
+                    "instance-1" => Ok(Some(mounted.to_owned())),
+                    "instance-2" => Ok(Some(absent.to_owned())),
+                    "instance-4" => Ok(None),
+                    _ => Err("incus.api_failed: gone".to_owned()),
+                }
+            });
+        assert_eq!(
+            read,
+            ["instance-1", "instance-2", "instance-4", "instance-5"]
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("orbit-releases/instance-2: instance.runtime_unmounted"));
+        assert!(
+            problems[1].starts_with("orbit-releases/instance-5: read the runtime folder's mount")
+        );
+    }
+
+    /// A container that records no selection keeps working between an agent upgrade and the converge that builds the
+    /// versioned layout: its `current/...` paths resolve on the earlier whole-version layout and on the new layout's
+    /// view alike, while a recorded selection's paths exist only on the new layout.
+    #[test]
+    fn a_container_without_a_selection_resolves_on_the_old_and_the_new_layout() {
+        use std::os::unix::fs::symlink;
+        let php = pins::PHP_DEFAULT;
+        let make = |root: &Path, file: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        // The earlier layout: one whole version and `current` pointing at it.
+        let old = tempfile::tempdir().unwrap();
+        let old = old.path();
+        for file in [
+            format!("aaaaaaaaaaa1/php/{php}/bin/php"),
+            format!("aaaaaaaaaaa1/php/{php}/bin/frankenphp"),
+            "aaaaaaaaaaa1/bin/node".to_owned(),
+        ] {
+            make(old, &file);
+        }
+        symlink("aaaaaaaaaaa1", old.join("current")).unwrap();
+        // The versioned layout: a patch, its minor link, `bin`, and the view `current` points at.
+        let new = tempfile::tempdir().unwrap();
+        let new = new.path();
+        for file in [
+            format!("{php}.99/bin/php"),
+            format!("{php}.99/bin/frankenphp"),
+        ] {
+            make(&new.join("php"), &file);
+        }
+        make(new, "bin/node");
+        symlink(format!("{php}.99"), new.join(format!("php/{php}"))).unwrap();
+        std::fs::create_dir_all(new.join("bbbbbbbbbbb2/php")).unwrap();
+        symlink(
+            format!("../../php/{php}"),
+            new.join(format!("bbbbbbbbbbb2/php/{php}")),
+        )
+        .unwrap();
+        symlink("../bin", new.join("bbbbbbbbbbb2/bin")).unwrap();
+        symlink("bbbbbbbbbbb2", new.join("current")).unwrap();
+
+        for root in [old, new] {
+            let root = root.to_str().unwrap();
+            for dir in Runtime::Legacy.dirs(root) {
+                assert!(Path::new(&dir).is_dir(), "{dir}");
+            }
+            assert!(
+                Path::new(&Runtime::Legacy.web_bin(root))
+                    .join("frankenphp")
+                    .is_file()
+            );
+        }
+        let selected = Runtime::Selected(default_selection());
+        let old_root = old.to_str().unwrap();
+        assert!(!Path::new(&selected.web_bin(old_root)).is_dir());
+        assert!(Path::new(&selected.web_bin(new.to_str().unwrap())).is_dir());
     }
 
     #[test]
@@ -3753,7 +4110,7 @@ exit 0
             zfs_arc_max: None,
             zfs_arc_conf: zfs_arc_conf(&s),
             release_pool_size: None,
-            runtime: Some("/opt/orbit-runtime".into()),
+            runtime: "/opt/orbit-runtime".into(),
             path: path(&s),
             vp_home: vp_home(&s),
             egress: egress::Config::from_settings(&s),
@@ -3838,7 +4195,6 @@ exit 0
             );
         }
         let releases = Host {
-            runtime: None,
             isolated: false,
             ..host.clone()
         };
@@ -3846,12 +4202,19 @@ exit 0
         // even if `pkg_cache = true` is passed.
         for flag in [false, true] {
             let release = profile(&releases, Some("http://10.253.0.1:3128"), flag);
-            assert!(!release.devices.contains_key("runtime"));
+            // Release containers mount the runtime folder read-only, as development containers do.
+            assert_eq!(
+                release.devices[RUNTIME_DEVICE],
+                runtime_device("/opt/orbit-runtime")
+            );
             assert!(!release.devices.contains_key(PKG_CACHE_DEVICE));
             for (key, _) in PKG_CACHE_ENV {
                 assert!(!release.config.contains_key(&format!("environment.{key}")));
             }
-            assert_eq!(release.host_sources, ["/var/lib/orbit-schedule-reports"]);
+            assert_eq!(
+                release.host_sources,
+                ["/opt/orbit-runtime", "/var/lib/orbit-schedule-reports"]
+            );
             assert_eq!(
                 release.devices["schedule-reports"],
                 real.devices["schedule-reports"]
@@ -5056,6 +5419,46 @@ exit 0
             Some(&FakeEntry::Symlink(
                 "/opt/orbit-runtime/current/vite-plus-home/1.11.0".into()
             ))
+        );
+    }
+
+    /// Links an earlier agent made under the versioned layout's live `vite-plus-home` link are as much Orbit's as those
+    /// under `current/`: superseded ones go and the wanted ones move to `current/`.
+    #[test]
+    fn converge_vp_home_cleans_links_under_either_shared_home_path() {
+        let mut fs = FakeVpHomeFs::default();
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/1.9.0",
+            "/opt/orbit-runtime/vite-plus-home/1.9.0",
+        );
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/js_runtime/node/24.23.0",
+            "/opt/orbit-runtime/vite-plus-home/js_runtime/node/24.23.0",
+        );
+        fs.insert_symlink(
+            "/var/lib/orbit/vite-plus-home/bin",
+            "/opt/orbit-runtime/vite-plus-home/bin",
+        );
+        fs.insert_symlink("/var/lib/orbit/vite-plus-home/mine", "/srv/workspace/tool");
+        assert!(converge_vp_home_in(&mut fs, "orbit", "1.10.0", "24.24.0").unwrap());
+        for gone in ["1.9.0", "js_runtime/node/24.23.0"] {
+            assert!(
+                !fs.entries
+                    .contains_key(&format!("/var/lib/orbit/vite-plus-home/{gone}")),
+                "{gone}"
+            );
+        }
+        assert_eq!(
+            fs.entries.get("/var/lib/orbit/vite-plus-home/bin"),
+            Some(&FakeEntry::Symlink(
+                "/opt/orbit-runtime/current/vite-plus-home/bin".into()
+            ))
+        );
+        // A link the container's user made stays.
+        assert!(
+            fs.entries
+                .contains_key("/var/lib/orbit/vite-plus-home/mine")
         );
     }
 

@@ -1,45 +1,59 @@
-//! The runtime folder: static PHP (with FrankenPHP), Composer, Phpactor, Node.js and Vite+ (`vp`).
+//! The runtime folder `/opt/<prefix>-runtime`: static PHP (with FrankenPHP) and Bun per pinned minor, and Composer,
+//! Phpactor, Node.js and Vite+ (`vp`) shared by every Instance.
 //!
-//! Layout:
-//! - `<root>/<version>/{php/<php>/bin/{php,frankenphp},composer/composer.phar,phpactor/phpactor.phar,node/node-v<node>-linux-x64/...,vite-plus/vp,vite-plus-home,bin/{composer,node,npm,npx,vp}}`
-//! - `<root>/vite-plus/<vp-home-id>` (the read-only Vite+ home that `vite-plus-home` links to)
-//! - `<root>/current` pointing at `<version>`
+//! Layout, each tool in folders named by version, with live links that flip atomically:
+//! - `php/<patch>/bin/{php,frankenphp}` and `php/<minor> -> <patch>`, for each PHP minor the node serves
+//! - `bun/<patch>/bin/{bun,bunx}` and `bun/<minor> -> <patch>`, for each Bun minor the node serves
+//! - `node/<patch>/...`, `node/<minor> -> <patch>` and `node/current -> <minor>`
+//! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`, each with `current`
+//! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
+//! - `bin/{composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
+//! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
+//!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
+//!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
 //!
-//! Development Instances mount the node's folder read-only at the same path, so `node:converge` gives them a new
-//! version by flipping `current`. Production releases never mount it: the release image carries its own copy of the
-//! version it was built with ([`super::instances::ImageBuild`]), so a converge never changes the runtime under a release
-//! or a retained one.
+//! The node serves the minors the Gateway sends ([`orbit_proto::runtimes::NodeRuntimes`]): the default PHP minor and
+//! each minor an Instance selects. Every container, development and production, mounts the folder read-only at the
+//! same path ([`super::instances::profile`]); a container's `PATH` names its own minors (`php/<minor>/bin`,
+//! `bun/<minor>/bin`). A minor link moves to a new patch when Core YAML pins one; [`prune`] removes what nothing runs
+//! or names any more.
 //!
 //! The Vite+ home comes from the pinned `vp` release archive alone: `vp` installs its `vite-plus` package from the
 //! `vp-install-lock.yaml` inside that archive, with the pnpm version the binary pins and the pinned Node, and every
 //! package is checked against the lock's integrity hash. No host npm and no lock file of our own.
-//!
-//! A version names its pins, so a new pin builds a new version beside the old one and `current` flips to it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use orbit_host::System;
+use orbit_proto::runtimes::NodeRuntimes;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins, script};
 
-const BUILD: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
+const TOOLS: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
+const PHP: &str = include_str!("../../../../../node/scripts/runtime-php.sh");
+const BUN: &str = include_str!("../../../../../node/scripts/runtime-bun.sh");
 
-/// Phpactor 2026.11.22.0, installed as a PHAR and run with the pinned PHP.
+/// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
+pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
 pub(in crate::executor) const PHPACTOR: pins::Artifact = pins::Artifact {
     url: "https://github.com/phpactor/phpactor/releases/download/2026.11.22.0/phpactor.phar",
     sha256: "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659",
 };
 
+/// The Incus config keys that record the PHP and Bun minors a container runs with (`off` for none).
+pub const SELECTION_PHP_KEY: &str = "user.orbit.runtime.php";
+pub const SELECTION_BUN_KEY: &str = "user.orbit.runtime.bun";
+
 /// Development Instances (`app-dev`) or production releases (`app-prod`). Names the container host's project and pool;
-/// both build their runtime from the same folder.
+/// both mount the same runtime folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Flavor {
@@ -53,6 +67,21 @@ pub fn root(s: &Settings) -> String {
     format!("/opt/{}-runtime", s.prefix)
 }
 
+/// `<root>/php/<minor>/bin`: PHP and FrankenPHP of one minor.
+pub fn php_bin(root: &str, minor: &str) -> String {
+    format!("{root}/php/{minor}/bin")
+}
+
+/// `<root>/bun/<minor>/bin`: Bun of one minor.
+pub fn bun_bin(root: &str, minor: &str) -> String {
+    format!("{root}/bun/{minor}/bin")
+}
+
+/// `<root>/bin`: Composer, Node.js, npm, npx, Vite+ and the default Bun.
+pub fn shared_bin(root: &str) -> String {
+    format!("{root}/bin")
+}
+
 fn short_digest(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
@@ -63,20 +92,17 @@ fn short_digest(parts: &[&str]) -> String {
     digest[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The folder version: 12 hex characters of the SHA-256 of every pinned part in the folder.
-pub fn version() -> String {
-    short_digest(&[
-        pins::STATIC_PHP.sha256,
-        pins::COMPOSER.sha256,
-        PHPACTOR.sha256,
-        pins::NODE.sha256,
-        pins::VP_CLI.sha256,
-    ])
+/// The name of the view `current` points at: 12 hex characters of what it holds, the PHP minors the node serves and
+/// the Node.js release. A changed set builds a new view beside the old one, and `current` flips to it at once.
+pub fn view<'a>(php_minors: impl IntoIterator<Item = &'a str>, node: &'a str) -> String {
+    let mut parts = vec!["view-v2", node];
+    parts.extend(php_minors);
+    short_digest(&parts)
 }
 
-/// The Phpactor PHAR inside a development container's read-only runtime mount.
+/// The Phpactor PHAR inside a container's read-only runtime mount.
 pub(in crate::executor) fn phpactor(s: &Settings) -> String {
-    format!("{}/current/phpactor/phpactor.phar", root(s))
+    format!("{}/phpactor/current/phpactor.phar", root(s))
 }
 
 /// The Vite+ home's folder name under `<root>/vite-plus/`: 12 hex characters of the SHA-256 of the `vp` release (which
@@ -85,9 +111,14 @@ pub fn vite_plus_home_id() -> String {
     short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
 }
 
-/// `<root>/vite-plus/<vp-home-id>`, the read-only Vite+ home of the current version.
+/// `<root>/vite-plus-home`, the live link to the current Vite+ home that containers' writable homes point into.
 pub fn vite_plus_home(s: &Settings) -> String {
-    format!("{}/vite-plus/{}", root(s), vite_plus_home_id())
+    format!("{}/vite-plus-home", root(s))
+}
+
+/// The `major.minor` of the pinned Node.js release.
+fn node_minor() -> &'static str {
+    orbit_proto::runtimes::minor_of(pins::NODE_VERSION).unwrap_or(pins::NODE_VERSION)
 }
 
 fn cache(s: &Settings) -> String {
@@ -98,68 +129,195 @@ fn cached(s: &Settings, sha256: &str) -> String {
     format!("{}/{sha256}", cache(s))
 }
 
-fn current_cache_files() -> Vec<String> {
-    vec![
-        pins::STATIC_PHP.sha256.into(),
-        pins::COMPOSER.sha256.into(),
-        pins::NODE.sha256.into(),
-        pins::VP_CLI.sha256.into(),
-    ]
+/// What the runtime folder holds after a converge: the served minors with their patches and every shared tool's
+/// version. [`prune`] keeps it, and whatever a process runs or a container names besides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// PHP minor to patch.
+    pub php: BTreeMap<String, String>,
+    /// Bun minor to patch.
+    pub bun: BTreeMap<String, String>,
+    /// Node.js minor to patch.
+    pub node: BTreeMap<String, String>,
+    pub composer: String,
+    pub phpactor: String,
+    pub vp: String,
+    pub vp_home_id: String,
+    pub view: String,
+    /// The SHA-256 of every download the layout builds from, kept in the parts cache.
+    pub cache_files: BTreeSet<String>,
+}
+
+impl Layout {
+    /// The layout serving `runtimes`. A minor without a pin is left out: the converge that sent it was refused.
+    pub fn of(runtimes: &NodeRuntimes) -> Self {
+        let php: Vec<&pins::Minor> = runtimes.php.iter().filter_map(|m| pins::php(m)).collect();
+        let bun: Vec<&pins::Minor> = runtimes.bun.iter().filter_map(|m| pins::bun(m)).collect();
+        let cache_files = php
+            .iter()
+            .chain(&bun)
+            .map(|m| m.artifact.sha256)
+            .chain([
+                pins::COMPOSER.sha256,
+                pins::NODE.sha256,
+                pins::VP_CLI.sha256,
+            ])
+            .map(str::to_owned)
+            .collect();
+        let pairs = |minors: &[&pins::Minor]| {
+            minors
+                .iter()
+                .map(|m| (m.minor.to_owned(), m.version.to_owned()))
+                .collect()
+        };
+        Self {
+            php: pairs(&php),
+            bun: pairs(&bun),
+            node: BTreeMap::from([(node_minor().to_owned(), pins::NODE_VERSION.to_owned())]),
+            composer: pins::COMPOSER_VERSION.to_owned(),
+            phpactor: PHPACTOR_VERSION.to_owned(),
+            vp: pins::VITE_PLUS_VERSION.to_owned(),
+            vp_home_id: vite_plus_home_id(),
+            view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
+            cache_files,
+        }
+    }
+}
+
+fn link(path: String, target: impl Into<String>) -> Step {
+    Step::Link {
+        path,
+        target: target.into(),
+    }
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let root = root(s);
-    let current = version();
+    let runtimes = s.runtimes();
+    let layout = Layout::of(&runtimes);
     let cache_dir = cache(s);
-    let php = cached(s, pins::STATIC_PHP.sha256);
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
     let vp_cli = cached(s, pins::VP_CLI.sha256);
-    vec![
+    let mut steps = vec![
         Step::Packages(vec![
             "ca-certificates".into(),
             "curl".into(),
             "xz-utils".into(),
+            "unzip".into(),
         ]),
-        fetch(&pins::STATIC_PHP, php.clone()),
+        Step::Dir(Owned::root(root.clone(), 0o755)),
         fetch(&pins::COMPOSER, composer.clone()),
         fetch(&pins::NODE, node.clone()),
         fetch(&pins::VP_CLI, vp_cli.clone()),
         Step::Dir(Owned::root(cache_dir.clone(), 0o755)),
         script(
             "runtime-build",
-            BUILD,
+            TOOLS,
             vec![
                 root.clone(),
-                current.clone(),
-                php,
-                pins::PHP_VERSION.into(),
+                pins::COMPOSER_VERSION.into(),
                 composer,
-                node,
                 pins::NODE_VERSION.into(),
-                vp_cli,
+                node,
                 pins::VITE_PLUS_VERSION.into(),
+                vp_cli,
                 vite_plus_home_id(),
             ],
         ),
         fetch(
             &PHPACTOR,
-            format!("{root}/{current}/phpactor/phpactor.phar"),
+            format!("{root}/phpactor/{PHPACTOR_VERSION}/phpactor.phar"),
         ),
-        Step::RuntimeCheck {
-            version_dir: format!("{root}/{current}"),
-        },
-        Step::Link {
-            path: format!("{root}/current"),
-            target: current.clone(),
-        },
+    ];
+    // Each served minor: its patch unpacked and checked, then its live link.
+    for minor in runtimes.php.iter().filter_map(|m| pins::php(m)) {
+        let archive = cached(s, minor.artifact.sha256);
+        steps.push(fetch(&minor.artifact, archive.clone()));
+        steps.push(script(
+            "runtime-php",
+            PHP,
+            vec![root.clone(), minor.version.into(), archive],
+        ));
+        steps.push(Step::RuntimeCheck {
+            php_dir: format!("{root}/php/{}", minor.version),
+            minor: minor.minor.into(),
+        });
+        steps.push(link(format!("{root}/php/{}", minor.minor), minor.version));
+    }
+    for minor in runtimes.bun.iter().filter_map(|m| pins::bun(m)) {
+        let archive = cached(s, minor.artifact.sha256);
+        steps.push(fetch(&minor.artifact, archive.clone()));
+        steps.push(script(
+            "runtime-bun",
+            BUN,
+            vec![root.clone(), minor.version.into(), archive],
+        ));
+        steps.push(link(format!("{root}/bun/{}", minor.minor), minor.version));
+    }
+    let node_minor = node_minor();
+    steps.extend([
+        link(format!("{root}/node/{node_minor}"), pins::NODE_VERSION),
+        link(format!("{root}/node/current"), node_minor),
+        link(format!("{root}/composer/current"), pins::COMPOSER_VERSION),
+        link(format!("{root}/phpactor/current"), PHPACTOR_VERSION),
+        link(format!("{root}/vp/current"), pins::VITE_PLUS_VERSION),
+        link(
+            vite_plus_home(s),
+            format!("vite-plus/{}", vite_plus_home_id()),
+        ),
+        Step::Dir(Owned::root(shared_bin(&root), 0o755)),
+    ]);
+    let bin = |name: &str| format!("{root}/bin/{name}");
+    steps.push(link(bin("composer"), "../composer/current/composer.phar"));
+    for name in ["node", "npm", "npx"] {
+        steps.push(link(bin(name), format!("../node/current/bin/{name}")));
+    }
+    steps.push(link(bin("vp"), "../vite-plus-home/bin/vp"));
+    let default_bun = runtimes.bun.contains(pins::BUN_DEFAULT);
+    for name in ["bun", "bunx"] {
+        steps.push(if default_bun {
+            link(
+                bin(name),
+                format!("../bun/{}/bin/{name}", pins::BUN_DEFAULT),
+            )
+        } else {
+            Step::Remove { path: bin(name) }
+        });
+    }
+    // The view the earlier layout's `current` paths resolve through.
+    let view_dir = format!("{root}/{}", layout.view);
+    steps.extend([
+        Step::Dir(Owned::root(view_dir.clone(), 0o755)),
+        Step::Dir(Owned::root(format!("{view_dir}/php"), 0o755)),
+        Step::Dir(Owned::root(format!("{view_dir}/node"), 0o755)),
+        Step::Dir(Owned::root(format!("{view_dir}/vite-plus"), 0o755)),
+    ]);
+    // Every served PHP minor, so a later default minor never takes `current/php/<minor>` from a unit that names it.
+    for minor in layout.php.keys() {
+        steps.push(link(
+            format!("{view_dir}/php/{minor}"),
+            format!("../../php/{minor}"),
+        ));
+    }
+    steps.extend([
+        link(
+            format!("{view_dir}/node/node-v{}-linux-x64", pins::NODE_VERSION),
+            format!("../../node/{}", pins::NODE_VERSION),
+        ),
+        link(format!("{view_dir}/vite-plus/vp"), "../../vp/current/vp"),
+        link(format!("{view_dir}/bin"), "../bin"),
+        link(format!("{view_dir}/composer"), "../composer/current"),
+        link(format!("{view_dir}/phpactor"), "../phpactor/current"),
+        link(format!("{view_dir}/vite-plus-home"), "../vite-plus-home"),
+        link(format!("{root}/current"), layout.view.clone()),
         Step::RuntimePrune {
             root,
-            current,
             cache_dir,
-            keep_cache_files: current_cache_files(),
+            keep: Box::new(layout),
         },
-    ]
+    ]);
+    steps
 }
 
 const PHP_DEFINITION: &str = include_str!("../../../../../tools/static-php/definition.json");
@@ -176,6 +334,8 @@ struct PhpBuild {
 #[derive(Deserialize)]
 struct PhpRelease {
     extensions: Vec<String>,
+    #[cfg(test)]
+    php_version: String,
     #[cfg(test)]
     url: String,
 }
@@ -207,20 +367,18 @@ fn modules(output: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Checks the built PHP layout and required modules before the runtime is switched.
-pub(super) fn verify_tree(dir: &Path, system: &impl System) -> Result<(), String> {
+/// Checks one unpacked PHP build (`<root>/php/<patch>`) of `minor` and its required modules before its minor links to
+/// it.
+pub(super) fn verify_php(php_root: &Path, minor: &str, system: &impl System) -> Result<(), String> {
     let build: PhpBuild = serde_json::from_str(PHP_DEFINITION)
         .map_err(|error| format!("static PHP definition: {error}"))?;
     let release = build
         .versions
-        .get(pins::PHP_VERSION)
-        .ok_or("runtime PHP pin has no static PHP definition")?;
-    let php_root = dir.join("php").join(pins::PHP_VERSION);
+        .get(minor)
+        .ok_or_else(|| format!("PHP {minor} has no static PHP definition"))?;
     let php = php_root.join("bin/php");
     check_regular(&php, RuntimeFile::Executable)?;
     check_regular(&php_root.join("bin/frankenphp"), RuntimeFile::Executable)?;
-    check_regular(&dir.join("composer/composer.phar"), RuntimeFile::Executable)?;
-    check_regular(&dir.join("phpactor/phpactor.phar"), RuntimeFile::Data)?;
     let php = php.to_string_lossy();
     let run = |args: &[&str]| {
         let argv = std::iter::once(php.as_ref())
@@ -270,16 +428,30 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
     vec![Step::Remove { path: cache(s) }]
 }
 
+/// The tool folders whose entries are named by version.
+const TOOL_DIRS: [&str; 6] = ["php", "bun", "node", "composer", "phpactor", "vp"];
+
+/// What running processes and containers still use in the runtime folder.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RuntimeRefs {
-    versions: BTreeSet<String>,
+    /// 12-hex top-level folders: views and the earlier layout's whole versions.
+    views: BTreeSet<String>,
+    /// Entries named under each tool folder: a minor link or a version folder.
+    tools: BTreeMap<String, BTreeSet<String>>,
     vp_home_ids: BTreeSet<String>,
 }
 
 impl RuntimeRefs {
     fn extend(&mut self, other: Self) {
-        self.versions.extend(other.versions);
+        self.views.extend(other.views);
+        for (tool, names) in other.tools {
+            self.tools.entry(tool).or_default().extend(names);
+        }
         self.vp_home_ids.extend(other.vp_home_ids);
+    }
+
+    fn tool(&self, tool: &str) -> BTreeSet<String> {
+        self.tools.get(tool).cloned().unwrap_or_default()
     }
 
     fn record_path(&mut self, root: &Path, raw: &str) {
@@ -294,24 +466,44 @@ impl RuntimeRefs {
         let Some(first) = parts.next() else {
             return;
         };
+        let second = parts.next().filter(|name| !name.starts_with('.'));
         if first == "vite-plus" {
-            if let Some(id) = parts.next()
-                && !id.starts_with('.')
-            {
+            if let Some(id) = second {
                 self.vp_home_ids.insert(id.to_owned());
             }
-        } else if first != "current" && !first.starts_with('.') {
-            self.versions.insert(first.to_owned());
+        } else if TOOL_DIRS.contains(&first) {
+            if let Some(name) = second {
+                self.tools
+                    .entry(first.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        } else if super::is_lower_hex_12(first) {
+            self.views.insert(first.to_owned());
+        }
+    }
+
+    /// A container's recorded selection (`user.orbit.runtime.{php,bun}`) names a minor it runs with.
+    fn record_selection(&mut self, key: &str, value: &str) {
+        let tool = match key {
+            SELECTION_PHP_KEY => "php",
+            SELECTION_BUN_KEY => "bun",
+            _ => return,
+        };
+        if orbit_proto::runtimes::is_minor(value) {
+            self.tools
+                .entry(tool.to_owned())
+                .or_default()
+                .insert(value.to_owned());
         }
     }
 }
 
-fn refs_from_exes(root: &Path, exes: &[PathBuf]) -> RuntimeRefs {
+/// What running processes use: every path they name ([`super::proc_paths`]).
+fn refs_from_processes(root: &Path, paths: &[String]) -> RuntimeRefs {
     let mut refs = RuntimeRefs::default();
-    for exe in exes {
-        if let Some(raw) = exe.to_str() {
-            refs.record_path(root, raw);
-        }
+    for path in paths {
+        refs.record_path(root, path);
     }
     refs
 }
@@ -336,7 +528,11 @@ fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
             let Some(config) = instance.get(key).and_then(Value::as_object) else {
                 continue;
             };
-            for value in config.values().filter_map(Value::as_str) {
+            for (name, value) in config {
+                let Some(value) = value.as_str() else {
+                    continue;
+                };
+                refs.record_selection(name, value);
                 for segment in value.split(':') {
                     refs.record_path(root, segment);
                 }
@@ -346,8 +542,17 @@ fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
     refs
 }
 
-fn refs_from_incus_at(socket: &Path, root: &Path) -> Result<RuntimeRefs, String> {
+/// What Incus containers name. A node without Incus has none; one whose Incus folder exists without its socket (the
+/// daemon is down) cannot be read, so it fails closed.
+fn refs_from_incus_at(socket: &Path, incus_dir: &Path, root: &Path) -> Result<RuntimeRefs, String> {
     if !socket.exists() {
+        if incus_dir.exists() {
+            return Err(format!(
+                "{} exists but the incus socket {} does not",
+                incus_dir.display(),
+                socket.display()
+            ));
+        }
         return Ok(RuntimeRefs::default());
     }
     let Some(socket_str) = socket.to_str() else {
@@ -366,37 +571,179 @@ fn refs_from_incus_at(socket: &Path, root: &Path) -> Result<RuntimeRefs, String>
     Ok(refs_from_instances_json(root, instances))
 }
 
-fn linked_vp_home_id(version_dir: &Path) -> Option<String> {
-    let target = fs::read_link(version_dir.join("vite-plus-home")).ok()?;
+/// The name of the entry a link in the same folder points at (`8.5.13` for `php/8.5 -> 8.5.13`).
+fn sibling_target(link: &Path) -> Option<String> {
+    let target = fs::read_link(link).ok()?;
+    let mut components = target.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) => name.to_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// The Vite+ home a view or the root's `vite-plus-home` link names (`.../vite-plus/<id>`).
+fn linked_vp_home_id(link: &Path) -> Option<String> {
+    let target = fs::read_link(link).ok()?;
     if target.parent()?.file_name()?.to_str()? != "vite-plus" {
         return None;
     }
     target.file_name()?.to_str().map(str::to_owned)
 }
 
-fn prune_runtime_tree(
-    root: &Path,
-    current: &str,
-    current_vp_home_id: &str,
-    refs: &RuntimeRefs,
-) -> bool {
-    let mut keep_versions = refs.versions.clone();
-    keep_versions.insert(current.to_owned());
-    if let Ok(target) = fs::read_link(root.join("current"))
-        && let Some(name) = target.file_name().and_then(|s| s.to_str())
-    {
-        keep_versions.insert(name.to_owned());
-    }
+/// The Node.js versions a Vite+ home's bundled Node links to (`js_runtime/node/<v> -> ../../../../node/<v>`).
+fn linked_node_versions(vp_home: &Path) -> BTreeSet<String> {
+    fs::read_dir(vp_home.join("js_runtime/node"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let target = fs::read_link(entry.ok()?.path()).ok()?;
+            if target.parent()?.file_name()?.to_str()? != "node" {
+                return None;
+            }
+            target.file_name()?.to_str().map(str::to_owned)
+        })
+        .collect()
+}
 
+/// A version folder's name: three or four dot-separated decimal parts (`8.5.13`, `2026.11.22.0`).
+fn is_release(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('.').collect();
+    (3..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The entries of a tool folder, by kind. Never follows a link.
+#[derive(Default)]
+struct Entries {
+    /// Minor links (`8.5`) and the sibling each points at.
+    minor_links: BTreeMap<String, Option<String>>,
+    /// Version folders (`8.5.13`).
+    releases: BTreeSet<String>,
+    /// `current`'s sibling target, when `current` is a link.
+    current: Option<String>,
+}
+
+fn read_entries(dir: &Path) -> Option<Entries> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "failed to read runtime folder for pruning");
+            return None;
+        }
+    };
+    let mut out = Entries::default();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "failed reading runtime folder entry");
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if name == "current" {
+                out.current = sibling_target(&path);
+            } else if orbit_proto::runtimes::is_minor(&name) {
+                out.minor_links.insert(name, sibling_target(&path));
+            }
+        } else if meta.is_dir() && is_release(&name) {
+            out.releases.insert(name);
+        }
+    }
+    Some(out)
+}
+
+fn remove_link(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "pruned unserved runtime link");
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to prune runtime link");
+            false
+        }
+    }
+}
+
+fn remove_tree(path: &Path) -> bool {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "pruned unused runtime folder");
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to prune runtime folder");
+            false
+        }
+    }
+}
+
+/// Prunes one tool folder. Keeps the `desired` minor links and versions, `current` and its target, every name in
+/// `refs`, every version in `extra`, and the version each kept minor link points at. A link that is no minor and a
+/// folder that is no version are never touched.
+fn prune_tool(
+    dir: &Path,
+    desired: &BTreeMap<String, String>,
+    refs: &BTreeSet<String>,
+    extra: &BTreeSet<String>,
+) -> bool {
+    let Some(entries) = read_entries(dir) else {
+        return false;
+    };
+    let mut keep_links: BTreeSet<&String> = desired.keys().collect();
+    keep_links.extend(entries.minor_links.keys().filter(|m| refs.contains(*m)));
+    if let Some(current) = &entries.current {
+        keep_links.extend(entries.minor_links.keys().filter(|m| *m == current));
+    }
+    let mut keep_releases: BTreeSet<String> = desired.values().cloned().collect();
+    keep_releases.extend(refs.iter().cloned());
+    keep_releases.extend(extra.iter().cloned());
+    keep_releases.extend(entries.current.clone());
+    for (minor, target) in &entries.minor_links {
+        if keep_links.contains(minor) {
+            keep_releases.extend(target.clone());
+        }
+    }
     let mut changed = false;
-    let mut retained_dirs = Vec::new();
+    for minor in entries.minor_links.keys() {
+        if !keep_links.contains(minor) {
+            changed |= remove_link(&dir.join(minor));
+        }
+    }
+    for release in &entries.releases {
+        if !keep_releases.contains(release) {
+            changed |= remove_tree(&dir.join(release));
+        }
+    }
+    changed
+}
+
+fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
+    let mut changed = false;
+
+    // Views and the earlier layout's whole versions: the view, `current`'s target and what is still used.
+    let mut keep_views = refs.views.clone();
+    keep_views.insert(keep.view.clone());
+    keep_views.extend(sibling_target(&root.join("current")));
+    let mut retained_views = Vec::new();
     match fs::read_dir(root) {
         Ok(entries) => {
             for entry in entries {
                 let entry = match entry {
                     Ok(e) => e,
                     Err(error) => {
-                        tracing::warn!(root = %root.display(), error = %error, "failed reading runtime directory entry");
+                        tracing::warn!(root = %root.display(), %error, "failed reading runtime directory entry");
                         continue;
                     }
                 };
@@ -411,38 +758,27 @@ fn prune_runtime_tree(
                 if !meta.is_dir() {
                     continue;
                 }
-                if keep_versions.contains(&name) {
-                    retained_dirs.push(path);
-                    continue;
-                }
-                match fs::remove_dir_all(&path) {
-                    Ok(()) => {
-                        tracing::info!(version = %name, path = %path.display(), "pruned superseded runtime version");
-                        changed = true;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        tracing::warn!(version = %name, path = %path.display(), error = %error, "failed to prune superseded runtime version");
-                        retained_dirs.push(path);
-                    }
+                if keep_views.contains(&name) || !remove_tree(&path) {
+                    retained_views.push(path);
+                } else {
+                    changed = true;
                 }
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
         Err(error) => {
-            tracing::warn!(root = %root.display(), error = %error, "failed to read runtime root for pruning");
+            tracing::warn!(root = %root.display(), %error, "failed to read runtime root for pruning");
             return false;
         }
     }
 
+    // Vite+ homes: the current one, the root link's, each retained view's, and what is still used.
     let mut keep_vp_ids = refs.vp_home_ids.clone();
-    keep_vp_ids.insert(current_vp_home_id.to_owned());
-    for dir in &retained_dirs {
-        if let Some(id) = linked_vp_home_id(dir) {
-            keep_vp_ids.insert(id);
-        }
+    keep_vp_ids.insert(keep.vp_home_id.clone());
+    keep_vp_ids.extend(linked_vp_home_id(&root.join("vite-plus-home")));
+    for dir in &retained_views {
+        keep_vp_ids.extend(linked_vp_home_id(&dir.join("vite-plus-home")));
     }
-
     let vp_root = root.join("vite-plus");
     match fs::read_dir(&vp_root) {
         Ok(entries) => {
@@ -450,7 +786,7 @@ fn prune_runtime_tree(
                 let entry = match entry {
                     Ok(e) => e,
                     Err(error) => {
-                        tracing::warn!(root = %vp_root.display(), error = %error, "failed reading vite-plus directory entry");
+                        tracing::warn!(root = %vp_root.display(), %error, "failed reading vite-plus directory entry");
                         continue;
                     }
                 };
@@ -459,30 +795,34 @@ fn prune_runtime_tree(
                     continue;
                 }
                 let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_dir() {
-                    continue;
-                }
-                match fs::remove_dir_all(&path) {
-                    Ok(()) => {
-                        tracing::info!(id = %name, path = %path.display(), "pruned superseded vite-plus home");
-                        changed = true;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        tracing::warn!(id = %name, path = %path.display(), error = %error, "failed to prune superseded vite-plus home");
-                    }
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    changed |= remove_tree(&path);
                 }
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            tracing::warn!(root = %vp_root.display(), error = %error, "failed to read vite-plus root for pruning");
+            tracing::warn!(root = %vp_root.display(), %error, "failed to read vite-plus root for pruning");
         }
     }
+    // The Node.js each kept Vite+ home links its bundled Node to.
+    let home_nodes: BTreeSet<String> = keep_vp_ids
+        .iter()
+        .flat_map(|id| linked_node_versions(&vp_root.join(id)))
+        .collect();
 
+    let none = BTreeSet::new();
+    let single = |version: &str| BTreeMap::from([(String::new(), version.to_owned())]);
+    for (tool, desired, extra) in [
+        ("php", keep.php.clone(), &none),
+        ("bun", keep.bun.clone(), &none),
+        ("node", keep.node.clone(), &home_nodes),
+        ("composer", single(&keep.composer), &none),
+        ("phpactor", single(&keep.phpactor), &none),
+        ("vp", single(&keep.vp), &none),
+    ] {
+        changed |= prune_tool(&root.join(tool), &desired, &refs.tool(tool), extra);
+    }
     changed
 }
 
@@ -529,37 +869,32 @@ fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
     changed
 }
 
-/// Best-effort pruning of superseded runtime versions, unreferenced Vite+ homes, and stale cached
-/// downloads. Fails closed (skips pruning with a warning) if `/proc` or Incus instance references
-/// cannot be read so live versions are never deleted on inspection errors.
-pub(super) fn prune(
-    root: &Path,
-    current: &str,
-    cache_dir: &Path,
-    keep_cache_files: &[String],
-) -> Result<bool, String> {
+/// Best-effort pruning of what the runtime folder no longer serves: minor links and patches of minors the node no
+/// longer serves, superseded patches and tool versions, the earlier layout's whole versions, unreferenced Vite+ homes
+/// and stale cached downloads. Whatever a running process's executable (`/proc/<pid>/exe`) or any Incus container's
+/// configuration or disks name stays. Fails closed (skips pruning with a warning) if `/proc` or Incus instance
+/// references cannot be read, so a live runtime is never deleted on an inspection error. Never follows a link.
+pub(super) fn prune(root: &Path, cache_dir: &Path, keep: &Layout) -> Result<bool, String> {
     prune_with(
         root,
-        current,
-        &vite_plus_home_id(),
         cache_dir,
-        keep_cache_files,
+        keep,
         Path::new("/proc"),
         Path::new(orbit_incus::DEFAULT_SOCKET),
+        Path::new("/var/lib/incus"),
     )
 }
 
 fn prune_with(
     root: &Path,
-    current: &str,
-    current_vp_home_id: &str,
     cache_dir: &Path,
-    keep_cache_files: &[String],
+    keep: &Layout,
     proc_root: &Path,
     incus_socket: &Path,
+    incus_dir: &Path,
 ) -> Result<bool, String> {
-    let exes = match super::proc_exes(proc_root) {
-        Ok(exes) => exes,
+    let paths = match super::proc_paths(proc_root, root) {
+        Ok(paths) => paths,
         Err(error) => {
             tracing::warn!(
                 proc_root = %proc_root.display(),
@@ -569,7 +904,7 @@ fn prune_with(
             return Ok(false);
         }
     };
-    let incus_refs = match refs_from_incus_at(incus_socket, root) {
+    let incus_refs = match refs_from_incus_at(incus_socket, incus_dir, root) {
         Ok(refs) => refs,
         Err(error) => {
             tracing::warn!(
@@ -580,601 +915,12 @@ fn prune_with(
             return Ok(false);
         }
     };
-    let mut refs = refs_from_exes(root, &exes);
+    let mut refs = refs_from_processes(root, &paths);
     refs.extend(incus_refs);
-    let tree_changed = prune_runtime_tree(root, current, current_vp_home_id, &refs);
-    let keep: BTreeSet<String> = keep_cache_files.iter().cloned().collect();
-    let cache_changed = prune_cache_dir(cache_dir, &keep);
+    let tree_changed = prune_runtime_tree(root, keep, &refs);
+    let cache_changed = prune_cache_dir(cache_dir, &keep.cache_files);
     Ok(tree_changed || cache_changed)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-    use std::process::Command;
-
-    use super::*;
-    use crate::executor::roles::tests::settings;
-
-    #[test]
-    fn one_runtime_folder_follows_orbit_names() {
-        let s = settings("orbit-omega");
-        assert_eq!(root(&s), "/opt/orbit-omega-runtime");
-        assert_eq!(
-            vite_plus_home(&s),
-            format!("/opt/orbit-omega-runtime/vite-plus/{}", vite_plus_home_id())
-        );
-    }
-
-    /// The Vite+ home follows the `vp` release and Node alone: no lock file of our own goes into it.
-    #[test]
-    fn the_vite_plus_home_follows_the_vp_release_and_node() {
-        assert_eq!(
-            vite_plus_home_id(),
-            short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
-        );
-        assert!(!BUILD.contains("npm ci"), "the build must not run npm");
-        assert!(
-            !BUILD.contains("package-lock"),
-            "the build must not read a lock of ours"
-        );
-    }
-
-    #[test]
-    fn install_fetches_php_composer_node_vp_and_phpactor_then_flips_current() {
-        let s = settings("orbit");
-        let steps = install(&s);
-        assert_eq!(
-            steps[0],
-            Step::Packages(vec![
-                "ca-certificates".into(),
-                "curl".into(),
-                "xz-utils".into(),
-            ])
-        );
-        let fetched: Vec<&str> = steps
-            .iter()
-            .filter_map(|st| match st {
-                Step::Fetch { url, .. } => Some(url.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            fetched,
-            [
-                pins::STATIC_PHP.url,
-                pins::COMPOSER.url,
-                pins::NODE.url,
-                pins::VP_CLI.url,
-                PHPACTOR.url,
-            ]
-        );
-        assert!(
-            !steps.iter().any(|st| matches!(st, Step::File { .. })),
-            "no vendored file goes onto the node"
-        );
-        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 5) else {
-            panic!("{steps:?}")
-        };
-        assert_eq!(*name, "runtime-build");
-        assert_eq!(args[0], "/opt/orbit-runtime");
-        assert_eq!(args[1], version());
-        assert_eq!(args[3], pins::PHP_VERSION);
-        assert_eq!(args[6], pins::NODE_VERSION);
-        assert_eq!(args[8], pins::VITE_PLUS_VERSION);
-        assert_eq!(args[9], vite_plus_home_id());
-        // The agent lives in its own folder: a runtime version never carries it.
-        assert_eq!(args.len(), 10);
-        assert!(!args.iter().any(|a| a.contains("orbit-agent")), "{args:?}");
-        assert_eq!(
-            steps.get(steps.len() - 2),
-            Some(&Step::Link {
-                path: "/opt/orbit-runtime/current".into(),
-                target: version(),
-            })
-        );
-        assert_eq!(
-            steps.last(),
-            Some(&Step::RuntimePrune {
-                root: "/opt/orbit-runtime".into(),
-                current: version(),
-                cache_dir: "/var/cache/orbit/runtime-parts".into(),
-                keep_cache_files: current_cache_files(),
-            })
-        );
-    }
-
-    #[test]
-    fn phpactor_is_verified_in_the_runtime_version_before_it_becomes_current() {
-        let s = settings("orbit");
-        let steps = super::super::app_dev::install(&s);
-        let install = steps.iter().position(|step| {
-            matches!(step, Step::Fetch { url, sha256, dest }
-                if url.ends_with("/2026.11.22.0/phpactor.phar")
-                    && sha256 == "1ae84e18348754a94ad28b14d3ec341aded0d2c082be61e155bc33fc42690659"
-                    && dest == &format!("/opt/orbit-runtime/{}/phpactor/phpactor.phar", version()))
-        });
-        let publish = steps.iter().position(|step| {
-            matches!(step, Step::Link { path, target }
-                if path == "/opt/orbit-runtime/current" && target == &version())
-        });
-        assert!(
-            install
-                .zip(publish)
-                .is_some_and(|(install, publish)| install < publish)
-        );
-        assert_eq!(
-            phpactor(&s),
-            "/opt/orbit-runtime/current/phpactor/phpactor.phar"
-        );
-    }
-
-    #[test]
-    fn the_agent_folder_is_apart_from_the_runtime_folder() {
-        let s = settings("orbit-omega");
-        assert_eq!(s.agent_folder(), "/opt/orbit-omega-agent");
-        assert_ne!(s.agent_folder(), root(&s));
-    }
-
-    fn write_exec(path: &Path, content: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, content).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn a_runtime_with_missing_php_modules_cannot_be_published() {
-        struct BrokenPhp;
-        impl System for BrokenPhp {
-            fn exec(
-                &self,
-                _: u32,
-                argv: &[String],
-                _: Option<&[u8]>,
-            ) -> Result<orbit_host::Exit, String> {
-                assert_eq!(&argv[1..], ["-n", "-m"]);
-                Ok(orbit_host::Exit {
-                    code: Some(0),
-                    stdout: b"[PHP Modules]\nCore\nmbstring\n".to_vec(),
-                    stderr: Vec::new(),
-                })
-            }
-            fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
-                panic!("runtime verification must not change host state")
-            }
-            fn run_clean(&self, _: std::time::Duration, _: &[String]) -> Result<String, String> {
-                panic!("unexpected runtime verification command")
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        for path in [
-            format!("php/{}/bin/php", pins::PHP_VERSION),
-            format!("php/{}/bin/frankenphp", pins::PHP_VERSION),
-            "composer/composer.phar".into(),
-            "phpactor/phpactor.phar".into(),
-        ] {
-            let path = dir.path().join(path);
-            write_exec(&path, "fixture");
-        }
-        let error = verify_tree(dir.path(), &BrokenPhp).unwrap_err();
-        assert!(
-            error.starts_with("runtime PHP static module mismatch"),
-            "{error}"
-        );
-        assert!(error.contains("pdo_pgsql"));
-    }
-
-    #[test]
-    fn pinned_static_php_url_matches_definition() {
-        let build: PhpBuild = serde_json::from_str(PHP_DEFINITION).unwrap();
-        let release = build.versions.get(pins::PHP_VERSION).unwrap();
-        assert_eq!(pins::STATIC_PHP.url, release.url);
-    }
-
-    fn tar(args: &[&str], archive: &Path, dir: &Path, member: &str) {
-        assert!(
-            Command::new("tar")
-                .args(args)
-                .arg(archive)
-                .arg("-C")
-                .arg(dir)
-                .arg(member)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-
-    /// Runs `runtime-build.sh` with stubbed PHP, Composer, Node and vp archives. The stub `vp` does what `vp`'s own
-    /// setup does (installs `vite-plus` into `<home>/<version>` and links `bin/vp`), and records the Node version it
-    /// was asked to install with and its `HOME`. The stub `npm` fails, so any npm use fails the build.
-    #[test]
-    fn runtime_build_sets_up_vite_plus_with_vp_alone() {
-        let dir = std::env::temp_dir().join(format!("orbit-rt-build-{}", uuid::Uuid::new_v4()));
-        let src = dir.join("src");
-        let root = dir.join("opt/orbit-runtime");
-        let record = dir.join("vp-setup");
-        fs::create_dir_all(&src).unwrap();
-
-        let php_src = src.join("php");
-        write_exec(&php_src.join("bin/php"), "#!/bin/sh\necho php\n");
-        write_exec(
-            &php_src.join("bin/frankenphp"),
-            "#!/bin/sh\necho frankenphp\n",
-        );
-        let php_archive = dir.join("php.tar.gz");
-        tar(&["-czf"], &php_archive, &php_src, ".");
-
-        let composer = dir.join("composer.phar");
-        write_exec(&composer, "#!/bin/sh\necho composer\n");
-
-        let node_ver = pins::NODE_VERSION;
-        let node_src = src.join("node");
-        let node_bin = node_src.join(format!("node-v{node_ver}-linux-x64/bin"));
-        write_exec(
-            &node_bin.join("node"),
-            &format!("#!/bin/sh\necho v{node_ver}\n"),
-        );
-        write_exec(&node_bin.join("npm"), "#!/bin/sh\nexit 1\n");
-        write_exec(&node_bin.join("npx"), "#!/bin/sh\nexit 1\n");
-        let node_archive = dir.join("node.tar.xz");
-        tar(
-            &["-cJf"],
-            &node_archive,
-            &node_src,
-            &format!("node-v{node_ver}-linux-x64"),
-        );
-
-        let vp_ver = pins::VITE_PLUS_VERSION;
-        let vp_src = src.join("vp");
-        write_exec(
-            &vp_src.join("vp"),
-            &format!(
-                r#"#!/bin/sh
-set -eu
-if [ -n "${{VP_SELF_SETUP_SHELL:-}}" ]; then
-    printf '%s %s %s\n' "$VP_SETUP_NODE_VERSION" "$HOME" "${{VP_SELF_SETUP_NO_MODIFY_PATH:-}}" > {record}
-    mkdir -p "$VP_HOME/{vp_ver}/bin" "$VP_HOME/{vp_ver}/node_modules/vite-plus" "$VP_HOME/bin"
-    cp "$0" "$VP_HOME/{vp_ver}/bin/vp"
-    : > "$VP_HOME/{vp_ver}/bin/.vp-setup-complete"
-    printf '{{"name":"vite-plus"}}\n' > "$VP_HOME/{vp_ver}/node_modules/vite-plus/package.json"
-    ln -s {vp_ver} "$VP_HOME/current"
-    ln -s "$VP_HOME/current/bin/vp" "$VP_HOME/bin/vp"
-    exit 0
-fi
-case "$1 $2" in
-"env default")
-    printf '{{"defaultNodeVersion":"%s"}}\n' "$3" > "$VP_HOME/config.json"
-    ;;
-"env exec")
-    ver=$(sed -n 's/.*"defaultNodeVersion":"\([^"]*\)".*/\1/p' "$VP_HOME/config.json")
-    exec "$VP_HOME/js_runtime/node/$ver/bin/$3" "$4"
-    ;;
-*) echo "vp $*" ;;
-esac
-"#,
-                record = record.display()
-            ),
-        );
-        let vp_archive = dir.join("vp.tar.gz");
-        tar(&["-czf"], &vp_archive, &vp_src, "vp");
-
-        let ver = version();
-        let home_id = vite_plus_home_id();
-        let run = || {
-            Command::new("sh")
-                .args(["-c", BUILD, "sh"])
-                .args([
-                    root.to_str().unwrap(),
-                    &ver,
-                    php_archive.to_str().unwrap(),
-                    pins::PHP_VERSION,
-                    composer.to_str().unwrap(),
-                    node_archive.to_str().unwrap(),
-                    node_ver,
-                    vp_archive.to_str().unwrap(),
-                    vp_ver,
-                    &home_id,
-                ])
-                .output()
-                .unwrap()
-        };
-
-        let out = run();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-
-        // vp's setup ran with the pinned Node, without touching the shell profile, in a scratch HOME it removed.
-        let recorded = fs::read_to_string(&record).unwrap();
-        let fields: Vec<&str> = recorded.split_whitespace().collect();
-        assert_eq!(fields[0], node_ver);
-        assert_eq!(fields[2], "1");
-        assert!(!Path::new(fields[1]).exists(), "scratch HOME stays");
-
-        std::os::unix::fs::symlink(&ver, root.join("current")).unwrap();
-        let current = root.join("current");
-        for bin in ["composer", "node", "npm", "npx", "vp"] {
-            let path = current.join("bin").join(bin);
-            let meta = fs::metadata(&path).unwrap_or_else(|e| panic!("missing {bin}: {e}"));
-            assert!(meta.is_file(), "{bin} must resolve to a regular file");
-            assert_ne!(
-                meta.permissions().mode() & 0o111,
-                0,
-                "{bin} must be executable"
-            );
-        }
-        assert!(
-            current
-                .join(format!("php/{}/bin/frankenphp", pins::PHP_VERSION))
-                .is_file()
-        );
-        assert_eq!(
-            fs::read_link(current.join("bin/vp")).unwrap(),
-            Path::new("../vite-plus-home/bin/vp")
-        );
-        let vp_home = root.join("vite-plus").join(&home_id);
-        assert!(vp_home.join(".complete").is_file());
-        assert!(
-            vp_home
-                .join(format!("{vp_ver}/node_modules/vite-plus/package.json"))
-                .is_file()
-        );
-        assert!(
-            vp_home
-                .join(format!("js_runtime/node/{node_ver}/bin/node"))
-                .is_file()
-        );
-        assert!(
-            fs::read_to_string(vp_home.join("config.json"))
-                .unwrap()
-                .contains(node_ver)
-        );
-
-        // A second run reports unchanged.
-        let again = run();
-        assert!(again.status.success());
-        assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
-
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn prune_runtime_tree_keeps_current_referenced_linked_vp_homes_and_unrelated_dirs() {
-        assert!(super::super::is_lower_hex_12(&version()));
-        assert!(super::super::is_lower_hex_12(&vite_plus_home_id()));
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("opt/orbit-runtime");
-        let vp = root.join("vite-plus");
-        let cur_ver = "aaaaaaaaaaa1";
-        let ref_ver = "bbbbbbbbbbb2";
-        let old_ver = "ccccccccccc3";
-        let vp_cur = "11111111111a";
-        let vp_ref = "22222222222b";
-        let vp_old = "33333333333c";
-        let vp_direct = "44444444444d";
-
-        for d in [
-            cur_ver,
-            ref_ver,
-            old_ver,
-            ".stage",
-            "custom-notes",
-            "ABCDEF012345",
-            "short1",
-            "0123456789abcd",
-        ] {
-            fs::create_dir_all(root.join(d)).unwrap();
-        }
-        for d in [
-            vp_cur,
-            vp_ref,
-            vp_old,
-            vp_direct,
-            "custom-vp",
-            "ABCDEF012345",
-            "short",
-        ] {
-            fs::create_dir_all(vp.join(d)).unwrap();
-        }
-
-        std::os::unix::fs::symlink(cur_ver, root.join("current")).unwrap();
-        std::os::unix::fs::symlink(
-            vp.join(vp_cur),
-            root.join(format!("{cur_ver}/vite-plus-home")),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            format!("../vite-plus/{vp_ref}"),
-            root.join(format!("{ref_ver}/vite-plus-home")),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            vp.join(vp_old),
-            root.join(format!("{old_ver}/vite-plus-home")),
-        )
-        .unwrap();
-
-        let mut refs = RuntimeRefs::default();
-        refs.versions.insert(ref_ver.into());
-        refs.vp_home_ids.insert(vp_direct.into());
-
-        assert!(prune_runtime_tree(&root, cur_ver, vp_cur, &refs));
-        assert!(root.join(cur_ver).is_dir());
-        assert!(root.join(ref_ver).is_dir());
-        assert!(root.join(".stage").is_dir());
-        assert!(root.join("current").is_symlink());
-        assert!(!root.join(old_ver).exists());
-        // Unrelated or non-12-lower-hex directories must never be deleted.
-        for unrelated in ["custom-notes", "ABCDEF012345", "short1", "0123456789abcd"] {
-            assert!(root.join(unrelated).is_dir(), "{unrelated} must stay");
-        }
-
-        assert!(vp.join(vp_cur).is_dir());
-        assert!(vp.join(vp_ref).is_dir());
-        assert!(vp.join(vp_direct).is_dir());
-        assert!(!vp.join(vp_old).exists());
-        for unrelated in ["custom-vp", "ABCDEF012345", "short"] {
-            assert!(vp.join(unrelated).is_dir(), "vp/{unrelated} must stay");
-        }
-
-        // Second pass is a no-op.
-        assert!(!prune_runtime_tree(&root, cur_ver, vp_cur, &refs));
-    }
-
-    #[test]
-    fn runtime_prune_fails_closed_when_proc_or_incus_inspection_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("opt/orbit-runtime");
-        let cache_dir = dir.path().join("runtime-parts");
-        let cur_ver = "aaaaaaaaaaa1";
-        let old_ver = "ccccccccccc3";
-        fs::create_dir_all(root.join(cur_ver)).unwrap();
-        fs::create_dir_all(root.join(old_ver)).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(cache_dir.join("stale"), b"old").unwrap();
-
-        // 1. Unreadable/missing `/proc` skips pruning completely.
-        let missing_proc = dir.path().join("no-proc");
-        let absent_socket = dir.path().join("no-incus.sock");
-        assert_eq!(
-            prune_with(
-                &root,
-                cur_ver,
-                "11111111111a",
-                &cache_dir,
-                &[],
-                &missing_proc,
-                &absent_socket,
-            ),
-            Ok(false)
-        );
-        assert!(
-            root.join(old_ver).is_dir(),
-            "must not prune when /proc fails"
-        );
-        assert!(cache_dir.join("stale").is_file());
-
-        // 2. Incus socket present but query fails (404 / error) skips pruning completely.
-        let proc_dir = dir.path().join("proc");
-        fs::create_dir_all(&proc_dir).unwrap();
-        let fake = orbit_incus::fake::Fake::new();
-        assert_eq!(
-            prune_with(
-                &root,
-                cur_ver,
-                "11111111111a",
-                &cache_dir,
-                &[],
-                &proc_dir,
-                Path::new(&fake.socket()),
-            ),
-            Ok(false)
-        );
-        assert!(
-            root.join(old_ver).is_dir(),
-            "must not prune when incus query fails"
-        );
-
-        // 3. Incus returns malformed non-array JSON -> still fails closed.
-        fake.insert(
-            "/1.0/instances?all-projects=true&recursion=1",
-            serde_json::json!({"not": "an array"}),
-        );
-        assert_eq!(
-            prune_with(
-                &root,
-                cur_ver,
-                "11111111111a",
-                &cache_dir,
-                &[],
-                &proc_dir,
-                Path::new(&fake.socket()),
-            ),
-            Ok(false)
-        );
-        assert!(root.join(old_ver).is_dir());
-
-        // 4. Once both `/proc` and Incus succeed, unreferenced 12-hex old version is pruned.
-        fake.insert(
-            "/1.0/instances?all-projects=true&recursion=1",
-            serde_json::json!([]),
-        );
-        assert_eq!(
-            prune_with(
-                &root,
-                cur_ver,
-                "11111111111a",
-                &cache_dir,
-                &[],
-                &proc_dir,
-                Path::new(&fake.socket()),
-            ),
-            Ok(true)
-        );
-        assert!(!root.join(old_ver).exists());
-        assert!(root.join(cur_ver).is_dir());
-    }
-
-    #[test]
-    fn prune_cache_dir_removes_stale_files_and_keeps_directory_and_pins() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join("runtime-parts");
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(cache_dir.join("keep-sha"), b"ok").unwrap();
-        fs::write(cache_dir.join("stale-sha"), b"old").unwrap();
-
-        let keep = BTreeSet::from(["keep-sha".to_owned()]);
-        assert!(prune_cache_dir(&cache_dir, &keep));
-        assert!(cache_dir.is_dir());
-        assert!(cache_dir.join("keep-sha").is_file());
-        assert!(!cache_dir.join("stale-sha").exists());
-        assert!(!prune_cache_dir(&cache_dir, &keep));
-    }
-
-    #[test]
-    fn refs_from_exes_and_instances_detect_pinned_versions_and_ignore_root_mount() {
-        let root = Path::new("/opt/orbit-runtime");
-        let exes = vec![
-            PathBuf::from("/opt/orbit-runtime/ver111/php/8.4/bin/frankenphp"),
-            PathBuf::from("/opt/orbit-runtime/vite-plus/vp111/1.10.0/bin/vp (deleted)"),
-            PathBuf::from("/opt/orbit-runtime/current/bin/node"),
-            PathBuf::from("/usr/bin/systemd"),
-        ];
-        let exe_refs = refs_from_exes(root, &exes);
-        assert_eq!(exe_refs.versions, BTreeSet::from(["ver111".to_owned()]));
-        assert_eq!(exe_refs.vp_home_ids, BTreeSet::from(["vp111".to_owned()]));
-
-        let instances = vec![
-            serde_json::json!({
-                "devices": {
-                    "runtime": {"type": "disk", "source": "/opt/orbit-runtime", "path": "/opt/orbit-runtime"}
-                },
-                "expanded_config": {
-                    "environment.PATH": "/opt/orbit-runtime/current/bin:/usr/bin",
-                    "environment.VP_HOME": "/var/lib/orbit/vite-plus-home"
-                }
-            }),
-            serde_json::json!({
-                "expanded_devices": {
-                    "pinned": {"type": "disk", "source": "/opt/orbit-runtime/ver222", "path": "/opt/orbit-runtime/ver222"}
-                },
-                "config": {
-                    "environment.VP_HOME": "/opt/orbit-runtime/vite-plus/vp222"
-                }
-            }),
-        ];
-        let incus_refs = refs_from_instances_json(root, &instances);
-        assert_eq!(incus_refs.versions, BTreeSet::from(["ver222".to_owned()]));
-        assert_eq!(incus_refs.vp_home_ids, BTreeSet::from(["vp222".to_owned()]));
-    }
-}
+mod tests;

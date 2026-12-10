@@ -214,6 +214,10 @@ pub struct Desired {
     /// The [`orbit_proto::pki::NodePki::digest`] the node should report, for a node that serves sites. A node whose
     /// reported `pki` differs needs its roles converged. `None` compares nothing.
     pub pki: Option<String>,
+    /// The [`orbit_proto::runtimes::NodeRuntimes::digest`] the node should report, for a node with an app role
+    /// ([`runtimes`]). A node whose reported `runtimes` differs needs its roles converged. `None` compares nothing, and
+    /// neither does an agent that reports no runtime set: it predates versioned runtimes and cannot serve one.
+    pub runtimes: Option<String>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
@@ -227,6 +231,7 @@ impl Default for Desired {
             tools: Vec::new(),
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
+            runtimes: None,
             fleet_root_ca: None,
             transport_ports: None,
         }
@@ -234,10 +239,11 @@ impl Default for Desired {
 }
 
 impl Desired {
-    /// Whether the node's reported role settings and PKI are the desired ones.
+    /// Whether the node's reported role settings, PKI and runtime set are the desired ones.
     fn settings_match(&self, s: &NodeState) -> bool {
         s.role_settings.as_deref() == Some(self.role_settings.as_str())
             && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
+            && runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
     }
 
     fn fleet_root_ca_hashes<'a>(
@@ -248,6 +254,37 @@ impl Desired {
         let expected = orbit_proto::pki::sha256_hex(self.fleet_root_ca.as_ref()?.as_bytes());
         Some((expected, actual))
     }
+}
+
+/// Whether a node that reports runtime set digest `reported` serves `desired`. Nothing desired, or an agent that reports
+/// no set (it predates versioned runtimes), compares nothing.
+pub fn runtimes_match(desired: Option<&str>, reported: Option<&str>) -> bool {
+    match (desired, reported) {
+        (Some(desired), Some(reported)) => desired == reported,
+        _ => true,
+    }
+}
+
+/// The roles whose install serves Instances, and so the node's PHP and Bun minors.
+pub const APP_ROLES: [&str; 2] = ["app-dev", "app-prod"];
+
+/// The PHP and Bun minors `node` should serve, when it holds an app role that is not being removed: the default PHP
+/// minor and every minor its Instances run ([`db::instances::node_runtimes`]). `role.add` and `node.converge` send it,
+/// and drift compares its digest.
+pub async fn runtimes(node: &db::Node) -> db::Result<Option<orbit_proto::runtimes::NodeRuntimes>> {
+    let app = node
+        .roles
+        .iter()
+        .any(|r| r.status != "removing" && APP_ROLES.contains(&r.role.as_str()));
+    if !app {
+        return Ok(None);
+    }
+    db::instances::node_runtimes(&node.name).await.map(Some)
+}
+
+/// The digest of [`runtimes`], as [`Desired::runtimes`] compares it.
+pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
+    Ok(runtimes(node).await?.map(|r| r.digest()))
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
@@ -263,6 +300,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         tools: desired_tools(tools),
         role_settings: node.settings.digest(),
         pki: None,
+        runtimes: None,
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
     }
@@ -628,6 +666,7 @@ mod tests {
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
+            runtimes: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -781,6 +820,44 @@ mod tests {
         // A node that serves no sites is not compared.
         desired.pki = None;
         state.pki = None;
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+    }
+
+    #[test]
+    fn a_node_serving_other_runtimes_converges_its_roles_and_an_equal_set_does_not() {
+        use orbit_proto::runtimes::{NodeRuntimes, Selection};
+        let wanted = NodeRuntimes::serving(&[Selection {
+            php: Some("8.5".into()),
+            bun: Some(orbit_proto::runtimes::bun().default.into()),
+        }]);
+        let mut desired = Desired {
+            roles: vec!["websocket".into()],
+            runtimes: Some(wanted.digest()),
+            ..Default::default()
+        };
+        let mut state = observed();
+        // An agent that serves another set drifts.
+        state.runtimes = Some(NodeRuntimes::default().digest());
+        assert_eq!(
+            plan(&desired, Some(&state), None, false).roles,
+            ["websocket"]
+        );
+        assert!(!items(&desired, Some(&state))[0].matches);
+        // An agent that reports no set predates versioned runtimes: converging cannot change it, so it does not drift.
+        state.runtimes = None;
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        // The same set, however it was summed, matches: no false drift.
+        state.runtimes = Some(
+            NodeRuntimes::serving(&[Selection {
+                php: None,
+                bun: Some(orbit_proto::runtimes::bun().default.into()),
+            }])
+            .digest(),
+        );
+        assert!(plan(&desired, Some(&state), None, false).is_empty());
+        // A node without an app role is not compared.
+        desired.runtimes = None;
+        state.runtimes = None;
         assert!(plan(&desired, Some(&state), None, false).is_empty());
     }
 

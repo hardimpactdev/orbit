@@ -69,6 +69,73 @@ impl Target {
     }
 }
 
+/// Converges `node`'s app roles when the PHP and Bun minors it last reported differ from the ones its Instances run
+/// ([`crate::converge::runtimes`]) and `arriving` runs, so an Instance create, deploy or transfer finds every minor it
+/// selects. A node that reports the same set, or holds no app role, gets nothing.
+pub fn converge_runtimes<'a>(
+    state: &'a AppState,
+    node: &'a str,
+    arriving: Option<&'a orbit_proto::runtimes::Selection>,
+) -> futures::future::BoxFuture<'a, JobResult> {
+    Box::pin(async move {
+        let Some(n) = db::get_node(node).await.map_err(db_err)? else {
+            return Err("node was removed".into());
+        };
+        let Some(mut runtimes) = crate::converge::runtimes(&n).await.map_err(db_err)? else {
+            return Ok(json!({"runtimes": "unchanged"}));
+        };
+        if let Some(arriving) = arriving {
+            runtimes.add(arriving);
+        }
+        let digest = runtimes.digest();
+        if !needs_runtime_converge(state.node_states.fresh(node, Utc::now()).as_ref(), &digest) {
+            return Ok(json!({"runtimes": "unchanged"}));
+        }
+        let roles: Vec<String> = n
+            .roles
+            .iter()
+            .filter(|r| {
+                r.status != "removing" && crate::converge::APP_ROLES.contains(&r.role.as_str())
+            })
+            .map(|r| r.role.clone())
+            .collect();
+        let scope = roles.clone();
+        let target = Target::of(&n, Some(&scope));
+        let mut params = role_params(&target, &roles, false, &state.domain_suffix, None).await?;
+        params["runtimes"] = json!(runtimes);
+        let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
+        if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
+            && fresh.node == node
+        {
+            state.node_states.record_receipt(fresh, Utc::now());
+        }
+        for role in &roles {
+            let outcome = &res["roles"][role];
+            if outcome["status"] == "failed" {
+                return Err(JobError::from_parts(
+                    format!(
+                        "role {role}: {}",
+                        outcome["error"].as_str().unwrap_or("failed")
+                    ),
+                    outcome["error_code"].as_str().map(str::to_owned),
+                    None,
+                ));
+            }
+        }
+        Ok(json!({"runtimes": "converged", "roles": res["roles"]}))
+    })
+}
+
+/// Whether a node must converge its runtime set before an Instance names a minor: only when it reports a runtime set
+/// digest and that digest differs from `digest`. Other role drift never triggers it (a layout change after an agent
+/// upgrade runs with a deliberate `node:converge`, and the agent refuses a selection it does not serve). A node without a
+/// fresh report, or whose agent reports no set (it predates versioned runtimes), is left alone.
+fn needs_runtime_converge(report: Option<&NodeState>, digest: &str) -> bool {
+    report
+        .and_then(|r| r.runtimes.as_deref())
+        .is_some_and(|reported| reported != digest)
+}
+
 /// Whether a node's work changes its agent Tool.
 fn changes_agent(work: &Plan) -> bool {
     work.tools
@@ -301,6 +368,9 @@ async fn prepare(
         pki: node_pki(&node, &state.domain_suffix)
             .await?
             .map(|p| p.digest()),
+        runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
+            .await
+            .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
@@ -498,6 +568,12 @@ pub(crate) async fn role_params(
     }
     if let Some(pki) = node_pki(&node, domain).await? {
         params["pki"] = json!(pki);
+    }
+    if let Some(runtimes) = orbit_gateway_core::converge::runtimes(&node)
+        .await
+        .map_err(db_err)?
+    {
+        params["runtimes"] = json!(runtimes);
     }
     let db_servers = db::databases::list_servers_on_node(&target.node)
         .await
@@ -755,4 +831,39 @@ async fn record_roles(
         set_role_status(&target.node, role, before, status).await?;
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_runtime_converge;
+    use orbit_proto::state::NodeState;
+    use serde_json::json;
+
+    fn report(runtimes: Option<&str>, app_dev_in_sync: bool) -> NodeState {
+        let applied = if app_dev_in_sync { "p" } else { "q" };
+        serde_json::from_value(json!({
+            "node": "n1", "observed_at": chrono::Utc::now(), "tools": {}, "settings": "s",
+            "roles": {"app-dev": {"planned": "p", "applied": applied, "drift": ["service orbit-proxy.service"]}},
+            "runtimes": runtimes,
+        }))
+        .unwrap()
+    }
+
+    /// Only a differing runtime set converges before an Instance create, deploy or transfer: unrelated role drift, such
+    /// as the layout change after an agent upgrade, waits for a deliberate `node:converge`.
+    #[test]
+    fn only_a_differing_runtime_set_converges_before_an_instance_order() {
+        assert!(!needs_runtime_converge(
+            Some(&report(Some("d"), false)),
+            "d"
+        ));
+        assert!(!needs_runtime_converge(Some(&report(Some("d"), true)), "d"));
+        assert!(needs_runtime_converge(
+            Some(&report(Some("old"), true)),
+            "d"
+        ));
+        // An agent that reports no set predates versioned runtimes, and a node without a fresh report is left alone.
+        assert!(!needs_runtime_converge(Some(&report(None, false)), "d"));
+        assert!(!needs_runtime_converge(None, "d"));
+    }
 }

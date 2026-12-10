@@ -7,15 +7,26 @@ packages:
       CADDY_DEB:
         url: https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.deb
         sha256: bbea4aeaadc86b233c168cc33bad9daa1cbce756dc08949b783b45398f8e65cb
-  # The static glibc PHP build includes mbregex and FrankenPHP.
-  # The runtime directory uses the PHP minor version from orbit-proto.
+  # The static glibc PHP builds include mbregex and FrankenPHP, one per pinned minor.
+  # A node installs only the minors its Instances select, plus the default, under php/<patch> with php/<minor> linked.
   php:
     proofs: [app-roles, php-runtime]
-    version: "8.5.13"
-    artifacts:
-      STATIC_PHP:
+    default: "8.5"
+    minors:
+      "8.5":
+        version: "8.5.13"
         url: https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
         sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57
+  # Official Bun releases, one per pinned minor. A node installs only the minors its Instances select, under bun/<patch>.
+  # The baseline build runs on x86-64 CPUs without AVX2, such as older KVM CPU models; its digest is upstream's SHASUMS256.
+  bun:
+    proofs: [js-deploy]
+    default: "1.4"
+    minors:
+      "1.4":
+        version: "1.4.5"
+        url: https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip
+        sha256: dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463
   # Composer, Node and Vite+ come from the instances.runtime pins in Orbit’s previous Core YAML.
   composer:
     proofs: [app-roles, php-runtime]

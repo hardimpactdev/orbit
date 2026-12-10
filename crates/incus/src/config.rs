@@ -78,7 +78,7 @@ pub fn config_ensure(input: &Input) -> Result<u32, Failure> {
 
 /// Admitted keys for [`config_ensure`]: the Instance keys, the restricted-guest marker, and the
 /// release identity keys (`user.orbit.release.*`), each checked against its strict grammar.
-fn admitted(key: &str, value: &str) -> bool {
+pub fn admitted(key: &str, value: &str) -> bool {
     crate::instance::admitted(key, value)
         || (key == "user.orbit.restricted_guest" && value == "true")
         || release_key(key, value)
@@ -388,5 +388,26 @@ mod tests {
         )
         .expect_err("field");
         assert_eq!(error.code, "incus.input_invalid");
+    }
+
+    #[test]
+    fn the_runtime_path_and_minors_follow_their_grammar() {
+        for (key, value, ok) in [
+            (
+                "environment.PATH",
+                "/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bin:/usr/bin",
+                true,
+            ),
+            ("environment.PATH", "/usr/bin:relative", false),
+            ("environment.PATH", "/usr/bin:/a b", false),
+            ("environment.PATH", "/usr/bin;rm", false),
+            ("user.orbit.runtime.php", "8.5", true),
+            ("user.orbit.runtime.bun", "off", true),
+            ("user.orbit.runtime.php", "8.5.13", false),
+            ("user.orbit.runtime.bun", "", false),
+            ("user.orbit.runtime.other", "8.5", false),
+        ] {
+            assert_eq!(admitted(key, value), ok, "{key}={value}");
+        }
     }
 }

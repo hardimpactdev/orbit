@@ -366,8 +366,32 @@ pub(crate) fn admitted(key: &str, value: &str) -> bool {
         // checks it on the copy itself.
         "security.idmap.isolated" => value == "true",
         "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
+        "environment.PATH" => search_path(value),
+        // The PHP and Bun minors an Orbit Instance runs with, or `off`.
+        "user.orbit.runtime.php" | "user.orbit.runtime.bun" => runtime_minor(value),
         _ => false,
     }
+}
+
+/// A search path: absolute folders separated by colons, without white space, control bytes or shell syntax.
+pub(crate) fn search_path(value: &str) -> bool {
+    value.len() <= 4096
+        && value.split(':').all(|part| {
+            part.starts_with('/')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"./-_+".contains(&byte))
+        })
+}
+
+/// `off`, or a `major.minor` version of up to four digits each.
+fn runtime_minor(value: &str) -> bool {
+    value == "off"
+        || value.split_once('.').is_some_and(|(major, minor)| {
+            [major, minor].iter().all(|part| {
+                (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
 }
 
 /// A positive whole number without a leading zero, at most nine digits.

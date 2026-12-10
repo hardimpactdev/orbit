@@ -761,6 +761,25 @@ pub async fn require_online(
 }
 
 /// Sends one action to a node over NATS and returns its output.
+/// Makes `node` serve the PHP and Bun minors its Instances run before an Instance create or deploy sends a selection:
+/// converges the node's app roles when the runtime set it reports differs ([`crate::state::ConvergeRuntimes`]).
+pub async fn ensure_runtimes(state: &AppState, node: &str) -> Result<(), JobError> {
+    ensure_runtimes_for(state, node, None).await
+}
+
+/// [`ensure_runtimes`], also serving `arriving`: the selection of an Instance whose records move to `node` only after
+/// the node holds its container (a transfer's destination).
+pub async fn ensure_runtimes_for(
+    state: &AppState,
+    node: &str,
+    arriving: Option<&orbit_proto::runtimes::Selection>,
+) -> Result<(), JobError> {
+    match state.hooks.converge_runtimes {
+        Some(converge) => converge(state, node, arriving).await.map(drop),
+        None => Ok(()),
+    }
+}
+
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
     send_order(state, node, kind, params, order_id(kind, None)).await
 }

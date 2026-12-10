@@ -492,7 +492,10 @@ fn instance_host_drift(
                 }
                 None => true,
             };
-            proxy_ok && cache_ok
+            // Every container, development and production, mounts the runtime folder read-only without an idmap.
+            let runtime_ok = prof.devices.get(super::instances::RUNTIME_DEVICE)
+                == Some(&super::instances::runtime_device(&host.runtime));
+            proxy_ok && cache_ok && runtime_ok
         });
         if !profile_ok {
             drifted.push(format!("profile {}/default", host.project));
@@ -980,7 +983,11 @@ mod tests {
                         ),
                     ]
                     .into(),
-                    devices: BTreeMap::new(),
+                    devices: [(
+                        roles::instances::RUNTIME_DEVICE.to_owned(),
+                        roles::instances::runtime_device(&host.runtime),
+                    )]
+                    .into(),
                 },
             )]
             .into(),
@@ -1080,6 +1087,29 @@ mod tests {
             instance_host_drift(&prod_host, &prod_facts, &unit_dir_str, &user, &group),
             Vec::<String>::new()
         );
+        // A release host whose default profile does not yet mount the shared runtime read-only (one that baked the
+        // runtime into its image) drifts, so a converge moves its containers onto the shared mount.
+        for stale in [
+            None,
+            Some(BTreeMap::from([
+                ("type".to_owned(), "disk".to_owned()),
+                ("source".to_owned(), prod_host.runtime.clone()),
+                ("path".to_owned(), prod_host.runtime.clone()),
+                ("readonly".to_owned(), "true".to_owned()),
+                ("security.shifted".to_owned(), "true".to_owned()),
+            ])),
+        ] {
+            let mut baked = prod_facts.clone();
+            let devices = &mut baked.profiles.get_mut(&prod_host.project).unwrap().devices;
+            match stale {
+                None => devices.remove(roles::instances::RUNTIME_DEVICE),
+                Some(device) => devices.insert(roles::instances::RUNTIME_DEVICE.to_owned(), device),
+            };
+            assert_eq!(
+                instance_host_drift(&prod_host, &baked, &unit_dir_str, &user, &group),
+                vec![format!("profile {}/default", prod_host.project)]
+            );
+        }
         let mut no_swap = prod_facts.clone();
         no_swap.swap_active = Some(false);
         assert_eq!(

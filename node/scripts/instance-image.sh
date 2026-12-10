@@ -4,16 +4,13 @@
 # The build container has no DNS of its own, like every Instance container. It reaches the package archive through the
 # egress proxy that the project's default profile gives every `incus exec` session (ORBIT_INSTANCE_PROXY); the proxy
 # resolves the names.
-# A production image carries the runtime: the node's `<runtime>/<version>` and its Vite+ home are copied in, and the
-# image's own `<runtime>/current` points at that version, so a release keeps it whatever the node converges to later.
-# The version is part of the digest. A development image carries none: its containers mount the node's folder.
+# No image carries the runtime: development and production containers mount the node's runtime folder read-only.
 # The prepare script installs the Fleet Root CA; its SHA-256 is part of the digest too, so a new root is a new image.
-# Args: project stable-alias stock prepare-script runtime version vite-plus-home fleet-root-sha256, runtime, version and
-# vite-plus-home empty for development.
+# Args: project stable-alias stock prepare-script fleet-root-sha256.
 # Prints `changed` or `unchanged`.
 set -eu
-project=$1 stable=$2 stock=$3 prepare=$4 runtime=${5:-} version=${6:-} vp_home=${7:-} fleet_root=${8:-}
-alias="$stable-$(printf '%s\n%s\n%s\n%s' "$stock" "$prepare" "$version" "$fleet_root" | sha256sum | cut -c1-12)"
+project=$1 stable=$2 stock=$3 prepare=$4 fleet_root=${5:-}
+alias="$stable-$(printf '%s\n%s\n%s' "$stock" "$prepare" "$fleet_root" | sha256sum | cut -c1-12)"
 changed=unchanged
 fingerprint() { incus image info "$1" --project "$project" 2>/dev/null | awk '/^Fingerprint:/ { print $2 }'; }
 if [ -z "$(fingerprint "$alias")" ]; then
@@ -35,11 +32,6 @@ if [ -z "$(fingerprint "$alias")" ]; then
 		fi
 		sleep 2
 	done
-	if [ -n "$runtime" ]; then
-		tar -C / -cf - "${runtime#/}/$version" "${vp_home#/}" | in_build tar -xf - -C / ||
-			fail "the runtime $version could not be copied into the image"
-		in_build ln -sfn "$version" "$runtime/current" || fail "the image's runtime link could not be set"
-	fi
 	in_build sh -c "$prepare" >/dev/null || fail "the image prepare script failed"
 	incus stop --project "$project" "$build" >/dev/null
 	# The build container has booted, so it holds a machine-id, and every container of the image would share it. systemd

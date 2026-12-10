@@ -75,6 +75,54 @@ async fn project_mail_policy_round_trips_and_rejects_invalid_values(app: Applica
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn project_runtime_minors_default_validate_and_clear(app: Application) {
+    let s = state(&app).await;
+    let bun = orbit_proto::runtimes::bun().default;
+    // A Project runs the default PHP minor and no Bun unless it names others.
+    let (status, created) = create(&s, laravel("orbit")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["php_version"], "8.5");
+    assert_eq!(created["data"]["bun_version"], Value::Null);
+    // A retry that omits the minors matches whatever is stored.
+    let (status, _) = patch(&s, "orbit", json!({"bun_version": bun})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(create(&s, laravel("orbit")).await.0, StatusCode::OK);
+
+    // Minors that Core YAML does not pin are refused per field.
+    let mut unpinned = laravel("shop");
+    unpinned["php_version"] = json!("7.4");
+    unpinned["bun_version"] = json!("0.1");
+    let (status, refused) = create(&s, unpinned).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(code(&refused), "validation.failed");
+    for field in ["php_version", "bun_version"] {
+        assert!(refused["error"]["details"][field].is_array(), "{refused}");
+    }
+    let (status, refused) = patch(&s, "orbit", json!({"php_version": 8.5})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    // `null` means the Project needs no PHP; show reads back what update stored.
+    let mut js = laravel("site");
+    js["type"] = json!("node-package");
+    js["php_version"] = json!(null);
+    js["bun_version"] = json!(bun);
+    let (status, created) = create(&s, js).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["php_version"], Value::Null);
+    assert_eq!(created["data"]["bun_version"], bun);
+    let (status, updated) = patch(
+        &s,
+        "site",
+        json!({"php_version": "8.5", "bun_version": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (_, shown) = call(&s, Method::GET, &format!("{P}/site"), None).await;
+    assert_eq!(shown["data"]["php_version"], "8.5");
+    assert_eq!(shown["data"]["bun_version"], Value::Null);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn create_refuses_conflicts(app: Application) {
     let s = state(&app).await;
     assert_eq!(create(&s, laravel("orbit")).await.0, StatusCode::CREATED);

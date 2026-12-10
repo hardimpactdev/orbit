@@ -63,6 +63,8 @@ pub async fn instance_on(node: &str, slug: &str, kind: &str, status: &str) -> i6
         node: None,
         instructions: None,
         mail: orbit_proto::DevelopmentMail::default(),
+        php_version: Some("8.5".into()),
+        bun_version: None,
     };
     let p = crate::db::projects::insert_project(&f, Utc::now())
         .await
@@ -107,6 +109,65 @@ pub async fn settle(s: &TestState, op: &Value) {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("operation {id} did not end");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instance_runtime_overrides_validate_and_show_the_effective_minors(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "shop", "laravel-app").await;
+    let bun = orbit_proto::runtimes::bun().default;
+    // Unpinned minors are refused before anything is recorded.
+    let (status, refused) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "main", "php_version": "7.4", "bun_version": "9.9"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    for field in ["php_version", "bun_version"] {
+        assert!(refused["error"]["details"][field].is_array(), "{refused}");
+    }
+    // A create records the override; the Instance runs it over its Project's minors.
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "main", "bun_version": bun}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &body["data"]).await;
+    let (_, shown) = call(&s, Method::GET, &format!("{I}/{id}"), None).await;
+    let i = &shown["data"];
+    assert_eq!(i["php_version"], Value::Null);
+    assert_eq!(i["bun_version"], bun);
+    assert_eq!(i["runtime"], json!({"php": "8.5", "bun": bun}));
+    // The node serves the Instance's minors.
+    let served = idb::node_runtimes("dev").await.unwrap();
+    assert!(served.bun.contains(bun));
+
+    // An update clears the Bun override and refuses an unpinned PHP minor.
+    let path = format!("{I}/{id}");
+    let (status, refused) = call(
+        &s,
+        Method::PATCH,
+        &path,
+        Some(json!({"php_version": "5.6"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused["error"]["details"]["php_version"].is_array(),
+        "{refused}"
+    );
+    let (status, updated) =
+        call(&s, Method::PATCH, &path, Some(json!({"bun_version": null}))).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["bun_version"], Value::Null);
+    assert_eq!(
+        updated["data"]["runtime"],
+        json!({"php": "8.5", "bun": null})
+    );
+    assert!(idb::node_runtimes("dev").await.unwrap().bun.is_empty());
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -628,6 +689,8 @@ fn default_names_resolve() {
         node: None,
         instructions: None,
         mail: orbit_proto::DevelopmentMail::default(),
+        php_version: Some("8.5".into()),
+        bun_version: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };

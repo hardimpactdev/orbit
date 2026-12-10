@@ -373,6 +373,14 @@ async fn process_target(
 }
 
 /// FrankenPHP's root and application folder; none for a Project that serves no web.
+/// The PHP and Bun minors Instance `i` runs with: its overrides, else its Project's.
+pub async fn runtime_selection(i: &Instance) -> Result<orbit_proto::runtimes::Selection, JobError> {
+    idb::selection(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| "the Instance was removed".into())
+}
+
 pub fn web(i: &Instance, p: &Project) -> Value {
     serves_web(p).then(|| web_root(i, p)).flatten().map_or(
         Value::Null,
@@ -437,6 +445,9 @@ async fn create_phases(
                 seed_archive_on_node(state, &i.node, archive).await?;
             }
             let attachments = plan_attachments(state, &i, databases).await?;
+            // The node serves the Instance's PHP and Bun minors before the container records them.
+            let runtime = runtime_selection(&i).await?;
+            crate::operations::ensure_runtimes(state, &i.node).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
             let params = json!({
                 "instance_id": i.id,
@@ -458,6 +469,7 @@ async fn create_phases(
                 "agent_home_files": files,
                 "attachments": attachments.order,
                 "conn": conn,
+                "runtime": runtime,
             });
             let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
                 Ok(made) => made,
@@ -866,8 +878,12 @@ async fn deploy_default(
                 crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
                     .await?
                     .map(|t| t.token);
+            // A changed PHP or Bun minor takes effect with the deploy, once the node serves it.
+            let runtime = runtime_selection(&i).await?;
+            crate::operations::ensure_runtimes(state, &i.node).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, false).await?).await?;
             let params = json!({
+                "runtime": runtime,
                 "instance_id": i.id,
                 "instance_name": i.name,
                 "repository_url": p.repository_url,
@@ -1029,6 +1045,8 @@ mod tests {
             node: None,
             instructions: None,
             mail: orbit_proto::DevelopmentMail::default(),
+            php_version: Some("8.5".into()),
+            bun_version: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1063,6 +1081,8 @@ mod tests {
             auto_deploy: idb::AutoDeploy::default(),
             power: idb::power::AWAKE.into(),
             never_sleep: false,
+            php_version: None,
+            bun_version: None,
         }
     }
 

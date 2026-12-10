@@ -1,6 +1,7 @@
 //! Machine recipe and targeted proof selection for changes to its pins.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,18 @@ pub struct Artifact {
     pub sha256: String,
 }
 
+/// One pinned minor of a versioned runtime (`php`, `bun`): its patch release and download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Minor {
+    /// The patch release, such as `8.5.13`. Its `major.minor` is the key it is pinned under.
+    pub version: String,
+    /// Upstream artifact URL.
+    pub url: String,
+    /// Expected SHA-256 in hexadecimal.
+    pub sha256: String,
+}
+
 /// A package or group with its machine pins and associated proofs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +73,102 @@ pub struct Package {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Digest-pinned OCI reference, when this package is an image.
     pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The minor a node installs when nothing selects another, for a package pinned per minor.
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Pinned minors keyed by `major.minor`, for a runtime that nodes install side by side.
+    pub minors: BTreeMap<String, Minor>,
+}
+
+/// The pinned minors of one versioned runtime and its default minor.
+#[derive(Debug, Clone, Copy)]
+pub struct Catalog<'a> {
+    /// The minor installed when nothing selects another.
+    pub default: &'a str,
+    /// Every pinned minor, by `major.minor`.
+    pub minors: &'a BTreeMap<String, Minor>,
+}
+
+impl<'a> Catalog<'a> {
+    /// Whether `minor` is pinned.
+    #[must_use]
+    pub fn supports(&self, minor: &str) -> bool {
+        self.minors.contains_key(minor)
+    }
+
+    /// The pinned minors, newest first.
+    #[must_use]
+    pub fn names(&self) -> Vec<&'a str> {
+        let mut names: Vec<&'a str> = self.minors.keys().map(String::as_str).collect();
+        let number = |minor: &str| {
+            minor
+                .split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect::<Vec<_>>()
+        };
+        names.sort_by_key(|minor| std::cmp::Reverse(number(minor)));
+        names
+    }
+}
+
+/// Whether `minor` is `<major>.<minor>` in decimal digits.
+#[must_use]
+pub fn is_minor(minor: &str) -> bool {
+    minor.split_once('.').is_some_and(|(major, minor)| {
+        [major, minor].iter().all(|part| {
+            !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+/// The `major.minor` of a release version such as `8.5.13`.
+#[must_use]
+pub fn minor_of(version: &str) -> Option<&str> {
+    let mut parts = version.splitn(3, '.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(major) && digits(minor) && digits(patch))
+        .then(|| &version[..major.len() + 1 + minor.len()])
+}
+
+static RECIPE: LazyLock<Recipe> =
+    LazyLock::new(|| Recipe::parse(SOURCE).expect("the embedded Core YAML is valid"));
+
+/// The embedded machine recipe.
+///
+/// # Panics
+///
+/// Panics if the embedded Core YAML is invalid, which its tests rule out.
+#[must_use]
+pub fn recipe() -> &'static Recipe {
+    &RECIPE
+}
+
+/// The pinned PHP minors of the embedded recipe.
+///
+/// # Panics
+///
+/// Panics if the embedded Core YAML pins no PHP minors, which its tests rule out.
+#[must_use]
+pub fn php() -> Catalog<'static> {
+    recipe()
+        .catalog("php")
+        .expect("Core YAML pins PHP per minor")
+}
+
+/// The pinned Bun minors of the embedded recipe.
+///
+/// # Panics
+///
+/// Panics if the embedded Core YAML pins no Bun minors, which its tests rule out.
+#[must_use]
+pub fn bun() -> Catalog<'static> {
+    recipe()
+        .catalog("bun")
+        .expect("Core YAML pins Bun per minor")
 }
 
 /// The Core YAML machine recipe.
@@ -83,14 +192,47 @@ impl Recipe {
             ensure!(!package.proofs.is_empty(), "{name} has no targeted proofs");
             for (artifact, pin) in &package.artifacts {
                 ensure!(
-                    pin.url.starts_with("https://")
-                        && pin.sha256.len() == 64
-                        && pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    pinned(&pin.url, &pin.sha256),
                     "{name}.{artifact} requires an HTTPS URL and SHA-256 digest"
+                );
+            }
+            ensure!(
+                package.minors.is_empty() == package.default.is_none(),
+                "{name} pins minors only together with a default minor"
+            );
+            ensure!(
+                package.minors.is_empty()
+                    || (package.version.is_none() && package.artifacts.is_empty()),
+                "{name} pins either one version or per-minor releases"
+            );
+            for (minor, pin) in &package.minors {
+                ensure!(
+                    is_minor(minor) && minor_of(&pin.version) == Some(minor.as_str()),
+                    "{name}.minors.{minor} must pin a {minor}.<patch> release"
+                );
+                ensure!(
+                    pinned(&pin.url, &pin.sha256),
+                    "{name}.minors.{minor} requires an HTTPS URL and SHA-256 digest"
+                );
+            }
+            if let Some(default) = &package.default {
+                ensure!(
+                    package.minors.contains_key(default),
+                    "{name}.default {default} is not a pinned minor"
                 );
             }
         }
         Ok(recipe)
+    }
+
+    /// The pinned minors of `name`, when it is pinned per minor.
+    #[must_use]
+    pub fn catalog(&self, name: &str) -> Option<Catalog<'_>> {
+        let package = self.packages.get(name)?;
+        Some(Catalog {
+            default: package.default.as_deref()?,
+            minors: &package.minors,
+        })
     }
 
     /// Resolve changed package names to a deduplicated proof plan.
@@ -114,9 +256,15 @@ impl Recipe {
     }
 }
 
+fn pinned(url: &str, sha256: &str) -> bool {
+    url.starts_with("https://")
+        && sha256.len() == 64
+        && sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Proof, Recipe, SOURCE};
+    use super::{Proof, Recipe, SOURCE, is_minor, minor_of};
 
     #[test]
     fn resolves_single_package_with_baseline() {
@@ -169,5 +317,56 @@ mod tests {
         for source in ["packages: {caddy: {}}", "packages: {caddy: {proofs: []}}"] {
             assert!(Recipe::parse(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn php_and_bun_pin_a_default_minor_and_patch_releases() {
+        let php = super::php();
+        assert_eq!(php.default, "8.5");
+        assert_eq!(php.minors["8.5"].version, "8.5.13");
+        assert!(php.supports("8.5") && !php.supports("8.4"));
+        let bun = super::bun();
+        assert!(bun.supports(bun.default));
+        assert!(
+            bun.minors[bun.default]
+                .url
+                .ends_with("/bun-linux-x64-baseline.zip")
+        );
+        assert!(
+            bun.minors
+                .iter()
+                .all(|(minor, pin)| minor_of(&pin.version) == Some(minor.as_str()))
+        );
+    }
+
+    #[test]
+    fn minor_names_and_pins_are_validated() {
+        assert!(is_minor("8.5") && is_minor("24.24"));
+        for bad in ["8", "8.5.1", "8.x", ".5", "8.", "../8.5"] {
+            assert!(!is_minor(bad), "{bad}");
+        }
+        assert_eq!(minor_of("8.5.13"), Some("8.5"));
+        assert_eq!(minor_of("8.5"), None);
+        for (from, to) in [
+            // A minor key that does not match its release.
+            (
+                "\"8.5\":\n        version: \"8.5.13\"",
+                "\"8.4\":\n        version: \"8.5.13\"",
+            ),
+            // A default that is not pinned.
+            ("default: \"8.5\"", "default: \"8.4\""),
+            // A malformed digest.
+            (
+                "sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57",
+                "sha256: 2fce",
+            ),
+        ] {
+            assert!(SOURCE.contains(from), "{from}");
+            assert!(Recipe::parse(&SOURCE.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(
+            Recipe::parse("packages: {php: {proofs: [php-runtime], minors: {}, default: \"8.5\"}}")
+                .is_err()
+        );
     }
 }

@@ -96,6 +96,10 @@ struct UpdateBody {
     shared_paths: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     never_sleep: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    php_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    bun_version: Option<Value>,
 }
 
 /// A member that may be `null`: absent stays `None`, `null` becomes `Some(Value::Null)`.
@@ -147,18 +151,29 @@ fn check_shared_paths(paths: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `instance:update`: a production Instance's deployment branch and shared paths, for the next deploy. Touches no node.
+/// `instance:update`: a production Instance's deployment branch and shared paths, any Instance's idle sleep exemption,
+/// and any Instance's PHP and Bun minor overrides (`null` takes the Project's). Touches no node: a production Instance
+/// and a Project's default take new minors with their next deploy, which first converges the node to serve them.
 async fn update(
     Path(id): Path<String>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body?;
-    if b.branch.is_none() && b.shared_paths.is_none() && b.never_sleep.is_none() {
+    if b.branch.is_none()
+        && b.shared_paths.is_none()
+        && b.never_sleep.is_none()
+        && b.php_version.is_none()
+        && b.bun_version.is_none()
+    {
         return Err(ApiError::validation(
             "body",
-            "provide branch, shared_paths, or never_sleep",
+            "provide branch, shared_paths, never_sleep, php_version or bun_version",
         ));
     }
+    let mut e = super::Errors::default();
+    let php = e.runtime_minor("php_version", orbit_proto::runtimes::php(), &b.php_version);
+    let bun = e.runtime_minor("bun_version", orbit_proto::runtimes::bun(), &b.bun_version);
+    e.finish()?;
     let branch = match &b.branch {
         None => None,
         Some(Value::String(s)) if valid_branch(s) => Some(s.clone()),
@@ -206,6 +221,11 @@ async fn update(
         }
         if let Some(value) = never_sleep {
             idb::set_never_sleep(i.id, value, Utc::now()).await?;
+        }
+        if php.is_some() || bun.is_some() {
+            let php = php.unwrap_or_else(|| i.php_version.clone());
+            let bun = bun.unwrap_or_else(|| i.bun_version.clone());
+            idb::set_runtime(i.id, php.as_deref(), bun.as_deref(), Utc::now()).await?;
         }
         let i = idb::get(i.id).await?.expect("the Instance exists");
         let p = project_of(&i).await?;
@@ -345,6 +365,16 @@ async fn clone(
             Utc::now(),
         )
         .await?;
+        // The release runs the minors its candidate runs.
+        if c.php_version.is_some() || c.bun_version.is_some() {
+            idb::set_runtime(
+                i.id,
+                c.php_version.as_deref(),
+                c.bun_version.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+        }
         // The candidate's recorded commit until the clone reads its workspace.
         let commit = c.starting_commit.clone().unwrap_or_default();
         idb::set_production(

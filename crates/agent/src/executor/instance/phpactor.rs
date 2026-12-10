@@ -46,15 +46,24 @@ pub(super) fn index(
         name,
         application,
     };
-    let php = format!("{}/php", instances::php_bin(settings));
+    // The index is built with the PHP minor the container runs; a container without PHP has none.
+    let rt = super::runtime(project, name)?;
+    let Some((minor, bin)) = rt.php(&runtime::root(settings)) else {
+        return Ok(None);
+    };
+    let php = format!("{bin}/php");
+    let build = pins::php(minor).map_or(minor, |m| m.version);
     let phpactor = runtime::phpactor(settings);
     ensure(
         &guest,
         application,
         policy,
-        &php,
+        &Php {
+            binary: &php,
+            build,
+        },
         &phpactor,
-        &instances::path(settings),
+        &instances::path_for(settings, &rt),
     )
 }
 
@@ -176,11 +185,17 @@ impl Guest for Container<'_> {
     }
 }
 
+/// The PHP an index is built with: its binary and the patch release it is, which the index's fingerprint names.
+struct Php<'a> {
+    binary: &'a str,
+    build: &'a str,
+}
+
 fn ensure(
     guest: &impl Guest,
     application: &str,
     policy: Policy,
-    php: &str,
+    php: &Php<'_>,
     phpactor: &str,
     path: &str,
 ) -> Result<Option<Pending>, String> {
@@ -198,7 +213,7 @@ fn ensure(
     let index = index_dir(guest, application)?;
     let marker = format!("{index}/.orbit-fingerprint");
     let pending = Pending(format!("{index}/.orbit-pending-seed"));
-    let digest = source_fingerprint(guest, application)?;
+    let digest = source_fingerprint(guest, application, php.build)?;
     if guest.fingerprint(&marker)?.as_deref() == Some(digest.as_bytes()) {
         return Ok(guest.regular_file(&pending.0)?.then_some(pending));
     }
@@ -216,7 +231,7 @@ fn ensure(
         "USER=agent",
         "LOGNAME=agent",
         &path,
-        php,
+        php.binary,
         phpactor,
         "index:build",
         "--reset",
@@ -252,7 +267,11 @@ fn index_dir(guest: &impl Guest, application: &str) -> Result<String, String> {
     Ok(format!("{CACHE}/phpactor/index/{name}-{project_id}"))
 }
 
-fn source_fingerprint(guest: &impl Guest, application: &str) -> Result<String, String> {
+fn source_fingerprint(
+    guest: &impl Guest,
+    application: &str,
+    php_build: &str,
+) -> Result<String, String> {
     // Hash the PHP files on disk, including generated files and Composer dependencies. GNU sha256sum emits NUL
     // delimiters so unusual filenames and different directory enumeration orders still produce a stable digest.
     let mut argv = PRIORITY.to_vec();
@@ -298,11 +317,7 @@ fn source_fingerprint(guest: &impl Guest, application: &str) -> Result<String, S
     let mut entries: Vec<_> = files.split(|byte| *byte == 0).collect();
     entries.sort_unstable();
     let mut digest = Sha256::new();
-    for part in [
-        application,
-        runtime::PHPACTOR.sha256,
-        pins::STATIC_PHP.sha256,
-    ] {
+    for part in [application, runtime::PHPACTOR.sha256, php_build] {
         digest.update(part.as_bytes());
         digest.update([0]);
     }
@@ -414,7 +429,10 @@ mod tests {
             guest,
             WORKSPACE,
             policy,
-            "/runtime/php",
+            &Php {
+                binary: "/runtime/php",
+                build: "8.5.13",
+            },
             "/runtime/phpactor.phar",
             "/runtime:/usr/bin",
         )

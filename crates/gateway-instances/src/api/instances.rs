@@ -122,6 +122,13 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "auto_deploy": i.supports_deploy().then(|| auto_deploy::view(&i)),
         "power": i.power,
         "never_sleep": i.never_sleep,
+        // The Instance's own minor overrides, and the minors it runs with: each override, else the Project's.
+        "php_version": i.php_version,
+        "bun_version": i.bun_version,
+        "runtime": {
+            "php": i.php_version.as_ref().or(p.php_version.as_ref()),
+            "bun": i.bun_version.as_ref().or(p.bun_version.as_ref()),
+        },
         "conn": conn.map(|c| json!({"environment_id": c.environment_id, "url": c.url})),
         "created_at": i.created_at,
         "updated_at": i.updated_at,
@@ -183,6 +190,8 @@ struct CreateBody {
     domain: Option<Value>,
     seed_archive: Option<Value>,
     databases: Option<Value>,
+    php_version: Option<Value>,
+    bun_version: Option<Value>,
 }
 
 struct Create {
@@ -194,6 +203,9 @@ struct Create {
     domain: Option<String>,
     seed_archive: Option<Value>,
     databases: Vec<AttachDatabase>,
+    /// The Instance's PHP and Bun minor overrides; `None` takes the Project's.
+    php_version: Option<String>,
+    bun_version: Option<String>,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -346,6 +358,12 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         Some(v) => check_create_databases(&mut e, v),
         None => Vec::new(),
     };
+    let php_version = e
+        .runtime_minor("php_version", orbit_proto::runtimes::php(), &b.php_version)
+        .flatten();
+    let bun_version = e
+        .runtime_minor("bun_version", orbit_proto::runtimes::bun(), &b.bun_version)
+        .flatten();
     e.finish()?;
     Ok(Create {
         project: project.expect("validated").to_owned(),
@@ -356,6 +374,8 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         domain,
         seed_archive,
         databases,
+        php_version,
+        bun_version,
     })
 }
 
@@ -642,6 +662,9 @@ pub async fn clone_restricted(
         domain: None,
         seed_archive: None,
         databases: Vec::new(),
+        // A restricted clone runs its default's minors.
+        php_version: seed.php_version,
+        bun_version: seed.bun_version,
     };
     create_instance(state, request, Some(clone.files)).await
 }
@@ -825,6 +848,15 @@ async fn create_instance(
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
+        if c.php_version.is_some() || c.bun_version.is_some() {
+            idb::set_runtime(
+                instance.id,
+                c.php_version.as_deref(),
+                c.bun_version.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+        }
         if files.is_some() {
             idb::restrict_guest(instance.id).await?;
         }

@@ -332,6 +332,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         tools: vec![],
         role_settings: rs.digest(),
         pki: None,
+        runtimes: None,
         fleet_root_ca: None,
         transport_ports: None,
     };
@@ -357,6 +358,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         reserved: std::collections::BTreeMap::new(),
         role_settings: None,
         pki: None,
+        runtimes: None,
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,
@@ -443,6 +445,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         reserved: std::collections::BTreeMap::new(),
         role_settings: None,
         pki: None,
+        runtimes: None,
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,

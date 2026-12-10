@@ -7,10 +7,27 @@ pub struct Artifact {
     pub sha256: &'static str,
 }
 
+/// One pinned minor of a versioned runtime: the patch release a node installs for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Minor {
+    /// `major.minor`, the name of the live link (`php/8.5`).
+    pub minor: &'static str,
+    /// The patch release, the name of its folder (`php/8.5.13`).
+    pub version: &'static str,
+    pub artifact: Artifact,
+}
+
 include!(concat!(env!("OUT_DIR"), "/core_pins.rs"));
 
-/// PHP minor version, as the runtime folder names its part.
-pub const PHP_VERSION: &str = orbit_proto::DEV_PHP_VERSION;
+/// The pinned PHP minor `minor`.
+pub fn php(minor: &str) -> Option<&'static Minor> {
+    PHP_MINORS.iter().find(|m| m.minor == minor)
+}
+
+/// The pinned Bun minor `minor`.
+pub fn bun(minor: &str) -> Option<&'static Minor> {
+    BUN_MINORS.iter().find(|m| m.minor == minor)
+}
 
 /// The Debian packages the role steps fetch and install from a pinned `.deb`, by artifact. A Tool never writes them.
 pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[

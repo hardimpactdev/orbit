@@ -1,5 +1,5 @@
-# Update an Instance's never_sleep flag or a production Instance's deployment branch and shared_paths
-# via PATCH /api/v1/instances/{instance}.
+# Update an Instance's never_sleep flag, its PHP and Bun minor overrides, or a production Instance's deployment branch
+# and shared_paths via PATCH /api/v1/instances/{instance}.
 command: instance:update
 chart: instance/update
 target: gateway
@@ -48,6 +48,49 @@ cases:
               expect:
                 status: 409
                 code: deployment_config.unavailable
+                request: none
+        expect: []
+
+  - id: update-runtime-minor-overrides-without-touching-the-node
+    batch: prod-fleet
+    exclusive: true
+    covers:
+      - "PATCH /api/v1/instances/{instance} records php_version and bun_version overrides and shows the effective runtime without touching the node"
+      - "PATCH /api/v1/instances/{instance} refuses a minor Core YAML does not pin with 422 validation.failed"
+    summary: Override and clear an Instance's PHP minor, and refuse an unpinned Bun minor.
+    setup:
+      - project_fixture: {as: proj, slug: proof-inst-rt}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: rt-dev}
+    stages:
+      - act:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {php_version: "8.5"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.php_version, equals: "8.5"}
+                  - {path: data.runtime.php, equals: "8.5"}
+        expect:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {php_version: null}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.php_version, equals: null}
+      - act:
+          - api:
+              method: PATCH
+              path: "instances/${inst.id}"
+              body: {bun_version: "0.1"}
+              expect:
+                status: 422
+                code: validation.failed
                 request: none
         expect: []
 

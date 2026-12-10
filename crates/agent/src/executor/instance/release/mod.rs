@@ -81,6 +81,10 @@ pub struct ReleaseParams {
     /// What the Instance's attachments need each release container to reach, as `instance.connection_environment`
     /// takes it.
     pub access: super::attach::Access,
+    /// The PHP and Bun minors the release runs with; none runs the default PHP minor and no Bun. The preparation
+    /// container records them, so the release cloned from it keeps them through a rollback.
+    #[serde(default)]
+    pub runtime: Option<crate::executor::roles::instances::Selection>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

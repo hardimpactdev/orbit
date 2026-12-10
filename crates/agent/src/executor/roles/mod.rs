@@ -70,6 +70,9 @@ pub struct Settings {
     pub release_pool_size: Option<u64>,
     /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
+    /// The PHP and Bun minors the Gateway last sent for the node's app roles (persisted under `<state>/runtimes.json`).
+    /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
+    pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
@@ -164,13 +167,18 @@ impl Settings {
         out
     }
 
-    /// Loads `<state>/role-settings.json` and `<state>/pki.json` when present: replaces every `RoleSettings`-owned field
-    /// from the first and the PKI from the second. Fields already populated (for example from
-    /// [`Self::with_role_settings`]) stay.
+    /// Loads `<state>/role-settings.json`, `<state>/pki.json` and `<state>/runtimes.json` when present: replaces every
+    /// `RoleSettings`-owned field from the first, the PKI from the second and the runtime set from the third. Fields
+    /// already populated (for example from [`Self::with_role_settings`]) stay.
     pub fn effective(&self) -> Self {
         let mut out = self.clone();
         if out.pki.is_none() {
             out.pki = std::fs::read(self.pki_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        }
+        if out.runtimes.is_none() {
+            out.runtimes = std::fs::read(self.runtimes_path())
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
@@ -210,6 +218,41 @@ impl Settings {
         }
         let mut out = self.clone();
         out.pki = pki;
+        Ok(out)
+    }
+
+    /// Where the agent persists the Gateway-sent [`orbit_proto::runtimes::NodeRuntimes`] across restarts.
+    pub fn runtimes_path(&self) -> String {
+        format!("{}/runtimes.json", self.state)
+    }
+
+    /// The PHP and Bun minors the node serves: the Gateway's last set, else the default PHP minor alone.
+    pub fn runtimes(&self) -> orbit_proto::runtimes::NodeRuntimes {
+        self.runtimes.clone().unwrap_or_default()
+    }
+
+    /// Records `runtimes` as the node's runtime set, or keeps the recorded set when the Gateway sent none. A minor this
+    /// build does not pin (a newer Gateway's) is dropped with a warning rather than refusing the converge: the node then
+    /// reports a set the Gateway sees as drift, and an Instance naming that minor fails on its own.
+    pub fn with_runtimes(
+        &self,
+        runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
+    ) -> Result<Self, String> {
+        let Some(mut runtimes) = runtimes else {
+            return Ok(self.effective());
+        };
+        let dropped = runtimes.retain_pinned();
+        if !dropped.is_empty() {
+            tracing::warn!(
+                ?dropped,
+                "the Gateway sent runtime minors this agent does not pin"
+            );
+        }
+        let bytes =
+            serde_json::to_vec(&runtimes).map_err(|e| format!("encode the runtimes: {e}"))?;
+        write_private(&self.state, &self.runtimes_path(), &bytes)?;
+        let mut out = self.clone();
+        out.runtimes = Some(runtimes);
         Ok(out)
     }
 
@@ -314,17 +357,18 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
-    /// Checks the built runtime before its version is made current.
+    /// Checks an unpacked PHP build (`<root>/php/<patch>`) of `minor` before its minor link flips to it.
     RuntimeCheck {
-        version_dir: String,
+        php_dir: String,
+        minor: String,
     },
-    /// Best-effort cleanup of superseded runtime versions, unreferenced Vite+ homes, and stale
-    /// downloaded runtime parts after `current` has been flipped.
+    /// Best-effort cleanup of what the runtime folder no longer serves once every live link has flipped: unserved
+    /// minors, superseded patches and tool versions, the earlier layout's versions, unreferenced Vite+ homes and stale
+    /// downloads ([`runtime::prune`]).
     RuntimePrune {
         root: String,
-        current: String,
         cache_dir: String,
-        keep_cache_files: Vec<String>,
+        keep: Box<runtime::Layout>,
     },
     /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
     CaddyPrune {
@@ -446,7 +490,7 @@ impl Owned {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Caddy,
-    /// `/opt/<prefix>-runtime`, the runtime folder development containers mount and release images copy.
+    /// `/opt/<prefix>-runtime`, the runtime folder every Instance container mounts read-only.
     Runtime,
     /// `/var/cache/<prefix>/runtime-parts`, the downloads the runtime folder builds from.
     RuntimeCache,
@@ -628,29 +672,121 @@ pub(crate) fn is_lower_hex_12(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Reads `/proc/<pid>/exe` links under `proc_root`.
-/// Returns `Err` when `proc_root` itself cannot be read so callers fail closed instead of treating
-/// an unreadable `/proc` as "no running processes". Individual vanished or inaccessible PID entries
-/// are skipped.
-pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
-    let entries = std::fs::read_dir(proc_root)?;
-    let mut exes = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
+/// Whether an error reading a `/proc/<pid>/...` entry means the process exited during the scan.
+fn vanished(error: &std::io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+}
+
+/// The `/proc/<pid>` folders under `proc_root`. Fails when `proc_root` or one of its entries cannot be read.
+fn proc_pids(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(proc_root)? {
+        let entry = entry?;
         let name = entry.file_name();
-        let Some(pid) = name.to_str() else {
-            continue;
-        };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
-            exes.push(exe);
+        if name
+            .to_str()
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        {
+            pids.push(entry.path());
         }
     }
+    Ok(pids)
+}
+
+/// Reads one `/proc/<pid>/...` entry with `read`: `None` when the process exited during the scan, an error naming the
+/// entry for anything else, so a caller fails closed instead of taking an unreadable process as one that uses nothing.
+fn proc_entry<T>(
+    path: std::path::PathBuf,
+    read: impl FnOnce(std::path::PathBuf) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
+    match read(path.clone()) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if vanished(&error) => Ok(None),
+        Err(error) => Err(std::io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        )),
+    }
+}
+
+/// Reads `/proc/<pid>/exe` links under `proc_root`. Returns `Err` when `proc_root` or a process's link cannot be read,
+/// so callers fail closed instead of treating an unreadable `/proc` as "no running processes". A process that exits
+/// during the scan, or has no executable (a kernel thread), is skipped.
+pub(crate) fn proc_exes(proc_root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut exes = Vec::new();
+    for pid in proc_pids(proc_root)? {
+        exes.extend(proc_entry(pid.join("exe"), std::fs::read_link)?);
+    }
     Ok(exes)
+}
+
+/// Every path under `prefix` that a process under `proc_root` names: its executable and working folder, its
+/// command-line arguments, each value of its environment (split at `:`), its memory-mapped files and its open files.
+/// A process loading files through a link (a Vite+ home's bundled Node) names them here though its executable lies
+/// elsewhere. Filtering by `prefix` while scanning avoids buffering unrelated host paths, and `maps` is decoded lossy
+/// so a non-UTF-8 mapped filename never aborts pruning. Fails like [`proc_exes`].
+pub(crate) fn proc_paths(
+    proc_root: &std::path::Path,
+    prefix: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let prefix_str = prefix.to_string_lossy();
+    let keep = |raw: &str| raw.starts_with(prefix_str.as_ref());
+    let mut paths = Vec::new();
+    for pid in proc_pids(proc_root)? {
+        for link in ["exe", "cwd"] {
+            if let Some(path) = proc_entry(pid.join(link), std::fs::read_link)? {
+                let s = path.to_string_lossy();
+                if keep(&s) {
+                    paths.push(s.into_owned());
+                }
+            }
+        }
+        if let Some(cmdline) = proc_entry(pid.join("cmdline"), std::fs::read)? {
+            for arg in cmdline.split(|b| *b == 0) {
+                let s = String::from_utf8_lossy(arg);
+                if keep(&s) {
+                    paths.push(s.into_owned());
+                }
+            }
+        }
+        if let Some(environ) = proc_entry(pid.join("environ"), std::fs::read)? {
+            for var in environ.split(|b| *b == 0) {
+                let var = String::from_utf8_lossy(var);
+                if let Some((_, value)) = var.split_once('=') {
+                    for part in value.split(':') {
+                        if keep(part) {
+                            paths.push(part.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(maps) = proc_entry(pid.join("maps"), std::fs::read)? {
+            for line in maps.split(|b| *b == b'\n') {
+                let line = String::from_utf8_lossy(line);
+                if let Some(at) = line.find(" /") {
+                    let path = line[at + 1..].trim_end_matches('\r');
+                    if keep(path) {
+                        paths.push(path.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(fds) = proc_entry(pid.join("fd"), |dir| {
+            std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()
+        })? {
+            for fd in fds {
+                if let Some(path) = proc_entry(fd.path(), std::fs::read_link)? {
+                    let s = path.to_string_lossy();
+                    if keep(&s) {
+                        paths.push(s.into_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -677,6 +813,7 @@ pub(crate) mod tests {
             zfs_arc_max: None,
             release_pool_size: None,
             role_settings: None,
+            runtimes: None,
             pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
@@ -796,7 +933,7 @@ pub(crate) mod tests {
         let steps = install("app-dev", &s);
         assert!(steps.contains(&Step::Link {
             path: "/opt/orbit-runtime/current".into(),
-            target: runtime::version(),
+            target: runtime::Layout::of(&orbit_proto::runtimes::NodeRuntimes::default()).view,
         }));
     }
 
@@ -835,7 +972,7 @@ pub(crate) mod tests {
                 },
             ]
         );
-        // app-prod builds its release image from the same runtime folder, so the folder stays.
+        // app-prod's release containers mount the same runtime folder, so the folder stays.
         assert!(!with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));

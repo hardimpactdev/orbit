@@ -60,13 +60,16 @@ struct Params {
     /// The Fleet Root CA and this node's intermediate, for a node that serves sites.
     #[serde(default)]
     pki: Option<orbit_proto::pki::NodePki>,
+    /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
+    #[serde(default)]
+    runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
-/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "fleet_root_ca"?: PEM}`.
+/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with(
         ctx,
@@ -103,7 +106,9 @@ pub(super) fn converge_with(
     if let Some(ca) = &fleet_root_ca {
         install_fleet_root_ca(ca, &ctx.roles.prefix).map_err(|e| e.to_string())?;
     }
-    let s = role::resolve_settings(&ctx.roles, p.settings)?.with_pki(p.pki)?;
+    let s = role::resolve_settings(&ctx.roles, p.settings)?
+        .with_runtimes(p.runtimes)?
+        .with_pki(p.pki)?;
     if let Some(servers) = &p.database_servers {
         let recorded: Vec<(&str, database_server::Recorded)> = servers
             .iter()
@@ -344,6 +349,37 @@ mod tests {
             orbit_proto::RoleSettings::default().digest()
         );
         assert_eq!(ctx.roles.effective().http_port, 80);
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    #[test]
+    fn converge_records_the_runtime_set_reports_its_digest_and_drops_unpinned_minors() {
+        use orbit_proto::runtimes::NodeRuntimes;
+        let ctx = ctx();
+        // Before a Gateway sends a set, the node serves the default PHP minor alone.
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        assert_eq!(out["state"]["runtimes"], NodeRuntimes::default().digest());
+
+        let bun = orbit_proto::runtimes::bun().default;
+        let sent = json!({"php": ["8.5"], "bun": [bun]});
+        let out =
+            converge_for_test(&ctx, &json!({"roles": ["gateway"], "runtimes": sent})).unwrap();
+        let held: NodeRuntimes = serde_json::from_value(sent).unwrap();
+        assert_eq!(out["state"]["runtimes"], held.digest());
+        assert_eq!(ctx.roles.effective().runtimes(), held);
+        // A converge without a set keeps the recorded one.
+        let out = converge_for_test(&ctx, &json!({"roles": ["gateway"]})).unwrap();
+        assert_eq!(out["state"]["runtimes"], held.digest());
+
+        // A minor this build does not pin is dropped and the default PHP minor kept, without refusing the converge.
+        let out = converge_for_test(
+            &ctx,
+            &json!({"roles": ["gateway"], "runtimes": {"php": ["7.0"], "bun": [bun, "9.9"]}}),
+        )
+        .unwrap();
+        assert_ne!(out["roles"]["gateway"]["status"], "failed");
+        assert_eq!(ctx.roles.effective().runtimes(), held);
+        assert_eq!(out["state"]["runtimes"], held.digest());
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 

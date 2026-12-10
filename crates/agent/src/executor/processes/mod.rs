@@ -36,7 +36,7 @@ use orbit_proto::rpc::{ProcessLogs, ProcessLogsReply, ProcessRuntime};
 
 use super::Context;
 use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
-use super::roles::{instances, runtime};
+use super::roles::instances;
 use container::Container;
 use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
@@ -226,7 +226,8 @@ pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError
     let (production, params) = production(params)?;
     let input: CreateInput = parse(&params)?;
     let at = Where::of(input.instance_id, production)?;
-    let placed = place(ctx, input, production)?;
+    let selection = selection_at(ctx, at)?;
+    let placed = place(ctx, input, production, &selection)?;
     on_target!(ctx, at, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
         .map_err(ActionError::from))
 }
@@ -267,12 +268,32 @@ struct Placed {
     start: bool,
 }
 
+/// The PHP and Bun minors of the container a `process.*` call acts in; the node's own Processes run none.
+fn selection_at(ctx: &Context, at: Where) -> Result<instances::Runtime, ActionError> {
+    Ok(match at {
+        Where::Node => instances::Runtime::Legacy,
+        Where::Instance(id) => instance::runtime(
+            &instance::project(&ctx.roles),
+            &instance::container_name(id),
+        )?,
+        Where::Release(id) => {
+            let live = instance::live(ctx, id)?.ok_or(ProcessError::TargetUnavailable {})?;
+            instance::runtime(&live.project, &live.name)?
+        }
+    })
+}
+
 /// The spec of `input` where it runs. On the node the unit runs as the named account or the
-/// agent user. In a container it runs as the app account with the runtime folder's `PATH`, the
-/// same in development and production containers, and a bare program name resolves to that
-/// runtime folder's build (Orbit's `ContainerProcessCommands`). A development container's unit also reads its
-/// `instance.env`.
-fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, ActionError> {
+/// agent user. In a container it runs as the app account with the `PATH` of the PHP and Bun minors the container runs
+/// (`selection`), the same in development and production containers, and a bare program name resolves to that
+/// selection's runtime folder builds (Orbit's `ContainerProcessCommands`). A development container's unit also reads
+/// its `instance.env`.
+fn place(
+    ctx: &Context,
+    input: CreateInput,
+    production: bool,
+    selection: &instances::Runtime,
+) -> Result<Placed, ActionError> {
     let s = &ctx.roles;
     let instance_env = (input.instance_id.is_some() && !production)
         .then(|| crate::executor::instance::dev_env::path(&s.prefix));
@@ -288,10 +309,10 @@ fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, 
             }
             (
                 APP_USER.to_owned(),
-                resolve(ctx, input.command),
+                resolve_in(input.command, &instances::runtime_dirs(s, selection)),
                 Placement::Container {
                     home: APP_HOME.into(),
-                    path: instances::path(s),
+                    path: instances::path_for(s, selection),
                 },
             )
         }
@@ -316,29 +337,18 @@ fn place(ctx: &Context, input: CreateInput, production: bool) -> Result<Placed, 
     })
 }
 
-/// A bare program name resolves to the runtime folder's PHP build or programs, which every
-/// Instance container has at the same path (mounted in development, in the image in production);
-/// any other name stays for systemd's search path.
-fn resolve(ctx: &Context, command: Vec<String>) -> Vec<String> {
-    let s = &ctx.roles;
-    resolve_in(
-        command,
-        &instances::php_bin(s),
-        &format!("{}/current/bin", runtime::root(s)),
-    )
-}
-
-fn resolve_in(mut command: Vec<String>, php_bin: &str, runtime_bin: &str) -> Vec<String> {
+/// A bare program name resolves to the first of the container's runtime folder `dirs` ([`instances::runtime_dirs`])
+/// that holds it: its PHP minor, its Bun minor, then the shared programs. Every Instance container mounts the node's
+/// runtime folder at the same path. Any other name stays for systemd's search path.
+fn resolve_in(mut command: Vec<String>, dirs: &[String]) -> Vec<String> {
     if let Some(first) = command.first_mut()
         && !first.contains('/')
+        && let Some(found) = dirs
+            .iter()
+            .map(|dir| format!("{dir}/{first}"))
+            .find(|c| Path::new(c).exists())
     {
-        let candidates = [
-            format!("{php_bin}/{first}"),
-            format!("{runtime_bin}/{first}"),
-        ];
-        if let Some(found) = candidates.into_iter().find(|c| Path::new(c).exists()) {
-            *first = found;
-        }
+        *first = found;
     }
     command
 }
@@ -737,9 +747,14 @@ pub fn install_instance_definitions_action(
             return Err(invalid("each Process belongs to the Instance").into());
         }
         p.instance_id = Some(input.instance_id);
-        placed.push(place(ctx, p, false)?);
+        placed.push(p);
     }
     let mut node = in_container(ctx, input.instance_id)?;
+    let selection = selection_at(ctx, Where::Instance(input.instance_id))?;
+    let placed = placed
+        .into_iter()
+        .map(|p| place(ctx, p, false, &selection))
+        .collect::<Result<Vec<_>, _>>()?;
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(ActionError::from)
 }
 
@@ -753,6 +768,7 @@ pub fn install_release_definitions(
     instance_id: u64,
     processes: &[Value],
 ) -> Result<Value, ActionError> {
+    let selection = instance::runtime(&container.project, &container.name)?;
     let mut placed = Vec::new();
     for p in processes {
         let mut input: CreateInput = parse(p)?;
@@ -761,7 +777,7 @@ pub fn install_release_definitions(
         }
         input.instance_id = Some(instance_id);
         input.start = false;
-        placed.push(place(ctx, input, true)?);
+        placed.push(place(ctx, input, true, &selection)?);
     }
     let mut node = node_with(ctx, container.clone(), container.clone());
     install_definitions(&mut node, &environment_dir(ctx), placed).map_err(ActionError::from)
@@ -1001,6 +1017,7 @@ mod tests {
             &crate::executor::tests::ctx(),
             serde_json::from_value(params).unwrap(),
             false,
+            &instances::Runtime::Legacy,
         )
         .unwrap()
     }
@@ -1368,24 +1385,33 @@ mod tests {
             "command": ["/bin/true"], "start": false
         }))
         .unwrap();
-        let err = place(&ctx, input, false).err().unwrap();
+        let err = place(&ctx, input, false, &instances::Runtime::Legacy)
+            .err()
+            .unwrap();
         assert!(err.message().starts_with("process.invalid"), "{err}");
     }
 
-    /// A production Instance's Process runs in a release container with the `PATH` of the runtime its image carries,
+    /// A production Instance's Process runs in a release container with the `PATH` of the minors the release records,
     /// at the same path as in development.
     #[test]
-    fn a_release_process_runs_with_the_image_runtime_path() {
+    fn a_release_process_runs_with_the_release_selection_path() {
         let ctx = crate::executor::tests::ctx();
         let input: CreateInput = serde_json::from_value(json!({
             "instance_id": 9, "process_id": 5, "name": "queue", "command": ["php", "artisan", "queue:work"],
             "start": true
         }))
         .unwrap();
-        let p = place(&ctx, input, true).unwrap();
+        let selection = instances::Runtime::Selected(instances::Selection {
+            php: Some("8.5".into()),
+            bun: Some("1.4".into()),
+        });
+        let p = place(&ctx, input, true, &selection).unwrap();
         assert_eq!(p.spec.instance_env, None);
-        let path = instances::path(&ctx.roles);
-        assert!(path.starts_with("/opt/orbit-runtime/current/"), "{path}");
+        let path = instances::path_for(&ctx.roles, &selection);
+        assert!(
+            path.starts_with("/opt/orbit-runtime/php/8.5/bin:/opt/orbit-runtime/bun/1.4/bin:"),
+            "{path}"
+        );
         assert_eq!(
             p.spec.placement,
             Placement::Container {
@@ -1537,18 +1563,31 @@ mod tests {
     }
 
     #[test]
-    fn resolves_vp_and_node_from_the_runtime_current_bin() {
+    fn resolves_programs_from_the_selected_minors_then_the_shared_bin() {
         let root = std::env::temp_dir().join(format!("orbit-resolve-{}", uuid::Uuid::new_v4()));
-        let php_bin = root.join("current/php/8.5/bin");
-        let rt_bin = root.join("current/bin");
-        fs::create_dir_all(&php_bin).unwrap();
-        fs::create_dir_all(&rt_bin).unwrap();
+        let php_bin = root.join("php/8.5/bin");
+        let bun_bin = root.join("bun/1.4/bin");
+        let rt_bin = root.join("bin");
+        for dir in [&php_bin, &bun_bin, &rt_bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
         fs::write(php_bin.join("php"), "").unwrap();
+        fs::write(bun_bin.join("bun"), "").unwrap();
+        fs::write(rt_bin.join("bun"), "").unwrap();
         fs::write(rt_bin.join("node"), "").unwrap();
         fs::write(rt_bin.join("vp"), "").unwrap();
 
         let php = php_bin.to_str().unwrap();
+        let bun = bun_bin.to_str().unwrap();
         let bin = rt_bin.to_str().unwrap();
+        let dirs = [php.to_owned(), bun.to_owned(), bin.to_owned()];
+        // The selected Bun minor wins over the shared default.
+        assert_eq!(
+            resolve_in(vec!["bun".into(), "run".into(), "start".into()], &dirs)[0],
+            format!("{bun}/bun")
+        );
+        // Without PHP selected, `php` stays a bare name for systemd's search path.
+        assert_eq!(resolve_in(vec!["php".into()], &[bin.to_owned()])[0], "php");
         assert_eq!(
             resolve_in(
                 vec![
@@ -1559,17 +1598,16 @@ mod tests {
                     "--strictPort".into(),
                     "--base=/__orbit/vite/".into(),
                 ],
-                php,
-                bin
+                &dirs
             )[0],
             format!("{bin}/vp")
         );
         assert_eq!(
-            resolve_in(vec!["node".into(), "server.js".into()], php, bin)[0],
+            resolve_in(vec!["node".into(), "server.js".into()], &dirs)[0],
             format!("{bin}/node")
         );
         assert_eq!(
-            resolve_in(vec!["php".into(), "artisan".into()], php, bin)[0],
+            resolve_in(vec!["php".into(), "artisan".into()], &dirs)[0],
             format!("{php}/php")
         );
         fs::remove_dir_all(&root).ok();
@@ -1639,9 +1677,14 @@ mod tests {
                 "start": true
             }))
             .unwrap();
-            let mut spec = place(&crate::executor::tests::ctx(), input, false)
-                .unwrap()
-                .spec;
+            let mut spec = place(
+                &crate::executor::tests::ctx(),
+                input,
+                false,
+                &instances::Runtime::Legacy,
+            )
+            .unwrap()
+            .spec;
             spec.placement = Placement::Container {
                 home: root.display().to_string(),
                 path: "/usr/bin:/bin".into(),

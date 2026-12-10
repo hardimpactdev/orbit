@@ -44,6 +44,51 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: project-runtime-minors-default-validate-and-clear
+    batch: fresh-fleet
+    covers: [runtime-minors, validation]
+    summary: A Project runs PHP 8.5 and no Bun by default, refuses minors Core YAML does not pin with 422 validation.failed, and clears a minor with null, with no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-runtime-proj
+            type: laravel-package
+            repository_url: https://github.com/laravel/prompts.git
+            root: "."
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.php_version, equals: "8.5"}
+              - {path: data.bun_version, equals: null}
+      - api:
+          method: PATCH
+          path: projects/proof-runtime-proj
+          body: {php_version: "7.4"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-runtime-proj
+          body: {bun_version: "0.1"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-runtime-proj
+          body: {php_version: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.php_version, equals: null}
+      - api:
+          method: DELETE
+          path: projects/proof-runtime-proj
+          expect: {status: 200, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: project-crud-and-duplicate-conflict
     batch: fresh-fleet
     covers: [main, succeeded, conflict, lifecycle]

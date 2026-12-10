@@ -27,6 +27,10 @@ pub struct Project {
     /// Markdown guidance for the agents that work on the Project.
     pub instructions: Option<String>,
     pub mail: DevelopmentMail,
+    /// The PHP minor the Project's Instances run; `None` when the Project needs no PHP.
+    pub php_version: Option<String>,
+    /// The Bun minor the Project's Instances run; `None` when they run no Bun.
+    pub bun_version: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -51,6 +55,8 @@ fn project_row(r: &Row) -> Result<Project> {
             .try_get::<String>(14)?
             .parse()
             .map_err(laravel::Error::msg)?,
+        php_version: r.try_get(15)?,
+        bun_version: r.try_get(16)?,
     })
 }
 
@@ -69,6 +75,8 @@ pub struct ProjectFields {
     pub node: Option<String>,
     pub instructions: Option<String>,
     pub mail: DevelopmentMail,
+    pub php_version: Option<String>,
+    pub bun_version: Option<String>,
 }
 
 impl From<&Project> for ProjectFields {
@@ -86,17 +94,19 @@ impl From<&Project> for ProjectFields {
             node: p.node.clone(),
             instructions: p.instructions.clone(),
             mail: p.mail,
+            php_version: p.php_version.clone(),
+            bun_version: p.bun_version.clone(),
         }
     }
 }
 
 /// The Project with this id.
 pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 pub async fn get_project(slug: &str) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
@@ -159,8 +169,9 @@ pub async fn project_codes() -> Result<Vec<String>> {
 pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Project> {
     sql(
         "INSERT INTO projects (name, slug, code, type, repository_url, repository_identity,
-             source_access, default_branch, root, node, created_at, updated_at, instructions, mail)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13)",
+             source_access, default_branch, root, node, created_at, updated_at, instructions, mail,
+             php_version, bun_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?14, ?15)",
     )?
     .bind(&f.name)
     .bind(&f.slug)
@@ -175,6 +186,8 @@ pub async fn insert_project(f: &ProjectFields, now: DateTime<Utc>) -> Result<Pro
     .bind(ts(now))
     .bind(&f.instructions)
     .bind(f.mail.as_str())
+    .bind(&f.php_version)
+    .bind(&f.bun_version)
     .update()
     .await?;
     Ok(get_project(&f.slug).await?.expect("inserted project"))
@@ -184,7 +197,8 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     sql(
         "UPDATE projects SET name = ?2, slug = ?3, code = ?4, type = ?5, repository_url = ?6,
              repository_identity = ?7, source_access = ?8, default_branch = ?9, root = ?10,
-             node = ?11, updated_at = ?12, instructions = ?13, mail = ?14
+             node = ?11, updated_at = ?12, instructions = ?13, mail = ?14, php_version = ?15,
+             bun_version = ?16
          WHERE id = ?1",
     )?
     .bind(id)
@@ -201,6 +215,8 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     .bind(ts(now))
     .bind(&f.instructions)
     .bind(f.mail.as_str())
+    .bind(&f.php_version)
+    .bind(&f.bun_version)
     .update()
     .await?;
     Ok(get_project(&f.slug).await?.expect("updated project"))
@@ -213,7 +229,7 @@ pub async fn list_projects(
     limit: usize,
 ) -> Result<Vec<Project>> {
     let (name, id) = after.unzip();
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail FROM projects
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects
          WHERE (?1 IS NULL OR node = ?1)
            AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
          ORDER BY name, id LIMIT ?4")?.bind(node).bind(name).bind(id).bind(limit as i64).select().await?.iter().map(project_row).collect()
@@ -319,6 +335,8 @@ mod tests {
             node: None,
             instructions: None,
             mail: orbit_proto::DevelopmentMail::default(),
+            php_version: Some("8.5".into()),
+            bun_version: None,
         }
     }
 

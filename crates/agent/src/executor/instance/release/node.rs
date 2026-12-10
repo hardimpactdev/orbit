@@ -870,8 +870,9 @@ impl<'a> Node<'a> {
             "0640",
             p.environment.as_bytes(),
         )?;
-        let path = instances::path(s);
-        let php_bin = instances::php_bin(s);
+        let rt = super::super::runtime(&self.project, name)?;
+        let path = instances::path_for(s, &rt);
+        let php_bin = instances::web_bin(s, &rt);
         let n = Names {
             prefix: &s.prefix,
             path: &path,
@@ -1386,6 +1387,13 @@ impl Releases for Node<'_> {
             )
             .map(drop)?)
         })?;
+        if let Some(p) = self.plan {
+            let selection = p
+                .runtime
+                .clone()
+                .unwrap_or_else(instances::default_selection);
+            super::super::record_selection(self.s(), FLAVOR, &self.project, &prep, &selection)?;
+        }
         if !resumed {
             start_container(&self.project, &prep, None)?;
         }
