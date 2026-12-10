@@ -27,9 +27,6 @@ const WAIT: Duration = Duration::from_secs(8);
 const AUTH: &str = "/api/v1/realtime/auth";
 
 fn app() -> Application {
-    if std::env::var_os("ORBIT_TEST_NATS_SERVER").is_none() {
-        return tests::live_builder(std::net::Ipv4Addr::LOCALHOST.into()).create();
-    }
     // Find a local address the HTTP WireGuard middleware will accept, without sending a packet.
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.connect("192.0.2.1:9").unwrap();
@@ -145,11 +142,11 @@ async fn patch(s: &TestState, peer: IpAddr, profile: i64, version: u64, tx: &str
 }
 
 #[laravel::test(app = app)]
-async fn realtime_jetstream_replays_commits_and_only_the_granted_profile(app: Application) {
-    let fixture = app.resolve::<Option<nats_auth::tests::Live>>().await;
-    let Some(live) = (*fixture).as_ref() else {
-        return;
-    };
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profile(
+    app: Application,
+) {
+    let live = app.resolve::<nats_auth::tests::Live>().await;
     let s = state(&app).await;
     let peer: IpAddr = live
         .websocket_url
@@ -207,7 +204,7 @@ async fn realtime_jetstream_replays_commits_and_only_the_granted_profile(app: Ap
     let initial = grant(&app, peer, first, None).await;
     assert_eq!(initial["replay"]["stream"], "ORBIT_EVENTS");
     assert_eq!(initial["replay"]["after"], 0);
-    let initial_client = connect(live, &initial).await;
+    let initial_client = connect(&live, &initial).await;
 
     let response = app
         .post(AUTH)
@@ -297,12 +294,12 @@ async fn realtime_jetstream_replays_commits_and_only_the_granted_profile(app: Ap
         .assert_ok();
     bind(&app, peer, second).await;
     let second_grant = grant(&app, peer, second, Some(checkpoint)).await;
-    let second_client = connect(live, &second_grant).await;
+    let second_client = connect(&live, &second_grant).await;
     assert_eq!(patch(&s, peer, second, 0, "commit").await["version"], 2);
     bind(&app, peer, first).await;
     assert_eq!(patch(&s, peer, first, 0, "commit").await["version"], 2);
     let first_grant = grant(&app, peer, first, Some(checkpoint)).await;
-    let first_client = connect(live, &first_grant).await;
+    let first_client = connect(&live, &first_grant).await;
 
     // A grant can pull only to its own inbox, even if it supplies a valid reply address.
     let foreign_inbox = first_client.new_inbox();

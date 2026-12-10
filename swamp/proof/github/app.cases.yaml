@@ -19,22 +19,29 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: show-sync-destroy-and-webhook-refuse-when-unconfigured
+  - id: show-unconfigured-app
     batch: fresh-fleet
     read_only: true
-    covers:
-      - "GET /api/v1/github/app returns 404 github.app_missing when no App or pending registration exists"
-      - "POST /api/v1/github/app/sync and DELETE /api/v1/github/app return 404 github.app_missing when unconfigured"
-      - "POST /api/v1/github/webhook returns 404 github.webhook_unconfigured when no webhook secret is stored"
-    summary: Unconfigured GitHub App endpoints return explicit 404 errors without starting Operations.
+    covers: ["GET /api/v1/github/app returns 404 github.app_missing when no App or pending registration exists"]
+    summary: A fresh fleet has no GitHub App or pending registration.
     act:
-      - api:
+      - api: &missing_app
           method: GET
           path: github/app
           expect:
             status: 404
             code: github.app_missing
             request: none
+    expect: []
+
+  - id: show-sync-destroy-and-webhook-refuse-when-unconfigured
+    batch: fresh-fleet
+    covers:
+      - "POST /api/v1/github/app/sync and DELETE /api/v1/github/app return 404 github.app_missing when unconfigured"
+      - "POST /api/v1/github/webhook returns 404 github.webhook_unconfigured when no webhook secret is stored"
+    summary: Unconfigured GitHub App endpoints return explicit 404 errors without starting Operations.
+    act:
+      - api: *missing_app
       - api:
           method: POST
           path: github/app/sync
@@ -61,13 +68,13 @@ cases:
 
   - id: manage-and-catch-up-on-webhooks-without-an-app
     batch: fresh-fleet
-    read_only: true
     covers:
       - "PUT /api/v1/github/app/webhook rejects a manual configuration without a signing secret and refuses a valid request when the App is missing"
       - "DELETE /api/v1/github/app/webhook refuses when the App is missing"
       - "POST /api/v1/github/app/webhook/catchup returns zero delivery counts when the App is missing"
     summary: Check webhook configuration validation and missing-App behavior without starting Route Operations.
     act:
+      - api: *missing_app
       - api:
           method: PUT
           path: github/app/webhook
@@ -165,7 +172,6 @@ cases:
 
   - id: install-and-adopt-validate-inputs
     batch: fresh-fleet
-    read_only: true
     covers:
       - "POST /api/v1/github/app/install refuses invalid App names and non-HTTPS webhook URLs with 422 validation.failed"
       - "POST /api/v1/github/app/adopt refuses invalid app_id or non-PEM private_key without echoing secrets"

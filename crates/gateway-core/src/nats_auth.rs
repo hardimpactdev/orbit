@@ -833,7 +833,7 @@ pub mod tests {
     }
 
     impl Live {
-        pub async fn start(nodes: &[(&str, &KeyPair)]) -> Option<Self> {
+        pub async fn start(nodes: &[(&str, &KeyPair)]) -> Self {
             let roles = nodes
                 .iter()
                 .map(|(node, key)| (*node, *key, false))
@@ -841,8 +841,8 @@ pub mod tests {
             Self::with_websocket_roles(&roles).await
         }
 
-        pub async fn with_websocket_roles(nodes: &[(&str, &KeyPair, bool)]) -> Option<Self> {
-            let live = Self::boot().await?;
+        pub async fn with_websocket_roles(nodes: &[(&str, &KeyPair, bool)]) -> Self {
+            let live = Self::boot().await;
             let known: std::collections::HashMap<_, _> = nodes
                 .iter()
                 .map(|(node, key, websocket)| (key.public_key(), ((*node).to_owned(), *websocket)))
@@ -871,18 +871,16 @@ pub mod tests {
                 }
             });
             synced(&live.gateway, "$JS.API.INFO".into()).await;
-            Some(live)
+            live
         }
 
-        pub async fn boot() -> Option<Self> {
+        pub async fn boot() -> Self {
             Self::boot_on(std::net::Ipv4Addr::LOCALHOST.into()).await
         }
 
-        pub async fn boot_on(websocket_ip: IpAddr) -> Option<Self> {
-            let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
-                eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
-                return None;
-            };
+        pub async fn boot_on(websocket_ip: IpAddr) -> Self {
+            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let dir = tempfile::tempdir().expect("create the NATS fixture directory");
             let ports = dir.path().join("ports");
             std::fs::create_dir(&ports).expect("create the NATS ports directory");
@@ -931,14 +929,14 @@ pub mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             let gateway = gateway.expect("the Gateway connects to nats-server");
-            Some(Self {
+            Self {
                 _server: server,
                 url,
                 websocket_url,
                 gateway,
                 log,
                 _dir: dir,
-            })
+            }
         }
 
         /// A realtime subscriber with the same permissions as the HUD and Conn.
@@ -1067,12 +1065,11 @@ mod unit_tests {
     /// the Gateway checks it and hands it to node B's in-bucket, and B reads it back through the relay, several chunks
     /// long, without one permission violation. A database dump the Gateway stores for B reads the same way.
     #[tokio::test]
-    async fn an_export_goes_from_one_node_to_another_through_their_own_buckets() {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_an_export_goes_from_one_node_to_another_through_their_own_buckets() {
         use orbit_proto::object;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-            return;
-        };
+        let live = Live::start(&[("a", &a), ("b", &b)]).await;
         tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
         let out_a = gateway_bucket(&live, object::out_bucket("omega", "a")).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
@@ -1148,13 +1145,12 @@ mod unit_tests {
     /// bucket, not even its own, makes, changes or purges no bucket, cannot have stored bytes or a relay answer sent to
     /// another node's subjects, and cannot make the Gateway follow metadata that names another bucket.
     #[tokio::test]
-    async fn a_node_cannot_read_a_bucket_or_choose_where_stored_bytes_go() {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_node_cannot_read_a_bucket_or_choose_where_stored_bytes_go() {
         use orbit_proto::object;
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-            return;
-        };
+        let live = Live::start(&[("a", &a), ("b", &b)]).await;
         tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
         let (out_a, in_a) = (
             object::out_bucket("omega", "a"),
@@ -1294,12 +1290,11 @@ mod unit_tests {
     /// second answer, its subscription to another node's calls and its own requests on another node's `.rpc` subject
     /// reach nobody.
     #[tokio::test]
-    async fn a_node_receives_only_its_own_calls_and_answers_each_once() {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_node_receives_only_its_own_calls_and_answers_each_once() {
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-            return;
-        };
+        let live = Live::start(&[("a", &a), ("b", &b)]).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
         let mut own = node_a.subscribe(subject::rpc("omega", "a")).await.unwrap();
         let mut stolen = node_a.subscribe(subject::rpc("omega", "b")).await.unwrap();
@@ -1372,12 +1367,11 @@ mod unit_tests {
     /// Through a real `nats-server` with the callout: a node that names a reply subject it never received a request for,
     /// the Gateway's inbox or another node's, gets nothing there.
     #[tokio::test]
-    async fn a_forged_reply_subject_gets_nothing() {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_forged_reply_subject_gets_nothing() {
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-        let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-            return;
-        };
+        let live = Live::start(&[("a", &a), ("b", &b)]).await;
         let node_a = live.node("a", &a).await;
         let node_b = live.node("b", &b).await;
         let mut gateway_inbox = live.gateway.subscribe("_INBOX.gw.>").await.unwrap();
@@ -1454,13 +1448,12 @@ mod unit_tests {
     /// node's call server under the node's own permissions and come back typed, the login sealed on the way; a call to a
     /// node with no call server fails at once.
     #[tokio::test]
-    async fn process_logs_and_database_tables_round_trip() {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_process_logs_and_database_tables_round_trip() {
         use orbit_proto::rpc;
         use std::time::Duration;
         let a = KeyPair::new_user();
-        let Some(live) = Live::start(&[("a", &a)]).await else {
-            return;
-        };
+        let live = Live::start(&[("a", &a)]).await;
         let key = std::sync::Arc::new(orbit_proto::seal::SealKey::generate());
         let recipient = key.public();
         let node_a = live.node("a", &a).await;

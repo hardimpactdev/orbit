@@ -53,7 +53,6 @@ cases:
 
   - id: agent-tool-update-requires-valid-release-pin-without-unit
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, core-agent, validation]
     summary: Disabling orbit-agent returns 409 tool.core. A release pin with a unit returns 422 tool.release_invalid.
     act:
@@ -84,7 +83,6 @@ cases:
 
   - id: unknown-or-invalid-tool-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Updating an invalid or nonexistent Tool id returns 422 validation.failed or 404 not_found.
     act:

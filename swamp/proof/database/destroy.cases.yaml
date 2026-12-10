@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-slug-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: DELETE /api/v1/database-connections/{slug} for an unknown slug returns 404 not_found with no Operation.
     act:
@@ -25,7 +24,6 @@ cases:
 
   - id: attached-connection-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: Destroying a database attached to an Instance returns 409 database.connection_attached with no Operation.
     act:

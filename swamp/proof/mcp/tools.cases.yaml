@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: initialize-protocol
     batch: fresh-fleet
-    read_only: true
     covers: [main, initialize]
     summary: POST /mcp initialize echoes a supported protocol version and advertises the tools capability.
     act:
@@ -34,7 +33,6 @@ cases:
 
   - id: notification-accepted
     batch: fresh-fleet
-    read_only: true
     covers: [notification]
     summary: A JSON-RPC notification (no id) answers HTTP 202 with no Operation started.
     act:
@@ -49,7 +47,6 @@ cases:
 
   - id: tools-list-catalogue
     batch: fresh-fleet
-    read_only: true
     covers: [main, tools-list]
     summary: POST /mcp tools/list exposes the Gateway route table with valid schemas and core tools.
     act:
@@ -66,7 +63,6 @@ cases:
 
   - id: tools-call-extension-list
     batch: fresh-fleet
-    read_only: true
     covers: [main, tools-call]
     summary: tools/call extension-list answers a valid JSON-RPC result carrying the Gateway's extension switches.
     act:
@@ -84,7 +80,6 @@ cases:
 
   - id: tools-call-gateway-status
     batch: fresh-fleet
-    read_only: true
     covers: [main, tools-call]
     summary: tools/call gateway-status returns the same healthy Gateway status JSON as HTTP GET /api/v1/gateway/status.
     act:
@@ -154,7 +149,6 @@ cases:
 
   - id: rpc-errors
     batch: fresh-fleet
-    read_only: true
     covers: [refused, errors]
     summary: Unknown and HTTP-only tools (-32602), unknown methods (-32601), and malformed JSON (-32700) answer JSON-RPC errors.
     act:
@@ -185,7 +179,6 @@ cases:
 
   - id: access-required
     batch: fresh-fleet
-    read_only: true
     covers: [auth, refused]
     summary: POST /mcp from app-prod without a Gateway grant returns 403 node_access.required and exposes no tool catalogue.
     act:

@@ -257,10 +257,9 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
 }
 
 #[tokio::test]
-async fn tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
-    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
-        return;
-    };
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_tasks_conn_observations_and_reads_progress_while_another_task_is_locked() {
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
     let nats = live.gateway.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
@@ -350,11 +349,10 @@ async fn tasks_conn_observations_and_reads_progress_while_another_task_is_locked
 }
 
 #[tokio::test]
-async fn tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_after_disconnects() {
     let node_key = nkeys::KeyPair::new_user();
-    let Some(live) = crate::nats_auth::tests::Live::start(&[(NODE, &node_key)]).await else {
-        return;
-    };
+    let live = crate::nats_auth::tests::Live::start(&[(NODE, &node_key)]).await;
     let nats = live.gateway.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();

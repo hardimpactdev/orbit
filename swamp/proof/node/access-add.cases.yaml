@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Adding a node-access grant for an unknown serving or consumer node returns 404 with no Operation.
     act:

@@ -453,10 +453,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_snapshot_recovers_and_reconnect_fetches_a_fresh_snapshot() {
-        let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
-            return;
-        };
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_failed_snapshot_recovers_and_reconnect_fetches_a_fresh_snapshot() {
+        let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+            .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
         let path = tempfile::tempdir().unwrap();
         let ports = path.path().join("ports");
         fs::create_dir(&ports).unwrap();

@@ -10,7 +10,6 @@ parallel: 1
 cases:
   - id: validation-and-not-found-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, validation, not-found]
     summary: Empty body, unknown fields, and invalid ports return 422 validation.failed; unknown database returns 404 not_found.
     act:

@@ -80,7 +80,6 @@ cases:
 
   - id: invalid-repository-definition-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - name: reserved-name-caddy
@@ -141,7 +140,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Adding an apt repository on a nonexistent node returns 404 not_found with no Operation.
     act:

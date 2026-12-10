@@ -639,16 +639,11 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    async fn live_registry(
-        s: &TestState,
-    ) -> Option<(crate::bus::test_nats::Nats, Inject<AppState>)> {
-        let Some(server) = crate::bus::test_nats::Nats::start().await else {
-            eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
-            return None;
-        };
+    async fn live_registry(s: &TestState) -> (crate::bus::test_nats::Nats, Inject<AppState>) {
+        let server = crate::bus::test_nats::Nats::start().await;
         let mut live = (**s).clone();
         live.nats = server.connect().await;
-        Some((server, Arc::new(live).into()))
+        (server, Arc::new(live).into())
     }
 
     async fn completed(s: &TestState, response: ApiResult<Response>) -> Value {
@@ -666,11 +661,12 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn create_with_failed_kv_write_can_retry_and_sync_purges_orphans(app: Application) {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_create_with_failed_kv_write_can_retry_and_sync_purges_orphans(
+        app: Application,
+    ) {
         let s = state(&app).await;
-        let Some((_server, live)) = live_registry(&s).await else {
-            return;
-        };
+        let (_server, live) = live_registry(&s).await;
         let node_key = orbit_proto::seal::SealKey::generate();
         runtime(Some(&node_key.public())).await;
 
@@ -723,11 +719,12 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn destroy_with_failed_kv_purge_can_retry_and_remove_credentials(app: Application) {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_destroy_with_failed_kv_purge_can_retry_and_remove_credentials(
+        app: Application,
+    ) {
         let s = state(&app).await;
-        let Some((_server, live)) = live_registry(&s).await else {
-            return;
-        };
+        let (_server, live) = live_registry(&s).await;
         let node_key = orbit_proto::seal::SealKey::generate();
         runtime(Some(&node_key.public())).await;
         let _snapshots = websocket_apps::start(&live).await.unwrap();

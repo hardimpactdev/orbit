@@ -55,7 +55,6 @@ cases:
 
   - id: core-and-reserved-packages-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, reserved, core]
     variants:
       - {name: disable-agent, body: {node: app-dev, manager: agent, package: orbit-agent, enabled: false}, code: tool.core}
@@ -73,7 +72,6 @@ cases:
 
   - id: validation-guards-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - {name: unsupported-manager, body: {node: app-dev, manager: brew, package: jq}, code: tool.manager_unsupported}
@@ -106,7 +104,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Installing a Tool on a nonexistent node returns 404 not_found with no Operation.
     act:

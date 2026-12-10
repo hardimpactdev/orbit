@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: invalid-fields-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: POST /api/v1/nodes refuses bad node names, bad SSH host fingerprints, root login_user, and invalid proxy URLs with 422.
     act:
@@ -58,7 +57,6 @@ cases:
 
   - id: existing-node-conflict
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: POST /api/v1/nodes with an already-enrolled node name returns 409 node.exists and starts no Operation.
     act:
@@ -76,7 +74,6 @@ cases:
 
   - id: access-required
     batch: standing-fixture
-    read_only: true
     covers: [refused, auth]
     summary: POST /api/v1/nodes from app-prod without access returns 403 node_access.required.
     act:

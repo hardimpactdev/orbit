@@ -39,10 +39,9 @@ async fn unix_backend(path: &Path, name: &'static str) {
 }
 
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn the_first_failed_patch_of_multiple_routes_forces_a_load() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (a, b) = (backend("a").await, backend("b").await);
     let sites = |port| vec![custom(1, "a.orbit", port), custom(2, "b.orbit", port)];
     live.caddy.reconcile(sites(a), &[]).await.unwrap();
@@ -63,10 +62,9 @@ async fn the_first_failed_patch_of_multiple_routes_forces_a_load() {
 }
 
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn failed_admin_changes_leave_the_route_and_saved_state_unchanged() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (a, b) = (backend("a").await, backend("b").await);
     let shop = || production(2, "shop.orbit", 12);
     live.caddy
@@ -122,10 +120,9 @@ async fn failed_admin_changes_leave_the_route_and_saved_state_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_full_load_serves_every_site() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (a, b) = (backend("a").await, backend("b").await);
     let applied = live
         .caddy
@@ -154,10 +151,9 @@ async fn a_full_load_serves_every_site() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_new_target_patches_only_its_route() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (a, b, c) = (backend("a").await, backend("b").await, backend("c").await);
     live.caddy
         .reconcile(vec![custom(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
@@ -214,10 +210,9 @@ async fn a_new_target_patches_only_its_route() {
 /// reach Caddy as the one PATCH they are, and a request right after each one reads the new target.
 /// `ORBIT_TEST_CADDY_ROUNDS` sets the number of changes (200) for a longer stress run.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn back_to_back_changes_each_patch_their_route() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (a, b) = (backend("a").await, backend("b").await);
     live.caddy
         .reconcile(vec![custom(1, "a.orbit", a)], &[])
@@ -243,10 +238,9 @@ async fn back_to_back_changes_each_patch_their_route() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn release_switch_and_switch_back_patch_the_published_routes_after_an_agent_restart() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (blue, green) = (backend("blue").await, backend("green").await);
     let unchanged = backend("unrelated").await;
     live.caddy
@@ -292,10 +286,9 @@ async fn release_switch_and_switch_back_patch_the_published_routes_after_an_agen
 }
 
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_release_switch_refuses_a_missing_caddy_route_without_changing_other_routes() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (blue, green) = (backend("blue").await, backend("green").await);
     live.caddy
         .reconcile(
@@ -335,10 +328,9 @@ async fn a_release_switch_refuses_a_missing_caddy_route_without_changing_other_r
 }
 
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_failed_state_write_patches_back_every_changed_release_route() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (blue, green) = (backend("blue").await, backend("green").await);
     live.caddy
         .reconcile(
@@ -372,10 +364,9 @@ async fn a_failed_state_write_patches_back_every_changed_release_route() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let (app, release) = (backend("app").await, backend("release").await);
     let wake = live.path().join("wake.sock");
     unix_backend(&wake, "waker").await;
@@ -418,10 +409,9 @@ async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
-    let Some(mut live) = Live::start().await else {
-        return;
-    };
+    let mut live = Live::start().await;
     let (a, b) = (backend("a").await, backend("b").await);
     live.caddy
         .reconcile(vec![dev(1, "a.orbit", a), dev(2, "b.orbit", b)], &[])
@@ -463,10 +453,9 @@ async fn caddy_counts_each_hosts_requests_and_a_restart_is_a_new_baseline() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_restarted_caddy_resumes_its_routes() {
-    let Some(mut live) = Live::start().await else {
-        return;
-    };
+    let mut live = Live::start().await;
     let a = backend("a").await;
     live.caddy
         .reconcile(vec![dev(1, "a.orbit", a)], &[])
@@ -478,6 +467,7 @@ async fn a_restarted_caddy_resumes_its_routes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_restart() {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
@@ -495,7 +485,7 @@ async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_
     let metadata = json!({"sans": [domain], "issuer_data": {
         "ca": "https://acme-v02.api.letsencrypt.org/directory"
     }});
-    let Some(live) = Live::start_with_storage(|storage| {
+    let live = Live::start_with_storage(|storage| {
         // Seed all three files before Caddy's first storage cleanup starts.
         let store = storage
             .join("certificates/acme-v02.api.letsencrypt.org-directory")
@@ -505,10 +495,7 @@ async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_
         std::fs::write(store.join(format!("{domain}.key")), key.serialize_pem()).unwrap();
         std::fs::write(store.join(format!("{domain}.json")), metadata.to_string()).unwrap();
     })
-    .await
-    else {
-        return;
-    };
+    .await;
     let base = live.caddy.base();
 
     let first = backend("first").await;
@@ -580,14 +567,10 @@ async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn private_sites_and_the_websocket_servers_serve_over_tls() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
-    let Ok(curl) = which("curl") else {
-        eprintln!("no curl: skipping the TLS check");
-        return;
-    };
+    let live = Live::start().await;
+    let curl = which("curl").expect("TLS tests require curl");
     let a = backend("a").await;
     let reverb = backend("reverb").await;
     let base = live.caddy.base();
@@ -660,14 +643,11 @@ async fn private_sites_and_the_websocket_servers_serve_over_tls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_loaded_authority_signs_private_sites() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
-    let (Ok(curl), Ok(openssl)) = (which("curl"), which("openssl")) else {
-        eprintln!("no curl or openssl: skipping the authority check");
-        return;
-    };
+    let live = Live::start().await;
+    let curl = which("curl").expect("TLS tests require curl");
+    let openssl = which("openssl").expect("authority tests require openssl");
     let dir = live.path();
     let run = |args: &[&str]| {
         let out = std::process::Command::new(&openssl)
@@ -860,11 +840,9 @@ fn which(name: &str) -> Result<PathBuf, ()> {
 }
 
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn relocation_replay_preserves_other_sites_and_drops_the_old_listener() {
-    if std::env::var_os("ORBIT_TEST_CADDY").is_none() {
-        return;
-    }
-    let live = Live::start().await.expect("opt-in Caddy binary");
+    let live = Live::start().await;
     let port = backend("still serving").await;
     let staying = custom(1, "stays.orbit", port);
     let moving = custom(2, "moves.orbit", port);
@@ -932,14 +910,13 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
 /// Configure two managed Caddies with distinct intermediates under the imported RSA root.
 /// The upstream only serves the original hosts, so the Router must rewrite both Host and SNI.
 #[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_root() {
     use orbit_proto::cluster::{Config, Configure, Proxy};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
-    let Some(router) = Live::start().await else {
-        return;
-    };
-    let old = Live::start().await.unwrap();
+    let router = Live::start().await;
+    let old = Live::start().await;
     let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
     let key = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.pkcs8.key");
     let issuer = Issuer::from_ca_cert_pem(root, KeyPair::from_pem(key).unwrap()).unwrap();
@@ -1069,10 +1046,9 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
     let root = include_str!("../../gateway-core/src/pki_fixtures/throwaway-root.crt");
@@ -1158,13 +1134,10 @@ async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn public_production_proxy_preserves_public_forwarded_host_through_member() {
-    let Some(router) = Live::start().await else {
-        return;
-    };
-    let Some(member) = Live::start().await else {
-        return;
-    };
+    let router = Live::start().await;
+    let member = Live::start().await;
     use orbit_proto::cluster::{Config, Configure, Proxy};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

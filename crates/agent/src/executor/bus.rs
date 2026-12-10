@@ -438,11 +438,9 @@ mod tests {
     }
 
     impl Nats {
-        async fn start() -> Option<Self> {
-            let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
-                eprintln!("ORBIT_TEST_NATS_SERVER is not set; skipping the nats-server run");
-                return None;
-            };
+        async fn start() -> Self {
+            let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let dir = tempfile::tempdir().unwrap();
             let ports = dir.path().join("ports");
             std::fs::create_dir(&ports).unwrap();
@@ -467,11 +465,11 @@ mod tests {
                         ports["nats"][0].as_str().map(str::to_owned)
                     });
                 if let Some(url) = found {
-                    return Some(Self {
+                    return Self {
                         _server: server,
                         url,
                         _dir: dir,
-                    });
+                    };
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -495,10 +493,9 @@ mod tests {
     /// order alive with progress acknowledgements and is never sent again, while a ping sent after it on the same node
     /// runs and answers first.
     #[tokio::test]
-    async fn a_long_import_keeps_its_order_alive_while_another_order_runs() {
-        let Some(nats) = Nats::start().await else {
-            return;
-        };
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_long_import_keeps_its_order_alive_while_another_order_runs() {
+        let nats = Nats::start().await;
         let (prefix, node) = ("orbit", "n1");
         let client = async_nats::connect(&nats.url).await.unwrap();
         let js = jetstream::new(client.clone());

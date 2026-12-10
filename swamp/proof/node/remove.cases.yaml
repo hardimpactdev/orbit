@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: unknown-node-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: DELETE /api/v1/nodes/{name} for an unknown node returns 404 not_found and starts no Operation.
     act:
@@ -24,7 +23,6 @@ cases:
 
   - id: role-shedding-requires-force
     batch: standing-fixture
-    read_only: true
     covers: [refused, confirmation]
     summary: DELETE /api/v1/nodes/app-prod without force refuses a role-holding node with 422 node.confirmation_required and starts no Operation.
     act:

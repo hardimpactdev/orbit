@@ -45,7 +45,6 @@ cases:
 
   - id: unknown-schedule-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Destroying a nonexistent Schedule returns 404 not_found with no Operation.
     act:

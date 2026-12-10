@@ -48,7 +48,6 @@ cases:
 
   - id: unknown-process-and-node-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: Unknown process show and creating a process on an unknown node return 404 not_found with no Operation.
     act:
@@ -71,7 +70,6 @@ cases:
 
   - id: invalid-id-runtime-command-and-docker-fields-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: A non-numeric Process ID returns 404 on show. An unknown runtime, a docker-only image on systemd, and an invalid log line count return 422 validation.failed.
     act:

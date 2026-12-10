@@ -44,7 +44,6 @@ cases:
 
   - id: cross-origin-browser-cannot-mint-grant
     batch: fresh-fleet
-    read_only: true
     covers: [refused, origin]
     summary: A cross-origin browser request from a recognized peer cannot mint a realtime grant.
     act:

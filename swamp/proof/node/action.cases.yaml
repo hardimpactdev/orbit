@@ -9,7 +9,6 @@ parallel: 1
 cases:
   - id: non-debug-kinds-secrets-and-unknown-node-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation, not-found, secret]
     summary: >-
       POST /api/v1/nodes/{node}/actions refuses non-debug kinds and params containing secrets with 422 validation.failed,

@@ -49,7 +49,6 @@ cases:
 
   - id: unknown-server-and-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, not-found]
     summary: Unknown server show and creating a server on an unknown node return 404 not_found with no Operation.
     act:
@@ -67,7 +66,6 @@ cases:
 
   - id: invalid-slug-driver-port-and-unknown-field-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, validation]
     summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation.failed with no Operation.
     act:

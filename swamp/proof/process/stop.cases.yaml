@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: unknown-and-invalid-process-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found, validation]
     summary: Stopping an unknown process returns 404 not_found; non-numeric id returns 422 validation.failed.
     act:

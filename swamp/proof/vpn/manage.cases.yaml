@@ -10,22 +10,30 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: show-validation-and-converge-without-hub
+  - id: show-unconfigured-vpn
     batch: fresh-fleet
     read_only: true
-    covers: [main, refused, validation, conflict]
-    summary: >-
-      GET /api/v1/vpn returns the VPN view; PATCH /api/v1/vpn rejects invalid port/endpoint/domain values with 422;
-      POST /api/v1/vpn/converge without an enrolled hub returns 409 vpn.hub_missing with no Operation.
+    covers: [main]
+    summary: GET /api/v1/vpn returns null data until VPN settings exist.
     act:
-      - api:
+      - api: &unconfigured_vpn
           method: GET
           path: vpn
           expect:
             status: 200
             request: none
             json:
-              - {path: data, type: object}
+              - {path: data, equals: null}
+    expect: []
+
+  - id: show-validation-and-converge-without-hub
+    batch: fresh-fleet
+    covers: [main, refused, validation, conflict]
+    summary: >-
+      GET /api/v1/vpn returns the VPN view; PATCH /api/v1/vpn rejects invalid port/endpoint/domain values with 422;
+      POST /api/v1/vpn/converge without an enrolled hub returns 409 vpn.hub_missing with no Operation.
+    act:
+      - api: *unconfigured_vpn
       - api:
           method: PATCH
           path: vpn
@@ -85,4 +93,4 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.hub_node, equals: app-dev}
+              - {path: data.hub, equals: app-dev}

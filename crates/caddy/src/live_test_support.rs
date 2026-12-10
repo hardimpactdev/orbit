@@ -13,12 +13,6 @@ use tokio::process::{Child, Command};
 
 use crate::{Base, Caddy, Site, State, build};
 
-fn binary() -> Option<PathBuf> {
-    std::env::var_os("ORBIT_TEST_CADDY")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-}
-
 /// A port nothing listens on, never the same twice in this process. Caddy binds its ports with `SO_REUSEPORT`, so two
 /// test Caddys given the same port would share its connections. The port lies below the kernel's ephemeral range, so no
 /// outgoing connection or `:0` listener of the tests takes it before Caddy binds it.
@@ -131,15 +125,14 @@ pub struct Live {
 impl Live {
     /// Starts Caddy from its base configuration. Behind a coexistence port, so private sites answer plain HTTP from
     /// loopback and the tests need no TLS.
-    pub async fn start() -> Option<Self> {
+    pub async fn start() -> Self {
         Self::start_with_storage(|_| ()).await
     }
 
-    async fn start_with_storage(seed: impl FnOnce(&Path)) -> Option<Self> {
-        let Some(binary) = binary() else {
-            eprintln!("no Caddy binary: set ORBIT_TEST_CADDY to run the live Caddy tests");
-            return None;
-        };
+    async fn start_with_storage(seed: impl FnOnce(&Path)) -> Self {
+        let binary = PathBuf::from(
+            std::env::var_os("ORBIT_TEST_CADDY").expect("set ORBIT_TEST_CADDY to the test binary"),
+        );
         let dir = tempfile::Builder::new()
             .prefix("orbit-caddy-")
             .tempdir_in("/tmp")
@@ -167,7 +160,7 @@ impl Live {
             log: Arc::default(),
         };
         live.run().await;
-        Some(live)
+        live
     }
 
     /// `caddy run --resume`: the last saved configuration, or the base one. Returns once Caddy serves.

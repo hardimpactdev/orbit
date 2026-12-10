@@ -92,11 +92,13 @@ def run_steps(run, items, section, failures, deadline):
             started = time.time()
             resolved = run.resolve(step.args)
             expanded = spec_module.expand_args(step.name, resolved)
-            results = [steps.FUNCTIONS[step.name](run, args) for args in expanded]
-            for found in results:
+            for args in expanded:
+                found = steps.FUNCTIONS[step.name](run, args)
                 run.log.append({'step': f'{section}[{index}] {step.name}', 'ok': not found, 'failed': found, 'secs': round(time.time() - started, 2)})
                 if found and section == 'setup':
                     raise steps.Unrun(found[0])
+                if found and section.rsplit('.', 1)[-1] == 'act':
+                    raise steps.Failed(f'{section}[{index}] ' + '\n'.join(found))
                 failures.extend(f'{section}[{index}] {msg}' for msg in found)
     finally:
         run.timings[section] = round(run.timings.get(section, 0) + time.time() - began, 2)

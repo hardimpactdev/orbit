@@ -11,7 +11,6 @@ parallel: 1
 cases:
   - id: unknown-node-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: POST /api/v1/nodes/{node}/roles for an unknown node returns 404 not_found and starts no Operation.
     act:
@@ -25,7 +24,6 @@ cases:
 
   - id: unknown-role-and-invalid-body-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, validation]
     summary: POST /api/v1/nodes/app-dev/roles refuses an unknown role name or missing role field with 422 validation.failed.
     act:
@@ -44,7 +42,6 @@ cases:
 
   - id: existing-active-role-conflict
     batch: standing-fixture
-    read_only: true
     covers: [refused, conflict]
     summary: Adding a role that is already active on a node returns 409 role.exists and starts no Operation.
     act:

@@ -15,7 +15,6 @@ batches:
 cases:
   - id: invalid-commit
     batch: fresh-fleet
-    read_only: true
     covers: [refused, validation]
     summary: An invalid full commit SHA returns 422 and starts no Operation.
     act:

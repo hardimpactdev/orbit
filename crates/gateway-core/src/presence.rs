@@ -886,11 +886,10 @@ mod tests {
         /// purge another node's key, no TTL that would outlive the bucket's max age, and no JetStream API to read a
         /// bucket or have stored bytes sent anywhere.
         #[laravel::test(app = crate::testing::testing)]
-        async fn a_node_puts_only_its_own_keys_and_reads_none(_app: Application) {
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_a_node_puts_only_its_own_keys_and_reads_none(_app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-                return;
-            };
+            let live = Live::start(&[("a", &a), ("b", &b)]).await;
             let (presence, node_states) = buckets(&live.gateway, "omega").await.unwrap();
             let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
             let (js_a, js_b) = (
@@ -1016,11 +1015,12 @@ mod tests {
         /// each way), and a Gateway that starts again sees every node that still puts, and its state, before it
         /// serves anything.
         #[laravel::test(app = crate::testing::testing)]
-        async fn the_gateway_follows_presence_and_a_restart_sees_nodes_at_once(app: Application) {
+        #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+        async fn live_nats_the_gateway_follows_presence_and_a_restart_sees_nodes_at_once(
+            app: Application,
+        ) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
-            let Some(live) = Live::start(&[("a", &a), ("b", &b)]).await else {
-                return;
-            };
+            let live = Live::start(&[("a", &a), ("b", &b)]).await;
             let s = gateway(&app, &live).await;
             start(&s).await.unwrap();
             let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);

@@ -574,11 +574,10 @@ mod caddy {
     }
 
     #[test]
+    #[ignore = "requires ORBIT_TEST_CADDY"]
     fn caddy_signs_a_private_site_with_the_node_intermediate_under_the_fleet_root() {
-        let Ok(bin) = std::env::var("ORBIT_TEST_CADDY") else {
-            eprintln!("skipped: no Caddy (set ORBIT_TEST_CADDY to the pinned caddy binary)");
-            return;
-        };
+        let bin =
+            std::env::var("ORBIT_TEST_CADDY").expect("set ORBIT_TEST_CADDY to the test binary");
         let now = Utc::now();
         let root = check_import(RSA_ROOT, RSA_KEY_PKCS1, now).unwrap();
         let inter = issue(&root, "n1", "orbit", now).unwrap();

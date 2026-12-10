@@ -13,7 +13,6 @@ parallel: 1
 cases:
   - id: disabled-extension-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused, extension-switch]
     summary: Instance analytics endpoints return 409 extension.disabled while the analytics extension is off.
     act:

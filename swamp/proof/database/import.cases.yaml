@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-database-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: POST /api/v1/database-connections/{database}/import for an unknown database returns 404 not_found with no Operation.
     act:

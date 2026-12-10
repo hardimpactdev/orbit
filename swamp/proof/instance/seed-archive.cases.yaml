@@ -10,7 +10,6 @@ parallel: 1
 cases:
   - id: refuses-empty-and-non-archive-uploads
     batch: fresh-fleet
-    read_only: true
     covers:
       - "POST /api/v1/seed-archives refuses an empty body with 422 validation.failed"
       - "POST /api/v1/seed-archives refuses non-archive bytes before writing to JetStream object storage"

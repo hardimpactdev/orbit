@@ -47,7 +47,6 @@ cases:
 
   - id: unknown-operation-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [not-found]
     summary: An unknown Operation ID returns 404.
     act:

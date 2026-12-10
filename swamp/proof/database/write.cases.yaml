@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-database-and-invalid-request-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found, validation]
     summary: Unknown database returns 404; bad write flag or missing sql returns 422 with no Operation.
     act:

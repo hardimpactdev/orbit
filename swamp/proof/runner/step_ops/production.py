@@ -400,7 +400,7 @@ def prod_route_probe(run, args):
     {'instance_id'},
     {
         'on', 'live', 'old', 'live_absent', 'old_absent', 'absent_commits',
-        'operation_cleaned', 'operation_retired', 'prep_stopped', 'no_seals',
+        'operation_cleaned', 'operation_retired', 'prep_frozen', 'no_seals',
         'upstream_contains', 'shared_volume', 'active_units', 'stopped_units',
     },
     lock='read',
@@ -486,9 +486,9 @@ def prod_release_facts(run, args):
         if cname in containers:
             failures.append(f'discarded candidate container {cname} still exists ({containers[cname].get("status")})')
 
-    if args.get('prep_stopped', True) and prep_name in containers:
-        if containers[prep_name].get('status') != 'Stopped':
-            failures.append(f'preparation container {prep_name} is {containers[prep_name].get("status")!r}, expected Stopped')
+    if args.get('prep_frozen', True) and prep_name in containers:
+        if containers[prep_name].get('status') != 'Frozen':
+            failures.append(f'preparation container {prep_name} is {containers[prep_name].get("status")!r}, expected Frozen')
 
     if args.get('no_seals', True) and prep_name in containers:
         seals = [s for s in containers[prep_name].get('snapshots') or [] if str(s).startswith('built-')]

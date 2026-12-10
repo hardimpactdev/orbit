@@ -481,10 +481,9 @@ async fn publication_result(app: &Application, s: &TestState, task: &Value) -> V
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
-    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
-        return;
-    };
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
     let nats = live.gateway.clone();

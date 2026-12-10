@@ -63,7 +63,6 @@ cases:
 
   - id: unknown-project-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Creating a Project schedule on a nonexistent Project returns 404 not_found.
     act:

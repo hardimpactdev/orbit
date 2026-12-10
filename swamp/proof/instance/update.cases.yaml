@@ -96,7 +96,6 @@ cases:
 
   - id: update-validates-body-and-missing-instance
     batch: enrolled-nodes
-    read_only: true
     covers:
       - "PATCH /api/v1/instances/{instance} refuses an empty body with 422 validation.failed"
       - "PATCH /api/v1/instances/{instance} returns 404 not_found for an unknown Instance"

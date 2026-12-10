@@ -59,7 +59,6 @@ cases:
 
   - id: unknown-project-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Creating a dev deploy step on a nonexistent Project returns 404 not_found.
     act:

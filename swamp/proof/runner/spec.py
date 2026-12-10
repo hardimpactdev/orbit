@@ -316,15 +316,21 @@ def build_case(raw, file_vars, fixtures, static, batches):
     )
 
 
+def is_read_step(step):
+    if step.name == 'api':
+        return (str(step.args['method']).upper() in ('GET', 'HEAD', 'OPTIONS')
+                and (step.args.get('expect') or {}).get('request') == 'none')
+    return step.name in registry.locked('read')
+
+
 def check_read_only(where, setup, stages, negative):
     if setup or negative:
         raise SpecError(f'{where}: a read_only case has no setup and no negative')
-    for step in (step for stage in stages for step in stage.act + stage.expect):
-        if step.name in ('api', 'mcp') and (step.args.get('expect') or {}).get('request') == 'none':
-            continue
-        if step.name not in registry.locked('read'):
-            raise SpecError(f'{where}: a read_only case can change the fleet with its {step.name} step; '
-                            'each api or mcp call expects request: none and every other step is a read')
+    for stage in stages:
+        for step in stage.act + stage.expect:
+            if not is_read_step(step):
+                raise SpecError(f'{where}: read_only refuses {step.where} {step.name}; '
+                                'use a read step or GET, HEAD, or OPTIONS with expect.request: none')
 
 
 def case_steps(case):
@@ -337,7 +343,7 @@ def lock_of(case, target):
     other_node = any(step.args.get(key) not in (None, target) for step in steps if step.name in registry.naming_node() for key in ('on', 'node'))
     if case.exclusive or names & registry.locked('global') or other_node:
         return 'all'
-    if all(step.name in registry.locked('read') or (step.name in ('api', 'mcp') and (step.args.get('expect') or {}).get('request') == 'none') for step in steps):
+    if all(is_read_step(step) for step in steps):
         return 'read'
     return 'node'
 

@@ -225,11 +225,10 @@ mod tests {
     /// FrankenPHP accepts every rendered configuration (`frankenphp adapt`). Runs where `ORBIT_TEST_FRANKENPHP` names a
     /// FrankenPHP binary, such as a node's `/opt/<prefix>-runtime/current/php/8.5/bin/frankenphp`.
     #[test]
+    #[ignore = "requires ORBIT_TEST_FRANKENPHP"]
     fn frankenphp_adapts_every_rendered_configuration() {
-        let Ok(binary) = std::env::var("ORBIT_TEST_FRANKENPHP") else {
-            eprintln!("ORBIT_TEST_FRANKENPHP is not set; skipping frankenphp adapt");
-            return;
-        };
+        let binary = std::env::var("ORBIT_TEST_FRANKENPHP")
+            .expect("set ORBIT_TEST_FRANKENPHP to the test binary");
         let dir = tempfile::tempdir().unwrap();
         for (label, web, mode) in [
             ("dev", php(), Mode::Development),

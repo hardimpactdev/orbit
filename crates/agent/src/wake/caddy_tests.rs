@@ -8,6 +8,7 @@ use orbit_caddy::{
 };
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
     use crate::wake::server::{self, Backend, Flavor, Target, Waker};
     use futures::{FutureExt as _, future::BoxFuture};
@@ -39,9 +40,7 @@ async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
         }
     }
 
-    let Some(live) = Live::start().await else {
-        return;
-    };
+    let live = Live::start().await;
     let app = backend("app").await;
     let caddy = Arc::new(Caddy::new(
         live.caddy.base().admin_socket,

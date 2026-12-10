@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-instance-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: DELETE /api/v1/instances/999999 returns 404 not_found and starts no Operation.
     act:

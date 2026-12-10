@@ -1027,7 +1027,8 @@ fn usage_sample(thread: &str, sample: u64, cost: Option<f64>) -> Value {
 }
 
 #[tokio::test]
-async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard() {
     use futures::StreamExt as _;
     use orbit_extension::OperationStatus;
     use orbit_proto::{
@@ -1043,9 +1044,7 @@ async fn tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_and_guard()
         time::Duration,
     };
 
-    let Some(live) = crate::nats_auth::tests::Live::start(&[]).await else {
-        return;
-    };
+    let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-dev";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let nats = live.gateway.clone();

@@ -432,7 +432,6 @@ cases:
 
   - id: invalid-input-refused
     batch: enrolled-nodes
-    read_only: true
     covers: [refused, validation]
     variants:
       - {name: missing-action, body: {port: "8080"}}
@@ -459,7 +458,6 @@ cases:
 
   - id: unknown-node-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: Creating a firewall rule on an unknown node returns 404 not_found with no Operation.
     act:

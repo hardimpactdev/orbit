@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-process-and-validation-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found, validation]
     summary: Unknown process returns 404; empty body, identity change (name/target_type), or start field returns 422 validation.failed.
     act:
@@ -48,7 +47,6 @@ cases:
 
   - id: runtime-switch-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, runtime-switch]
     summary: Attempting to change a systemd Process's runtime to docker returns 422 process.target_unsupported.
     act:

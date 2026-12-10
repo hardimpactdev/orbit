@@ -12,7 +12,6 @@ parallel: 1
 cases:
   - id: unknown-app-not-found
     batch: standing-fixture
-    read_only: true
     covers: [refused, not-found]
     summary: DELETE /api/v1/websocket-apps/{app} for an unknown app returns 404 not_found with no Operation.
     act:
@@ -25,7 +24,6 @@ cases:
 
   - id: attached-app-refused
     batch: standing-fixture
-    read_only: true
     covers: [refused, guards, conflict]
     summary: Destroying a websocket app attached to an Instance returns 409 websocket.app_in_use with no Operation.
     act:
