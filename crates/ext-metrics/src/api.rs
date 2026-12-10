@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddrV4},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
@@ -16,13 +20,16 @@ use orbit_extension::{
     task_insights::TaskInsights,
 };
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::{
     SCRAPE_PATH, SLUG, TASK_INSIGHTS_PATH,
     exporters::{self, Exporter, Runtime},
     grafana::{self, Grafana},
-    stack, store, task_insights,
+    stack, store,
+    store::ExporterMode,
+    task_insights,
     workload::Workload,
 };
 
@@ -343,21 +350,31 @@ pub(super) async fn discovery(
             .into_iter()
             .filter(|row| row.enabled)
         {
-            let Some(facts) = host.node(&selected.node).await?.filter(|node| node.online) else {
+            let Some(facts) = host.node(&selected.node).await? else {
                 continue;
             };
             if facts.wireguard_address == Some(selected.address) {
-                for exporter in Exporter::ALL {
-                    if exporters::is_registered(&*host, &selected, exporter).await? {
-                        groups.push(TargetGroup::new(
-                            exporter.job(),
-                            &selected.node,
-                            exporter.address(selected.address).to_string(),
-                        ));
+                match selected.mode {
+                    ExporterMode::External => groups.push(TargetGroup::new(
+                        Exporter::Node.job(),
+                        &selected.node,
+                        SocketAddrV4::new(selected.address, selected.port).to_string(),
+                    )),
+                    ExporterMode::Docker if facts.online => {
+                        for exporter in Exporter::ALL {
+                            if exporters::is_registered(&*host, &selected, exporter).await? {
+                                groups.push(TargetGroup::new(
+                                    exporter.job(),
+                                    &selected.node,
+                                    exporter.address(selected.address).to_string(),
+                                ));
+                            }
+                        }
                     }
+                    ExporterMode::Docker => {}
                 }
             }
-            if let Some(gateway) = gateway {
+            if let Some(gateway) = gateway.filter(|_| facts.online) {
                 if facts.serves_routes {
                     groups.push(TargetGroup::relayed(
                         "caddy",
@@ -477,6 +494,8 @@ struct NodeStatus {
     node: String,
     enabled: bool,
     online: bool,
+    mode: ExporterMode,
+    port: u16,
     node_exporter: Runtime,
     cadvisor: Runtime,
 }
@@ -506,27 +525,57 @@ pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<StatusResp
         (Runtime::Missing, Runtime::Missing)
     };
     let mut exporters = Vec::new();
+    let mut probes = JoinSet::new();
+    let mut probe_client: Option<reqwest::Client> = None;
     for selected in store::exporters(&db).await? {
         let facts = host.node(&selected.node).await?;
+        let (node_exporter, cadvisor) = match selected.mode {
+            ExporterMode::Docker => (
+                exporters::runtime(
+                    &*host,
+                    &selected.node,
+                    &Exporter::Node.name(&selected),
+                    facts.as_ref(),
+                )
+                .await?,
+                exporters::runtime(
+                    &*host,
+                    &selected.node,
+                    &Exporter::Cadvisor.name(&selected),
+                    facts.as_ref(),
+                )
+                .await?,
+            ),
+            ExporterMode::External => {
+                if facts.as_ref().and_then(|node| node.wireguard_address) == Some(selected.address)
+                {
+                    let client = match &probe_client {
+                        Some(client) => client.clone(),
+                        None => probe_client
+                            .insert(exporters::probe_client(Duration::from_secs(2))?)
+                            .clone(),
+                    };
+                    let endpoint = SocketAddrV4::new(selected.address, selected.port);
+                    let index = exporters.len();
+                    probes.spawn(async move { (index, exporters::probe(&client, endpoint).await) });
+                }
+                (Runtime::Unknown, Runtime::Missing)
+            }
+        };
         exporters.push(NodeStatus {
-            node_exporter: exporters::runtime(
-                &*host,
-                &selected.node,
-                &Exporter::Node.name(&selected),
-                facts.as_ref(),
-            )
-            .await?,
-            cadvisor: exporters::runtime(
-                &*host,
-                &selected.node,
-                &Exporter::Cadvisor.name(&selected),
-                facts.as_ref(),
-            )
-            .await?,
+            node_exporter,
+            cadvisor,
             node: selected.node,
             enabled: selected.enabled,
             online: facts.is_some_and(|node| node.online),
+            mode: selected.mode,
+            port: selected.port,
         });
+    }
+    while let Some(result) = probes.join_next().await {
+        if let Ok((index, runtime)) = result {
+            exporters[index].node_exporter = runtime;
+        }
     }
     Ok(Json(StatusResponse {
         data: Status {

@@ -95,6 +95,7 @@ cases:
       - "POST /api/v1/metrics refuses unknown nodes with 404 not_found and empty node with 422 validation.failed"
       - "DELETE /api/v1/metrics runs idempotent Operation metrics.disable when no stack is deployed"
       - "PUT /api/v1/metrics/exporters/{node} refuses unknown nodes with 404 not_found"
+      - "PUT /api/v1/metrics/exporters/{node} refuses invalid ports with 422 validation.failed before starting an Operation"
       - "DELETE /api/v1/metrics/exporters/{node} runs idempotent Operation metrics.exporter_disable"
     summary: Verify Metrics stack and node exporter admission rules and idempotent disable Operations.
     setup:
@@ -130,6 +131,14 @@ cases:
           expect:
             status: 404
             code: not_found
+            request: none
+      - api:
+          method: PUT
+          path: metrics/exporters/app-dev
+          body: {mode: external, port: 0}
+          expect:
+            status: 422
+            code: validation.failed
             request: none
       - api:
           method: DELETE

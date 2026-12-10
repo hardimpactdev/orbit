@@ -524,7 +524,7 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     assert_eq!(
         first_status["data"]["exporters"],
         json!([
-            {"node": EXPORTER, "enabled": true, "online": true, "node_exporter": "running", "cadvisor": "stopped"}
+            {"node": EXPORTER, "enabled": true, "online": true, "mode": "docker", "port": 19100, "node_exporter": "running", "cadvisor": "stopped"}
         ])
     );
     let repair = tool(&app, "metrics-exporter-enable", json!({"node": EXPORTER})).await;
@@ -582,6 +582,219 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
             .unwrap()
             .is_empty()
     );
+}
+
+async fn start_exporter(content_type: &'static str) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new().route(
+        "/metrics",
+        get(move || async move { ([(header::CONTENT_TYPE, content_type)], METRICS_TEXT) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (port, server)
+}
+
+async fn assert_exporter_probe_failed(app: &Application, operation: &Value) {
+    assert_eq!(
+        outcome(app, operation, "metrics.exporter_enable").await,
+        OperationStatus::Failed
+    );
+    let operation = db::get_operation(operation["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        operation.error_code.as_deref(),
+        Some("metrics.exporter_not_running")
+    );
+}
+
+#[laravel::test(app = testing_exporters)]
+async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint(app: Application) {
+    const MINI: &str = "/api/v1/metrics/exporters/mini";
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    db::access::insert_operator_node("mini", "127.0.0.1", "macos", Utc::now())
+        .await
+        .unwrap();
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
+    let baseline = discover().await.json();
+    let put = || app.request(Method::PUT, MINI);
+
+    put()
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "metrics.node_unavailable");
+    for body in [
+        json!({"unexpected": true}),
+        json!({"mode": "external", "port": 0}),
+        json!({"mode": "docker", "port": 9100}),
+        json!({"port": 9100}),
+    ] {
+        put()
+            .json(body)
+            .await
+            .assert_status(422)
+            .assert_json_path("error.code", "validation.failed");
+    }
+
+    let (port, server) = start_exporter("text/plain; version=0.0.4; charset=utf-8").await;
+    let input = json!({"mode": "external", "port": port});
+    let enabled = put().json(input.clone()).await;
+    enabled.assert_status(202);
+    settled(&app, &enabled.json()["data"], "metrics.exporter_enable").await;
+    let mut groups = baseline.as_array().unwrap().clone();
+    groups.push(json!({
+        "targets": [format!("127.0.0.1:{port}")],
+        "labels": {"job": "node_exporter", "node": "mini"}
+    }));
+    discover().await.assert_exact_json(json!(groups));
+    app.get(METRICS_STATUS).await.assert_json_path(
+        "data.exporters",
+        json!([{
+            "node": "mini", "enabled": true, "online": false, "mode": "external",
+            "port": port, "node_exporter": "running", "cadvisor": "missing"
+        }]),
+    );
+
+    db::access::set_address("mini", Some("127.0.0.2"))
+        .await
+        .unwrap();
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "unknown");
+    discover().await.assert_exact_json(baseline.clone());
+    db::access::set_address("mini", Some("127.0.0.1"))
+        .await
+        .unwrap();
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node_exporter", "stopped");
+    let retry = put().json(input.clone()).await;
+    retry.assert_status(202);
+    assert_exporter_probe_failed(&app, &retry.json()["data"]).await;
+    discover().await.assert_exact_json(json!(groups));
+
+    let deleted = app.request(Method::DELETE, MINI).await;
+    deleted.assert_status(202);
+    settled(&app, &deleted.json()["data"], "metrics.exporter_disable").await;
+    discover().await.assert_exact_json(baseline);
+    let retry = put().json(input).await;
+    retry.assert_status(202);
+    assert_exporter_probe_failed(&app, &retry.json()["data"]).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters", json!([]));
+}
+
+#[laravel::test(app = testing_exporters)]
+async fn metrics_switches_exporter_modes_and_keeps_relayed_metrics(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let stack = tool(&app, "metrics-enable", json!({"node": NODE})).await;
+    settled(&app, &stack["operation"], "metrics.enable").await;
+    let docker = tool(&app, "metrics-exporter-enable", json!({"node": EXPORTER})).await;
+    settled(&app, &docker["operation"], "metrics.exporter_enable").await;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let starts: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .filter(|run| run.node == EXPORTER && run.kind == action::PROCESS_CREATE)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let cadvisor_id = starts[1].params["process_id"].as_i64().unwrap();
+    db::processes::set_state(cadvisor_id, "failed", None, None, Utc::now())
+        .await
+        .unwrap();
+
+    let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
+    let docker_groups = discover().await.json();
+    let (wrong_port, wrong_server) = start_exporter("application/json").await;
+    let before = agent.runs().len();
+    let rejected = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "external", "port": wrong_port}))
+        .await;
+    rejected.assert_status(202);
+    assert_exporter_probe_failed(&app, &rejected.json()["data"]).await;
+    wrong_server.abort();
+    assert_eq!(agent.runs().len(), before);
+    discover().await.assert_exact_json(docker_groups);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "docker")
+        .assert_json_path("data.exporters.0.cadvisor", "failed");
+
+    let (port, server) = start_exporter("Application/OpenMetrics-Text; version=1.0.0").await;
+    let external = tool(
+        &app,
+        "metrics-exporter-enable",
+        json!({"node": EXPORTER, "mode": "external", "port": port}),
+    )
+    .await;
+    settled(&app, &external["operation"], "metrics.exporter_enable").await;
+    let destroys = agent.runs();
+    let mut destroyed: Vec<_> = destroys[before..]
+        .iter()
+        .filter(|run| run.node == EXPORTER && run.kind == action::PROCESS_DESTROY)
+        .map(|run| run.params["process_id"].as_i64().unwrap())
+        .collect();
+    destroyed.sort_unstable();
+    assert_eq!(
+        destroyed,
+        [
+            starts[0].params["process_id"].as_i64().unwrap(),
+            cadvisor_id,
+        ]
+    );
+    assert!(
+        db::processes::list_processes(&db::processes::Owner::Node(EXPORTER.into()), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let groups = discover().await.json();
+    let node_groups: Vec<_> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["labels"]["node"] == EXPORTER)
+        .collect();
+    assert_eq!(
+        json!(node_groups),
+        json!([
+            {"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}},
+            {"targets": ["10.44.0.7:8080"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/api/v1/metrics/scrape/app-dev/caddy"}}
+        ])
+    );
+    app.get(METRICS_STATUS).await.assert_json_path(
+        "data.exporters",
+        json!([{
+            "node": EXPORTER, "enabled": true, "online": true, "mode": "external",
+            "port": port, "node_exporter": "running", "cadvisor": "missing"
+        }]),
+    );
+
+    let docker = app.request(Method::PUT, EXPORTERS).json(json!({})).await;
+    docker.assert_status(202);
+    settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
+    app.get(METRICS_STATUS).await.assert_json_path(
+        "data.exporters",
+        json!([{
+            "node": EXPORTER, "enabled": true, "online": true, "mode": "docker",
+            "port": 19100, "node_exporter": "running", "cadvisor": "running"
+        }]),
+    );
+    server.abort();
 }
 
 #[laravel::test(app = testing)]

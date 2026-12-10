@@ -6,6 +6,7 @@ use laravel::{
     model::FillValue,
 };
 use orbit_extension::{HostResult, Refusal, Secret};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(super) struct Stack {
@@ -16,11 +17,20 @@ pub(super) struct Stack {
     pub readiness: Readiness,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ExporterMode {
+    Docker,
+    External,
+}
+
 pub(super) struct Exporters {
     pub node: String,
     pub deployment: String,
     pub address: Ipv4Addr,
     pub enabled: bool,
+    pub mode: ExporterMode,
+    pub port: u16,
 }
 
 fn exporter_row(row: &Row) -> HostResult<Exporters> {
@@ -33,11 +43,25 @@ fn exporter_row(row: &Row) -> HostResult<Exporters> {
             .parse()
             .map_err(|_| storage_error())?,
         enabled: row.try_get(3).map_err(|_| storage_error())?,
+        mode: match row
+            .try_get::<String>(4)
+            .map_err(|_| storage_error())?
+            .as_str()
+        {
+            "docker" => ExporterMode::Docker,
+            "external" => ExporterMode::External,
+            _ => return Err(storage_error()),
+        },
+        port: row
+            .try_get::<i64>(5)
+            .map_err(|_| storage_error())?
+            .try_into()
+            .map_err(|_| storage_error())?,
     })
 }
 
 pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled FROM metrics_exporters ORDER BY node")
+    db.query("SELECT node, deployment, address, enabled, mode, port FROM metrics_exporters ORDER BY node")
         .select()
         .await
         .map_err(|_| storage_error())?
@@ -47,7 +71,7 @@ pub(super) async fn exporters(db: &Connection) -> HostResult<Vec<Exporters>> {
 }
 
 pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Option<Exporters>> {
-    db.query("SELECT node, deployment, address, enabled FROM metrics_exporters WHERE node = ?1")
+    db.query("SELECT node, deployment, address, enabled, mode, port FROM metrics_exporters WHERE node = ?1")
         .bind(node)
         .select_one()
         .await
@@ -59,12 +83,19 @@ pub(super) async fn node_exporters(db: &Connection, node: &str) -> HostResult<Op
 
 pub(super) async fn select_exporters(db: &Connection, selected: &Exporters) -> HostResult<()> {
     db.query(
-        "INSERT INTO metrics_exporters (node, deployment, address, enabled) VALUES (?1, ?2, ?3, 1)
-              ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = 1",
+        "INSERT INTO metrics_exporters (node, deployment, address, enabled, mode, port)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5)
+         ON CONFLICT (node) DO UPDATE SET address = excluded.address, enabled = 1,
+             mode = excluded.mode, port = excluded.port",
     )
     .bind(&selected.node)
     .bind(&selected.deployment)
     .bind(selected.address.to_string())
+    .bind(match selected.mode {
+        ExporterMode::Docker => "docker",
+        ExporterMode::External => "external",
+    })
+    .bind(i64::from(selected.port))
     .statement()
     .await
     .map_err(|_| storage_error())?;
