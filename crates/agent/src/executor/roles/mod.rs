@@ -314,6 +314,21 @@ pub enum Step {
     RuntimeCheck {
         version_dir: String,
     },
+    /// Best-effort cleanup of superseded runtime versions, unreferenced Vite+ homes, and stale
+    /// downloaded runtime parts after `current` has been flipped.
+    RuntimePrune {
+        root: String,
+        current: String,
+        cache_dir: String,
+        keep_cache_files: Vec<String>,
+    },
+    /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
+    CaddyPrune {
+        versions_dir: String,
+        keep_version: String,
+        cache_dir: String,
+        keep_deb: String,
+    },
     /// Incus from the pinned `.deb` files on a node without it, and on a nested node the drop-in that runs it without
     /// AppArmor ([`instances::incus_install`]).
     IncusInstall {
@@ -638,6 +653,14 @@ pub(crate) mod tests {
             | Step::Packages(_)
             | Step::WaitHttp { .. }
             | Step::RuntimeCheck { .. } => vec![],
+            Step::RuntimePrune {
+                root, cache_dir, ..
+            } => vec![root.clone(), cache_dir.clone()],
+            Step::CaddyPrune {
+                versions_dir,
+                cache_dir,
+                ..
+            } => vec![versions_dir.clone(), cache_dir.clone()],
             Step::User { name, home } => vec![name.clone(), home.clone()],
             Step::Dir(o) | Step::File { owned: o, .. } | Step::KeyFile { owned: o, .. } => {
                 vec![o.path.clone()]
@@ -659,12 +682,14 @@ pub(crate) mod tests {
             Step::InstanceHostFree(r) | Step::InstanceHostRemove(r) => vec![
                 r.project.clone(),
                 r.pool.clone(),
+                r.pkg_cache_volume.clone(),
                 r.folder.clone(),
                 r.guard_acl.clone(),
             ],
             Step::InstanceHost(h) => vec![
                 h.project.clone(),
                 h.pool.clone(),
+                h.pkg_cache_volume.clone(),
                 h.nested_source.clone(),
                 h.zfs_arc_conf.clone(),
                 h.egress.unit.clone(),

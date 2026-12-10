@@ -28,6 +28,22 @@ mod tests {
             Step::Link { path, .. } if path == "/opt/orbit-runtime/current")));
         assert!(!steps.iter().any(|st| matches!(st,
             Step::Link { path, .. } if path.contains("production"))));
+        let Some(Step::InstanceHost(host)) =
+            steps.iter().find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("the dev host")
+        };
+        assert_eq!(host.pkg_cache_volume, "orbit-pkg-cache");
+        let prof = instances::profile(host, Some("http://10.253.0.1:3128"));
+        assert!(prof.devices.contains_key(instances::PKG_CACHE_DEVICE));
+        for (key, value) in instances::PKG_CACHE_ENV {
+            assert_eq!(
+                prof.config
+                    .get(&format!("environment.{key}"))
+                    .map(String::as_str),
+                Some(value)
+            );
+        }
     }
 
     #[test]

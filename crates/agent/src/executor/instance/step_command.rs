@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use orbit_incus::{Local, LocalCommand};
 
 use super::{dev_env, phases::StepFailure};
+use crate::executor::roles::instances;
 
 pub(super) struct StepCommand<'a> {
     pub id: u64,
@@ -12,12 +13,19 @@ pub(super) struct StepCommand<'a> {
     pub application: &'a str,
     /// The prefix of the development environment file, when the step exports it.
     pub dev_env: Option<&'a str>,
+    /// Export the shared package cache environment variables (`/srv/orbit-cache/*`).
+    /// True for development instances and production preparation builds; false for live production
+    /// release containers and teardown.
+    pub pkg_cache: bool,
 }
 
 // Read the entire script before starting it so its commands see EOF on stdin.
 const LAUNCH: &str = r#"
 exec >/dev/null 2>&1
 IFS= read -r -d '' script || :
+if [ -n "${COMPOSER_CACHE_DIR:-}" ] && [ ! -d /srv/orbit-cache ]; then
+    unset COMPOSER_CACHE_DIR NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR PNPM_STORE_DIR
+fi
 if [ "$#" -gt 0 ] && [ -r "$1" ]; then
     set -a
     . "$1"
@@ -38,6 +46,11 @@ impl StepCommand<'_> {
         ];
         if let Some(name) = self.instance_name {
             argv.push(format!("ORBIT_INSTANCE_NAME={name}"));
+        }
+        if self.pkg_cache {
+            for (key, value) in instances::PKG_CACHE_ENV {
+                argv.push(format!("{key}={value}"));
+            }
         }
         argv.extend([
             "/usr/bin/timeout".into(),
@@ -103,6 +116,7 @@ mod tests {
             instance_name: None,
             application: cwd.to_str().unwrap(),
             dev_env: None,
+            pkg_cache: false,
         };
         let argv = step.argv(30);
         let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
@@ -133,6 +147,7 @@ mod tests {
             instance_name: Some("default"),
             application: "/srv/workspace/apps/web",
             dev_env: Some("orbit"),
+            pkg_cache: true,
         };
         let script = "printf '%s' test-only-secret";
         let argv = step.argv(30);
@@ -151,6 +166,26 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "ORBIT_INSTANCE_NAME=default")
         );
+        for (key, value) in crate::executor::roles::instances::PKG_CACHE_ENV {
+            let entry = format!("{key}={value}");
+            assert!(command.argv.iter().any(|arg| arg == &entry), "{entry}");
+        }
         assert_eq!(command.argv.last().unwrap(), "/etc/orbit/instance.env");
+
+        // Live production release steps must never export shared cache environment variables.
+        let prod_live = StepCommand {
+            pkg_cache: false,
+            dev_env: None,
+            ..step
+        };
+        let prod_argv = prod_live.argv(30);
+        for (key, _) in crate::executor::roles::instances::PKG_CACHE_ENV {
+            assert!(
+                prod_argv
+                    .iter()
+                    .all(|arg| !arg.starts_with(&format!("{key}="))),
+                "live production step must not export {key}: {prod_argv:?}"
+            );
+        }
     }
 }

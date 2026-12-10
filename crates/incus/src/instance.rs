@@ -806,21 +806,7 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
                 .get("ephemeral")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            // A device a profile adds counts too, so the expanded devices are read when Incus answers them.
-            let devices = metadata
-                .get("expanded_devices")
-                .or_else(|| metadata.get("devices"))
-                .and_then(Value::as_object);
-            let volumes = devices
-                .into_iter()
-                .flatten()
-                .filter(|(_, device)| device.get("type").and_then(Value::as_str) == Some("disk"))
-                .filter_map(|(_, device)| {
-                    let pool = device.get("pool").and_then(Value::as_str)?;
-                    let volume = device.get("source").and_then(Value::as_str)?;
-                    Some(format!("{pool}/{volume}"))
-                })
-                .collect();
+            let volumes = attached_volumes(&metadata);
             let config = metadata
                 .get("config")
                 .and_then(Value::as_object)
@@ -840,6 +826,50 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
         (Answer::Error(404, _), _) => Ok(None),
         (other, _) => Err(unexpected(url, &other)),
     }
+}
+
+/// Custom storage volumes that block deleting the instance: every custom volume attached directly
+/// to the instance (`devices`), plus any profile-inherited custom volume marked `dependent: true`
+/// (which Incus would delete alongside the instance). A non-dependent shared volume inherited from
+/// a profile (such as a node-level package cache) stays intact on the host when an instance goes.
+/// When `devices` is absent from the metadata, every custom volume in `expanded_devices` counts.
+fn attached_volumes(metadata: &Value) -> Vec<String> {
+    let custom_volume = |device: &Value| {
+        if device.get("type").and_then(Value::as_str) != Some("disk") {
+            return None;
+        }
+        let pool = device.get("pool").and_then(Value::as_str)?;
+        let volume = device.get("source").and_then(Value::as_str)?;
+        Some(format!("{pool}/{volume}"))
+    };
+    let own = metadata.get("devices").and_then(Value::as_object);
+    let expanded = metadata.get("expanded_devices").and_then(Value::as_object);
+    let mut volumes = Vec::new();
+    if let Some(own) = own {
+        for device in own.values() {
+            if let Some(volume) = custom_volume(device) {
+                volumes.push(volume);
+            }
+        }
+        if let Some(expanded) = expanded {
+            for (name, device) in expanded {
+                if !own.contains_key(name)
+                    && device.get("dependent").and_then(Value::as_str) == Some("true")
+                {
+                    if let Some(volume) = custom_volume(device) {
+                        volumes.push(volume);
+                    }
+                }
+            }
+        }
+    } else if let Some(expanded) = expanded {
+        for device in expanded.values() {
+            if let Some(volume) = custom_volume(device) {
+                volumes.push(volume);
+            }
+        }
+    }
+    volumes
 }
 
 pub(crate) fn unexpected(url: &str, answer: &Answer) -> Failure {

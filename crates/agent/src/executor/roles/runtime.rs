@@ -18,11 +18,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use orbit_host::System;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins, script};
@@ -95,8 +98,19 @@ fn cached(s: &Settings, sha256: &str) -> String {
     format!("{}/{sha256}", cache(s))
 }
 
+fn current_cache_files() -> Vec<String> {
+    vec![
+        pins::STATIC_PHP.sha256.into(),
+        pins::COMPOSER.sha256.into(),
+        pins::NODE.sha256.into(),
+        pins::VP_CLI.sha256.into(),
+    ]
+}
+
 pub fn install(s: &Settings) -> Vec<Step> {
     let root = root(s);
+    let current = version();
+    let cache_dir = cache(s);
     let php = cached(s, pins::STATIC_PHP.sha256);
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
@@ -111,13 +125,13 @@ pub fn install(s: &Settings) -> Vec<Step> {
         fetch(&pins::COMPOSER, composer.clone()),
         fetch(&pins::NODE, node.clone()),
         fetch(&pins::VP_CLI, vp_cli.clone()),
-        Step::Dir(Owned::root(cache(s), 0o755)),
+        Step::Dir(Owned::root(cache_dir.clone(), 0o755)),
         script(
             "runtime-build",
             BUILD,
             vec![
                 root.clone(),
-                version(),
+                current.clone(),
                 php,
                 pins::PHP_VERSION.into(),
                 composer,
@@ -130,14 +144,20 @@ pub fn install(s: &Settings) -> Vec<Step> {
         ),
         fetch(
             &PHPACTOR,
-            format!("{root}/{}/phpactor/phpactor.phar", version()),
+            format!("{root}/{current}/phpactor/phpactor.phar"),
         ),
         Step::RuntimeCheck {
-            version_dir: format!("{root}/{}", version()),
+            version_dir: format!("{root}/{current}"),
         },
         Step::Link {
             path: format!("{root}/current"),
-            target: version(),
+            target: current.clone(),
+        },
+        Step::RuntimePrune {
+            root,
+            current,
+            cache_dir,
+            keep_cache_files: current_cache_files(),
         },
     ]
 }
@@ -250,6 +270,300 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
     vec![Step::Remove { path: cache(s) }]
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RuntimeRefs {
+    versions: BTreeSet<String>,
+    vp_home_ids: BTreeSet<String>,
+}
+
+impl RuntimeRefs {
+    fn extend(&mut self, other: Self) {
+        self.versions.extend(other.versions);
+        self.vp_home_ids.extend(other.vp_home_ids);
+    }
+
+    fn record_path(&mut self, root: &Path, raw: &str) {
+        let cleaned = raw.strip_suffix(" (deleted)").unwrap_or(raw);
+        let Ok(rel) = Path::new(cleaned).strip_prefix(root) else {
+            return;
+        };
+        let mut parts = rel.components().filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        });
+        let Some(first) = parts.next() else {
+            return;
+        };
+        if first == "vite-plus" {
+            if let Some(id) = parts.next()
+                && !id.starts_with('.')
+            {
+                self.vp_home_ids.insert(id.to_owned());
+            }
+        } else if first != "current" && !first.starts_with('.') {
+            self.versions.insert(first.to_owned());
+        }
+    }
+}
+
+fn proc_exes(proc_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let pid = name.to_str()?;
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            fs::read_link(entry.path().join("exe")).ok()
+        })
+        .collect()
+}
+
+fn refs_from_exes(root: &Path, exes: &[PathBuf]) -> RuntimeRefs {
+    let mut refs = RuntimeRefs::default();
+    for exe in exes {
+        if let Some(raw) = exe.to_str() {
+            refs.record_path(root, raw);
+        }
+    }
+    refs
+}
+
+fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
+    let mut refs = RuntimeRefs::default();
+    for instance in instances {
+        for key in ["devices", "expanded_devices"] {
+            let Some(devices) = instance.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            for device in devices.values() {
+                if device.get("type").and_then(Value::as_str) != Some("disk") {
+                    continue;
+                }
+                if let Some(source) = device.get("source").and_then(Value::as_str) {
+                    refs.record_path(root, source);
+                }
+            }
+        }
+        for key in ["config", "expanded_config"] {
+            let Some(config) = instance.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            for value in config.values().filter_map(Value::as_str) {
+                for segment in value.split(':') {
+                    refs.record_path(root, segment);
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn refs_from_incus(root: &Path) -> RuntimeRefs {
+    if !Path::new(orbit_incus::DEFAULT_SOCKET).exists() {
+        return RuntimeRefs::default();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    match orbit_incus::Local::default()
+        .query::<Value>("/1.0/instances?all-projects=true&recursion=1", deadline)
+    {
+        Ok(value) => {
+            let instances = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            refs_from_instances_json(root, instances)
+        }
+        Err(error) => {
+            tracing::warn!(
+                code = error.code,
+                detail = %error.detail,
+                "cannot inspect incus instances before pruning runtime"
+            );
+            RuntimeRefs::default()
+        }
+    }
+}
+
+fn linked_vp_home_id(version_dir: &Path) -> Option<String> {
+    let target = fs::read_link(version_dir.join("vite-plus-home")).ok()?;
+    if target.parent()?.file_name()?.to_str()? != "vite-plus" {
+        return None;
+    }
+    target.file_name()?.to_str().map(str::to_owned)
+}
+
+fn prune_runtime_tree(
+    root: &Path,
+    current: &str,
+    current_vp_home_id: &str,
+    refs: &RuntimeRefs,
+) -> bool {
+    let mut keep_versions = refs.versions.clone();
+    keep_versions.insert(current.to_owned());
+    if let Ok(target) = fs::read_link(root.join("current"))
+        && let Some(name) = target.file_name().and_then(|s| s.to_str())
+    {
+        keep_versions.insert(name.to_owned());
+    }
+
+    let mut changed = false;
+    let mut retained_dirs = Vec::new();
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(error) => {
+                        tracing::warn!(root = %root.display(), error = %error, "failed reading runtime directory entry");
+                        continue;
+                    }
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "current" || name == "vite-plus" || name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                if keep_versions.contains(&name) {
+                    retained_dirs.push(path);
+                    continue;
+                }
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => {
+                        tracing::info!(version = %name, path = %path.display(), "pruned superseded runtime version");
+                        changed = true;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(version = %name, path = %path.display(), error = %error, "failed to prune superseded runtime version");
+                        retained_dirs.push(path);
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(root = %root.display(), error = %error, "failed to read runtime root for pruning");
+            return false;
+        }
+    }
+
+    let mut keep_vp_ids = refs.vp_home_ids.clone();
+    keep_vp_ids.insert(current_vp_home_id.to_owned());
+    for dir in &retained_dirs {
+        if let Some(id) = linked_vp_home_id(dir) {
+            keep_vp_ids.insert(id);
+        }
+    }
+
+    let vp_root = root.join("vite-plus");
+    match fs::read_dir(&vp_root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(error) => {
+                        tracing::warn!(root = %vp_root.display(), error = %error, "failed reading vite-plus directory entry");
+                        continue;
+                    }
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || keep_vp_ids.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => {
+                        tracing::info!(id = %name, path = %path.display(), "pruned superseded vite-plus home");
+                        changed = true;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(id = %name, path = %path.display(), error = %error, "failed to prune superseded vite-plus home");
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(root = %vp_root.display(), error = %error, "failed to read vite-plus root for pruning");
+        }
+    }
+
+    changed
+}
+
+fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
+    let entries = match fs::read_dir(cache_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(dir = %cache_dir.display(), error = %error, "failed to read runtime parts cache for pruning");
+            return false;
+        }
+    };
+    let mut changed = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(error) => {
+                tracing::warn!(dir = %cache_dir.display(), error = %error, "failed reading runtime parts cache entry");
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if keep_files.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "pruned stale runtime cache artifact");
+                changed = true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), error = %error, "failed to prune stale runtime cache artifact");
+            }
+        }
+    }
+    changed
+}
+
+/// Best-effort pruning of superseded runtime versions, unreferenced Vite+ homes, and stale cached downloads.
+pub(super) fn prune(
+    root: &Path,
+    current: &str,
+    cache_dir: &Path,
+    keep_cache_files: &[String],
+) -> Result<bool, String> {
+    let mut refs = refs_from_exes(root, &proc_exes(Path::new("/proc")));
+    refs.extend(refs_from_incus(root));
+    let tree_changed = prune_runtime_tree(root, current, &vite_plus_home_id(), &refs);
+    let keep: BTreeSet<String> = keep_cache_files.iter().cloned().collect();
+    let cache_changed = prune_cache_dir(cache_dir, &keep);
+    Ok(tree_changed || cache_changed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -317,7 +631,7 @@ mod tests {
             !steps.iter().any(|st| matches!(st, Step::File { .. })),
             "no vendored file goes onto the node"
         );
-        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 4) else {
+        let Some(Step::Script { name, args, .. }) = steps.get(steps.len() - 5) else {
             panic!("{steps:?}")
         };
         assert_eq!(*name, "runtime-build");
@@ -331,10 +645,19 @@ mod tests {
         assert_eq!(args.len(), 10);
         assert!(!args.iter().any(|a| a.contains("orbit-agent")), "{args:?}");
         assert_eq!(
-            steps.last(),
+            steps.get(steps.len() - 2),
             Some(&Step::Link {
                 path: "/opt/orbit-runtime/current".into(),
                 target: version(),
+            })
+        );
+        assert_eq!(
+            steps.last(),
+            Some(&Step::RuntimePrune {
+                root: "/opt/orbit-runtime".into(),
+                current: version(),
+                cache_dir: "/var/cache/orbit/runtime-parts".into(),
+                keep_cache_files: current_cache_files(),
             })
         );
     }
@@ -598,5 +921,98 @@ esac
         assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_runtime_tree_keeps_current_referenced_and_linked_vp_homes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opt/orbit-runtime");
+        let vp = root.join("vite-plus");
+        fs::create_dir_all(root.join("cur111")).unwrap();
+        fs::create_dir_all(root.join("ref222")).unwrap();
+        fs::create_dir_all(root.join("old333")).unwrap();
+        fs::create_dir_all(root.join(".stage")).unwrap();
+        fs::create_dir_all(vp.join("vpcur1")).unwrap();
+        fs::create_dir_all(vp.join("vpref2")).unwrap();
+        fs::create_dir_all(vp.join("vpold3")).unwrap();
+        fs::create_dir_all(vp.join("vpdirect4")).unwrap();
+
+        std::os::unix::fs::symlink("cur111", root.join("current")).unwrap();
+        std::os::unix::fs::symlink(vp.join("vpcur1"), root.join("cur111/vite-plus-home")).unwrap();
+        std::os::unix::fs::symlink("../vite-plus/vpref2", root.join("ref222/vite-plus-home"))
+            .unwrap();
+        std::os::unix::fs::symlink(vp.join("vpold3"), root.join("old333/vite-plus-home")).unwrap();
+
+        let mut refs = RuntimeRefs::default();
+        refs.versions.insert("ref222".into());
+        refs.vp_home_ids.insert("vpdirect4".into());
+
+        assert!(prune_runtime_tree(&root, "cur111", "vpcur1", &refs));
+        assert!(root.join("cur111").is_dir());
+        assert!(root.join("ref222").is_dir());
+        assert!(root.join(".stage").is_dir());
+        assert!(root.join("current").is_symlink());
+        assert!(!root.join("old333").exists());
+
+        assert!(vp.join("vpcur1").is_dir());
+        assert!(vp.join("vpref2").is_dir());
+        assert!(vp.join("vpdirect4").is_dir());
+        assert!(!vp.join("vpold3").exists());
+
+        // Second pass is a no-op.
+        assert!(!prune_runtime_tree(&root, "cur111", "vpcur1", &refs));
+    }
+
+    #[test]
+    fn prune_cache_dir_removes_stale_files_and_keeps_directory_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("runtime-parts");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("keep-sha"), b"ok").unwrap();
+        fs::write(cache_dir.join("stale-sha"), b"old").unwrap();
+
+        let keep = BTreeSet::from(["keep-sha".to_owned()]);
+        assert!(prune_cache_dir(&cache_dir, &keep));
+        assert!(cache_dir.is_dir());
+        assert!(cache_dir.join("keep-sha").is_file());
+        assert!(!cache_dir.join("stale-sha").exists());
+        assert!(!prune_cache_dir(&cache_dir, &keep));
+    }
+
+    #[test]
+    fn refs_from_exes_and_instances_detect_pinned_versions_and_ignore_root_mount() {
+        let root = Path::new("/opt/orbit-runtime");
+        let exes = vec![
+            PathBuf::from("/opt/orbit-runtime/ver111/php/8.4/bin/frankenphp"),
+            PathBuf::from("/opt/orbit-runtime/vite-plus/vp111/1.10.0/bin/vp (deleted)"),
+            PathBuf::from("/opt/orbit-runtime/current/bin/node"),
+            PathBuf::from("/usr/bin/systemd"),
+        ];
+        let exe_refs = refs_from_exes(root, &exes);
+        assert_eq!(exe_refs.versions, BTreeSet::from(["ver111".to_owned()]));
+        assert_eq!(exe_refs.vp_home_ids, BTreeSet::from(["vp111".to_owned()]));
+
+        let instances = vec![
+            serde_json::json!({
+                "devices": {
+                    "runtime": {"type": "disk", "source": "/opt/orbit-runtime", "path": "/opt/orbit-runtime"}
+                },
+                "expanded_config": {
+                    "environment.PATH": "/opt/orbit-runtime/current/bin:/usr/bin",
+                    "environment.VP_HOME": "/var/lib/orbit/vite-plus-home"
+                }
+            }),
+            serde_json::json!({
+                "expanded_devices": {
+                    "pinned": {"type": "disk", "source": "/opt/orbit-runtime/ver222", "path": "/opt/orbit-runtime/ver222"}
+                },
+                "config": {
+                    "environment.VP_HOME": "/opt/orbit-runtime/vite-plus/vp222"
+                }
+            }),
+        ];
+        let incus_refs = refs_from_instances_json(root, &instances);
+        assert_eq!(incus_refs.versions, BTreeSet::from(["ver222".to_owned()]));
+        assert_eq!(incus_refs.vp_home_ids, BTreeSet::from(["vp222".to_owned()]));
     }
 }

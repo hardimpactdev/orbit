@@ -39,6 +39,8 @@ struct State {
     ephemeral: BTreeSet<String>,
     /// Instance names to their expanded devices.
     devices: BTreeMap<String, Value>,
+    /// Instance names to their own devices (when present, included as `devices` in GET metadata).
+    own_devices: BTreeMap<String, Value>,
     /// A method and path prefix the fake answers slowly, a few bytes at a time.
     slow: Option<String>,
     /// A delete finds the instance already gone: the fake removes it and answers 404.
@@ -88,6 +90,7 @@ impl Fake {
             pending: None,
             ephemeral: BTreeSet::new(),
             devices: BTreeMap::new(),
+            own_devices: BTreeMap::new(),
             slow: None,
             gone_on_delete: false,
             config: BTreeMap::new(),
@@ -460,9 +463,11 @@ fn answer(
                 let devices = state.devices.get(*name).cloned().unwrap_or_else(
                     || json!({"root": {"type": "disk", "path": "/", "pool": "default"}}),
                 );
-                sync(
-                    &json!({"name": name, "type": "container", "status": status, "config": config, "ephemeral": ephemeral, "expanded_devices": devices}),
-                )
+                let mut doc = json!({"name": name, "type": "container", "status": status, "config": config, "ephemeral": ephemeral, "expanded_devices": devices});
+                if let Some(own) = state.own_devices.get(*name) {
+                    doc["devices"] = own.clone();
+                }
+                sync(&doc)
             }
             None => error(404, "Instance not found"),
         },
@@ -901,6 +906,66 @@ fn refuses_to_remove_an_instance_that_attaches_a_custom_volume() {
             &fake.order(&json!({"state": "absent", "force": true}))
         ),
         Ok(2)
+    );
+}
+
+#[test]
+fn allows_removing_instance_with_non_dependent_profile_volume_but_still_refuses_own_or_dependent() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", None);
+    {
+        let mut state = fake.state.lock().expect("state");
+        // Own custom volume still blocks deletion.
+        state.own_devices.insert(
+            "copy-1".to_owned(),
+            json!({"shared": {"type": "disk", "path": "/srv/shared", "pool": "default", "source": "inst-shared"}}),
+        );
+        state.devices.insert(
+            "copy-1".to_owned(),
+            json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "shared": {"type": "disk", "path": "/srv/shared", "pool": "default", "source": "inst-shared"},
+                "pkg-cache": {"type": "disk", "path": "/srv/orbit-cache", "pool": "default", "source": "orbit-pkg-cache"},
+            }),
+        );
+    }
+    let refused = incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"})))
+        .expect_err("own volume blocks deletion");
+    assert_eq!(refused.code, "incus.instance_volumes_attached");
+    assert!(refused.detail.contains("default/inst-shared"));
+
+    {
+        let mut state = fake.state.lock().expect("state");
+        // Profile-inherited dependent custom volume still blocks deletion.
+        state.own_devices.insert("copy-1".to_owned(), json!({}));
+        state.devices.insert(
+            "copy-1".to_owned(),
+            json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "dep": {"type": "disk", "path": "/data", "pool": "default", "source": "data", "dependent": "true"},
+            }),
+        );
+    }
+    let refused = incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"})))
+        .expect_err("dependent profile volume blocks deletion");
+    assert_eq!(refused.code, "incus.instance_volumes_attached");
+    assert!(refused.detail.contains("default/data"));
+
+    {
+        let mut state = fake.state.lock().expect("state");
+        // Profile-inherited non-dependent shared cache volume allows deletion.
+        state.own_devices.insert("copy-1".to_owned(), json!({}));
+        state.devices.insert(
+            "copy-1".to_owned(),
+            json!({
+                "root": {"type": "disk", "path": "/", "pool": "default"},
+                "pkg-cache": {"type": "disk", "path": "/srv/orbit-cache", "pool": "default", "source": "orbit-pkg-cache"},
+            }),
+        );
+    }
+    assert_eq!(
+        incus_fixture!(instance_ensure, &fake.order(&json!({"state": "absent"}))),
+        Ok(1)
     );
 }
 

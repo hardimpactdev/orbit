@@ -169,12 +169,14 @@ fn config_ensure_pairs(
 }
 
 /// Ensures the preparation container exists, holds its release identity keys (`boot.autostart`, `target`, `role`,
-/// `operation`), and mounts the Instance's shared custom volume at `/srv/shared`. Runs config and device ensure on
-/// every wake so a retry after a partial create never runs preparation without its role config or shared volume.
+/// `operation`), and mounts both the Instance's shared custom volume at `/srv/shared` and the node-level shared
+/// package cache volume at `/srv/orbit-cache`. Runs config and device ensure on every wake so a retry after a
+/// partial create never runs preparation without its role config or mounted volumes.
 fn ensure_preparation_container(
     socket: Option<&str>,
     project: &str,
     pool: &str,
+    pkg_cache_volume: &str,
     id: u64,
     op: &str,
     create_missing: impl FnOnce() -> Result<(), ActionError>,
@@ -200,7 +202,8 @@ fn ensure_preparation_container(
             (&format!("{KEY}operation"), op),
         ],
     )?;
-    attach_shared(socket, project, &prep, pool, &volume_name(id))
+    attach_shared(socket, project, &prep, pool, &volume_name(id))?;
+    attach_pkg_cache(socket, project, &prep, pool, pkg_cache_volume)
 }
 
 /// Attaches the Instance's shared custom volume at `/srv/shared` through [`orbit_incus::device_ensure`].
@@ -233,6 +236,83 @@ fn attach_shared(
     Ok(orbit_incus::device_ensure(&order)
         .map(drop)
         .map_err(incus::incus_error)?)
+}
+
+/// Attaches the node-level shared package cache custom volume at `/srv/orbit-cache` on a
+/// preparation container through [`orbit_incus::device_ensure`].
+fn attach_pkg_cache(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+    pool: &str,
+    volume: &str,
+) -> Result<(), ActionError> {
+    let order = DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: instances::PKG_CACHE_DEVICE.into(),
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+        config: Some(
+            [
+                ("type", "disk"),
+                ("pool", pool),
+                ("source", volume),
+                ("path", instances::PKG_CACHE_MOUNT),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect(),
+        ),
+        ..DeviceRequest::default()
+    };
+    Ok(orbit_incus::device_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)?)
+}
+
+/// Removes the shared package cache disk device from `name` so live serving release containers
+/// never carry a shared writable cache mount.
+fn detach_pkg_cache(socket: Option<&str>, project: &str, name: &str) -> Result<(), ActionError> {
+    Ok(orbit_incus::device_ensure(&DeviceRequest {
+        project: project.into(),
+        instance: name.into(),
+        device: instances::PKG_CACHE_DEVICE.into(),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        socket: socket.map(str::to_owned),
+        ..DeviceRequest::default()
+    })
+    .map(drop)
+    .map_err(incus::incus_error)?)
+}
+
+/// Clones a stopped release container `name` from the sealed preparation snapshot `prep`/`seal`
+/// and strips the shared `pkg-cache` disk device before boot so live serving releases never mount
+/// `/srv/orbit-cache`.
+fn clone_release_from_snapshot(
+    socket: Option<&str>,
+    project: &str,
+    prep: &str,
+    seal: &str,
+    name: &str,
+) -> Result<(), ActionError> {
+    let mut config = super::super::release_settings();
+    config.insert("boot.autostart".into(), "false".into());
+    orbit_incus::instance_ensure(&InstanceRequest {
+        socket: Socket::from(socket),
+        profiles: Some(vec!["default".into()]),
+        config: Some(config),
+        source: Some(SnapshotSource {
+            project: project.into(),
+            instance: prep.into(),
+            snapshot: seal.into(),
+        }),
+        ..InstanceRequest::new(project, name, 600, InstanceState::Stopped)
+            .map_err(incus::incus_error)?
+    })
+    .map_err(incus::incus_error)?;
+    detach_pkg_cache(socket, project, name)
 }
 
 /// Reserves `ip` on the release's `eth0` ([`incus::pin_address`]). Refuses if a different IP is already
@@ -287,16 +367,18 @@ fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(
         })
         .map_err(incus::incus_error)?;
     }
-    orbit_incus::device_ensure(&DeviceRequest {
-        project: project.into(),
-        instance: name.into(),
-        device: "shared".into(),
-        state: State::Absent,
-        timeout_ms: 60_000,
-        socket: socket.map(str::to_owned),
-        ..DeviceRequest::default()
-    })
-    .map_err(incus::incus_error)?;
+    for device in ["shared", instances::PKG_CACHE_DEVICE] {
+        orbit_incus::device_ensure(&DeviceRequest {
+            project: project.into(),
+            instance: name.into(),
+            device: device.into(),
+            state: State::Absent,
+            timeout_ms: 60_000,
+            socket: socket.map(str::to_owned),
+            ..DeviceRequest::default()
+        })
+        .map_err(incus::incus_error)?;
+    }
     Ok(orbit_incus::instance_ensure(&InstanceRequest {
         socket: Socket::from(socket),
         force: true,
@@ -1246,13 +1328,16 @@ impl Releases for Node<'_> {
             }
             _ => false,
         };
-        ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
+        let pkg_cache = instances::pkg_cache_volume(self.s());
+        instances::ensure_pkg_cache_volume(None, &self.project, &pool, &pkg_cache, false)?;
+        ensure_preparation_container(None, &self.project, &pool, &pkg_cache, self.id, op, || {
             Ok(create_from_image(self.s(), FLAVOR, &prep).map(drop)?)
         })?;
         if !resumed {
             start_container(&self.project, &prep, None)?;
         }
         instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
+        instances::prepare_pkg_cache(&self.project, &prep)?;
         Ok(())
     }
 
@@ -1335,6 +1420,7 @@ impl Releases for Node<'_> {
             instance_name: Some(&p.instance_name),
             application: &p.application,
             dev_env: None,
+            pkg_cache: release.is_none(),
         }
         .run(
             &self.project,
@@ -1408,20 +1494,7 @@ impl Releases for Node<'_> {
                 self.config_set(&prep, &pairs)?;
                 snapshot(&self.project, &prep, &seal, orbit_incus::State::Present)?;
             }
-            let mut config = super::super::release_settings();
-            config.insert("boot.autostart".into(), "false".into());
-            orbit_incus::instance_ensure(&InstanceRequest {
-                profiles: Some(vec!["default".into()]),
-                config: Some(config),
-                source: Some(SnapshotSource {
-                    project: self.project.clone(),
-                    instance: prep.clone(),
-                    snapshot: seal.clone(),
-                }),
-                ..InstanceRequest::new(&self.project, &name, 600, InstanceState::Stopped)
-                    .map_err(incus::incus_error)?
-            })
-            .map_err(incus::incus_error)?;
+            clone_release_from_snapshot(None, &self.project, &prep, &seal, &name)?;
         }
         let held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
         check_candidate_identity(&held, &identity)?;
@@ -1429,6 +1502,8 @@ impl Releases for Node<'_> {
             self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
         }
         if held.status != "Running" {
+            // Ensure the shared package cache mount is stripped even when retrying after a partial clone.
+            detach_pkg_cache(None, &self.project, &name)?;
             let first_start = !held.config.contains_key("volatile.last_state.power");
             if first_start {
                 own_machine_id(&self.project, &name)?;
@@ -2264,6 +2339,63 @@ mod tests {
             }
             return err(404, "not found");
         }
+        if method == "POST" {
+            if let Some(project) = target.strip_prefix("/1.0/instances?project=") {
+                let Some(name) = body["name"].as_str() else {
+                    return err(400, "missing name");
+                };
+                // Simulate Incus snapshot copy: inherits the source instance's devices (including
+                // `shared` and `pkg-cache`) and merges the requested config into the new Stopped copy.
+                let mut devices = serde_json::Map::new();
+                let mut config = serde_json::Map::new();
+                if body["source"]["type"] == "copy"
+                    && let Some(src) = body["source"]["source"].as_str()
+                    && let Some((src_inst, _)) = src.split_once('/')
+                {
+                    let src_project = body["source"]["project"].as_str().unwrap_or(project);
+                    let src_key = format!("/1.0/instances/{src_inst}?project={src_project}");
+                    if let Some((src_doc, _)) = state.docs.get(&src_key) {
+                        if let Some(d) = src_doc["devices"].as_object() {
+                            devices = d.clone();
+                        }
+                        if let Some(c) = src_doc["config"].as_object() {
+                            config = c.clone();
+                        }
+                    }
+                }
+                if let Some(extra) = body["config"].as_object() {
+                    for (k, v) in extra {
+                        config.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(extra) = body["devices"].as_object() {
+                    for (k, v) in extra {
+                        devices.insert(k.clone(), v.clone());
+                    }
+                }
+                let key = format!("/1.0/instances/{name}?project={project}");
+                let mut expanded = state
+                    .profile_devices
+                    .get(&key)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                expanded.extend(devices.clone());
+                let doc = json!({
+                    "name": name,
+                    "type": "container",
+                    "status": "Stopped",
+                    "ephemeral": false,
+                    "config": config,
+                    "devices": devices,
+                    "expanded_config": {},
+                    "expanded_devices": expanded,
+                });
+                state.docs.insert(key, (doc.clone(), 1));
+                return (200, sync(doc), Some("\"t1\"".into()));
+            }
+            return err(404, "not found");
+        }
         if method == "PATCH" {
             let Some((doc, ver)) = state.docs.get_mut(target) else {
                 return err(404, "not found");
@@ -2549,6 +2681,7 @@ mod tests {
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
+            "orbit-pkg-cache",
             4,
             "op-retry",
             || panic!("container already exists; must not recreate"),
@@ -2564,12 +2697,22 @@ mod tests {
             doc["devices"]["shared"],
             json!({"type": "disk", "pool": "orbit-releases", "source": "instance-4-shared", "path": "/srv/shared"})
         );
+        assert_eq!(
+            doc["devices"][instances::PKG_CACHE_DEVICE],
+            json!({
+                "type": "disk",
+                "pool": "orbit-releases",
+                "source": "orbit-pkg-cache",
+                "path": instances::PKG_CACHE_MOUNT,
+            })
+        );
         // Repeating with the same operation makes no writes.
         let writes_before = fake.calls().iter().filter(|c| c.method != "GET").count();
         ensure_preparation_container(
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
+            "orbit-pkg-cache",
             4,
             "op-retry",
             || panic!("must not recreate"),
@@ -2579,11 +2722,12 @@ mod tests {
             fake.calls().iter().filter(|c| c.method != "GET").count(),
             writes_before
         );
-        // A new operation only patches config; shared device stays untouched.
+        // A new operation only patches config; shared and pkg-cache devices stay untouched.
         ensure_preparation_container(
             Some(&socket),
             "orbit-releases",
             "orbit-releases",
+            "orbit-pkg-cache",
             4,
             "op-2",
             || panic!("must not recreate"),
@@ -2591,13 +2735,100 @@ mod tests {
         .expect("next op");
         assert_eq!(
             fake.calls().iter().filter(|c| c.method == "PUT").count(),
-            1,
-            "shared device already attached"
+            2,
+            "shared and pkg-cache devices already attached"
         );
         assert_eq!(
             fake.doc("orbit-releases", "prepare-instance-4").unwrap()["config"]["user.orbit.release.operation"],
             "op-2"
         );
+    }
+
+    #[test]
+    fn cloned_release_container_strips_shared_pkg_cache_device() {
+        let fake = FakeIncus::new();
+        let socket = fake.socket();
+        let shared = json!({
+            "type": "disk",
+            "pool": "orbit-releases",
+            "source": "instance-4-shared",
+            "path": "/srv/shared",
+        });
+        let pkg_cache = json!({
+            "type": "disk",
+            "pool": "orbit-releases",
+            "source": "orbit-pkg-cache",
+            "path": instances::PKG_CACHE_MOUNT,
+        });
+        fake.insert_instance(
+            "orbit-releases",
+            "prepare-instance-4",
+            json!({
+                "name": "prepare-instance-4",
+                "type": "container",
+                "status": "Running",
+                "ephemeral": false,
+                "config": {
+                    "user.orbit.release.target": "instance-4",
+                    "user.orbit.release.role": "prepare",
+                    "user.orbit.release.operation": "op-1",
+                },
+                "devices": {
+                    "shared": shared,
+                    "pkg-cache": pkg_cache,
+                },
+                "expanded_config": {},
+                "expanded_devices": {
+                    "shared": shared,
+                    "pkg-cache": pkg_cache,
+                },
+            }),
+        );
+        fake.insert_query(
+            "/1.0/instances/prepare-instance-4/snapshots/built-op-1?project=orbit-releases",
+            json!({"name": "built-op-1", "profiles": ["default"], "config": {}}),
+        );
+
+        clone_release_from_snapshot(
+            Some(&socket),
+            "orbit-releases",
+            "prepare-instance-4",
+            "built-op-1",
+            "instance-4-aaaaaaaaaaaa",
+        )
+        .expect("clone release without shared package cache");
+
+        // Live release keeps `shared` and has ZERO shared package cache mount.
+        let release = fake
+            .doc("orbit-releases", "instance-4-aaaaaaaaaaaa")
+            .expect("cloned release container");
+        assert_eq!(release["status"], "Stopped");
+        assert_eq!(release["devices"]["shared"], shared);
+        assert!(
+            release["devices"]
+                .get(instances::PKG_CACHE_DEVICE)
+                .is_none(),
+            "live release container must never carry pkg-cache in devices: {release}"
+        );
+        assert!(
+            release["expanded_devices"]
+                .get(instances::PKG_CACHE_DEVICE)
+                .is_none(),
+            "live release container must never carry pkg-cache in expanded_devices: {release}"
+        );
+        assert!(!release.to_string().contains(instances::PKG_CACHE_MOUNT));
+        assert!(!release.to_string().contains("orbit-pkg-cache"));
+
+        // Preparation container retains its shared package cache device for future builds.
+        let prep = fake
+            .doc("orbit-releases", "prepare-instance-4")
+            .expect("preparation container");
+        assert_eq!(prep["devices"][instances::PKG_CACHE_DEVICE], pkg_cache);
+
+        // Deleting preparation detaches both `shared` and `pkg-cache` before removal.
+        delete_container(Some(&socket), "orbit-releases", "prepare-instance-4")
+            .expect("delete preparation container");
+        assert!(fake.doc("orbit-releases", "prepare-instance-4").is_none());
     }
 
     #[test]

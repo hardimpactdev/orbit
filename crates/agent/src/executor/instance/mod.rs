@@ -962,6 +962,7 @@ fn teardown(
         instance_name: None,
         application,
         dev_env: None,
+        pkg_cache: false,
     };
     let mut report = Vec::new();
     for step in &p.teardown_steps {

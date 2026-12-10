@@ -53,5 +53,15 @@ mod tests {
             panic!("the release host")
         };
         assert_eq!(host.runtime, None);
+        assert_eq!(host.pkg_cache_volume, "orbit-pkg-cache");
+        // Live production release containers inherit the default profile: neither the shared
+        // package cache device nor its env vars may be in the default profile or release image.
+        let prof = instances::profile(host, Some("http://10.253.0.1:3128"));
+        assert!(!prof.devices.contains_key(instances::PKG_CACHE_DEVICE));
+        for (key, _) in instances::PKG_CACHE_ENV {
+            assert!(!prof.config.contains_key(&format!("environment.{key}")));
+        }
+        let prep_script = build.render_prepare("http://10.253.0.1:3128");
+        assert!(!prep_script.contains(instances::PKG_CACHE_MOUNT));
     }
 }

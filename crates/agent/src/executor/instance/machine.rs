@@ -811,10 +811,12 @@ impl Machine for Container<'_> {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }
             instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+            instances::prepare_pkg_cache(&self.project, &self.name)?;
             Ok(())
         } else {
             super::power::ensure_awake(self.ctx, self.id, None)?;
             instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+            instances::prepare_pkg_cache(&self.project, &self.name)?;
             Ok(())
         }
     }
@@ -1189,6 +1191,7 @@ impl Machine for Container<'_> {
             instance_name: Some(&self.instance_name),
             application: &self.application,
             dev_env: Some(&self.ctx.roles.prefix),
+            pkg_cache: true,
         }
         .run(
             &self.project,
