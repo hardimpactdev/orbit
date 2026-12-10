@@ -2,11 +2,22 @@
 // Mintlify loads every .js file in docs/ on every page.
 // docs/flows/build.py writes window.orbitFlows to docs/flows-data.js from docs/flows/**/*.mmd.
 (() => {
+  // The Mermaid message arrows the renderer draws. docs/flows/check.py reads this list, so a chart
+  // that uses another arrow fails the check and no line is dropped unseen. Longer arrows come first.
+  //   ->>  call          -->>  reply
+  //   -x   failed call   --x   failed reply
+  //   -)   async message --)   async reply or progress (open arrowhead, no activation bar)
+  const ARROWS = ['-->>', '->>', '--x', '-x', '--)', '-)'];
+  const MESSAGE = new RegExp(
+    `^(\\w+)\\s*(${ARROWS.map((a) => a.replace(/[)]/g, '\\$&')).join('|')})\\s*(\\w+)\\s*:\\s*(.+)$`
+  );
   // Renders a Mermaid sequenceDiagram subset as an interactive lane chart.
   // Lane options are Mermaid comments, so the source stays valid Mermaid:
   //   %% lane Gateway icon=gateway pill=control tone=blue
   function renderFlow(src, el) {
     const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    // Mermaid shows these entities as their characters; decode them once so `esc` does not escape them twice.
+    const decode = (s) => s && s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     const lanes = [], rows = [], frames = [], stack = [], meta = {};
     let numbered = false;
     for (const raw of src.split('\n')) {
@@ -54,7 +65,7 @@
         rows.push({ kind: 'note', lanes: m[1].split(',').map((s) => s.trim()), text: m[2] });
         continue;
       }
-      if ((m = l.match(/^(\w+)\s*(-->>|->>|--x|-x)\s*(\w+)\s*:\s*(.+)$/))) {
+      if ((m = l.match(MESSAGE))) {
         rows.push({ kind: 'msg', from: m[1], to: m[3], arrow: m[2], text: m[4] });
         continue;
       }
@@ -75,7 +86,7 @@
     };
     rows.forEach((r, i) => {
       pass(i);
-      [r.main, r.detail] = r.text.split('<br/>');
+      [r.main, r.detail] = r.text.split('<br/>').map(decode);
       r.h = r.kind === 'msg' ? (r.detail ? 52 : 40) : (r.detail ? 54 : 42);
       r.y = y;
       y += r.h;
@@ -106,7 +117,8 @@
     // activation bars: a call stays open on the receiver until its reply
     const open = [];
     rows.forEach((r) => {
-      if (r.kind !== 'msg') return;
+      // An async message waits for no reply and a self-message stays on its own lane: neither opens or closes a bar.
+      if (r.kind !== 'msg' || r.arrow.endsWith(')') || r.from === r.to) return;
       const ay = r.y + 18;
       if (!r.arrow.startsWith('--')) open.push({ from: r.from, to: r.to, y: ay });
       else {
@@ -137,15 +149,34 @@
       const n = numbered ? `${i + 1}` : '';
       out.push(`<g class="step" data-step="${i}">`);
       if (r.kind === 'msg') {
-        const a = idx(r.from), b = idx(r.to), dir = Math.sign(b - a) || 1, fail = r.arrow.endsWith('x'), ret = r.arrow.startsWith('--');
-        const c = fail ? 'var(--red)' : tone(a), ay = r.y + 18, x1 = cx(a) + dir * 6, x2 = cx(b) - dir * 6, mid = (x1 + x2) / 2;
-        out.push(`<line class="edge${ret ? ' ret' : ''}" x1="${x1}" y1="${ay}" x2="${x2 - dir * (fail ? 0 : 8)}" y2="${ay}" style="stroke:${c}"/>`);
-        if (!ret) out.push(`<circle cx="${x1}" cy="${ay}" r="2.6" style="fill:${c}"/>`);
-        out.push(
+        const a = idx(r.from), b = idx(r.to), self = a === b, dir = Math.sign(b - a) || 1;
+        const fail = r.arrow.endsWith('x'), async = r.arrow.endsWith(')'), ret = r.arrow.startsWith('--');
+        const c = fail ? 'var(--red)' : tone(a), ay = r.y + 18;
+        // The arrowhead at (x, y), pointing along `d` (1 right, -1 left): a cross, an open head or a filled one.
+        const head = (x, y, d) =>
           fail
-            ? `<path class="x" d="M${x2 - 4.5},${ay - 4.5} l9,9 m0,-9 l-9,9" style="stroke:${c}"/>`
-            : `<path d="M${x2 - dir * 9},${ay - 5} L${x2},${ay} L${x2 - dir * 9},${ay + 5} z" style="fill:${c}"/>`
-        );
+            ? `<path class="x" d="M${x - 4.5},${y - 4.5} l9,9 m0,-9 l-9,9" style="stroke:${c}"/>`
+            : async
+              ? `<path class="open" d="M${x - d * 9},${y - 5} L${x},${y} L${x - d * 9},${y + 5}" style="stroke:${c}"/>`
+              : `<path d="M${x - d * 9},${y - 5} L${x},${y} L${x - d * 9},${y + 5} z" style="fill:${c}"/>`;
+        // A filled head covers the last 8 px of its line; a cross and an open head sit on the line's end.
+        const gap = fail || async ? 0 : 8;
+        let mid;
+        if (self) {
+          // A message to the sender's own lane: a loop that leaves the lifeline and comes back below.
+          const x0 = cx(a) + 6, xr = x0 + 26, w = pillWidth(r.main, n);
+          out.push(`<path class="edge loop${ret ? ' ret' : ''}" d="M${x0},${ay - 8} H${xr - 6} a6,6 0 0,1 6,6 v4 a6,6 0 0,1 -6,6 H${x0 + gap}" style="stroke:${c}"/>`);
+          if (!ret) out.push(`<circle cx="${x0}" cy="${ay - 8}" r="2.6" style="fill:${c}"/>`);
+          out.push(head(x0, ay + 8, -1));
+          // The label sits right of the loop, pulled back inside the canvas when the lane is the last one.
+          mid = Math.min(xr + 8 + w / 2, W - P - 6 - w / 2);
+        } else {
+          const x1 = cx(a) + dir * 6, x2 = cx(b) - dir * 6;
+          out.push(`<line class="edge${ret ? ' ret' : ''}" x1="${x1}" y1="${ay}" x2="${x2 - dir * gap}" y2="${ay}" style="stroke:${c}"/>`);
+          if (!ret) out.push(`<circle cx="${x1}" cy="${ay}" r="2.6" style="fill:${c}"/>`);
+          out.push(head(x2, ay, dir));
+          mid = (x1 + x2) / 2;
+        }
         out.push(pill(mid, ay, r.main, n, c));
         if (r.detail) out.push(`<text class="mono" x="${mid}" y="${ay + 24}" text-anchor="middle">${esc(r.detail)}</text>`);
       } else {
@@ -175,8 +206,11 @@
     el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img"><defs><pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" class="dot"/></pattern></defs>${out.join('')}</svg>`;
     return steps;
 
+    function pillWidth(text, n) {
+      return tw(text, 11) + (n ? 24 : 18);
+    }
     function pill(x, y, text, n, c) {
-      const w = tw(text, 11) + (n ? 24 : 18), tx = x + (n ? 3 : 0);
+      const w = pillWidth(text, n), tx = x + (n ? 3 : 0);
       return (
         `<rect x="${x - w / 2}" y="${y - 10}" width="${w}" height="20" rx="10" class="epill" style="stroke:color-mix(in srgb,${c} 55%,transparent)"/>` +
         `<text class="elbl" x="${tx}" y="${y + 3.8}" text-anchor="middle" style="fill:${c}">${esc(text)}</text>` +
@@ -197,6 +231,7 @@
         workflow: `M${x - 3},${y - 4} h6 M${x - 5},${y - 2} l3.6,5.2 M${x + 5},${y - 2} l-3.6,5.2`,
         server: `M${x - 7},${y - 7} h14 v6 h-14 z M${x - 7},${y + 1} h14 v6 h-14 z`,
         database: `M${x - 6},${y - 4.5} a6,2.2 0 1,0 12,0 a6,2.2 0 1,0 -12,0 M${x - 6},${y - 4.5} v9 a6,2.2 0 0,0 12,0 v-9 M${x - 6},${y} a6,2.2 0 0,0 12,0`,
+        cloud: `M${x - 4},${y + 5} h8.5 a3.5,3.5 0 0,0 .4,-7 a5,5 0 0,0 -9.6,-1.2 a4.1,4.1 0 0,0 .7,8.2 z`,
       }[name];
       if (!p) return `<text class="glyph-t" x="${x}" y="${y + 4.5}" text-anchor="middle">${esc(title[0])}</text>`;
       const dots =
