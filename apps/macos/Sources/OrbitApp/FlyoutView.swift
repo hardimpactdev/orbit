@@ -88,7 +88,7 @@ struct FlyoutView: View {
     private var menuItems: some View {
         if tab == .tools {
             Button("Update All") {
-                requestUpdate(state.outdatedTools.map(\.name))
+                requestUpdate(state.outdatedTools.map(\.upgradeTarget))
             }
             .disabled(!state.daemonRunning || state.outdatedTools.isEmpty || state.isUpdating)
             Button("Check for Updates") {
@@ -326,13 +326,13 @@ struct FlyoutView: View {
     @ViewBuilder
     private var toolsContent: some View {
         if state.tools.isEmpty {
-            emptyLine(state.daemonRunning ? "No Homebrew tools reported yet." : "Start the Orbit daemon to scan tools.")
+            emptyLine(state.daemonRunning ? "No tools reported yet." : "Start the Orbit daemon to scan tools.")
         } else {
             if !state.outdatedTools.isEmpty {
                 sectionLabel("Updates", first: true)
                 ForEach(Array(state.outdatedTools.enumerated()), id: \.element.id) { idx, tool in
                     if idx > 0 { hairline }
-                    let busy = state.updatingTools.contains(tool.name)
+                    let busy = state.updatingTools.contains(tool.upgradeTarget)
                     rowItem(
                         leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
                         title: tool.name,
@@ -346,7 +346,7 @@ struct FlyoutView: View {
                                 help: "Update \(tool.name)",
                                 disabled: !state.daemonRunning
                             ) {
-                                requestUpdate([tool.name])
+                                requestUpdate([tool.upgradeTarget])
                             }
                         }
                     }
@@ -360,7 +360,7 @@ struct FlyoutView: View {
                     rowItem(
                         leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
                         title: tool.name,
-                        detail: "\(tool.kind == "cask" ? "App" : "Formula") · \(tool.current)"
+                        detail: "\(tool.kindLabel) · \(tool.current)"
                     ) {
                         EmptyView()
                     }
@@ -515,13 +515,13 @@ struct FlyoutView: View {
 
     // MARK: - Row Primitives (exact `kit.tsx` metrics: 50 pt single-line row, 32 pt leading col)
 
-    private func requestUpdate(_ names: [String]) {
-        let quitNeeded = state.outdatedTools.filter { $0.needsQuit && names.contains($0.name) }
+    private func requestUpdate(_ targets: [String]) {
+        let quitNeeded = state.outdatedTools.filter { $0.needsQuit && targets.contains($0.upgradeTarget) }
         if !quitNeeded.isEmpty {
             confirmQuitApps = quitNeeded
-            pendingUpgradeNames = names
+            pendingUpgradeNames = targets
         } else {
-            Task { await state.upgrade(names: names) }
+            Task { await state.upgrade(names: targets) }
         }
     }
 

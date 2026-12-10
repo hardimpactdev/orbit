@@ -63,16 +63,29 @@ public struct AgentStatus: Codable, Sendable, Equatable {
 }
 
 public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
-    public var id: String { name }
+    public var id: String { "\(kind):\(package ?? name)" }
     public let name: String
     public let kind: String
+    public let package: String?
     public let current: String
     public let latest: String
     public let outdated: Bool
     public let needsQuit: Bool
 
+    public var upgradeTarget: String {
+        kind == "mas" ? "mas:\(package ?? name)" : name
+    }
+
+    public var kindLabel: String {
+        switch kind {
+        case "mas": "App Store"
+        case "cask": "App"
+        default: "Formula"
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
-        case name, kind, current, latest, outdated
+        case name, kind, package, current, latest, outdated
         case needsQuit = "needs_quit"
     }
 }

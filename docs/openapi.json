@@ -9984,14 +9984,17 @@
                   "manager": {
                     "type": "string",
                     "enum": [
-                      "apt"
+                      "apt",
+                      "brew",
+                      "brew-cask",
+                      "mas"
                     ]
                   },
                   "package": {
                     "type": "string",
-                    "minLength": 2,
+                    "minLength": 1,
                     "maxLength": 128,
-                    "pattern": "^[a-z0-9][a-z0-9+.-]+$"
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9+._@/-]*$"
                   },
                   "desired_version": {
                     "type": [
@@ -10167,7 +10170,9 @@
                                   "apt",
                                   "composer",
                                   "vp",
-                                  "brew"
+                                  "brew",
+                                  "brew-cask",
+                                  "mas"
                                 ]
                               },
                               "scan_state": {
@@ -10586,15 +10591,18 @@
                     "enum": [
                       "apt",
                       "release",
-                      "agent"
+                      "agent",
+                      "brew",
+                      "brew-cask",
+                      "mas"
                     ],
-                    "description": "Tool Manager. The `agent` manager accepts only `orbit-agent`."
+                    "description": "Tool Manager. `apt`, `release`, and `agent` run on Linux (`agent` accepts only `orbit-agent`); `brew`, `brew-cask`, and `mas` run on macOS."
                   },
                   "package": {
                     "type": "string",
-                    "minLength": 2,
+                    "minLength": 1,
                     "maxLength": 128,
-                    "pattern": "^[a-z0-9][a-z0-9+.-]+$"
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9+._@/-]*$"
                   },
                   "desired_version": {
                     "type": [
@@ -10731,6 +10739,8 @@
                                   "composer",
                                   "vp",
                                   "brew",
+                                  "brew-cask",
+                                  "mas",
                                   "release"
                                 ]
                               },

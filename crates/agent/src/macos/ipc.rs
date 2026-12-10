@@ -251,7 +251,7 @@ fn handle_inner(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 })
                 .unwrap_or_default();
             let out = host::upgrade_tools(primary_user.as_deref(), &names)?;
-            state.record_activity("update", "Updated Homebrew tools", None, "ok");
+            state.record_activity("update", "Updated tools", None, "ok");
             Ok(json!({ "upgraded": names, "output": out.trim() }))
         }
         "process.start" => {

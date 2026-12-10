@@ -334,6 +334,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_mas_tools_and_skips_zero_ids() {
+        let list = "\
+1091189122  Bear                  (3.0.6)
+ 803453959  Slack                 (4.53.292)
+         0  Treadmill             (1.0)
+1663047912  Screens 5             (5.10.5)
+ 497799835  Xcode                 (27.2)
+";
+        let outdated = "\
+1091189122  Bear       (3.0.6    -> 3.0.7)
+1663047912  Screens 5  (5.10.5   -> 5.10.8)
+";
+        let items = host::parse_mas_tools(list, outdated);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].name, "Bear");
+        assert_eq!(items[0].package.as_deref(), Some("1091189122"));
+        assert_eq!(items[0].current, "3.0.6");
+        assert_eq!(items[0].latest, "3.0.7");
+        assert!(items[0].outdated);
+        assert!(items[0].needs_quit);
+
+        assert_eq!(items[1].name, "Screens 5");
+        assert_eq!(items[1].package.as_deref(), Some("1663047912"));
+        assert!(items[1].outdated);
+
+        assert_eq!(items[2].name, "Slack");
+        assert!(!items[2].outdated);
+        assert!(!items[2].needs_quit);
+
+        let map = host::tools_for_node_state(&items);
+        assert_eq!(map["mas"]["1091189122"], "3.0.6");
+        assert_eq!(map["mas"]["1663047912"], "5.10.5");
+        assert!(!map["mas"].contains_key("0"));
+        assert!(!host::valid_mas_id("0"));
+        assert!(!host::valid_mas_id("abc"));
+        assert!(host::valid_mas_id("1663047912"));
+    }
+
+    #[test]
     fn parses_sysctl_boottime() {
         let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
         assert_eq!(boot, 1_765_350_000);
@@ -350,6 +389,20 @@ mod tests {
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
         assert_eq!(ping.output["platform"], "macos");
+
+        let managers = nats::dispatch_order(
+            &ctx,
+            orbit_proto::action::TOOL_MANAGER_LIST,
+            &serde_json::json!({}),
+        );
+        assert!(managers.ok);
+        let names: Vec<&str> = managers.output["managers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["manager"].as_str())
+            .collect();
+        assert_eq!(names, vec!["brew", "brew-cask", "mas"]);
 
         let remove = nats::dispatch_order(
             &ctx,

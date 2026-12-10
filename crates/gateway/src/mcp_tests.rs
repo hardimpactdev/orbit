@@ -405,7 +405,7 @@ async fn tools_list_advertises_http_arguments(app: Application) {
     let install = &schema("tool-install")["properties"];
     assert_eq!(
         install["manager"]["enum"],
-        json!(["apt", "release", "agent"])
+        json!(["apt", "release", "agent", "brew", "brew-cask", "mas"])
     );
     assert_eq!(install["enabled"]["type"], "boolean");
     assert_eq!(

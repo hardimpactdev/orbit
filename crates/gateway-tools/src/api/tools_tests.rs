@@ -1516,3 +1516,84 @@ async fn failed_tool_writes_can_only_be_retried_by_their_verb(app: Application) 
         assert_eq!(body["error"]["code"], "tool.state_invalid");
     }
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
+    let state = state(&app).await;
+    node("linux1").await;
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac1", "UMACKEY").await.unwrap();
+
+    // Platform gating: mas on Linux and apt on macOS are refused.
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "linux1", "manager": "mas", "package": "1663047912"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "tool.manager_unsupported");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "mac1", "manager": "apt", "package": "jq"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "tool.manager_unsupported");
+
+    // Invalid mas IDs (zero or non-numeric) are refused.
+    for bad in ["0", "bear"] {
+        let (status, body) = post(
+            &state,
+            "/api/v1/tools",
+            json!({"node": "mac1", "manager": "mas", "package": bad}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "tool.package_invalid");
+    }
+
+    // Adopting observed mas + brew packages succeeds and records ownership.
+    report(
+        &state,
+        "mac1",
+        &[
+            ("mas", "1663047912", "5.10.5"),
+            ("brew", "postgresql@17", "17.2"),
+        ],
+    );
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "mas", "package": "1663047912"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["manager"], "mas");
+    assert_eq!(body["data"]["tool"]["package"], "1663047912");
+    assert_eq!(body["data"]["tool"]["installed_version"], "5.10.5");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "brew", "package": "postgresql@17"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["package"], "postgresql@17");
+
+    // Installing a new mas app starts a tool.install Operation.
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "mac1", "manager": "mas", "package": "1091189122"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "tool.install");
+    let _ = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+}

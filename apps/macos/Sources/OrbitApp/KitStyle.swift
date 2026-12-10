@@ -122,7 +122,7 @@ struct BrandProcessTile: View {
     }
 }
 
-/// Resolves real macOS `.app` icons for Homebrew casks from `/Applications`, falling back to a neutral tile.
+/// Resolves real macOS `.app` icons for Homebrew casks and Mac App Store apps from `/Applications`, falling back to a neutral tile.
 struct ToolIconTile: View {
     let name: String
     let kind: String
@@ -132,7 +132,7 @@ struct ToolIconTile: View {
     var body: some View {
         if name == "orbit-agent" {
             BrandProcessTile(name: "orbit-agent")
-        } else if kind == "cask", let img = Self.lookupAppIcon(caskToken: name) {
+        } else if (kind == "cask" || kind == "mas"), let img = Self.lookupAppIcon(appName: name) {
             Image(nsImage: img)
                 .resizable()
                 .interpolation(.high)
@@ -145,9 +145,12 @@ struct ToolIconTile: View {
     }
 
     @MainActor
-    private static func lookupAppIcon(caskToken: String) -> NSImage? {
-        if let cached = iconCache[caskToken] { return cached }
-        let normalized = caskToken.lowercased().replacingOccurrences(of: "-", with: "")
+    private static func lookupAppIcon(appName: String) -> NSImage? {
+        if let cached = iconCache[appName] { return cached }
+        let normalized = appName
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
         let fm = FileManager.default
         let dirs = ["/Applications", NSHomeDirectory() + "/Applications"]
         var found: NSImage?
@@ -165,7 +168,7 @@ struct ToolIconTile: View {
             }
             if found != nil { break }
         }
-        iconCache[caskToken] = found
+        iconCache[appName] = found
         return found
     }
 }

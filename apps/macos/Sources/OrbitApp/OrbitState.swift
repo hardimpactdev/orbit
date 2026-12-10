@@ -153,7 +153,7 @@ final class OrbitState {
     }
 
     func upgrade(names: [String] = []) async {
-        let targets = names.isEmpty ? outdatedTools.map(\.name) : names
+        let targets = names.isEmpty ? outdatedTools.map(\.upgradeTarget) : names
         isUpdating = true
         updatingTools.formUnion(targets)
         defer {

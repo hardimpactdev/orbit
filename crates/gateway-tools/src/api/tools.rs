@@ -135,20 +135,21 @@ fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
     Ok(())
 }
 
-/// Ported from Orbit's `StartToolOperationAction::manager()`: checks node eligibility
-/// (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
-/// (`tool.manager_unsupported`). `composer`, `vp` and `brew` are read-only via `tool:scan`.
+/// Checks node eligibility (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
+/// (`tool.manager_unsupported`). `apt`, `release`, and `agent` run on Linux; `brew`, `brew-cask`,
+/// and `mas` run on macOS.
 fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
     check_node_eligible(node)?;
     let supported = match manager {
         "apt" | "release" | tdb::AGENT_MANAGER => node.platform == "linux",
+        "brew" | "brew-cask" | "mas" => node.platform == "macos",
         _ => false,
     };
     if !supported {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux",
+                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask and mas run on macOS",
                 node.name, node.platform
             ),
         ));
@@ -322,7 +323,7 @@ fn check_pin(
     release: Option<&Release>,
 ) -> ApiResult<()> {
     match manager {
-        "apt" => {
+        "apt" | "brew" | "brew-cask" | "mas" => {
             if release.is_some() {
                 return Err(invalid(
                     "tool.package_invalid",
@@ -564,10 +565,32 @@ struct InstallBody {
     enabled: Option<bool>,
 }
 
+fn valid_package_for_manager(manager: &str, package: &str) -> bool {
+    match manager {
+        "mas" => {
+            (1..=20).contains(&package.len())
+                && package.bytes().all(|b| b.is_ascii_digit())
+                && package.bytes().any(|b| b != b'0')
+        }
+        "brew" | "brew-cask" => {
+            !package.is_empty()
+                && package.len() <= 128
+                && !package.starts_with('-')
+                && !package.contains("..")
+                && package.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.' | b'/')
+                })
+        }
+        _ => valid_package(package),
+    }
+}
+
 /// Checks the manager, node eligibility and package of a new Tool.
 fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
     check_manager(node, manager)?;
-    if !valid_package(package) || (manager == tdb::AGENT_MANAGER && package != tdb::AGENT_PACKAGE) {
+    if !valid_package_for_manager(manager, package)
+        || (manager == tdb::AGENT_MANAGER && package != tdb::AGENT_PACKAGE)
+    {
         return Err(invalid("tool.package_invalid", "package"));
     }
     Ok(())
@@ -872,10 +895,10 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         return Err(refuse("tool.core", "Orbit already owns the agent Tool"));
     }
     check_new(&node, &b.manager, &b.package)?;
-    if b.manager != "apt" {
+    if !matches!(b.manager.as_str(), "apt" | "brew" | "brew-cask" | "mas") {
         return Err(refuse(
             "tool.adoption_unsupported",
-            "only apt packages can be adopted; install a release Tool",
+            "only apt, brew, brew-cask and mas packages can be adopted; install a release Tool",
         ));
     }
     check_pin(&b.manager, b.desired_version.as_deref(), None)?;
