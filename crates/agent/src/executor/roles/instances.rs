@@ -2691,12 +2691,12 @@ fn ensure_btrfs_available() -> Result<(), String> {
 }
 
 /// Injectable host probes for [`converge_pool_with`].
-pub struct PoolProbes<Fs, Zfs, Btrfs, Free, Alloc> {
-    pub filesystem: Fs,
-    pub zfs_exists: Zfs,
-    pub btrfs_ready: Btrfs,
-    pub host_free: Free,
-    pub file_allocated: Alloc,
+pub struct PoolProbes<'a> {
+    pub filesystem: &'a dyn Fn(&str) -> Option<String>,
+    pub zfs_exists: &'a dyn Fn(&str) -> Result<bool, String>,
+    pub btrfs_ready: &'a dyn Fn() -> Result<(), String>,
+    pub host_free: &'a dyn Fn(&Path) -> Result<u64, String>,
+    pub file_allocated: &'a dyn Fn(&Path) -> Result<u64, String>,
 }
 
 /// Reads the pool, enforces [`pool_order`] (including the pre-existing ZFS dataset guard), converges
@@ -2713,29 +2713,22 @@ pub fn converge_pool(
         socket,
         nested,
         PoolProbes {
-            filesystem,
-            zfs_exists,
-            btrfs_ready: ensure_btrfs_available,
-            host_free: crate::executor::storage::host_available_bytes,
-            file_allocated: crate::executor::storage::file_allocated_bytes,
+            filesystem: &filesystem,
+            zfs_exists: &zfs_exists,
+            btrfs_ready: &ensure_btrfs_available,
+            host_free: &crate::executor::storage::host_available_bytes,
+            file_allocated: &crate::executor::storage::file_allocated_bytes,
         },
     )
 }
 
 /// Testable core of [`converge_pool`] with injectable host probes.
-pub fn converge_pool_with<Fs, Zfs, Btrfs, Free, Alloc>(
+pub fn converge_pool_with(
     host: &Host,
     socket: Option<&str>,
     nested: bool,
-    probes: PoolProbes<Fs, Zfs, Btrfs, Free, Alloc>,
-) -> Result<(u32, orbit_incus::PoolRead), String>
-where
-    Fs: Fn(&str) -> Option<String>,
-    Zfs: Fn(&str) -> Result<bool, String>,
-    Btrfs: Fn() -> Result<(), String>,
-    Free: Fn(&Path) -> Result<u64, String>,
-    Alloc: Fn(&Path) -> Result<u64, String>,
-{
+    probes: PoolProbes<'_>,
+) -> Result<(u32, orbit_incus::PoolRead), String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let read_req = PoolQuery {
         pool: host.pool.clone(),
@@ -2766,7 +2759,7 @@ where
             &image_path,
             target_bytes,
             0,
-            &probes.host_free,
+            probes.host_free,
         )
         .map_err(|err| err.to_string())?;
     }
@@ -2794,7 +2787,7 @@ where
                 socket,
                 &host.pool,
                 target_bytes,
-                &probes.host_free,
+                probes.host_free,
                 probes.file_allocated,
             )
             .map_err(|err| err.to_string())?;
@@ -4225,11 +4218,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(50 * GIB),
-                file_allocated: |_| Ok(0),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
             },
         )
         .expect("default 5 GiB btrfs pool created");
@@ -4253,11 +4246,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(50 * GIB),
-                file_allocated: |_| Ok(0),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
             },
         )
         .expect("repeat converge");
@@ -4271,11 +4264,11 @@ exit 0
             Some(&small_fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(10 * GIB),
-                file_allocated: |_| Ok(0),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(10 * GIB),
+                file_allocated: &|_| Ok(0),
             },
         )
         .expect("1 GiB btrfs pool created");
@@ -4290,13 +4283,13 @@ exit 0
             Some(&full_fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| {
                     Ok(5 * GIB + crate::executor::storage::HOST_FS_SAFETY_BUFFER_BYTES - 1)
                 },
-                file_allocated: |_| Ok(0),
+                file_allocated: &|_| Ok(0),
             },
         )
         .unwrap_err();
@@ -4310,13 +4303,13 @@ exit 0
             Some(&err_fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || {
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| {
                     Err("instance.host_unavailable: btrfs kernel support is unavailable".into())
                 },
-                host_free: |_| Ok(50 * GIB),
-                file_allocated: |_| Ok(0),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(0),
             },
         )
         .unwrap_err();
@@ -4352,11 +4345,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(50 * GIB),
-                file_allocated: |_| Ok(GIB),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(GIB),
             },
         )
         .expect("smaller target stays non-destructive");
@@ -4372,11 +4365,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(8 * GIB),
-                file_allocated: |_| Ok(GIB),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(8 * GIB),
+                file_allocated: &|_| Ok(GIB),
             },
         )
         .unwrap_err();
@@ -4389,11 +4382,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(50 * GIB),
-                file_allocated: |_| Ok(GIB),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(50 * GIB),
+                file_allocated: &|_| Ok(GIB),
             },
         )
         .expect("larger target expands pool");
@@ -4425,11 +4418,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |ds| Ok(ds == "fast" || ds == "fast/orbit-releases"),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(0),
-                file_allocated: |_| Ok(0),
+                filesystem: &|_| None,
+                zfs_exists: &|ds| Ok(ds == "fast" || ds == "fast/orbit-releases"),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(0),
+                file_allocated: &|_| Ok(0),
             },
         )
         .expect("pre-migration zfs pool stays healthy");
@@ -4443,11 +4436,11 @@ exit 0
             Some(&fake.socket()),
             false,
             PoolProbes {
-                filesystem: |_| None,
-                zfs_exists: |_| Ok(false),
-                btrfs_ready: || Ok(()),
-                host_free: |_| Ok(0),
-                file_allocated: |_| Ok(0),
+                filesystem: &|_| None,
+                zfs_exists: &|_| Ok(false),
+                btrfs_ready: &|| Ok(()),
+                host_free: &|_| Ok(0),
+                file_allocated: &|_| Ok(0),
             },
         )
         .unwrap_err();
