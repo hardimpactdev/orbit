@@ -78,6 +78,11 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
         case "cask": "brew-cask:\(package ?? name)"
         case "composer": "composer:\(package ?? name)"
         case "bun": "bun:\(package ?? name)"
+        case "vp": "vp:\(package ?? name)"
+        case "uv": "uv:\(package ?? name)"
+        case "cargo": "cargo:\(package ?? name)"
+        case "pnpm": "pnpm:\(package ?? name)"
+        case "npm": "npm:\(package ?? name)"
         default: "brew:\(package ?? name)"
         }
     }
@@ -88,6 +93,11 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
         case "cask": "App"
         case "composer": "Composer"
         case "bun": "Bun"
+        case "vp": "Vite+"
+        case "uv": "uv"
+        case "cargo": "Cargo"
+        case "pnpm": "pnpm"
+        case "npm": "npm"
         default: "Formula"
         }
     }

@@ -52,7 +52,7 @@ pub fn user_uid(name: &str) -> Option<u32> {
     Some(unsafe { (*found).pw_uid })
 }
 
-/// Resolves a user's `PATH`, adding `~/.bun/bin` ahead of `BREW_PATH` when available.
+/// Resolves a user's `PATH`, placing user-level package manager bin dirs ahead of `BREW_PATH`.
 fn user_path(primary_user: Option<&str>) -> String {
     let home = if is_root() {
         primary_user
@@ -62,7 +62,9 @@ fn user_path(primary_user: Option<&str>) -> String {
         std::env::var("HOME").ok().filter(|h| !h.is_empty())
     };
     match home {
-        Some(h) => format!("{h}/.bun/bin:{BREW_PATH}"),
+        Some(h) => format!(
+            "{h}/.vite-plus/bin:{h}/.local/bin:{h}/.cargo/bin:{h}/.bun/bin:{h}/Library/pnpm:{BREW_PATH}"
+        ),
         None => BREW_PATH.to_owned(),
     }
 }
@@ -142,8 +144,8 @@ pub fn valid_composer_package(pkg: &str) -> bool {
     pkg.len() <= 128 && !name.contains('/') && segment_ok(vendor) && segment_ok(name)
 }
 
-/// Bun/npm global package name (`pkg` or `@scope/pkg`).
-pub fn valid_bun_package(pkg: &str) -> bool {
+/// Global npm-ecosystem package name (`pkg` or `@scope/pkg`) for `bun`, `vp`, `pnpm`, and `npm`.
+pub fn valid_npm_package(pkg: &str) -> bool {
     if pkg.is_empty() || pkg.len() > 128 || pkg.contains("..") {
         return false;
     }
@@ -164,7 +166,31 @@ pub fn valid_bun_package(pkg: &str) -> bool {
     }
 }
 
-/// Finds `program` in `BREW_PATH` (plus `~/.bun/bin` for `primary_user`) and returns its full path.
+/// Alias for npm-registry package name validation used by `bun`.
+pub fn valid_bun_package(pkg: &str) -> bool {
+    valid_npm_package(pkg)
+}
+
+/// PyPI / PEP 508 package name for `uv tool`.
+pub fn valid_uv_package(pkg: &str) -> bool {
+    (1..=128).contains(&pkg.len())
+        && !pkg.contains("..")
+        && pkg.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Crates.io package name for `cargo install`.
+pub fn valid_cargo_package(pkg: &str) -> bool {
+    (1..=64).contains(&pkg.len())
+        && pkg.starts_with(|c: char| c.is_ascii_alphabetic())
+        && pkg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Finds `program` in the user's package manager `PATH` and returns its full path.
 pub fn find_program_for_user(primary_user: Option<&str>, program: &str) -> Option<String> {
     user_path(primary_user).split(':').find_map(|dir| {
         let candidate = std::path::Path::new(dir).join(program);
@@ -205,6 +231,11 @@ impl ToolItem {
             "mas" => "mas",
             "composer" => "composer",
             "bun" => "bun",
+            "vp" => "vp",
+            "uv" => "uv",
+            "cargo" => "cargo",
+            "pnpm" => "pnpm",
+            "npm" => "npm",
             _ => "brew",
         }
     }
@@ -443,23 +474,174 @@ pub fn scan_bun_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>
     Ok(Some(parse_bun_tools(&list_out, &outdated_out)))
 }
 
-/// Scans Homebrew (`formula`, `cask`), Mac App Store (`mas`), Composer (`composer`), and Bun (`bun`).
+/// Scans global Vite+ (`vp`) packages when `vp` is installed; returns `Ok(None)` when absent.
+pub fn scan_vp_tools(
+    primary_user: Option<&str>,
+    check_outdated: bool,
+) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "vp").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_output(user_command(primary_user, "vp", &["ls", "-g"]))?;
+    let outdated_out = if check_outdated {
+        run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"]))
+    } else {
+        String::new()
+    };
+    Ok(Some(parse_vp_tools(&list_out, &outdated_out)))
+}
+
+/// Scans Python CLI tools installed via `uv tool` when `uv` is installed; returns `Ok(None)` when absent.
+pub fn scan_uv_tools(
+    primary_user: Option<&str>,
+    check_outdated: bool,
+) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "uv").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_output(user_command(
+        primary_user,
+        "uv",
+        &["tool", "list", "--show-paths"],
+    ))?;
+    let entries = parse_uv_tool_entries(&list_out);
+    let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
+    if check_outdated {
+        for entry in &entries {
+            let Some(venv_dir) = entry.venv_path.as_deref() else {
+                continue;
+            };
+            let python = std::path::Path::new(venv_dir).join("bin/python");
+            if !python.exists() {
+                continue;
+            }
+            let Some(py_str) = python.to_str() else {
+                continue;
+            };
+            let outdated_json = run_stdout_lossy(user_command(
+                primary_user,
+                "uv",
+                &[
+                    "pip",
+                    "list",
+                    "--python",
+                    py_str,
+                    "--outdated",
+                    "--format",
+                    "json",
+                ],
+            ));
+            if let Some(latest) = parse_uv_outdated_latest(&entry.name, &outdated_json) {
+                latest_by_norm.insert(normalize_pep503(&entry.name), latest);
+            }
+        }
+    }
+    Ok(Some(build_uv_tools(entries, &latest_by_norm)))
+}
+
+/// Scans Rust binaries installed via `cargo install` when `cargo` is installed; returns `Ok(None)` when absent.
+pub fn scan_cargo_tools(
+    primary_user: Option<&str>,
+    check_outdated: bool,
+) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "cargo").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_output(user_command(primary_user, "cargo", &["install", "--list"]))?;
+    let entries = parse_cargo_entries(&list_out);
+    let mut latest_by_crate: BTreeMap<String, String> = BTreeMap::new();
+    if check_outdated {
+        for entry in &entries {
+            if !entry.from_registry {
+                continue;
+            }
+            let search_out = run_stdout_lossy(user_command(
+                primary_user,
+                "cargo",
+                &["search", "--limit", "5", &entry.name],
+            ));
+            if let Some(latest) = parse_cargo_search_version(&entry.name, &search_out) {
+                latest_by_crate.insert(entry.name.clone(), latest);
+            }
+        }
+    }
+    Ok(Some(build_cargo_tools(entries, &latest_by_crate)))
+}
+
+/// Scans global `pnpm` packages when `pnpm` is installed; returns `Ok(None)` when absent.
+pub fn scan_pnpm_tools(
+    primary_user: Option<&str>,
+    check_outdated: bool,
+) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "pnpm").is_none() {
+        return Ok(None);
+    }
+    let list_json = run_output(user_command(
+        primary_user,
+        "pnpm",
+        &["ls", "-g", "--depth=0", "--json"],
+    ))?;
+    let outdated_json = if check_outdated {
+        run_stdout_lossy(user_command(
+            primary_user,
+            "pnpm",
+            &["outdated", "-g", "--format", "json"],
+        ))
+    } else {
+        String::new()
+    };
+    Ok(Some(parse_pnpm_tools(&list_json, &outdated_json)?))
+}
+
+/// Scans global `npm` packages when `npm` is installed; returns `Ok(None)` when absent.
+pub fn scan_npm_tools(
+    primary_user: Option<&str>,
+    check_outdated: bool,
+) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program_for_user(primary_user, "npm").is_none() {
+        return Ok(None);
+    }
+    // `npm ls -g` can exit 1 on extraneous/peer warnings while still emitting valid JSON.
+    let list_json = run_stdout_lossy(user_command(
+        primary_user,
+        "npm",
+        &["ls", "-g", "--depth=0", "--json"],
+    ));
+    if list_json.trim().is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let outdated_json = if check_outdated {
+        run_stdout_lossy(user_command(
+            primary_user,
+            "npm",
+            &["outdated", "-g", "--json"],
+        ))
+    } else {
+        String::new()
+    };
+    Ok(Some(parse_npm_tools(&list_json, &outdated_json)?))
+}
+
+/// Scans all supported macOS package managers (`brew`, `brew-cask`, `mas`, `composer`, `bun`,
+/// `vp`, `uv`, `cargo`, `pnpm`, `npm`).
 pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
     let mut items = scan_brew_tools(primary_user)?;
-    match scan_mas_tools(primary_user) {
-        Ok(Some(mas_items)) => items.extend(mas_items),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%err, "mas tool scan failed; keeping Homebrew inventory"),
-    }
-    match scan_composer_tools(primary_user) {
-        Ok(Some(composer_items)) => items.extend(composer_items),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%err, "composer tool scan failed; skipping"),
-    }
-    match scan_bun_tools(primary_user) {
-        Ok(Some(bun_items)) => items.extend(bun_items),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%err, "bun tool scan failed; skipping"),
+    let optional_scans = [
+        ("mas", scan_mas_tools(primary_user)),
+        ("composer", scan_composer_tools(primary_user)),
+        ("bun", scan_bun_tools(primary_user)),
+        ("vp", scan_vp_tools(primary_user, true)),
+        ("uv", scan_uv_tools(primary_user, true)),
+        ("cargo", scan_cargo_tools(primary_user, true)),
+        ("pnpm", scan_pnpm_tools(primary_user, true)),
+        ("npm", scan_npm_tools(primary_user, true)),
+    ];
+    for (manager, result) in optional_scans {
+        match result {
+            Ok(Some(found)) => items.extend(found),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, manager, "macOS tool scan failed; skipping"),
+        }
     }
     items.sort_by(|a, b| {
         a.name
@@ -585,6 +767,353 @@ pub fn parse_bun_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem
     }
     items.sort_by(|a, b| a.name.cmp(&b.name));
     items
+}
+
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[94m` emitted by `vp` even on pipes).
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parses `vp ls -g` and `vp outdated -g` into global Vite+ [`ToolItem`] records.
+pub fn parse_vp_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem> {
+    let clean_list = strip_ansi(list_output);
+    let clean_outdated = strip_ansi(outdated_output);
+    let mut latest_by_pkg: BTreeMap<String, String> = BTreeMap::new();
+    for line in clean_outdated.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let pkg = cols[0];
+        let latest = cols[2];
+        if valid_npm_package(pkg) && !latest.is_empty() && !latest.starts_with('-') {
+            latest_by_pkg.insert(pkg.to_owned(), latest.to_owned());
+        }
+    }
+
+    let mut items = Vec::new();
+    for line in clean_list.lines() {
+        let Some(first) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((pkg, ver)) = first.rsplit_once('@') else {
+            continue;
+        };
+        if !valid_npm_package(pkg) || ver.is_empty() {
+            continue;
+        }
+        let latest = latest_by_pkg
+            .get(pkg)
+            .cloned()
+            .unwrap_or_else(|| ver.to_owned());
+        let is_out = latest != ver;
+        items.push(ToolItem {
+            name: pkg.to_owned(),
+            kind: "vp".into(),
+            package: None,
+            current: ver.to_owned(),
+            latest,
+            outdated: is_out,
+            needs_quit: false,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UvToolEntry {
+    pub name: String,
+    pub version: String,
+    pub venv_path: Option<String>,
+}
+
+fn normalize_pep503(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        }
+    }
+    out
+}
+
+/// Parses `uv tool list [--show-paths]` lines into tool entries.
+pub fn parse_uv_tool_entries(list_output: &str) -> Vec<UvToolEntry> {
+    let mut entries = Vec::new();
+    for line in list_output.lines() {
+        if line.is_empty() || line.starts_with('-') || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let (left, venv_path) = match line.rsplit_once(" (") {
+            Some((prefix, rest)) if rest.ends_with(')') => (
+                prefix.trim(),
+                Some(rest.trim_end_matches(')').trim().to_owned()),
+            ),
+            _ => (line.trim(), None),
+        };
+        let mut parts = left.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(ver_raw) = parts.next() else {
+            continue;
+        };
+        let version = ver_raw.strip_prefix('v').unwrap_or(ver_raw);
+        if !valid_uv_package(name) || version.is_empty() {
+            continue;
+        }
+        entries.push(UvToolEntry {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            venv_path,
+        });
+    }
+    entries
+}
+
+#[derive(Deserialize)]
+struct UvOutdatedEntry {
+    name: String,
+    #[serde(default)]
+    latest_version: Option<String>,
+}
+
+/// Extracts the latest PyPI version for `package` from `uv pip list --outdated --format json`.
+pub fn parse_uv_outdated_latest(package: &str, outdated_json: &str) -> Option<String> {
+    let target = normalize_pep503(package);
+    let list: Vec<UvOutdatedEntry> = serde_json::from_str(outdated_json.trim()).ok()?;
+    list.into_iter()
+        .find(|e| normalize_pep503(&e.name) == target)
+        .and_then(|e| e.latest_version)
+        .filter(|v| !v.is_empty())
+}
+
+pub fn build_uv_tools(
+    entries: Vec<UvToolEntry>,
+    latest_by_norm: &BTreeMap<String, String>,
+) -> Vec<ToolItem> {
+    let mut items: Vec<ToolItem> = entries
+        .into_iter()
+        .map(|entry| {
+            let latest = latest_by_norm
+                .get(&normalize_pep503(&entry.name))
+                .cloned()
+                .unwrap_or_else(|| entry.version.clone());
+            let is_out = latest != entry.version;
+            ToolItem {
+                name: entry.name,
+                kind: "uv".into(),
+                package: None,
+                current: entry.version,
+                latest,
+                outdated: is_out,
+                needs_quit: false,
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoCrateEntry {
+    pub name: String,
+    pub version: String,
+    pub from_registry: bool,
+}
+
+/// Parses `cargo install --list` lines into installed crate entries.
+pub fn parse_cargo_entries(list_output: &str) -> Vec<CargoCrateEntry> {
+    let mut entries = Vec::new();
+    for line in list_output.lines() {
+        if line.is_empty() || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.trim().trim_end_matches(':');
+        let (left, from_registry) = match trimmed.rsplit_once(" (") {
+            Some((prefix, rest)) if rest.ends_with(')') => (prefix.trim(), false),
+            _ => (trimmed, true),
+        };
+        let mut parts = left.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(ver_raw) = parts.next() else {
+            continue;
+        };
+        let version = ver_raw.strip_prefix('v').unwrap_or(ver_raw);
+        if !valid_cargo_package(name) || version.is_empty() {
+            continue;
+        }
+        entries.push(CargoCrateEntry {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            from_registry,
+        });
+    }
+    entries
+}
+
+/// Extracts an exact crate version from `cargo search --limit 5 <crate>`.
+pub fn parse_cargo_search_version(crate_name: &str, search_output: &str) -> Option<String> {
+    let prefix = format!("{crate_name} = \"");
+    for line in search_output.lines() {
+        if let Some(rest) = line.trim().strip_prefix(&prefix)
+            && let Some((ver, _)) = rest.split_once('"')
+            && !ver.is_empty()
+        {
+            return Some(ver.to_owned());
+        }
+    }
+    None
+}
+
+pub fn build_cargo_tools(
+    entries: Vec<CargoCrateEntry>,
+    latest_by_crate: &BTreeMap<String, String>,
+) -> Vec<ToolItem> {
+    let mut items: Vec<ToolItem> = entries
+        .into_iter()
+        .map(|entry| {
+            let latest = latest_by_crate
+                .get(&entry.name)
+                .cloned()
+                .unwrap_or_else(|| entry.version.clone());
+            let is_out = entry.from_registry && latest != entry.version;
+            ToolItem {
+                name: entry.name,
+                kind: "cargo".into(),
+                package: None,
+                current: entry.version,
+                latest,
+                outdated: is_out,
+                needs_quit: false,
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+#[derive(Deserialize)]
+struct PnpmListEntry {
+    #[serde(default)]
+    dependencies: BTreeMap<String, NpmDepEntry>,
+}
+
+#[derive(Deserialize)]
+struct NpmListRoot {
+    #[serde(default)]
+    dependencies: BTreeMap<String, NpmDepEntry>,
+}
+
+#[derive(Deserialize)]
+struct NpmDepEntry {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NpmOutdatedEntry {
+    #[serde(default)]
+    latest: Option<String>,
+}
+
+fn parse_npm_outdated_map(outdated_json: &str) -> BTreeMap<String, String> {
+    serde_json::from_str::<BTreeMap<String, NpmOutdatedEntry>>(outdated_json.trim())
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(k, v)| Some((k, v.latest.filter(|l| !l.is_empty())?)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_npm_like_tools(
+    kind: &str,
+    deps: BTreeMap<String, NpmDepEntry>,
+    outdated_json: &str,
+) -> Vec<ToolItem> {
+    let outdated = parse_npm_outdated_map(outdated_json);
+    let mut items = Vec::with_capacity(deps.len());
+    for (pkg, dep) in deps {
+        let Some(ver) = dep.version.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if !valid_npm_package(&pkg) {
+            continue;
+        }
+        let is_linked = ver.starts_with("link:") || ver.starts_with("file:");
+        let latest = if is_linked {
+            ver.clone()
+        } else {
+            outdated.get(&pkg).cloned().unwrap_or_else(|| ver.clone())
+        };
+        let is_out = !is_linked && latest != ver;
+        items.push(ToolItem {
+            name: pkg,
+            kind: kind.into(),
+            package: None,
+            current: ver,
+            latest,
+            outdated: is_out,
+            needs_quit: false,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+/// Parses `pnpm ls -g --depth=0 --json` and `pnpm outdated -g --format json`.
+pub fn parse_pnpm_tools(list_json: &str, outdated_json: &str) -> Result<Vec<ToolItem>, String> {
+    let trimmed = list_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let roots: Vec<PnpmListEntry> =
+        serde_json::from_str(trimmed).map_err(|e| format!("parse pnpm ls: {e}"))?;
+    let mut deps = BTreeMap::new();
+    for root in roots {
+        deps.extend(root.dependencies);
+    }
+    Ok(build_npm_like_tools("pnpm", deps, outdated_json))
+}
+
+/// Parses `npm ls -g --depth=0 --json` and `npm outdated -g --json`.
+pub fn parse_npm_tools(list_json: &str, outdated_json: &str) -> Result<Vec<ToolItem>, String> {
+    let trimmed = list_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root: NpmListRoot =
+        serde_json::from_str(trimmed).map_err(|e| format!("parse npm ls: {e}"))?;
+    Ok(build_npm_like_tools(
+        "npm",
+        root.dependencies,
+        outdated_json,
+    ))
 }
 
 /// Parses `mas list` (`<id>  <name>  (<version>)`) and `mas outdated` (`<id>  <name>  (<cur> -> <new>)`).
@@ -811,6 +1340,11 @@ pub fn resolve_managed_upgrades(
                 "mas" => "mas",
                 "composer" => "composer",
                 "bun" => "bun",
+                "vp" => "vp",
+                "uv" => "uv",
+                "cargo" => "cargo",
+                "pnpm" => "pnpm",
+                "npm" => "npm",
                 other => return Err(format!("unsupported macOS tool manager: {other}")),
             };
             managed
@@ -890,6 +1424,11 @@ pub fn installed_tool_version(
         "mas" => scan_mas_tools(primary_user).ok()??,
         "composer" => scan_composer_tools(primary_user).ok()??,
         "bun" => scan_bun_tools(primary_user).ok()??,
+        "vp" => scan_vp_tools(primary_user, false).ok()??,
+        "uv" => scan_uv_tools(primary_user, false).ok()??,
+        "cargo" => scan_cargo_tools(primary_user, false).ok()??,
+        "pnpm" => scan_pnpm_tools(primary_user, false).ok()??,
+        "npm" => scan_npm_tools(primary_user, false).ok()??,
         _ => return None,
     };
     let expected_kind = match manager {
@@ -897,6 +1436,11 @@ pub fn installed_tool_version(
         "mas" => "mas",
         "composer" => "composer",
         "bun" => "bun",
+        "vp" => "vp",
+        "uv" => "uv",
+        "cargo" => "cargo",
+        "pnpm" => "pnpm",
+        "npm" => "npm",
         _ => "formula",
     };
     items
@@ -969,6 +1513,49 @@ pub fn upgrade_tool(
                 &["update", "-g", "--latest", package],
             ))
         }
+        "vp" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid vp package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "vp",
+                &["update", "-g", "--latest", package],
+            ))
+        }
+        "uv" => {
+            if !valid_uv_package(package) {
+                return Err(format!("invalid uv package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "uv",
+                &["tool", "upgrade", package],
+            ))
+        }
+        "cargo" => {
+            if !valid_cargo_package(package) {
+                return Err(format!("invalid cargo crate: {package}"));
+            }
+            run_output(user_command(primary_user, "cargo", &["install", package]))
+        }
+        "pnpm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid pnpm package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "pnpm",
+                &["update", "-g", "--latest", package],
+            ))
+        }
+        "npm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid npm package: {package}"));
+            }
+            let spec = format!("{package}@latest");
+            run_output(user_command(primary_user, "npm", &["install", "-g", &spec]))
+        }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
 }
@@ -1020,6 +1607,44 @@ pub fn install_tool(
                 return Err(format!("invalid bun package: {package}"));
             }
             run_output(user_command(primary_user, "bun", &["add", "-g", package]))
+        }
+        "vp" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid vp package: {package}"));
+            }
+            run_output(user_command(primary_user, "vp", &["add", "-g", package]))
+        }
+        "uv" => {
+            if !valid_uv_package(package) {
+                return Err(format!("invalid uv package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "uv",
+                &["tool", "install", package],
+            ))
+        }
+        "cargo" => {
+            if !valid_cargo_package(package) {
+                return Err(format!("invalid cargo crate: {package}"));
+            }
+            run_output(user_command(primary_user, "cargo", &["install", package]))
+        }
+        "pnpm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid pnpm package: {package}"));
+            }
+            run_output(user_command(primary_user, "pnpm", &["add", "-g", package]))
+        }
+        "npm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid npm package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "npm",
+                &["install", "-g", package],
+            ))
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -1088,6 +1713,48 @@ pub fn remove_tool(
                 primary_user,
                 "bun",
                 &["remove", "-g", package],
+            ))
+        }
+        "vp" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid vp package: {package}"));
+            }
+            run_output(user_command(primary_user, "vp", &["remove", "-g", package]))
+        }
+        "uv" => {
+            if !valid_uv_package(package) {
+                return Err(format!("invalid uv package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "uv",
+                &["tool", "uninstall", package],
+            ))
+        }
+        "cargo" => {
+            if !valid_cargo_package(package) {
+                return Err(format!("invalid cargo crate: {package}"));
+            }
+            run_output(user_command(primary_user, "cargo", &["uninstall", package]))
+        }
+        "pnpm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid pnpm package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "pnpm",
+                &["remove", "-g", package],
+            ))
+        }
+        "npm" => {
+            if !valid_npm_package(package) {
+                return Err(format!("invalid npm package: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "npm",
+                &["uninstall", "-g", package],
             ))
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
