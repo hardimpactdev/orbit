@@ -179,11 +179,14 @@ impl Facts {
         let nested = super::instances::in_container();
         let dev_pkg_cache_supported = dev_pools
             .into_iter()
-            .map(|(project, pool)| {
-                (
-                    project.to_owned(),
-                    super::instances::dev_pkg_cache_supported(&local, nested, pool),
-                )
+            .filter_map(|(project, pool)| {
+                match super::instances::dev_pkg_cache_supported(&local, nested, pool) {
+                    Ok(supported) => Some((project.to_owned(), supported)),
+                    Err(error) => {
+                        tracing::warn!(project, pool, %error, "read dev package cache support");
+                        None
+                    }
+                }
             })
             .collect();
         let mut database_servers = BTreeMap::new();
@@ -439,12 +442,11 @@ fn instance_host_drift(
             drifted.push(format!("file {proxy_unit_path}"));
         }
         let want_no_proxy = super::egress::no_proxy(gateway);
-        let want_dev_pkg_cache = host.isolated
-            && facts
-                .dev_pkg_cache_supported
-                .get(&host.project)
-                .copied()
-                .unwrap_or(false);
+        let want_dev_pkg_cache = if host.isolated {
+            facts.dev_pkg_cache_supported.get(&host.project).copied()
+        } else {
+            Some(false)
+        };
         let expected_pkg_cache = BTreeMap::from([
             ("type".to_owned(), "disk".to_owned()),
             ("pool".to_owned(), host.pool.clone()),
@@ -459,21 +461,26 @@ fn instance_host_drift(
                 == Some(want_no_proxy.as_str())
                 && prof.config.get("environment.no_proxy").map(String::as_str)
                     == Some(want_no_proxy.as_str());
-            let cache_ok = if want_dev_pkg_cache {
-                prof.devices.get(super::instances::PKG_CACHE_DEVICE) == Some(&expected_pkg_cache)
-                    && super::instances::PKG_CACHE_ENV.iter().all(|(key, value)| {
-                        prof.config
-                            .get(&format!("environment.{key}"))
-                            .map(String::as_str)
-                            == Some(*value)
-                    })
-            } else {
-                !prof
-                    .devices
-                    .contains_key(super::instances::PKG_CACHE_DEVICE)
-                    && super::instances::PKG_CACHE_ENV
-                        .iter()
-                        .all(|(key, _)| !prof.config.contains_key(&format!("environment.{key}")))
+            let cache_ok = match want_dev_pkg_cache {
+                Some(true) => {
+                    prof.devices.get(super::instances::PKG_CACHE_DEVICE)
+                        == Some(&expected_pkg_cache)
+                        && super::instances::PKG_CACHE_ENV.iter().all(|(key, value)| {
+                            prof.config
+                                .get(&format!("environment.{key}"))
+                                .map(String::as_str)
+                                == Some(*value)
+                        })
+                }
+                Some(false) => {
+                    !prof
+                        .devices
+                        .contains_key(super::instances::PKG_CACHE_DEVICE)
+                        && super::instances::PKG_CACHE_ENV.iter().all(|(key, _)| {
+                            !prof.config.contains_key(&format!("environment.{key}"))
+                        })
+                }
+                None => true,
             };
             proxy_ok && cache_ok
         });
@@ -1011,6 +1018,14 @@ mod tests {
                 &group
             ),
             vec![format!("profile {}/default", host.project)]
+        );
+
+        // Unknown capability probe (transient Incus GET /1.0 error) does not falsely flag drift.
+        let mut unknown_cap = idmapped.clone();
+        unknown_cap.dev_pkg_cache_supported.remove(&host.project);
+        assert_eq!(
+            instance_host_drift(&host, &unknown_cap, &unit_dir_str, &user, &group),
+            Vec::<String>::new()
         );
 
         // Production host stays in sync when default omits pkg-cache and `prepare` holds it;

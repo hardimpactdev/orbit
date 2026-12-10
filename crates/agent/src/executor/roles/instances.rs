@@ -515,7 +515,7 @@ pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let proxy = egress::origin(&gateway);
     let local = Local::default();
     let dev_pkg_cache = build.flavor == Flavor::Development
-        && dev_pkg_cache_supported(&local, in_container(), &build.pool);
+        && dev_pkg_cache_supported(&local, in_container(), &build.pool)?;
     let prepare = build.render_prepare(&proxy, dev_pkg_cache);
     let changed = runner::run_script(IMAGE, &image_args(build, prepare), None)?;
     let pruned = prune_old_images(&local, &build.project, &build.image);
@@ -804,38 +804,50 @@ fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
 
 /// Queries Incus `GET /1.0` to determine whether isolated development containers on a pool with
 /// `pool_driver` can safely mount a `security.shifted = "true"` package cache volume.
+///
+/// Fails closed with `Err` if Incus `GET /1.0` cannot be read, so transient socket/timeout errors
+/// never masquerade as "unsupported" and tear down the shared cache on running dev containers.
 pub(crate) fn dev_pkg_cache_supported_for_driver(
     local: &Local,
     nested: bool,
     pool_driver: Option<&str>,
-) -> bool {
+) -> Result<bool, String> {
     if nested {
-        return false;
+        return Ok(false);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    let Ok(server) = local.query::<Value>("/1.0", deadline) else {
-        return false;
-    };
-    supports_idmapped_mounts(nested, Some(&server), pool_driver)
+    let server = local
+        .query::<Value>("/1.0", deadline)
+        .map_err(|error| format!("read Incus server capabilities: {error}"))?;
+    Ok(supports_idmapped_mounts(nested, Some(&server), pool_driver))
 }
 
 /// Queries Incus `GET /1.0` and `/1.0/storage-pools/<pool>` to determine whether isolated
 /// development containers on `pool` can safely mount a `security.shifted = "true"` package cache
 /// volume.
-pub(crate) fn dev_pkg_cache_supported(local: &Local, nested: bool, pool: &str) -> bool {
+///
+/// Fails closed with `Err` if Incus `GET /1.0` or storage-pool inspection fails.
+pub(crate) fn dev_pkg_cache_supported(
+    local: &Local,
+    nested: bool,
+    pool: &str,
+) -> Result<bool, String> {
     if nested {
-        return false;
+        return Ok(false);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    let Ok(server) = local.query::<Value>("/1.0", deadline) else {
-        return false;
-    };
+    let server = local
+        .query::<Value>("/1.0", deadline)
+        .map_err(|error| format!("read Incus server capabilities: {error}"))?;
     let driver = local
         .query_optional::<Value>(&format!("/1.0/storage-pools/{pool}"), deadline)
-        .ok()
-        .flatten()
+        .map_err(|error| format!("read Incus storage pool {pool}: {error}"))?
         .and_then(|doc| doc.get("driver").and_then(Value::as_str).map(str::to_owned));
-    supports_idmapped_mounts(nested, Some(&server), driver.as_deref())
+    Ok(supports_idmapped_mounts(
+        nested,
+        Some(&server),
+        driver.as_deref(),
+    ))
 }
 
 /// The drop-in [`nested_conf`] holds on a nested node: Incus without AppArmor, which cannot load a profile there.
@@ -1741,7 +1753,7 @@ pub fn converge(
     .map_err(incus)?;
     let local = Local::default();
     let dev_pkg_cache = host.isolated
-        && dev_pkg_cache_supported_for_driver(&local, nested, Some(pool_now.driver.as_str()));
+        && dev_pkg_cache_supported_for_driver(&local, nested, Some(pool_now.driver.as_str()))?;
     let pkg_cache_quota = (pool_now.driver == "zfs").then_some(PKG_CACHE_SIZE);
     if !host.isolated {
         changes += ensure_pkg_cache_volume(
@@ -4486,9 +4498,30 @@ exit 0
             json!({"name": "orbit-instances", "driver": "zfs", "config": {}}),
         );
         let local = Local::at(&fake.socket());
-        assert!(dev_pkg_cache_supported(&local, false, "orbit-instances"));
-        assert!(!dev_pkg_cache_supported(&local, true, "orbit-instances"));
-        assert!(!dev_pkg_cache_supported(&local, false, "missing-pool"));
+        assert_eq!(
+            dev_pkg_cache_supported(&local, false, "orbit-instances"),
+            Ok(true)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported(&local, true, "orbit-instances"),
+            Ok(false)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported(&local, false, "missing-pool"),
+            Ok(false)
+        );
+        // Transient Incus socket errors fail closed with Err rather than falsely claiming unsupported.
+        let dead = Local::at("/nonexistent/orbit-test-incus.sock");
+        assert!(dev_pkg_cache_supported(&dead, false, "orbit-instances").is_err());
+        assert!(dev_pkg_cache_supported_for_driver(&dead, false, Some("zfs")).is_err());
+        assert_eq!(
+            dev_pkg_cache_supported(&dead, true, "orbit-instances"),
+            Ok(false)
+        );
+        assert_eq!(
+            dev_pkg_cache_supported_for_driver(&dead, true, Some("zfs")),
+            Ok(false)
+        );
     }
 
     #[test]

@@ -178,7 +178,7 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
         &client,
         instances::in_container(),
         &instances::pool(&s, super::FLAVOR),
-    );
+    )?;
     for file in files(&s, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
             let managed = incus::pull_file(project, name, &file.path)?

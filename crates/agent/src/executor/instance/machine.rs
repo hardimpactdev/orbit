@@ -1194,7 +1194,8 @@ impl Machine for Container<'_> {
             &orbit_incus::Local::default(),
             instances::in_container(),
             &instances::pool(&self.ctx.roles, FLAVOR),
-        );
+        )
+        .map_err(StepFailure::Execution)?;
         StepCommand {
             id: self.id,
             instance_name: Some(&self.instance_name),
