@@ -5,7 +5,7 @@ records each change. It runs as a Conn right panel (`conn-panel.json`, id `orbit
 It only reads; it starts nothing.
 
 ```
-browser / Conn panel ── GET /api/v1/* ───────────> server.ts ── WireGuard peer ──> Gateway API
+browser / Conn panel ── GET allowlisted reads ───> server.ts ── WireGuard peer ──> Gateway API
                     ├── POST /api/v1/realtime/auth -> server.ts ── WireGuard peer ──> Gateway API (15 min grant)
                     └── ws /realtime ────────────> server.ts ── CONNECT + grant ───> Gateway NATS (WebSocket)
 ```
@@ -20,8 +20,10 @@ back button and browser back/forward all move it the same way, so the highlighte
 The highlight moves at once, and the tab strip scrolls the active tab into view.
 
 `server.ts` runs on a node the Gateway recognizes by its WireGuard peer address. It forwards only `GET` and `HEAD`
-under `/api/` plus same-origin `POST /api/v1/realtime/auth` requests (which mint a 15-minute peer-bound NATS WebSocket
-grant), and relays `/realtime` WebSocket frames to the NATS WebSocket listener. The Gateway's NATS auth callout gives
+of the reads listed in `apiAllowlist.ts` (the lists of `dev/hud-api.md`, one Operation, one Process's logs and the
+realtime settings) plus same-origin `POST /api/v1/realtime/auth` requests (which mint a 15-minute peer-bound NATS
+WebSocket grant). Any other path under `/api/` answers `403 hud.path_forbidden` and never reaches the Gateway, so the
+HUD cannot be used to read tokens or credentials. It relays `/realtime` WebSocket frames to the NATS WebSocket listener. The Gateway's NATS auth callout gives
 that connection subscribe-only access to record events until the grant expires.
 
 ## Run it

@@ -41,6 +41,8 @@ async function withRelay(
     port: 0,
     fetch(request, server) {
       requests++;
+      const { pathname } = new URL(request.url);
+      if (pathname.startsWith("/api/")) return Response.json({ data: pathname });
       if (server.upgrade(request)) return;
       return new Response("WebSocket upgrade expected", { status: 426 });
     },
@@ -52,7 +54,7 @@ async function withRelay(
   try {
     await mkdir(join(dir, "dist"));
     await Bun.write(join(dir, "dist", "index.html"), "Orbit HUD");
-    for (const file of ["server.ts", "natsRelay.ts"]) {
+    for (const file of ["server.ts", "natsRelay.ts", "apiAllowlist.ts"]) {
       await Bun.write(join(dir, file), Bun.file(join(import.meta.dir, file)));
     }
     const hud = Bun.spawn([process.execPath, "run", "server.ts"], {
@@ -126,5 +128,33 @@ test("the HUD relays a same-origin WebSocket upgrade to NATS", async () => {
     } finally {
       ws.close();
     }
+  });
+});
+
+test("the HUD proxies only its allowlisted Gateway reads", async () => {
+  await withRelay(async (url, upstreamRequests) => {
+    const allowed = await fetch(new URL("/api/v1/nodes?limit=200", url));
+    expect(allowed.status).toBe(200);
+    expect(await allowed.json()).toEqual({ data: "/api/v1/nodes" });
+    expect(upstreamRequests()).toBe(1);
+
+    for (const path of [
+      "/api/v1/github/token",
+      "/api/v1/metrics/credentials",
+      "/api/v1/nodes/web/credentials",
+      "/api/v1/nodes/../github/token",
+      "/api/v1/realtime/auth",
+    ]) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(new URL(path, url), { method });
+        expect(res.status).toBe(403);
+        if (method === "GET") {
+          expect(await res.json()).toMatchObject({ error: { code: "hud.path_forbidden" } });
+        }
+      }
+    }
+    const write = await fetch(new URL("/api/v1/nodes", url), { method: "POST" });
+    expect(write.status).toBe(405);
+    expect(upstreamRequests()).toBe(1);
   });
 });
