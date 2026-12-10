@@ -233,7 +233,10 @@ async fn each_route_tool_matches_its_openapi_operation(_app: Application) {
             .cloned()
             .unwrap_or_else(|| value.clone())
     };
-    for op in api::catalogue().iter().filter(|op| op.tool) {
+    for op in api::catalogue()
+        .iter()
+        .filter(|op| op.tool && !crate::extensions::is_test_only(op))
+    {
         let method = op.method.as_str().to_lowercase();
         let name = op.name.replace(':', "-");
         let (path, item, doc) = openapi["paths"]

@@ -8,6 +8,7 @@ use laravel::{
 };
 use orbit_extension::{
     Api, Caller, EncryptedColumn, EncryptedTable, Extension, Host, HostResult, Refusal, Registry,
+    ToolInput,
     live::{self, Audience, LiveEvent, RecordId},
 };
 use serde::Serialize;
@@ -37,16 +38,31 @@ impl Extension for Probe {
     }
 
     fn routes(&self, route: &mut Api<'_>) {
-        route.get("probe:ping", "/probe", async || {
+        const PING: &str = "probe:ping";
+        const CALLER: &str = "probe:caller";
+
+        route.get(PING, "/probe", async || {
             Json(json!({"data": {"pong": true}}))
         });
         route.get(
-            "probe:caller",
+            CALLER,
             "/probe/caller",
             async |host: Inject<dyn Host>, RequestExtension(caller): RequestExtension<Caller>| {
                 describe_caller(&*host, caller).await.map(Json)
             },
         );
+        // The API document leaves test-only routes out, so the probe supplies its own MCP input.
+        for name in [PING, CALLER] {
+            route.tool_input(
+                name,
+                ToolInput {
+                    path: &[],
+                    query: &[],
+                    body: None,
+                    schema: no_arguments,
+                },
+            );
+        }
     }
 
     fn migrations(&self) -> Migrations {
@@ -151,6 +167,10 @@ impl Extension for Probe {
             Ok(())
         })
     }
+}
+
+fn no_arguments() -> Value {
+    json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
 async fn describe_caller(host: &dyn Host, caller: Caller) -> HostResult<Value> {

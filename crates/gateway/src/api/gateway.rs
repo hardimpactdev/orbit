@@ -194,8 +194,10 @@ mod tests {
                 }
             }
         }
+        // Routes of test-only extensions exist only in test builds, so the document must not describe them.
         let registered: BTreeSet<_> = crate::api::catalogue()
             .iter()
+            .filter(|operation| !crate::extensions::is_test_only(operation))
             .map(|operation| (operation.method.to_string(), path_shape(&operation.path)))
             .collect();
         let missing: Vec<_> = registered.difference(&documented).collect();

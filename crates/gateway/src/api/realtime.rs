@@ -242,7 +242,11 @@ mod tests {
         let openapi: Value =
             serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
         let paths = openapi["paths"].as_object().unwrap();
-        for route in crate::api::catalogue() {
+        // The API document leaves the routes of test-only extensions out.
+        for route in crate::api::catalogue()
+            .iter()
+            .filter(|route| !crate::extensions::is_test_only(route))
+        {
             let name = crate::mcp::tool_name(route);
             let method = route.method.as_str().to_ascii_lowercase();
             let operation = paths
