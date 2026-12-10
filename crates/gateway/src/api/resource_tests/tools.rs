@@ -42,6 +42,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools: map,
+            tool_names: BTreeMap::new(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,

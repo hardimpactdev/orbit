@@ -32,14 +32,30 @@ pub struct MacContext {
 
 impl MacContext {
     pub fn build_node_state(&self) -> NodeState {
-        let scanned = host::scan_tools(self.primary_user.as_deref()).unwrap_or_default();
+        let user = self.primary_user.as_deref();
+        let mut items = Vec::new();
+        let mut tools: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        if let Ok(brew_items) = host::scan_brew_tools(user) {
+            tools.insert("brew".into(), BTreeMap::new());
+            tools.insert("brew-cask".into(), BTreeMap::new());
+            items.extend(brew_items);
+        }
+        if let Ok(Some(mas_items)) = host::scan_mas_tools(user) {
+            tools.insert("mas".into(), BTreeMap::new());
+            items.extend(mas_items);
+        }
+        for (mgr, pkgs) in host::tools_for_node_state(&items) {
+            tools.insert(mgr, pkgs);
+        }
+        let tool_names = host::tool_names_for_node_state(&items);
         NodeState {
             apt_auto_upgrades_disabled: None,
             reboot_required: false,
             node: self.node.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
-            tools: host::tools_for_node_state(&scanned),
+            tools,
+            tool_names,
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),

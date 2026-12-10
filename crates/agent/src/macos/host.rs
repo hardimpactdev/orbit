@@ -257,6 +257,8 @@ struct BrewFormulaInfo {
 #[derive(Deserialize)]
 struct BrewInstalledVersion {
     version: String,
+    #[serde(default)]
+    installed_on_request: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -410,6 +412,14 @@ pub fn parse_brew_tools(
 
     let mut items = Vec::with_capacity(info.formulae.len() + info.casks.len());
     for f in info.formulae {
+        // Only expose user-requested formulae, skipping transitive library dependencies.
+        let on_request = f
+            .installed
+            .iter()
+            .any(|i| i.installed_on_request.unwrap_or(true));
+        if !on_request {
+            continue;
+        }
         let current = f
             .installed
             .last()
@@ -467,6 +477,28 @@ pub fn tools_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<Str
         out.entry(mgr.into())
             .or_default()
             .insert(item.package_key().to_owned(), item.current.clone());
+    }
+    out
+}
+
+/// Human-readable display names for packages whose key differs from their display name (e.g. `mas`).
+pub fn tool_names_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for item in items {
+        let Some(pkg) = item.package.as_deref() else {
+            continue;
+        };
+        if pkg == item.name {
+            continue;
+        }
+        let mgr = match item.kind.as_str() {
+            "cask" => "brew-cask",
+            "mas" => "mas",
+            _ => "brew",
+        };
+        out.entry(mgr.into())
+            .or_default()
+            .insert(pkg.to_owned(), item.name.clone());
     }
     out
 }
@@ -648,11 +680,14 @@ pub fn remove_tool(
             if !valid_brew_token(package) {
                 return Err(format!("invalid package name: {package}"));
             }
-            run_output(user_command(
+            let out = run_output(user_command(
                 primary_user,
                 "brew",
                 &["uninstall", "--formula", package],
-            ))
+            ))?;
+            // Clean up any transitive library dependencies no longer needed by other formulae.
+            let _ = run_output(user_command(primary_user, "brew", &["autoremove"]));
+            Ok(out)
         }
         "brew-cask" => {
             if !valid_brew_token(package) {

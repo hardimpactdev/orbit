@@ -569,6 +569,7 @@ mod tests {
             instance_power: Default::default(),
             node: "n1".into(),
             observed_at: Utc::now(),
+            tool_names: BTreeMap::new(),
             roles: BTreeMap::from([
                 ("websocket".into(), role(true)),
                 ("database".into(), role(false)),

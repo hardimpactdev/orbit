@@ -32,6 +32,9 @@ pub struct NodeState {
     pub roles: BTreeMap<String, RoleState>,
     /// Installed packages per Tool Manager: manager (`apt`) → package → version.
     pub tools: BTreeMap<String, BTreeMap<String, String>>,
+    /// Optional human-readable display names per manager (`mas` → `"1091189122"` → `"Bear"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_names: BTreeMap<String, BTreeMap<String, String>>,
     /// Keyed digest of the agent settings the role steps read (ports, names, proxy).
     pub settings: String,
     /// The apt packages no Tool may install, update, adopt or remove, each with the refusal's code:
@@ -159,6 +162,7 @@ mod tests {
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
+            tool_names: BTreeMap::new(),
             tools: BTreeMap::from([(
                 "apt".into(),
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),

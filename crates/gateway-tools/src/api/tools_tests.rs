@@ -42,6 +42,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools: map,
+            tool_names: BTreeMap::new(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -1596,4 +1597,53 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["data"]["kind"], "tool.install");
     let _ = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+
+    // Auto-sync registers observed macOS tools with display_name, updates versions, prunes removed
+    // packages, and leaves unobserved managers & in-flight/failed tools intact.
+    let mut observed = BTreeMap::from([
+        (
+            "brew".to_owned(),
+            BTreeMap::from([
+                ("postgresql@17".to_owned(), "17.4".to_owned()),
+                ("gh".to_owned(), "2.68.0".to_owned()),
+            ]),
+        ),
+        (
+            "mas".to_owned(),
+            BTreeMap::from([("1663047912".to_owned(), "5.10.8".to_owned())]),
+        ),
+    ]);
+    let names = BTreeMap::from([(
+        "mas".to_owned(),
+        BTreeMap::from([("1663047912".to_owned(), "Screens 5".to_owned())]),
+    )]);
+    assert!(
+        tdb::sync_macos_observed("mac1", &observed, &names, Utc::now())
+            .await
+            .unwrap()
+    );
+    let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
+    let rows = list["data"].as_array().unwrap();
+    let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
+    assert_eq!(screens["display_name"], "Screens 5");
+    assert_eq!(screens["installed_version"], "5.10.8");
+    assert!(rows.iter().any(|r| r["package"] == "gh"));
+    // Failed install of 1091189122 must not be pruned by sync.
+    assert!(rows.iter().any(|r| r["package"] == "1091189122"));
+
+    // Removing `gh` from brew prunes it, while omitting `mas` keeps `Screens 5` untouched.
+    observed.get_mut("brew").unwrap().remove("gh");
+    observed.remove("mas");
+    assert!(
+        tdb::sync_macos_observed("mac1", &observed, &names, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert!(tdb::find("mac1", "brew", "gh").await.unwrap().is_none());
+    assert!(
+        tdb::find("mac1", "mas", "1663047912")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

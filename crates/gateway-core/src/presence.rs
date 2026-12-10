@@ -454,14 +454,14 @@ impl Follower {
             tracing::warn!(key = %entry.key, node = %observed.node, "state node does not match its key");
             return;
         }
-        match db::get_node(&observed.node).await {
-            Ok(Some(n)) if n.nats_key.is_some() => {}
+        let node_record = match db::get_node(&observed.node).await {
+            Ok(Some(n)) if n.nats_key.is_some() => n,
             Ok(_) => return,
             Err(err) => {
                 tracing::error!(%err, "read node for state");
                 return;
             }
-        }
+        };
         let at = stored_at(&entry, Utc::now());
         if !observed.instance_power.is_empty() {
             let state = self.state.clone();
@@ -470,6 +470,22 @@ impl Follower {
             laravel::task::spawn(
                 async move { crate::power_notices::reconcile(&state, &report).await },
             );
+        }
+        if node_record.platform == "macos" && node_record.agent && !observed.tools.is_empty() {
+            let node_name = observed.node.clone();
+            let tools = observed.tools.clone();
+            let tool_names = observed.tool_names.clone();
+            laravel::task::spawn(async move {
+                match db::tools::sync_macos_observed(&node_name, &tools, &tool_names, Utc::now())
+                    .await
+                {
+                    Ok(true) => node_updated(&node_name).await,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(node = %node_name, %err, "macos tool sync failed");
+                    }
+                }
+            });
         }
         let reboot_changed = self
             .state

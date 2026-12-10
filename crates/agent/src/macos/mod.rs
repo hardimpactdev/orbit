@@ -310,7 +310,10 @@ mod tests {
     #[test]
     fn parses_brew_tools_and_services() {
         let installed = r#"{
-            "formulae": [{"name": "git", "installed": [{"version": "2.48.1"}], "versions": {"stable": "2.49.0"}}],
+            "formulae": [
+                {"name": "git", "installed": [{"version": "2.48.1", "installed_on_request": true}], "versions": {"stable": "2.49.0"}},
+                {"name": "libdep", "installed": [{"version": "1.0.0", "installed_on_request": false}], "versions": {"stable": "1.0.0"}}
+            ],
             "casks": [{"token": "ghostty", "installed": "1.1.2", "version": "1.1.3"}]
         }"#;
         let outdated = r#"{
@@ -323,6 +326,7 @@ mod tests {
         assert!(items[0].needs_quit);
         let map = host::tools_for_node_state(&items);
         assert_eq!(map["brew"]["git"], "2.48.1");
+        assert!(!map["brew"].contains_key("libdep"));
         assert_eq!(map["brew-cask"]["ghostty"], "1.1.2");
 
         let services = host::parse_brew_services(

@@ -25153,13 +25153,23 @@
             "enum": [
               "apt",
               "release",
-              "agent"
+              "agent",
+              "brew",
+              "brew-cask",
+              "mas"
             ],
             "description": "Tool Manager."
           },
           "package": {
             "type": "string",
-            "description": "Package name, such as `jq`, `conn-server`, or `orbit-agent`."
+            "description": "Package identifier, such as `jq`, `conn-server`, `orbit-agent`, `postgresql@17`, or a numeric Mac App Store ID."
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable application name when it differs from `package`, such as `Bear` for Mac App Store ID `1091189122`."
           },
           "status": {
             "type": "string",

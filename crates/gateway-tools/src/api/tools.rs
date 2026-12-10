@@ -77,6 +77,7 @@ fn view(t: &Tool) -> Value {
         "node": t.node,
         "manager": t.manager,
         "package": t.package,
+        "display_name": t.display_name,
         "status": t.status,
         "installed_version": t.installed_version,
         "failed_operation": t.failed_operation,
@@ -1024,6 +1025,13 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         };
         if let Some(pinned) = b.pinned {
             tdb::set_pinned(id, pinned).await?;
+        }
+        if let Some(display_name) = node_state
+            .tool_names
+            .get(&b.manager)
+            .and_then(|m| m.get(&b.package))
+        {
+            tdb::set_display_name(id, Some(display_name)).await?;
         }
         Ok((id, outcome))
     })
