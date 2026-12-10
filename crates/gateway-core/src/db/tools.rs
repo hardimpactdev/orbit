@@ -31,6 +31,8 @@ pub struct Tool {
     pub node: String,
     pub manager: String,
     pub package: String,
+    /// Optional human-readable display name (e.g. `"Bear"` for `mas` package `"1091189122"`).
+    pub display_name: Option<String>,
     pub desired_version: Option<String>,
     /// A Composer range the installed version must meet (`orbit_proto::version`); apt Tools only.
     pub version_constraint: Option<String>,
@@ -126,7 +128,7 @@ macro_rules! tool_select {
         concat!(
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint, t.confirmed_intent, t.pinned
+                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -142,6 +144,7 @@ fn tool_row(r: &Row) -> Result<Tool> {
         node: r.try_get(1)?,
         manager: r.try_get(2)?,
         package: r.try_get(3)?,
+        display_name: r.try_get(18)?,
         desired_version: r.try_get(4)?,
         version_constraint: r.try_get(15)?,
         apt_repository_id: r.try_get(5)?,
@@ -262,6 +265,68 @@ pub async fn set_pinned(id: i64, pinned: bool) -> Result<()> {
         .statement()
         .await?;
     Ok(())
+}
+
+/// Sets or clears a Tool's optional human-readable display name.
+pub async fn set_display_name(id: i64, display_name: Option<&str>) -> Result<()> {
+    sql("UPDATE tools SET display_name = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(display_name)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// macOS package managers whose adopted Tools refresh their observed version and display name.
+pub const MACOS_MANAGERS: &[&str] = &["brew", "brew-cask", "mas"];
+
+/// Refreshes `installed_version` and `display_name` on already-adopted macOS Tools from a node's
+/// latest observed state.
+///
+/// Unadopted packages are never inserted and existing rows are never deleted; adoption and removal
+/// remain explicit operations. Returns `true` when any adopted row changed.
+pub async fn refresh_macos_observed(
+    node: &str,
+    observed_tools: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    observed_names: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if !MACOS_MANAGERS
+        .iter()
+        .any(|mgr| observed_tools.contains_key(*mgr))
+    {
+        return Ok(false);
+    }
+    super::transaction(async |_| {
+        let existing = list(node).await?;
+        let mut changed = false;
+
+        for t in existing.iter().filter(|t| {
+            t.status == "installed" && t.owned && MACOS_MANAGERS.contains(&t.manager.as_str())
+        }) {
+            let Some(version) = observed_tools
+                .get(&t.manager)
+                .and_then(|pkgs| pkgs.get(&t.package))
+                .filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            let display_name = observed_names
+                .get(&t.manager)
+                .and_then(|m| m.get(&t.package))
+                .map(String::as_str);
+            if t.installed_version.as_deref() != Some(version.as_str()) {
+                set_installed(t.id, Some(version), None, now).await?;
+                changed = true;
+            }
+            if t.display_name.as_deref() != display_name {
+                set_display_name(t.id, display_name).await?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
+    .await
 }
 
 /// Records the intent of an install or update: what the Tool should be, and that work starts.

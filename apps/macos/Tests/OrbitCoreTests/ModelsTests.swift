@@ -25,3 +25,27 @@ import Testing
     #expect(env.data?.metrics?.cpuPct == 14)
     #expect(env.data?.networks.first?.name == "Home Orbit")
 }
+
+@Test func decodesMasToolItem() throws {
+    let json = """
+    {"name":"Screens 5","kind":"mas","package":"1663047912","current":"5.10.5","latest":"5.10.8","outdated":true,"needs_quit":true}
+    """
+    let item = try JSONDecoder().decode(ToolItem.self, from: Data(json.utf8))
+    #expect(item.name == "Screens 5")
+    #expect(item.package == "1663047912")
+    #expect(item.upgradeTarget == "mas:1663047912")
+    #expect(item.kindLabel == "App Store")
+    #expect(item.id == "mas:1663047912")
+
+    let caskJson = """
+    {"name":"ghostty","kind":"cask","current":"1.3.0","latest":"1.4.0","outdated":true,"needs_quit":true}
+    """
+    let cask = try JSONDecoder().decode(ToolItem.self, from: Data(caskJson.utf8))
+    #expect(cask.upgradeTarget == "brew-cask:ghostty")
+
+    let formulaJson = """
+    {"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}
+    """
+    let formula = try JSONDecoder().decode(ToolItem.self, from: Data(formulaJson.utf8))
+    #expect(formula.upgradeTarget == "brew:ripgrep")
+}

@@ -296,6 +296,7 @@ mod tests {
                 observed_at: Utc::now(),
                 roles,
                 tools: BTreeMap::new(),
+                tool_names: BTreeMap::new(),
                 settings: "s".into(),
                 role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 pki: crate::pki::reported(name).await,

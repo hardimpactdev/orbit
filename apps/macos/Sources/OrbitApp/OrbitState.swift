@@ -19,18 +19,23 @@ final class OrbitState {
     var updatingTools: Set<String> = []
     var busyProcesses: Set<String> = []
     var connectingNetworkId: String?
+    var hasBeenEnrolled = false
+    var showingOnboardingDone = false
 
     let client: AgentClient
     let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
     private var pollTask: Task<Void, Never>?
+    private var hasScannedOnline = false
 
     init(client: AgentClient = AgentClient()) {
         self.client = client
+        startPolling()
     }
 
     var daemonRunning: Bool { status != nil }
     var isOnline: Bool { status?.online ?? false }
     var isEnrolled: Bool { status?.enrolled ?? false }
+    var showFlyout: Bool { (isEnrolled || hasBeenEnrolled) && !showingOnboardingDone }
     var autoMaintain: Bool { status?.autoMaintain ?? true }
     var outdatedTools: [ToolItem] { tools.filter(\.outdated) }
     var installedTools: [ToolItem] { tools.filter { !$0.outdated } }
@@ -60,14 +65,22 @@ final class OrbitState {
     func refresh() async {
         do {
             let s = try await Task.detached { [client] in try client.status() }.value
-            let hadTools = !tools.isEmpty
             status = s
+            if s.enrolled {
+                hasBeenEnrolled = true
+            }
             lastError = nil
-            if !hadTools {
-                await scanTools()
+            if s.online {
+                if !hasScannedOnline {
+                    hasScannedOnline = true
+                    await scanTools()
+                }
+            } else {
+                hasScannedOnline = false
             }
         } catch {
             status = nil
+            hasScannedOnline = false
             lastError = error.localizedDescription
         }
     }
@@ -96,9 +109,9 @@ final class OrbitState {
         }
     }
 
-    func scanTools() async {
+    func scanTools(manual: Bool = false) async {
         do {
-            let scan = try await Task.detached { [client] in try client.scanTools() }.value
+            let scan = try await Task.detached { [client] in try client.scanTools(manual: manual) }.value
             tools = scan.tools
             processes = scan.processes
         } catch {
@@ -146,7 +159,7 @@ final class OrbitState {
     }
 
     func upgrade(names: [String] = []) async {
-        let targets = names.isEmpty ? outdatedTools.map(\.name) : names
+        let targets = names.isEmpty ? outdatedTools.map(\.upgradeTarget) : names
         isUpdating = true
         updatingTools.formUnion(targets)
         defer {
@@ -188,6 +201,7 @@ final class OrbitState {
         try await Task.detached { [client] in
             try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: user)
         }.value
+        showingOnboardingDone = true
         await refresh()
     }
 

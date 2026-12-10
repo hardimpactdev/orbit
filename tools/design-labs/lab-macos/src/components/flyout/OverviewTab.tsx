@@ -94,8 +94,8 @@ function Resources({ state }: { state: OrbitState }) {
   }, []);
 
   return (
-    <div className="flex items-center gap-5 py-3 pr-3 pl-[15px]">
-      <div className="flex flex-1 items-center justify-between gap-2">
+    <div className="flex items-center py-3 px-[14px]">
+      <div className="flex flex-1 items-center justify-between gap-3">
         <Status state={state} />
         <Meter label="CPU" value={cpu} />
         <Meter label="Mem" value={memory} />
@@ -109,18 +109,18 @@ function Resources({ state }: { state: OrbitState }) {
 /** A usage ring in system cyan; yellow at 85 % and up. */
 function Meter({ label, value }: { label: string; value: number }) {
   const high = value >= 85;
-  const r = 10;
+  const r = 8.75;
   const circumference = 2 * Math.PI * r;
   return (
-    <span className="flex min-w-0 items-center gap-2" title={`${label} ${value}%`}>
-      <svg viewBox="0 0 24 24" className="size-[24px] shrink-0 -rotate-90" aria-hidden="true">
-        <circle cx="12" cy="12" r={r} fill="none" stroke="var(--kit-tile)" strokeWidth="2.5" />
+    <span className="flex min-w-0 items-center gap-[7px]" title={`${label} ${value}%`}>
+      <svg viewBox="0 0 22 22" className="size-[20px] shrink-0 -rotate-90" aria-hidden="true">
+        <circle cx="11" cy="11" r={r} fill="none" stroke="var(--kit-tile)" strokeWidth="2.2" />
         <circle
-          cx="12"
-          cy="12"
+          cx="11"
+          cy="11"
           r={r}
           fill="none"
-          strokeWidth="2.5"
+          strokeWidth="2.2"
           strokeLinecap="round"
           stroke={high ? "var(--kit-warning)" : "var(--kit-meter)"}
           className="transition-[stroke-dashoffset] duration-500"

@@ -202,6 +202,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         subject::power(prefix, node),
         orbit_proto::conn::observation_subject(prefix, node),
         orbit_proto::conn::inventory_subject(prefix, node),
+        orbit_proto::managed::subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
     publish.push(format!(

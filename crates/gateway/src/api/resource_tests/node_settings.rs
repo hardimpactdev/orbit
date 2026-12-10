@@ -462,6 +462,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
+            tool_names: Default::default(),
             roles: std::collections::BTreeMap::from([(
                 "app-dev".into(),
                 orbit_proto::state::RoleState {
@@ -573,6 +574,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
+            tool_names: Default::default(),
             roles: std::collections::BTreeMap::from([
                 (
                     "app-dev".into(),

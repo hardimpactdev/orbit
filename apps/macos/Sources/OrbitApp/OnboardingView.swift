@@ -337,7 +337,10 @@ struct OnboardingView: View {
             }
 
         case .done:
-            primaryButton("Done") { dismiss() }
+            primaryButton("Done") {
+                state.showingOnboardingDone = false
+                dismiss()
+            }
         }
     }
 
@@ -355,6 +358,9 @@ struct OnboardingView: View {
             needsJoin = true
             step = .join
         } else {
+            if step == .join || step == .check {
+                needsJoin = false
+            }
             step = .check
         }
     }
