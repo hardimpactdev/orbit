@@ -19,9 +19,6 @@ use crate::{
 };
 
 fn live_app() -> Application {
-    if std::env::var_os("ORBIT_TEST_NATS_SERVER").is_none() {
-        return crate::app::testing();
-    }
     // Choose a usable local address without sending packets. HTTP rejects loopback as a WireGuard peer.
     let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.connect("192.0.2.1:9").unwrap();
@@ -67,10 +64,10 @@ async fn scoped_client(
 }
 
 #[laravel::test(app = live_app)]
-async fn realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app: Application) {
-    let Ok(binary) = std::env::var("ORBIT_TEST_NATS_SERVER") else {
-        return;
-    };
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_realtime_hud_and_conn_use_http_grants_over_fleet_root_wss(app: Application) {
+    let binary = std::env::var("ORBIT_TEST_NATS_SERVER")
+        .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
     let s = state(&app).await;
     let url = reqwest::Url::parse(s.realtime_url.as_deref().unwrap()).unwrap();
     let peer = url.host_str().unwrap().parse::<IpAddr>().unwrap();

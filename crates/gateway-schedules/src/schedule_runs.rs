@@ -199,13 +199,12 @@ mod tests {
         );
     }
     #[laravel::test(app = crate::app::testing)]
-    async fn nats_schedule_run_reaches_the_database_before_the_ack(app: laravel::Application) {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_schedule_run_reaches_the_database_before_the_ack(app: laravel::Application) {
         use crate::api::tests::state;
         use crate::nats_auth::tests::Live;
         let key = nkeys::KeyPair::new_user();
-        let Some(live) = Live::start(&[("n1", &key)]).await else {
-            return;
-        };
+        let live = Live::start(&[("n1", &key)]).await;
         let node = live.node("n1", &key).await;
         let mut gateway = (*state(&app).await).clone();
         gateway.nats = live.gateway.clone();

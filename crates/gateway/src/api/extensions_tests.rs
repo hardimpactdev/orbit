@@ -641,7 +641,8 @@ async fn ai_router_routes_and_tools_refuse_while_disabled(app: Application) {
 }
 
 #[tokio::test]
-async fn ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
@@ -709,9 +710,7 @@ async fn ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
         }))
         .with_state(std::sync::Arc::clone(&mock));
 
-    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
-        return;
-    };
+    let server = crate::nats_auth::tests::Live::boot().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -885,12 +884,11 @@ async fn ai_router_http_and_mcp_share_kv_and_refresh_after_account_switches() {
 }
 
 #[tokio::test]
-async fn ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
     use crate::db::{self, Encrypted};
 
-    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
-        return;
-    };
+    let server = crate::nats_auth::tests::Live::boot().await;
     let js = async_nats::jetstream::new(server.gateway.clone());
     let nats = server.gateway.clone();
     let app = crate::app::testing_mcp_with(move |state| state.nats = nats.clone());
@@ -997,7 +995,8 @@ async fn ai_router_setup_and_destroy_manage_the_nats_kv_bucket() {
 }
 
 #[tokio::test]
-async fn ai_router_collector_publishes_refreshes_and_cancels() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_ai_router_collector_publishes_refreshes_and_cancels() {
     use std::{
         sync::{
             Arc,
@@ -1081,9 +1080,7 @@ async fn ai_router_collector_publishes_refreshes_and_cancels() {
         )
     }
 
-    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
-        return;
-    };
+    let server = crate::nats_auth::tests::Live::boot().await;
     let (blocked, mut requests) = mpsc::unbounded_channel();
     let mock = Mock {
         block: Arc::default(),
@@ -1619,12 +1616,11 @@ async fn probe_http_and_mcp_get_the_same_authenticated_caller(app: Application) 
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn probe_committed_settings_are_published_to_real_nats(app: Application) {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Application) {
     use futures::StreamExt as _;
 
-    let Some(server) = crate::nats_auth::tests::Live::start(&[]).await else {
-        return;
-    };
+    let server = crate::nats_auth::tests::Live::start(&[]).await;
     let s = state(&app).await;
     let id = create_project(&s).await;
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);

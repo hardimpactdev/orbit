@@ -762,8 +762,7 @@ pub async fn nats_test_ports(dir: &std::path::Path) -> serde_json::Value {
 
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_nats {
-    /// A `nats-server -js` on a port it picks for one test, stopped when dropped. `None` when no
-    /// `nats-server` is found (`NATS_SERVER`, else the `PATH`).
+    /// A `nats-server -js` on a port it picks for one test, stopped when dropped.
     pub struct Nats {
         child: std::process::Child,
         url: String,
@@ -771,8 +770,9 @@ pub mod test_nats {
     }
 
     impl Nats {
-        pub async fn start() -> Option<Self> {
-            let bin = std::env::var("NATS_SERVER").unwrap_or_else(|_| "nats-server".into());
+        pub async fn start() -> Self {
+            let bin = std::env::var("ORBIT_TEST_NATS_SERVER")
+                .expect("set ORBIT_TEST_NATS_SERVER to the test binary");
             let store = tempfile::tempdir().expect("create a NATS fixture directory");
             let ports = store.path().join("ports");
             std::fs::create_dir(&ports).expect("create the ports directory");
@@ -784,14 +784,14 @@ pub mod test_nats {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .ok()?;
+                .expect("spawn the test NATS server");
             let mut nats = Self {
                 child,
                 url: String::new(),
                 _store: store,
             };
             nats.url = super::nats_test_url(&ports).await;
-            Some(nats)
+            nats
         }
 
         pub async fn connect(&self) -> async_nats::Client {
@@ -903,11 +903,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_step_sent_again_after_a_quick_restart_is_answered_from_the_journal() {
-        let Some(nats) = Nats::start().await else {
-            eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
-            return;
-        };
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_step_sent_again_after_a_quick_restart_is_answered_from_the_journal() {
+        let nats = Nats::start().await;
         let (prefix, node) = ("orbit", "n1");
         let key = orbit_proto::seal::SealKey::generate();
         let order = Order::sealed(

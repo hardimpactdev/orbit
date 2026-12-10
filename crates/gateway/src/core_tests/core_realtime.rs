@@ -709,14 +709,15 @@ async fn operator_node_events_report_agentless_health(app: Application) {
 
 /// Exercises HTTP minting, the production callout and a real NATS WebSocket over loopback.
 #[laravel::test(app = crate::app::testing)]
-async fn a_websocket_grant_only_receives_record_events_and_the_server_expires_it(app: Application) {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_expires_it(
+    app: Application,
+) {
     use async_nats::{ConnectOptions, Event, ServerError};
     use futures::StreamExt as _;
     use laravel::testing::MakesHttpRequests;
 
-    let Some(server) = crate::nats_auth::tests::Live::boot().await else {
-        return;
-    };
+    let server = crate::nats_auth::tests::Live::boot().await;
     let s = state(&app).await;
     let url = &server.url;
     let ws_url = &server.websocket_url;
@@ -896,9 +897,7 @@ pub(super) fn live_builder(
         services.singleton(|services| async move {
             crate::api::tests::seed_serving().await?;
             let mut state = AppState::offline().await;
-            if let Some(live) = services.resolve::<Option<Live>>().await?.as_ref() {
-                state.nats = live.gateway.clone();
-            }
+            state.nats = services.resolve::<Live>().await?.gateway.clone();
             Ok(crate::app::with_realtime_access_hook(state))
         });
     })
@@ -909,7 +908,10 @@ fn live_app() -> Application {
 }
 
 #[laravel::test(app = live_app)]
-async fn revoked_and_deleted_nodes_lose_open_websockets_and_cannot_reuse_grants(app: Application) {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_revoked_and_deleted_nodes_lose_open_websockets_and_cannot_reuse_grants(
+    app: Application,
+) {
     use async_nats::{ConnectOptions, Event};
     use laravel::testing::MakesHttpRequests;
 
@@ -919,10 +921,7 @@ async fn revoked_and_deleted_nodes_lose_open_websockets_and_cannot_reuse_grants(
         nats_auth,
     };
 
-    let fixture = app.resolve::<Option<nats_auth::tests::Live>>().await;
-    let Some(live) = (*fixture).as_ref() else {
-        return;
-    };
+    let live = app.resolve::<nats_auth::tests::Live>().await;
     let s = state(&app).await;
     adb::insert_operator_node("laptop", "127.0.0.1", "macos", Utc::now())
         .await

@@ -2,18 +2,15 @@ use crate::{AppState, db, nats_auth::tests::Live};
 use futures::StreamExt;
 use nkeys::KeyPair;
 #[laravel::test(app = crate::app::testing)]
-async fn websocket_registry_has_role_scoped_push_and_private_snapshot_replies(
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_replies(
     app: laravel::Application,
 ) {
     use orbit_proto::{seal::SealKey, websocket_apps as wire};
     use std::time::Duration;
 
     let (ws, worker) = (KeyPair::new_user(), KeyPair::new_user());
-    let Some(live) =
-        Live::with_websocket_roles(&[("ws", &ws, true), ("worker", &worker, false)]).await
-    else {
-        return;
-    };
+    let live = Live::with_websocket_roles(&[("ws", &ws, true), ("worker", &worker, false)]).await;
     let mut state = (*app.resolve::<AppState>().await).clone();
     state.nats = live.gateway.clone();
     state.subject_prefix = "omega".into();

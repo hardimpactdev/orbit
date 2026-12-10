@@ -251,14 +251,9 @@ mod tests {
     use laravel::Application;
 
     #[laravel::test(app = crate::app::testing)]
-    async fn websocket_snapshot_uses_the_latest_live_kv_entry(app: Application) {
-        if std::env::var_os("ORBIT_TEST_NATS_SERVER").is_none() {
-            return;
-        }
-        let Some(nats) = crate::bus::test_nats::Nats::start().await else {
-            eprintln!("skipped: no nats-server (set NATS_SERVER or put it on the PATH)");
-            return;
-        };
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_websocket_snapshot_uses_the_latest_live_kv_entry(app: Application) {
+        let nats = crate::bus::test_nats::Nats::start().await;
         let mut state = (*app.resolve::<AppState>().await).clone();
         state.nats = nats.connect().await;
         let requests = start(&state).await.unwrap();

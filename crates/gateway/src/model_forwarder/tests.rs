@@ -77,12 +77,11 @@ async fn expect_operation(app: &laravel::Application, operation: &Value, kind: &
 }
 
 #[tokio::test]
-async fn bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconnect() {
     let key = nkeys::KeyPair::new_user();
     let prod_key = nkeys::KeyPair::new_user();
-    let Some(live) = Live::start(&[(NODE, &key), (PROD_NODE, &prod_key)]).await else {
-        return;
-    };
+    let live = Live::start(&[(NODE, &key), (PROD_NODE, &prod_key)]).await;
     // The test auth callout expects omega, and the HTTP relay checks the application's prefix.
     let prefix = "omega";
     let nats = live.gateway.clone();

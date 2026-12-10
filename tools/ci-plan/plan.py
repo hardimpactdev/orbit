@@ -1,4 +1,4 @@
-"""Plan Linux CI and release builds from the resolved workspace and a Git diff."""
+"""Plan CI and release builds from the resolved workspace and a Git diff."""
 
 import argparse
 from collections import defaultdict, deque
@@ -15,6 +15,10 @@ import tomllib
 TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
 BINARIES = ("orbit-gateway", "orbit-agent")
+NATS_PACKAGES = {
+    "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
+    "orbit-gateway-schedules", "orbit-gateway-websockets",
+}
 CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 TEST_CONFIG = {"clippy.toml", ".clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}
 INCLUDE = re.compile(
@@ -171,6 +175,8 @@ class Plan:
         return {
             "rust": bool(self.packages),
             "packages": " ".join(self.packages),
+            "nats_packages": " ".join(p for p in self.packages if p in NATS_PACKAGES),
+            "macos_agent": "orbit-agent" in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
             "gateway_changed": "orbit-gateway" in self.releases,
@@ -230,7 +236,7 @@ def plan(current, base, changed):
     swamp = all_tests or "docs/openapi.json" in changed or any(p.startswith("swamp/") for p in changed)
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 [p for p in BINARIES if p in release],
-                any(p.startswith("docs/") for p in changed),
+                any(p.startswith("docs/") for p in changed) or ".github/workflows/ci.yml" in changed,
                 any(p.startswith("apps/hud/") for p in changed), proof, swamp)
 
 

@@ -82,6 +82,22 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, ["orbit-gateway"])
                 self.assertEqual(result.docs, file.startswith("docs/"))
 
+    def test_platform_and_nats_jobs_follow_affected_packages(self):
+        for path, macos, nats in (
+            ("docs/start.mdx", False, ""),
+            ("docs/openapi.json", False, "orbit-gateway"),
+            ("crates/shared/src/lib.rs", True, "orbit-agent orbit-gateway"),
+            ("crates/agent/tests/local.rs", True, "orbit-agent orbit-gateway"),
+            (".github/workflows/ci.yml", True, "orbit-agent orbit-gateway"),
+        ):
+            with self.subTest(path=path):
+                result = plan(self.workspace, None, {path})
+                outputs = result.outputs()
+                self.assertEqual(outputs["macos_agent"], macos)
+                self.assertEqual(outputs["nats_packages"], nats)
+                if path.endswith("ci.yml"):
+                    self.assertTrue(result.docs)
+
     def test_docs_hud_migrations_config_and_proofs_map_to_their_surfaces(self):
         result = plan(self.workspace, None, {"docs/start.mdx", "apps/hud/src/App.tsx"})
         self.assertTrue(result.docs and result.hud)

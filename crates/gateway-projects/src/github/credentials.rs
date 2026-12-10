@@ -176,18 +176,18 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn an_authenticated_agent_gets_a_sealed_reply_over_core_nats(_app: Application) {
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_an_authenticated_agent_gets_a_sealed_reply_over_core_nats(
+        _app: Application,
+    ) {
         use nkeys::KeyPair;
 
         use orbit_proto::{github_credentials as wire, subject};
 
         let dev_key = KeyPair::new_user();
         let other_key = KeyPair::new_user();
-        let Some(live) =
-            crate::nats_auth::tests::Live::start(&[("dev", &dev_key), ("other", &other_key)]).await
-        else {
-            return;
-        };
+        let live =
+            crate::nats_auth::tests::Live::start(&[("dev", &dev_key), ("other", &other_key)]).await;
         let key = dev_node().await;
         let shop = instance_on("dev", "shop", "laravel-app", "active").await;
         let github = FakeGitHub::start();

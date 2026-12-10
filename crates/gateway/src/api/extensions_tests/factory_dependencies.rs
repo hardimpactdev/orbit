@@ -513,11 +513,10 @@ impl rpc::Handler for Workspace {
 }
 
 #[tokio::test]
-async fn factory_instance_dependencies_round_trip_through_the_agent_rpc() {
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_factory_instance_dependencies_round_trip_through_the_agent_rpc() {
     let node_key = nkeys::KeyPair::new_user();
-    let Some(live) = Live::start(&[(NODE, &node_key)]).await else {
-        return;
-    };
+    let live = Live::start(&[(NODE, &node_key)]).await;
     let (api, server) = mock_sources(Arc::default()).await;
     let nats = live.gateway.clone();
     let app = crate::app::testing_mcp_from(
