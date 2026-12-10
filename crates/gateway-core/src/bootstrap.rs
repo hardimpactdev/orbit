@@ -33,6 +33,8 @@ const SEND_AGENT: &str = "orbit:send-agent";
 
 /// The line that asks for the node's NATS nkey seed.
 const SEND_CREDENTIALS: &str = "orbit:send-credentials";
+const SEND_WIREGUARD: &str = "orbit:send-wireguard";
+const WIREGUARD_PUBLIC_KEY: &str = "orbit:wireguard-public-key ";
 
 /// How long the SSH step may take, the agent copy included.
 const BUDGET: Duration = Duration::from_secs(5 * 60);
@@ -77,6 +79,8 @@ pub trait Bootstrap: Send + Sync {
         &'a self,
         target: &'a Target,
         nats_seed: &'a str,
+        wireguard_peer: Option<&'a Value>,
+        agent: Option<&'a Agent>,
     ) -> BoxFuture<'a, Result<Value, String>>;
 
     /// The public key the login user gets: `node.setup` checks it is still there before it closes root login.
@@ -129,7 +133,13 @@ impl SshBootstrap {
         Ok(Self { settings, gateway })
     }
 
-    async fn bootstrap(&self, target: &Target, nats_seed: &str) -> Result<Value, String> {
+    async fn bootstrap(
+        &self,
+        target: &Target,
+        nats_seed: &str,
+        wireguard_peer: Option<&Value>,
+        agent: Option<&Agent>,
+    ) -> Result<Value, String> {
         let deadline = Instant::now() + BUDGET;
         let endpoint = Endpoint::new(&target.host, target.ssh_port, &target.ssh_user)?;
         let identity = if target.ssh_key == "gateway" {
@@ -137,19 +147,34 @@ impl SshBootstrap {
         } else {
             Identity::load(&self.settings.key_dir.join(&target.ssh_key)).await?
         };
-        let agent = Agent::read(&self.settings.agent_folder()).await?;
+        let local_agent;
+        let agent = match agent {
+            Some(agent) => agent,
+            None => {
+                local_agent = Agent::read(&self.settings.agent_folder()).await?;
+                &local_agent
+            }
+        };
+        let wg_bytes = wireguard_peer
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|error| format!("encode WireGuard peer input: {error}"))?;
         let host_key = ssh::scan(&endpoint, &target.ssh_host_fingerprint, deadline).await?;
         let script = script(&Script {
             settings: &self.settings,
             target,
             login_key: self.gateway.public_key(),
-            agent: &agent,
+            agent,
             seed_len: nats_seed.len(),
+            wireguard_len: wg_bytes.as_ref().map(Vec::len),
         });
-        let sends = [
+        let mut sends = vec![
             (SEND_CREDENTIALS, Payload::Bytes(nats_seed.as_bytes())),
             (SEND_AGENT, Payload::File(&agent.path)),
         ];
+        if let Some(bytes) = &wg_bytes {
+            sends.push((SEND_WIREGUARD, Payload::Bytes(bytes)));
+        }
         let out = identity
             .run(
                 &endpoint,
@@ -163,12 +188,29 @@ impl SshBootstrap {
         if lines.last() != Some(&DONE) {
             return Err(format!("the bootstrap stopped early: {}", out.trim()));
         }
-        Ok(json!({
+        let mut result = json!({
             "agent_copied": lines.contains(&SEND_AGENT),
             "agent_version": agent.version,
             "login_user": target.login_user,
-        }))
+        });
+        if wireguard_peer.is_some() {
+            result["wireguard_public_key"] = json!(wireguard_public_key(&lines)?);
+        }
+        Ok(result)
     }
+}
+
+fn wireguard_public_key<'a>(lines: &[&'a str]) -> Result<&'a str, String> {
+    let mut keys = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix(WIREGUARD_PUBLIC_KEY));
+    let key = keys
+        .next()
+        .ok_or("WireGuard bootstrap did not report a public key")?;
+    if keys.next().is_some() || !crate::api::canonical_wireguard_key(key) {
+        return Err("WireGuard bootstrap reported an invalid or ambiguous public key".into());
+    }
+    Ok(key)
 }
 
 impl Bootstrap for SshBootstrap {
@@ -176,8 +218,10 @@ impl Bootstrap for SshBootstrap {
         &'a self,
         target: &'a Target,
         nats_seed: &'a str,
+        wireguard_peer: Option<&'a Value>,
+        agent: Option<&'a Agent>,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(self.bootstrap(target, nats_seed))
+        Box::pin(self.bootstrap(target, nats_seed, wireguard_peer, agent))
     }
 
     fn login_key(&self) -> &str {
@@ -185,13 +229,22 @@ impl Bootstrap for SshBootstrap {
     }
 }
 
-/// The agent binary in the Gateway's agent folder: `<folder>/<version>/bin/orbit-agent` behind `current`.
+/// The agent binary the Gateway sends over SSH.
 #[derive(Debug)]
 pub struct Agent {
     pub path: PathBuf,
     pub version: String,
     pub size: u64,
     pub sha256: String,
+}
+
+/// A verified agent binary and its managed release pin, when available.
+#[derive(Debug)]
+pub struct ResolvedAgent {
+    pub agent: Agent,
+    pub commit: Option<String>,
+    pub tarball_sha256: Option<String>,
+    pub release_url: Option<String>,
 }
 
 impl Agent {
@@ -251,6 +304,8 @@ pub struct Script<'a> {
     pub agent: &'a Agent,
     /// The length of the NATS seed the session sends on stdin.
     pub seed_len: usize,
+    /// The length of the WireGuard peer JSON, when this node needs a tunnel.
+    pub wireguard_len: Option<usize>,
 }
 
 /// POSIX shell helpers ported from `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
@@ -337,7 +392,7 @@ append_key() {
 }"#;
 
 /// The bootstrap script. Every step is idempotent, so a repeat or a resumed node:add is safe. It holds no secret: the
-/// NATS seed and the agent binary arrive on stdin when it asks for them.
+/// NATS seed, the agent binary and the WireGuard input arrive on stdin when it asks for them.
 pub fn script(s: &Script) -> String {
     let p = &s.settings.prefix;
     let firewall_ports =
@@ -353,12 +408,31 @@ pub fn script(s: &Script) -> String {
         env.push_str(&format!("\nORBIT_INSTANCE_PROXY={proxy}"));
     }
     let role_settings = serde_json::to_string(&s.target.settings).expect("RoleSettings serializes");
+    let iface = s.settings.wireguard_interface.as_deref().unwrap_or(p);
+    let wireguard = s.wireguard_len.map_or_else(String::new, |len| {
+        format!(
+            r#"
+# Configure the tunnel before the agent tries to reach NATS.
+(
+  wg_tmp=$(mktemp)
+  trap 'rm -f -- "$wg_tmp"' EXIT
+  echo {SEND_WIREGUARD}
+  head -c {len} | dd of="$wg_tmp" oflag=nofollow status=none
+  if [ "$(wc -c < "$wg_tmp")" -ne {len} ]; then echo 'the WireGuard input arrived short' >&2; exit 1; fi
+  reply=$(ORBIT_NAME_PREFIX="$p" "$ag/current/bin/orbit-agent" wireguard-bootstrap --interface {iface} < "$wg_tmp")
+  pubkey=$(printf '%s\n' "$reply" | sed -n 's/.*"public_key":"\([^"]*\)".*/\1/p')
+  printf '%s%s\n' '{WIREGUARD_PUBLIC_KEY}' "$pubkey"
+)
+"#,
+            iface = quote(iface),
+        )
+    });
     let unit = format!(
         "# Managed by Orbit (node:add).
 [Unit]
 Description=Orbit node agent
 Wants=network-online.target
-After=network-online.target
+After=network-online.target wg-quick@{iface}.service
 
 [Service]
 Type=simple
@@ -442,9 +516,10 @@ head -c {seed_len} | dd of="$tmp" oflag=nofollow status=none
 if [ "$(wc -c < "$tmp")" -ne {seed_len} ]; then rm -f "$tmp"; echo 'the NATS credentials arrived short' >&2; exit 1; fi
 if [ -f "$creds" ] && cmp -s "$tmp" "$creds"; then rm -f "$tmp"; else chmod 0600 "$tmp"; mv -f "$tmp" "$creds"; changed=1; fi
 
-# The agent in its own folder. A container has it mounted; a node without it gets the Gateway's copy.
+# Keep a matching binary even when it is mounted read-only. Replace an absent or older binary.
 ag="/opt/$p-agent"
-if ! [ -x "$ag/current/bin/orbit-agent" ]; then
+if ! [ -x "$ag/current/bin/orbit-agent" ] || [ "$(sha256sum < "$ag/current/bin/orbit-agent" | cut -d' ' -f1)" != {sha} ]; then
+  if [ -e "$ag" ] && ! [ -w "$ag" ]; then echo "the agent folder $ag is read-only and its binary differs" >&2; exit 1; fi
   install -d -m 0755 "$ag/$ver/bin"
   tmp=$(mktemp "$ag/$ver/bin/.orbit-agent.XXXXXX")
   echo {send}
@@ -456,7 +531,7 @@ if ! [ -x "$ag/current/bin/orbit-agent" ]; then
   mv -T "$ag/.current.new" "$ag/current"
   changed=1
 fi
-
+{wireguard}
 # Its role settings, config and unit, then start it. A change restarts it.
 opt_real_dir "/var/lib/$p"
 opt_real_dir "/var/lib/$p/agent"
@@ -497,6 +572,8 @@ pub mod testing {
     pub struct FakeBootstrap {
         pub targets: Mutex<Vec<Target>>,
         pub seeds: Mutex<Vec<String>>,
+        pub wireguard_peers: Mutex<Vec<Option<Value>>>,
+        pub wireguard_public_key: Option<String>,
         pub outcome: Option<String>,
         pub gate: Option<Arc<tokio::sync::Notify>>,
     }
@@ -506,6 +583,8 @@ pub mod testing {
             &'a self,
             target: &'a Target,
             nats_seed: &'a str,
+            wireguard_peer: Option<&'a Value>,
+            _agent: Option<&'a Agent>,
         ) -> BoxFuture<'a, Result<Value, String>> {
             Box::pin(async move {
                 self.targets
@@ -516,12 +595,24 @@ pub mod testing {
                     .lock()
                     .expect("fake bootstrap lock poisoned")
                     .push(nats_seed.to_owned());
+                self.wireguard_peers
+                    .lock()
+                    .expect("fake bootstrap lock poisoned")
+                    .push(wireguard_peer.cloned());
                 if let Some(gate) = &self.gate {
                     gate.notified().await;
                 }
                 match &self.outcome {
                     Some(error) => Err(error.clone()),
-                    None => Ok(json!({"agent_copied": false})),
+                    None => {
+                        let mut result = json!({"agent_copied": false});
+                        if let Some(key) = &self.wireguard_public_key
+                            && wireguard_peer.is_some()
+                        {
+                            result["wireguard_public_key"] = json!(key);
+                        }
+                        Ok(result)
+                    }
                 }
             })
         }
@@ -589,6 +680,7 @@ mod tests {
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
+            wireguard_len: None,
         })
     }
 
@@ -646,6 +738,13 @@ mod tests {
         }
         assert!(!s.contains("ORBIT_INSTANCE_PROXY"));
         assert!(s.contains("head -c 42 | dd of=\"$tmp\" oflag=nofollow status=none"));
+        assert!(s.contains(&format!(
+            r#"if ! [ -x "$ag/current/bin/orbit-agent" ] || [ "$(sha256sum < "$ag/current/bin/orbit-agent" | cut -d' ' -f1)" != '{}' ]; then"#,
+            agent().sha256,
+        )));
+        assert!(s.contains(r#"[ -e "$ag" ] && ! [ -w "$ag" ]"#));
+        assert!(!s.contains(SEND_WIREGUARD));
+        assert!(s.contains("After=network-online.target wg-quick@orbit-omega.service"));
         // The seed arrives on stdin, owned by root and mode 0600, and replaces the old one only when it differs.
         assert!(s.contains(
             "echo orbit:send-credentials\nhead -c 58 | dd of=\"$tmp\" oflag=nofollow status=none"
@@ -941,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn wireguard_interface_override_goes_into_the_agent_config() {
+    fn wireguard_bootstrap_runs_between_agent_install_and_service_start() {
         let mut s = settings();
         s.wireguard_interface = Some("orbit".into());
         let out = script(&Script {
@@ -950,10 +1049,41 @@ mod tests {
             login_key: "ssh-ed25519 AAAA",
             agent: &agent(),
             seed_len: 58,
+            wireguard_len: Some(123),
         });
         assert!(out.contains(
             "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
         ));
+        assert!(out.contains(
+            "echo orbit:send-wireguard\n  head -c 123 | dd of=\"$wg_tmp\" oflag=nofollow status=none"
+        ));
+        assert!(out.contains("wireguard-bootstrap --interface 'orbit'"));
+        assert!(out.contains("After=network-online.target wg-quick@orbit.service"));
+        let install = out.find("mv -T").unwrap();
+        let wireguard = out.find(SEND_WIREGUARD).unwrap();
+        let start = out.find("systemctl restart").unwrap();
+        assert!(install < wireguard && wireguard < start);
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-n", "-c", &out])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn wireguard_reply_requires_one_canonical_key() {
+        let key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let marker = format!("{WIREGUARD_PUBLIC_KEY}{key}");
+        assert_eq!(
+            wireguard_public_key(&[SEND_WIREGUARD, &marker, DONE]),
+            Ok(key)
+        );
+        assert!(wireguard_public_key(&[DONE]).is_err());
+        assert!(wireguard_public_key(&[&marker, &marker, DONE]).is_err());
+        let invalid = format!("{WIREGUARD_PUBLIC_KEY}{}", key.trim_end_matches('='));
+        assert!(wireguard_public_key(&[&invalid, DONE]).is_err());
     }
 
     #[test]

@@ -1,8 +1,14 @@
 //! Composes WireGuard and private DNS with role and firewall changes on the node.
 
-use std::path::Path;
+use std::{
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::Path,
+};
 
-use orbit_agent_vpn::{HubInput, converge_hub, converge_peer, host, parse_peer, remove_hub};
+use orbit_agent_vpn::{
+    Host, HubInput, PeerInput, converge_hub, converge_peer, host, parse_peer, remove_hub,
+};
 use serde_json::{Value, json};
 
 use super::{Context, firewall, role, roles};
@@ -38,11 +44,46 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             "wireguard.node_is_hub: the vpn node's interface is the hub (vpn.converge)".into(),
         );
     }
-    let host = host(ctx.roles.wireguard_interface())?;
+    apply_peer(&host(ctx.roles.wireguard_interface())?, &input, params)
+}
+
+fn apply_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<Value, String> {
     if host.is_system() {
         roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
     }
-    converge_peer(&host, &input, params)
+    converge_peer(host, input, params)
+}
+
+/// Configures a peer before the agent can reach NATS.
+pub fn wireguard_bootstrap(args: &[OsString]) -> Result<(), String> {
+    let iface = match args {
+        [] => std::env::var("ORBIT_WIREGUARD_INTERFACE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var("ORBIT_NAME_PREFIX").ok())
+            .unwrap_or_else(|| orbit_proto::DEFAULT_NAME_PREFIX.into()),
+        [flag, iface] if flag == "--interface" => iface
+            .to_str()
+            .ok_or("WireGuard interface name must be UTF-8")?
+            .to_owned(),
+        _ => return Err("usage: orbit-agent wireguard-bootstrap [--interface <name>]".into()),
+    };
+    wireguard_bootstrap_with(io::stdin().lock(), io::stdout().lock(), |input, params| {
+        apply_peer(&host(&iface)?, input, params)
+    })
+}
+
+fn wireguard_bootstrap_with(
+    input: impl Read,
+    mut output: impl Write,
+    converge: impl FnOnce(&PeerInput, &Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    let params = serde_json::from_reader(input)
+        .map_err(|error| format!("wireguard.input_invalid: {error}"))?;
+    let input = parse_peer(&params)?;
+    let result = converge(&input, &params)?;
+    writeln!(output, "{result}")
+        .map_err(|error| format!("write WireGuard bootstrap result: {error}"))
 }
 
 /// Stops the hub after the `vpn` role has been removed.
@@ -58,6 +99,32 @@ mod tests {
     use orbit_agent_vpn::fixture;
     use orbit_firewall::nft::{Expr, Verdict};
     use orbit_proto::firewall::PolicyMode;
+
+    #[test]
+    fn wireguard_bootstrap_reads_and_writes_json() {
+        let fixture = fixture::Fixture::new("orbit");
+        let input = json!({
+            "address": "10.6.0.2/24",
+            "hub": {
+                "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "endpoint": "198.51.100.1:51820",
+                "allowed_ips": "10.6.0.0/24"
+            },
+            "dns": {"server": "10.6.0.1", "domains": ["orbit"]}
+        });
+        let mut output = Vec::new();
+        wireguard_bootstrap_with(
+            input.to_string().as_bytes(),
+            &mut output,
+            |input, params| apply_peer(&fixture.host, input, params),
+        )
+        .unwrap();
+        let line = std::str::from_utf8(&output).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        let reply: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(reply["public_key"], fixture::PUBLIC);
+        assert!(fixture.host.config().is_file());
+    }
 
     #[test]
     fn vpn_converge_changes_the_listener_and_firewall_without_a_rule_mutation() {

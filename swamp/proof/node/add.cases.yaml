@@ -98,7 +98,7 @@ cases:
     exclusive: true
     covers: [main, succeeded]
     timeout: 300
-    summary: Re-enrolling app-prod after offline removal runs node.add over SSH and the node reports online via NATS heartbeat.
+    summary: Re-enrolling app-prod after offline removal verifies the agent version from SSH bootstrap and the first NATS heartbeat.
     setup:
       - node_enroll: {nodes: [app-prod]}
       - node_sh: {on: app-prod, cmd: "systemctl stop orbit-agent.service"}
@@ -133,6 +133,7 @@ cases:
               - {path: data.kind, equals: node.add}
             operation:
               - {path: status, equals: succeeded}
+              - {path: result.bootstrap.agent_version, not_null: true}
     expect:
       - api:
           method: GET

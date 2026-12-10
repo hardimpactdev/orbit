@@ -779,6 +779,9 @@ fn node_add_across_a_restart(
     heartbeat_first: bool,
     stopped: impl AsyncFn(&Agent, uuid::Uuid) -> bool,
 ) -> NodeAdd {
+    const HUB_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    const PEER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
     let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("gateway.db");
@@ -786,10 +789,17 @@ fn node_add_across_a_restart(
     let agent = Agent::new(|kind, params| {
         Ok(match kind {
             action::ROLE_ADD => json!({"role": params["role"]}),
+            action::VPN_CONVERGE => json!({
+                "wireguard": {"public_key": HUB_KEY}, "dns": {"digest": "a".repeat(64)}
+            }),
+            action::NODE_WIREGUARD_CONVERGE => json!({"public_key": PEER_KEY}),
             _ => json!({}),
         })
     });
-    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap {
+        wireguard_public_key: Some(PEER_KEY.into()),
+        ..Default::default()
+    });
     let app =
         || crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap));
 
@@ -797,6 +807,18 @@ fn node_add_across_a_restart(
     let id = laravel::testing::__run(first.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
+        if !heartbeat_first {
+            let now = Utc::now();
+            db::insert_node("vpn", "192.0.2.1", &[], now).await.unwrap();
+            db::vpn::set_wireguard_ip("vpn", Some("10.44.0.1".parse().unwrap())).await.unwrap();
+            db::set_role("vpn", "vpn", "active", now).await.unwrap();
+            db::record_seal_key("vpn", &agent.seal_key("vpn")).await.unwrap();
+            db::node_settings::set_wireguard_key("vpn", HUB_KEY).await.unwrap();
+            let (status, reply) = call(&state, Method::PATCH, "/api/v1/vpn",
+                Some(json!({"address": "10.44.0.1/24"}))).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            db::vpn::set_converged(&"a".repeat(64), &"b".repeat(64), now).await.unwrap();
+        }
         if let Some(kind) = held {
             agent.hold_kind(kind);
         }
@@ -825,6 +847,9 @@ fn node_add_across_a_restart(
             stopped(&agent, op).await,
             "the first Gateway never reached the stop"
         );
+        if !heartbeat_first {
+            agent.wait_for_held_receipt().await;
+        }
         let (_, res) = call(
             &state,
             Method::GET,
@@ -847,16 +872,21 @@ fn node_add_across_a_restart(
     }));
     // The first Gateway's runtime is gone, and its job with it.
     agent.hold(false);
+    agent.drain_pending();
 
     let second = app();
     let (done, roles, stored_key) = laravel::testing::__run(second.scope(async || {
         let state = state(&second).await;
         if heartbeat_first {
             state.presence.forget("n");
+        } else {
+            agent.hold_kind(action::VPN_CONVERGE);
         }
         crate::operations::resume(&state).await.unwrap();
         if !heartbeat_first {
+            agent.wait_for_held_receipt().await;
             agent_heartbeat(&agent).await;
+            state.bus.release_held();
         }
         let done = finished(&state, &id).await;
         let node = db::get_node("n").await.unwrap().unwrap();
@@ -935,11 +965,21 @@ async fn roles_of_n() -> Vec<(String, String)> {
 }
 
 #[test]
-fn node_add_resumes_after_its_bootstrap_without_a_second_ssh_step_or_key() {
-    let add = node_add_across_a_restart(&["app-dev"], None, false, async |_, op| {
-        db::operation_step(op, "bootstrap").await.unwrap().is_some()
-    });
+fn node_add_resends_the_hub_order_after_restart_without_a_second_ssh_step_or_key() {
+    let add = node_add_across_a_restart(
+        &["app-dev"],
+        Some(action::VPN_CONVERGE),
+        false,
+        async |_, op| db::operation_step(op, "bootstrap").await.unwrap().is_some(),
+    );
     assert_added_once(&add, &["app-dev"]);
+    let push = add
+        .runs
+        .iter()
+        .find(|run| run.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert_eq!(push.params["peers"][0]["name"], "n");
+    assert!(add.resent.contains(&push.order));
 }
 
 #[test]

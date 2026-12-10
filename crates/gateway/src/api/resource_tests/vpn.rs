@@ -1,3 +1,5 @@
+use std::sync::{Arc, LazyLock};
+
 use axum::http::{Method, StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
@@ -10,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api::tests::{call, finished, state},
+    bootstrap::{self, testing::FakeBootstrap},
     bus::{Bus, fake::Agent},
     db::{self, vpn as store},
     vpn,
@@ -51,6 +54,163 @@ fn vpn_agent() -> Application {
             Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
         );
     })
+}
+
+static SSH: LazyLock<Arc<FakeBootstrap>> = LazyLock::new(|| {
+    Arc::new(FakeBootstrap {
+        wireguard_public_key: Some(key(33)),
+        ..FakeBootstrap::default()
+    })
+});
+
+const AGENT_COMMIT: &str = "1111111111111111111111111111111111111111";
+const AGENT_RELEASE: &str = "https://gateway.orbit/api/v1/gateway/agent-assets/1111111111111111111111111111111111111111/download";
+
+fn vpn_bootstrap() -> Application {
+    crate::app::testing_with(|state| {
+        state.node_add_timeout = chrono::TimeDelta::zero();
+        state.bootstrap = SSH.clone();
+        state.hooks.resolve_bootstrap_agent = Some(|_| {
+            Box::pin(async {
+                Ok(Some(bootstrap::ResolvedAgent {
+                    agent: bootstrap::Agent {
+                        path: "unused-by-fake".into(),
+                        version: AGENT_COMMIT.into(),
+                        size: 42,
+                        sha256: "b".repeat(64),
+                    },
+                    commit: Some(AGENT_COMMIT.into()),
+                    tarball_sha256: Some("a".repeat(64)),
+                    release_url: Some(AGENT_RELEASE.into()),
+                }))
+            })
+        });
+        let agent = Agent::new(|kind, _| match kind {
+            action::VPN_CONVERGE => Ok(json!({
+                "wireguard": {"public_key": key(1)},
+                "dns": {"digest": "a".repeat(64)}
+            })),
+            action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(33)})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = vpn_bootstrap)]
+async fn enrollment_adds_a_hub_peer_before_check_in_and_revokes_it_on_timeout(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"address": "10.44.0.1/24", "endpoint": "192.0.2.1:51820"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    let start = || {
+        call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "fresh",
+                "host": "192.0.2.2",
+                "wireguard_ip": "10.44.0.5",
+                "ssh_host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            })),
+        )
+    };
+    let (status, reply) = start().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert!(outcome["error"].as_str().unwrap().contains("no heartbeat"));
+    let failed = db::get_node("fresh").await.unwrap().unwrap();
+    assert!(failed.nats_key.is_none());
+    assert!(failed.wireguard_public_key.is_none());
+    assert!(failed.can_reenroll());
+    let pushes = db::list_operations(
+        &db::OperationFilter {
+            node: Some("vpn"),
+            kind: Some(vpn::KIND),
+            status: None,
+            before: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let rollback = finished(&s, &pushes[0].1.id.to_string()).await;
+    assert_eq!(rollback["status"], "succeeded", "{rollback}");
+    let runs = agent.runs();
+    assert_eq!(runs[1].kind, action::VPN_CONVERGE);
+    assert_eq!(runs[1].params["peers"][0]["public_key"], key(33));
+    assert_eq!(runs[2].kind, action::VPN_CONVERGE);
+    assert_eq!(runs[2].params["peers"], json!([]));
+
+    // Let the retried peer check in once the hub applies the peer list.
+    agent.hold_kind(action::VPN_CONVERGE);
+    let (status, reply) = start().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    agent.wait_for_held_receipt().await;
+    let peer = &SSH.wireguard_peers.lock().unwrap()[1].clone().unwrap();
+    assert_eq!(peer["address"], "10.44.0.5/24");
+    assert_eq!(peer["hub"]["endpoint"], "192.0.2.1:51820");
+    assert_eq!(peer["hub"]["public_key"], key(1));
+    assert_eq!(peer["hub"]["allowed_ips"], "10.44.0.0/24");
+    assert_eq!(peer["dns"]["server"], "10.44.0.1");
+    let hub = agent.runs().pop().unwrap();
+    assert_eq!(hub.node, "vpn");
+    assert_eq!(hub.kind, action::VPN_CONVERGE);
+    assert_eq!(hub.params["peers"][0]["public_key"], key(33));
+    let node = db::get_node("fresh").await.unwrap().unwrap();
+    assert!(node.nats_key.is_some());
+    assert_eq!(node.wireguard_public_key, Some(key(33)));
+    assert!(!node.has_checked_in());
+    let now = Utc::now();
+    let heartbeat = orbit_proto::Heartbeat {
+        node: node.name,
+        version: "0.1.0".into(),
+        started_at: now,
+        sent_at: now,
+        runtime_version: Some(AGENT_COMMIT.into()),
+        sha256: Some("b".repeat(64)),
+        install: None,
+        seal_key: agent.seal_key("fresh"),
+    };
+    crate::presence::take_put(
+        &s,
+        "fresh",
+        &serde_json::to_vec(&heartbeat).unwrap(),
+        now,
+        now,
+    )
+    .await;
+    s.bus.release_held();
+
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    assert_eq!(outcome["result"]["bootstrap"]["agent_commit"], AGENT_COMMIT);
+    let tool = db::tools::find("fresh", "agent", "orbit-agent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.status, "installed");
+    assert!(tool.owned);
+    assert_eq!(tool.installed_version.as_deref(), Some(AGENT_COMMIT));
+    assert_eq!(tool.confirmed_agent_binary(), Some("b".repeat(64).as_str()));
+    assert_eq!(tool.release.unwrap().url, AGENT_RELEASE);
 }
 
 #[laravel::test(app = vpn_agent)]

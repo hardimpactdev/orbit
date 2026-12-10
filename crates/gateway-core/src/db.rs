@@ -403,14 +403,15 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// Revokes a node's NATS key and clears its check-in fields (`seal_key`, `version`) when `node.add` fails before
-/// check-in, so the NATS auth callout and the presence intake refuse any late check-in from the bootstrapped agent.
+/// Revokes a failed, unjoined node's NATS and WireGuard access and clears its check-in fields.
 pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
-    let n =
-        sql("UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL WHERE name = ?1")?
-            .bind(name)
-            .update()
-            .await?;
+    let n = sql(
+        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, version = NULL,
+           wireguard_public_key = NULL WHERE name = ?1",
+    )?
+    .bind(name)
+    .update()
+    .await?;
     if n > 0 {
         realtime::updated(Record::Node(name)).await?;
     }

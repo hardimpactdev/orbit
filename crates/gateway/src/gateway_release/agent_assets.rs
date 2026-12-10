@@ -1,3 +1,11 @@
+use std::{
+    fs::{self, File, Permissions},
+    io::{self, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path as FsPath,
+};
+
+use anyhow::{Context as _, Result, ensure};
 use axum::{
     body::Body,
     extract::{Path, Query, rejection::QueryRejection},
@@ -5,16 +13,177 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use laravel::{container::Inject, http::Request};
-use orbit_gateway_core::release_assets::{AssetOrigin, Grant};
+use orbit_gateway_core::{
+    bootstrap::{Agent, ResolvedAgent},
+    locks::{Key, ResourceKind},
+    release_assets::{AssetOrigin, Grant},
+};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
 
 use crate::{
     AppState,
     access::Caller,
     api::{ApiError, ApiResult, data},
-    github::release::Binary,
+    github::{
+        GitHubError,
+        release::{Binary, Download},
+    },
 };
+
+const AGENT_BINARY: &str = "bin/orbit-agent";
+const TARBALL_SHA256: &str = ".tarball-sha256";
+const BINARY_SHA256: &str = ".binary-sha256";
+const MAX_AGENT_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Resolves enrollment's agent from GitHub and caches the verified Linux binary on the Gateway.
+pub(crate) async fn ensure_bootstrap_agent(
+    state: &AppState,
+) -> Result<Option<ResolvedAgent>, String> {
+    let Ok(service) = super::service().await else {
+        return Ok(None);
+    };
+    let Some(commit) =
+        release_or_local(service.source.latest_green_agent(&state.github_api).await)?
+    else {
+        return Ok(None);
+    };
+    let _claim = state
+        .locks
+        .claim([Key::new(ResourceKind::BootstrapAgent, &commit)], None)
+        .await
+        .expect("an untimed bootstrap agent claim waits until free");
+    let dir = service.settings.root.join("artifacts/agent").join(&commit);
+    let cached = tokio::task::spawn_blocking({
+        let (dir, commit) = (dir.clone(), commit.clone());
+        move || cached_agent(&dir, &commit)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let (agent, tarball_sha256) = match cached {
+        Some(cached) => cached,
+        None => {
+            tokio::fs::create_dir_all(dir.join("bin"))
+                .await
+                .map_err(|error| format!("create agent cache {}: {error}", dir.display()))?;
+            let Some(download) = release_or_local(
+                service
+                    .source
+                    .download(&state.github_api, Binary::Agent, &commit, &dir)
+                    .await,
+            )?
+            else {
+                return Ok(None);
+            };
+            let install_commit = commit.clone();
+            tokio::task::spawn_blocking(move || cache_agent(&dir, &install_commit, download))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("cache agent release {commit}: {error:#}"))?
+        }
+    };
+    let release_url =
+        AssetOrigin::configured().map(|origin| origin.pin(&commit, tarball_sha256.clone()).url);
+    Ok(Some(ResolvedAgent {
+        agent,
+        commit: Some(commit),
+        tarball_sha256: Some(tarball_sha256),
+        release_url,
+    }))
+}
+
+fn release_or_local<T>(result: Result<Option<T>, GitHubError>) -> Result<Option<T>, String> {
+    match result {
+        Ok(asset) => Ok(asset),
+        Err(GitHubError::Missing | GitHubError::NotInstalled | GitHubError::Unavailable) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn cached_agent(dir: &FsPath, commit: &str) -> Option<(Agent, String)> {
+    let tarball_sha256 = fs::read_to_string(dir.join(TARBALL_SHA256)).ok()?;
+    let binary_sha256 = fs::read_to_string(dir.join(BINARY_SHA256)).ok()?;
+    let (tarball_sha256, binary_sha256) = (tarball_sha256.trim(), binary_sha256.trim());
+    if !super::is_hex(tarball_sha256, 64) || !super::is_hex(binary_sha256, 64) {
+        return None;
+    }
+    let path = dir.join(AGENT_BINARY);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o111 == 0
+        || !(1..=MAX_AGENT_SIZE).contains(&metadata.len())
+    {
+        return None;
+    }
+    let mut sha = Sha256::new();
+    io::copy(&mut File::open(&path).ok()?, &mut sha).ok()?;
+    let sha256 = format!("{:x}", sha.finalize());
+    if sha256 != binary_sha256 {
+        return None;
+    }
+    Some((
+        Agent {
+            path,
+            version: commit.into(),
+            size: metadata.len(),
+            sha256,
+        },
+        tarball_sha256.into(),
+    ))
+}
+
+fn cache_agent(dir: &FsPath, commit: &str, download: Download) -> Result<(Agent, String)> {
+    let tarball_sha256 = download.sha256;
+    let path = dir.join(AGENT_BINARY);
+    let mut binary = tempfile::NamedTempFile::new_in(dir.join("bin"))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(download.file.reopen()?));
+    let mut entries = archive.entries()?.raw(true);
+    let mut entry = entries.next().context("missing orbit-agent in archive")??;
+    ensure!(
+        entry.path_bytes() == b"orbit-agent".as_slice()
+            && entry.header().entry_type().is_file()
+            && (1..=MAX_AGENT_SIZE).contains(&entry.size()),
+        "invalid orbit-agent archive entry"
+    );
+    let size = io::copy(&mut entry, &mut binary)?;
+    ensure!(size == entry.size(), "truncated orbit-agent archive entry");
+    ensure!(
+        entries.next().is_none(),
+        "expected a single orbit-agent archive entry"
+    );
+    binary
+        .as_file()
+        .set_permissions(Permissions::from_mode(0o755))?;
+    let mut sha = Sha256::new();
+    io::copy(&mut binary.reopen()?, &mut sha)?;
+    let sha256 = format!("{:x}", sha.finalize());
+    binary.as_file().sync_all()?;
+    // Publish the tarball digest last so an interrupted cache write is always a miss.
+    match fs::remove_file(dir.join(TARBALL_SHA256)) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    binary.persist(&path)?;
+    for (name, value) in [(BINARY_SHA256, &sha256), (TARBALL_SHA256, &tarball_sha256)] {
+        let mut digest = tempfile::NamedTempFile::new_in(dir)?;
+        writeln!(digest, "{value}")?;
+        digest.as_file().sync_all()?;
+        digest.persist(dir.join(name))?;
+    }
+    Ok((
+        Agent {
+            path,
+            version: commit.into(),
+            size,
+            sha256,
+        },
+        tarball_sha256,
+    ))
+}
 
 fn missing() -> ApiError {
     ApiError::new(
@@ -115,6 +284,68 @@ mod tests {
     use super::*;
     use crate::api::tests::{GatewayRequests as _, SERVING_IP, record_serving};
     use laravel::Application;
+
+    fn tarball(entries: &[(&str, tar::EntryType)]) -> Download {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let gzip = flate2::write::GzEncoder::new(&mut file, flate2::Compression::fast());
+        let mut archive = tar::Builder::new(gzip);
+        for &(name, kind) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(0o644);
+            let contents = if kind.is_file() {
+                b"agent binary".as_slice()
+            } else {
+                b""
+            };
+            header.set_size(contents.len() as u64);
+            if kind.is_symlink() {
+                header.set_link_name("elsewhere").unwrap();
+            }
+            archive.append_data(&mut header, name, contents).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(fs::read(file.path()).unwrap()));
+        Download { file, sha256 }
+    }
+
+    #[test]
+    fn verified_tarball_is_extracted_and_reused_until_binary_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        let commit = "a".repeat(40);
+        let download = tarball(&[("orbit-agent", tar::EntryType::Regular)]);
+        let expected = download.sha256.clone();
+        let (installed, digest) = cache_agent(dir.path(), &commit, download).unwrap();
+        assert_eq!(digest, expected);
+        assert_eq!(fs::read(&installed.path).unwrap(), b"agent binary");
+        assert_eq!(
+            fs::metadata(&installed.path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let (cached, cached_digest) = cached_agent(dir.path(), &commit).unwrap();
+        assert_eq!(cached.version, commit);
+        assert_eq!(cached.sha256, installed.sha256);
+        assert_eq!(cached_digest, expected);
+        fs::write(&cached.path, b"wrong binary").unwrap();
+        assert!(cached_agent(dir.path(), &commit).is_none());
+    }
+
+    #[test]
+    fn cache_refuses_an_unexpected_path_link_or_second_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        let regular = tar::EntryType::Regular;
+        for entries in [
+            vec![("subdir/orbit-agent", regular)],
+            vec![("orbit-agent", tar::EntryType::Symlink)],
+            vec![("orbit-agent", regular), ("extra", regular)],
+        ] {
+            assert!(cache_agent(dir.path(), &"a".repeat(40), tarball(&entries)).is_err());
+            assert!(!dir.path().join(AGENT_BINARY).exists());
+            assert!(!dir.path().join(TARBALL_SHA256).exists());
+        }
+    }
 
     fn testing() -> Application {
         crate::app::testing_builder(|_| {})

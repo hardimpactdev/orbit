@@ -8,7 +8,9 @@ use std::time::Duration;
 use laravel::http::client::reqwest::Method;
 
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
-use super::repository::{Commit, first_parents, repository_installation, repository_read_token};
+use super::repository::{
+    Commit, FirstParents, first_parents, repository_installation, repository_read_token,
+};
 use super::{Credentials, GitHubError, PAGE_SIZE, Repository, Result, ok_json, request, send};
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
@@ -53,6 +55,20 @@ impl Settings {
             .await
     }
 
+    /// The newest first-parent commit on main with a verified check result and an agent build.
+    pub async fn latest_green_agent(&self, api: &str) -> Result<Option<String>> {
+        let source = &Source::open(self, api).await?;
+        let commits = source.commits().await?;
+        let builds = assets::Builds::open(self, api, source.token.clone()).await?;
+        let walk = release_candidates(&commits, "")?;
+        first_green(
+            walk.candidates,
+            |sha| builds.contains(Binary::Agent, sha),
+            |sha| async move { source.passed(&sha).await },
+        )
+        .await
+    }
+
     pub async fn manual_is_older(&self, api: &str, target: &str, current: &str) -> Result<bool> {
         let source = Source::open(self, api).await?;
         if source.descends_from(current, target).await? {
@@ -94,7 +110,7 @@ impl<'a> Source<'a> {
         })
     }
 
-    async fn inspect(&self, deployed: &str, failed: &HashSet<String>) -> Result<Inspection> {
+    async fn commits(&self) -> Result<Vec<Commit>> {
         let path = format!("{}/commits", self.settings.repository.path());
         let reply = send(
             request(Method::GET, self.api, &path)
@@ -103,8 +119,11 @@ impl<'a> Source<'a> {
                 .query([("per_page", PAGE_SIZE)]),
         )
         .await?;
-        let commits: Vec<Commit> =
-            serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
+        serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)
+    }
+
+    async fn inspect(&self, deployed: &str, failed: &HashSet<String>) -> Result<Inspection> {
+        let commits = self.commits().await?;
         let builds = &assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
         newest_green(
             &commits,
@@ -171,13 +190,31 @@ async fn newest_green<P, D>(
     deployed: &str,
     failed: &HashSet<String>,
     has_artifact: impl Fn(&str) -> bool,
-    mut passed: impl FnMut(String) -> P,
+    passed: impl FnMut(String) -> P,
     descends: impl FnOnce(String) -> D,
 ) -> Result<Inspection>
 where
     P: Future<Output = Result<bool>> + Send,
     D: Future<Output = Result<bool>> + Send,
 {
+    let walk = release_candidates(commits, deployed)?;
+    let green = match first_green(
+        walk.candidates,
+        |sha| !failed.contains(sha) && has_artifact(sha),
+        passed,
+    )
+    .await?
+    {
+        Some(sha) if descends(sha.clone()).await? => Some(sha),
+        _ => None,
+    };
+    Ok(Inspection {
+        head: walk.head.into(),
+        green,
+    })
+}
+
+fn release_candidates<'a>(commits: &'a [Commit], base: &str) -> Result<FirstParents<'a>> {
     let mut seen = HashSet::new();
     for commit in commits {
         if !valid_sha(&commit.sha)
@@ -187,22 +224,23 @@ where
             return Err(GitHubError::Unavailable);
         }
     }
-    let walk = first_parents(commits, deployed).ok_or(GitHubError::Unavailable)?;
-    let mut green = None;
-    for commit in walk.candidates {
-        if !failed.contains(&commit.sha)
-            && has_artifact(&commit.sha)
-            && passed(commit.sha.clone()).await?
-        {
-            let sha = commit.sha.clone();
-            green = descends(sha.clone()).await?.then_some(sha);
-            break;
+    first_parents(commits, base).ok_or(GitHubError::Unavailable)
+}
+
+async fn first_green<P>(
+    candidates: Vec<&Commit>,
+    has_artifact: impl Fn(&str) -> bool,
+    mut passed: impl FnMut(String) -> P,
+) -> Result<Option<String>>
+where
+    P: Future<Output = Result<bool>> + Send,
+{
+    for commit in candidates {
+        if has_artifact(&commit.sha) && passed(commit.sha.clone()).await? {
+            return Ok(Some(commit.sha.clone()));
         }
     }
-    Ok(Inspection {
-        head: walk.head.into(),
-        green,
-    })
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -215,6 +253,42 @@ mod tests {
     const FAILED: &str = "3333333333333333333333333333333333333333";
     const GREEN: &str = "4444444444444444444444444444444444444444";
     const DEPLOYED: &str = "5555555555555555555555555555555555555555";
+
+    #[tokio::test]
+    async fn agent_release_skips_side_commits_missing_builds_and_failed_checks() {
+        let commits = [
+            Commit {
+                sha: HEAD.into(),
+                parents: vec![Parent { sha: FAILED.into() }, Parent { sha: SIDE.into() }],
+            },
+            Commit {
+                sha: SIDE.into(),
+                parents: vec![],
+            },
+            Commit {
+                sha: FAILED.into(),
+                parents: vec![Parent { sha: GREEN.into() }],
+            },
+            Commit {
+                sha: GREEN.into(),
+                parents: vec![],
+            },
+        ];
+        let mut checked = Vec::new();
+        let result = first_green(
+            release_candidates(&commits, "").unwrap().candidates,
+            |sha| sha != HEAD,
+            |sha| {
+                let passed = sha != FAILED;
+                checked.push(sha);
+                std::future::ready(Ok(passed))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.as_deref(), Some(GREEN));
+        assert_eq!(checked, [FAILED, GREEN]);
+    }
 
     #[tokio::test]
     async fn selects_the_newest_green_first_parent_descendant() {
