@@ -9,7 +9,7 @@ Return Prometheus HTTP Service Discovery target groups to the Metrics node's Wir
 
 Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when its Process is registered and active. Online host nodes with the Caddy metrics listener publish direct targets on port `19101`. The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance. FrankenPHP groups also carry `orbit_instance`.
 
-External exporters appear while their WireGuard address matches, even when the agent is offline. Docker and external selections keep their existing web scrape relay targets. Task insights are served by the Gateway.
+External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes with Docker or external selections use the Gateway scrape relay for web metrics. Online host nodes that serve Routes also use the relay until Orbit configures the Caddy metrics listener. Discovery omits all targets for disabled exporter selections. The Gateway serves task insights.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 

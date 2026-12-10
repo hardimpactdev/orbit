@@ -403,9 +403,12 @@ pub(super) async fn discovery(
                         web_targets.push(async move {
                             direct_web_targets(host, &selected, scraper, port).await
                         });
+                        continue;
                     }
                 }
-                continue;
+                if !facts.serves_routes || selected.caddy_metrics_port.is_some() {
+                    continue;
+                }
             }
             if let Some(gateway) = gateway.filter(|_| facts.online) {
                 if facts.serves_routes {
@@ -593,7 +596,7 @@ pub(super) async fn status(host: Inject<dyn Host>) -> HostResult<Json<StatusResp
     let selected = store::exporters(&db).await?;
     let probe_client = selected
         .iter()
-        .any(|row| row.mode != ExporterMode::Docker)
+        .any(|row| row.enabled && row.mode != ExporterMode::Docker)
         .then(|| exporters::probe_client(Duration::from_secs(2)))
         .transpose()?;
     let exporters = try_join_all(
@@ -628,11 +631,12 @@ async fn exporter_status(
         let node = &selected.node;
         async move { exporters::runtime(host, node, &name, facts).await }
     };
-    let (node_exporter, cadvisor) = match selected.mode {
-        ExporterMode::Docker => {
+    let (node_exporter, cadvisor) = match (selected.enabled, selected.mode) {
+        (false, _) => (Runtime::Missing, Runtime::Missing),
+        (true, ExporterMode::Docker) => {
             tokio::try_join!(runtime(Exporter::Node), runtime(Exporter::Cadvisor))?
         }
-        ExporterMode::Host | ExporterMode::External => {
+        (true, ExporterMode::Host | ExporterMode::External) => {
             let native = selected.mode == ExporterMode::Host;
             let probe = async {
                 let mut status = Runtime::Unknown;

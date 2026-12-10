@@ -211,7 +211,7 @@ pub(super) async fn disable(
             if let Some(placement) = store::node_exporters(&db, &node).await? {
                 store::reject_exporters(&db, &node).await?;
                 uninstall(&*job_host, &placement).await?;
-                store::remove_exporters(&db, &node).await?;
+                store::clear_exporter_runtime(&db, &node).await?;
             }
             Ok(())
         }),
@@ -245,13 +245,19 @@ async fn select_external(
     port: u16,
 ) -> HostResult<()> {
     let endpoint = SocketAddrV4::new(address, port);
-    if existing.as_ref().is_some_and(|row| {
+    let same_managed_endpoint = existing.as_ref().filter(|row| {
         row.mode != ExporterMode::External && row.address == address && row.port == port
-    }) {
-        return Err(Refusal::conflict(
-            "metrics.exporter_port_managed",
-            "Disable the managed exporter before registering an external exporter at its address.",
-        ));
+    });
+    if let Some(old) = same_managed_endpoint {
+        if old.enabled {
+            return Err(Refusal::conflict(
+                "metrics.exporter_port_managed",
+                "Disable the managed exporter before registering an external exporter at its address.",
+            ));
+        }
+        // A previous disable could have failed after withdrawing discovery. Finish
+        // cleanup before probing to avoid mistaking that managed exporter for an external one.
+        uninstall(host, old).await?;
     }
     let unavailable = || {
         Refusal::conflict(
@@ -264,9 +270,11 @@ async fn select_external(
         return Err(unavailable());
     }
     let mut selected = placement(node, address, ExporterMode::External, port);
-    if let Some(old) = existing {
-        uninstall(host, &old).await?;
-        selected.deployment = old.deployment;
+    if let Some(old) = &existing {
+        if same_managed_endpoint.is_none() {
+            uninstall(host, old).await?;
+        }
+        selected.deployment.clone_from(&old.deployment);
     }
     store::select_exporters(db, &selected).await
 }
@@ -372,6 +380,12 @@ async fn converge_host(
     if result.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
         ensure_process(host, &selected, Exporter::Cadvisor).await?;
+    } else {
+        for exporter in Exporter::ALL {
+            if let Err(error) = remove_process(host, &selected, exporter).await {
+                tracing::warn!(node, exporter = exporter.job(), %error, "could not remove stale metrics Process");
+            }
+        }
     }
     Ok(())
 }
@@ -396,7 +410,6 @@ pub(super) async fn refresh_listeners(
     db: &Connection,
     scraper: Option<Ipv4Addr>,
 ) -> HostResult<()> {
-    let mut failure = None;
     for row in store::exporters(db)
         .await?
         .into_iter()
@@ -409,32 +422,34 @@ pub(super) async fn refresh_listeners(
         else {
             continue;
         };
-        let facts = host.node(&selected.node).await?;
-        let listener = if facts.as_ref().is_some_and(|facts| facts.serves_routes) {
+        let Some(facts) = host
+            .node(&selected.node)
+            .await?
+            .filter(|facts| facts.online)
+        else {
+            continue;
+        };
+        let listener = if facts.serves_routes {
             listener(scraper)
         } else {
             None
         };
-        if ((listener.is_some() && facts.is_some_and(|facts| facts.online))
-            || selected.caddy_metrics_port.is_some())
+        if (listener.is_some() || selected.caddy_metrics_port.is_some())
             && let Err(error) = configure_listener(host, db, &mut selected, listener).await
         {
-            failure.get_or_insert(error);
+            tracing::warn!(node = %selected.node, %error, "could not refresh the Caddy metrics listener");
         }
     }
-    failure.map_or(Ok(()), Err)
+    Ok(())
 }
 
 pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
     let db = host.database()?;
-    if scraper(host, &db).await?.is_none() {
-        return Ok(());
-    }
     let _lock = host.try_lock(SLUG, &format!("exporter:{node}"))?;
     let existing = store::node_exporters(&db, node).await?;
     if existing
         .as_ref()
-        .is_some_and(|row| row.mode == ExporterMode::External || !row.enabled)
+        .is_some_and(|row| !row.enabled || row.mode != ExporterMode::Host)
     {
         return Ok(());
     }
@@ -448,13 +463,10 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
     let Some(address) = facts.wireguard_address else {
         return Ok(());
     };
-    if scraper(host, &db).await?.is_none() {
+    if existing.is_none() && scraper(host, &db).await?.is_none() {
         return Ok(());
     }
-    let port = existing
-        .as_ref()
-        .filter(|row| row.mode == ExporterMode::Host)
-        .map_or(NODE_EXPORTER_PORT, |row| row.port);
+    let port = existing.as_ref().map_or(NODE_EXPORTER_PORT, |row| row.port);
     converge_host(host, &db, &facts, existing, address, port).await
 }
 

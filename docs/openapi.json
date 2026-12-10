@@ -1148,7 +1148,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the node's NATS seed over SSH stdin), waits for its first heartbeat, runs `node.setup`, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses enroll in host exporter mode. Existing external selections stay in place, and exporter failures do not fail node convergence.",
+        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the node's NATS seed over SSH stdin), waits for its first heartbeat, runs `node.setup`, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -1932,7 +1932,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses enroll in host exporter mode. Existing external selections stay in place, and exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. A fresh report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -10510,7 +10510,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts one `node.converge` Operation with node `*` for the named nodes or all managed Linux nodes. Orbit skips matching roles and owned Tools unless `full` is true. Orbit converges one node that needs an agent change first and confirms its agent release before dispatching to the other nodes that need agent changes. With a ready Metrics stack, successful Linux nodes with WireGuard addresses enroll in host exporter mode. Existing external selections stay in place, and exporter failures do not fail node convergence.",
+        "description": "Starts one `node.converge` Operation with node `*` for the named nodes or all managed Linux nodes. Orbit skips matching roles and owned Tools unless `full` is true. Orbit converges one node that needs an agent change first and confirms its agent release before dispatching to the other nodes that need agent changes. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -13875,7 +13875,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Deploys the Metrics stack, provisions the Orbit dashboards, keeps seven days of Prometheus samples, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address. Once Grafana is ready, refreshes the Caddy metrics listener on active host exporter nodes that serve Routes.",
+        "description": "Deploys the Metrics stack, provisions the Orbit dashboards, keeps seven days of Prometheus samples, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address. Once Grafana is ready, refreshes the Caddy metrics listener on online host exporter nodes that serve Routes. Offline nodes and nodes whose listener updates fail reconcile on their next successful convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -13933,7 +13933,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Unpublishes the Grafana Route and removes both Docker Processes. The data volumes and Grafana credentials stay available for the next deployment. Clears the Caddy metrics listeners on host exporter nodes.",
+        "description": "Unpublishes the Grafana Route and removes both Docker Processes. The data volumes and Grafana credentials stay available for the next deployment. Clears the Caddy metrics listeners on online host exporter nodes. Offline nodes and nodes whose listener updates fail reconcile on their next successful convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -14034,7 +14034,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Withdraws scrape targets. For host mode, stops and disables the native service, removes its Orbit drop-in, clears the Caddy metrics listener, and keeps the system package. Destroys managed exporter Docker Processes. An external exporter continues to run independently.",
+        "description": "Withdraws scrape targets and keeps the existing selection with enabled set to false. Node convergence preserves the disabled selection until it is explicitly enabled again. For host mode, stops and disables the native service, removes its Orbit drop-in, clears the Caddy metrics listener, and keeps the system package. Destroys managed exporter Docker Processes. An external exporter continues to run independently.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14078,7 +14078,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process when available. External mode reports cAdvisor as missing.",
+            "description": "The stack placement, Docker runtime state, and concurrent HTTP probes. Disabled selections remain visible with enabled set to false and both exporter states set to missing. Host node_exporter probes report running, missing, or unreachable. External probes run even when the node is offline and report running, stopped, or unknown. Host mode reports cAdvisor from its Docker Process when available. External mode reports cAdvisor as missing.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14320,7 +14320,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host nodes publish node_exporter on port 9100 by default, registered cAdvisor Processes on 19102, and direct Caddy and FrankenPHP targets on 19101 when configured. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake routed Instances. Legacy Docker and external selections keep their web scrape relay targets. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline.",
+        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host nodes publish node_exporter on port 9100 by default, registered cAdvisor Processes on 19102, and direct Caddy and FrankenPHP targets on 19101 when configured. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake routed Instances. Online nodes with Docker or external selections use the web scrape relay. Online host nodes that serve Routes also use the relay until their Caddy metrics listener is configured. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",

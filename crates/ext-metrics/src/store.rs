@@ -128,8 +128,10 @@ pub(super) async fn reject_exporters(db: &Connection, node: &str) -> HostResult<
     Ok(())
 }
 
-pub(super) async fn remove_exporters(db: &Connection, node: &str) -> HostResult<()> {
-    db.query("DELETE FROM metrics_exporters WHERE node = ?1")
+pub(super) async fn clear_exporter_runtime(db: &Connection, node: &str) -> HostResult<()> {
+    db.query(
+        "UPDATE metrics_exporters SET docker_available = 0, caddy_metrics_port = NULL WHERE node = ?1",
+    )
         .bind(node)
         .statement()
         .await

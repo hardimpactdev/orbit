@@ -110,12 +110,12 @@ sequenceDiagram
         %%> - being built: converging WireGuard hub and peer configuration during `node:converge`
       end
     end
-    opt Each successful Linux node with WireGuard and a ready Metrics stack
+    opt Each successful Linux node with WireGuard and either an enabled host selection or a ready Metrics stack with no selection
       GW->>B: Metrics post-converge hook · metrics.exporter_converge
       B->>N: Converge the native exporter
       N-->>B: Journaled exporter receipt
       B-->>GW: Deliver receipt
-      %%> - reconciles or enrolls host exporters, preserves external selections, and logs failures without changing node convergence results
+      %%> - reconciles or enrolls host exporters, preserves external, legacy Docker, and disabled selections, and logs failures without changing node convergence results
     end
     alt every item passes
       %% path: succeeded

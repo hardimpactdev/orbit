@@ -2,7 +2,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -581,7 +581,11 @@ async fn metrics_exporters_reconcile_discovery_and_report_live_docker_state(app:
     discover().await.assert_exact_json(before);
     app.get(METRICS_STATUS)
         .await
-        .assert_json_path("data.exporters", json!([]));
+        .assert_json_path("data.exporters.0.node", EXPORTER)
+        .assert_json_path("data.exporters.0.mode", "docker")
+        .assert_json_path("data.exporters.0.enabled", false)
+        .assert_json_path("data.exporters.0.node_exporter", "missing")
+        .assert_json_path("data.exporters.0.cadvisor", "missing");
     let repeat = tool(&app, "metrics-exporter-disable", json!({"node": EXPORTER})).await;
     settled(&app, &repeat["operation"], "metrics.exporter_disable").await;
     assert!(
@@ -698,7 +702,10 @@ async fn metrics_discovers_an_offline_agentless_exporter_and_checks_its_endpoint
     assert_exporter_probe_failed(&app, &retry.json()["data"]).await;
     app.get(METRICS_STATUS)
         .await
-        .assert_json_path("data.exporters", json!([]));
+        .assert_json_path("data.exporters.0.node", "mini")
+        .assert_json_path("data.exporters.0.mode", "external")
+        .assert_json_path("data.exporters.0.enabled", false)
+        .assert_json_path("data.exporters.0.node_exporter", "missing");
 }
 
 #[laravel::test(app = testing_exporters)]
@@ -1039,6 +1046,7 @@ fn testing_native_exporters() -> Application {
     crate::app::testing_mcp_with(|state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
         let attempts = AtomicUsize::new(0);
+        let refresh_failed = AtomicBool::new(false);
         let listener = Mutex::new(Value::Null);
         let agent = Agent::new(move |kind, params| match kind {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
@@ -1050,6 +1058,15 @@ fn testing_native_exporters() -> Application {
                 Err(orbit_proto::ActionError::coded(
                     "action.unknown",
                     "agent is still on the previous release",
+                ))
+            }
+            action::METRICS_CADDY_CONFIGURE
+                if !params["caddy_metrics"].is_null()
+                    && !refresh_failed.swap(true, Ordering::Relaxed) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "metrics.listener_unavailable",
+                    "node became unavailable during refresh",
                 ))
             }
             action::METRICS_EXPORTER_CONVERGE | action::METRICS_CADDY_CONFIGURE => {
@@ -1110,6 +1127,17 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
     let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
     let legacy = discover().await.json();
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+
+    let before_hook = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(agent.runs().len(), before_hook);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", true)
+        .assert_json_path("data.exporters.0.mode", "docker");
+    discover().await.assert_exact_json(legacy.clone());
 
     let old_agent = app.request(Method::PUT, EXPORTERS).await;
     let old_operation = old_agent.json();
@@ -1133,7 +1161,8 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     );
     discover().await.assert_exact_json(legacy);
 
-    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    let host = app.request(Method::PUT, EXPORTERS).await;
+    settled(&app, &host.json()["data"], "metrics.exporter_enable").await;
 
     app.get(METRICS_STATUS)
         .await
@@ -1156,8 +1185,6 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
             {"targets": ["10.44.0.11:19101"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": "/frankenphp/57", "orbit_instance": "57"}}
         ])
     );
-    let state = state(&app).await;
-    let agent = state.bus.agent().unwrap();
     let runs = agent.runs();
     let destroys: Vec<_> = runs
         .iter()
@@ -1200,7 +1227,24 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
 
     let stack = deploy().await;
     settled(&app, &stack.json()["data"], "metrics.enable").await;
-    discover().await.assert_exact_json(groups);
+    let relayed = discover().await.json();
+    let relay_paths: Vec<_> = relayed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["labels"]["node"] == EXPORTER)
+        .filter_map(|group| group["labels"]["__metrics_path__"].as_str())
+        .collect();
+    assert_eq!(
+        relay_paths,
+        [
+            "/api/v1/metrics/scrape/app-dev/caddy",
+            "/api/v1/metrics/scrape/app-dev/57",
+            "/api/v1/metrics/scrape/app-dev/59",
+        ]
+    );
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    discover().await.assert_exact_json(&groups);
     let disable = app.request(Method::DELETE, EXPORTERS).await;
     settled(&app, &disable.json()["data"], "metrics.exporter_disable").await;
     assert!(
@@ -1209,12 +1253,115 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
             .iter()
             .any(|run| run.kind == action::METRICS_EXPORTER_REMOVE)
     );
+    let before_hook = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    assert_eq!(agent.runs().len(), before_hook);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.node", EXPORTER)
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.enabled", false)
+        .assert_json_path("data.exporters.0.node_exporter", "missing")
+        .assert_json_path("data.exporters.0.cadvisor", "missing");
+    assert!(
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 0 AND docker_available = 0 AND caddy_metrics_port IS NULL")
+            .unwrap()
+            .bind(EXPORTER)
+            .select_one()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut without_exporter = groups.as_array().unwrap().clone();
+    without_exporter.retain(|group| group["labels"]["node"] != EXPORTER);
+    discover().await.assert_exact_json(json!(without_exporter));
+
+    let reenable = app.request(Method::PUT, EXPORTERS).await;
+    settled(&app, &reenable.json()["data"], "metrics.exporter_enable").await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", true);
+    discover().await.assert_exact_json(groups);
 }
 
 #[laravel::test(app = testing_native_exporters)]
-async fn metrics_probes_the_native_exporter_without_docker(app: Application) {
+async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
+    let _grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
     seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let enable = || app.post(METRICS).json(json!({"node": NODE}));
+    let disable = || app.request(Method::DELETE, METRICS);
+    let put = || app.request(Method::PUT, EXPORTERS);
+    settled(&app, &enable().await.json()["data"], "metrics.enable").await;
+    settled(&app, &put().await.json()["data"], "metrics.exporter_enable").await;
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    crate::presence::test_seen(
+        EXPORTER,
+        "0.1.0",
+        Utc::now() - chrono::TimeDelta::minutes(1),
+    )
+    .await
+    .unwrap();
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", true)
+        .assert_json_path("data.exporters.0.online", false);
+
+    settled(&app, &disable().await.json()["data"], "metrics.disable").await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.enabled", false);
+    settled(&app, &enable().await.json()["data"], "metrics.enable").await;
+    app.get(CREDENTIALS).await.assert_ok();
+
+    settled(&app, &disable().await.json()["data"], "metrics.disable").await;
+    assert!(
+        !agent
+            .runs()
+            .iter()
+            .any(|run| run.node == EXPORTER && run.kind == action::METRICS_CADDY_CONFIGURE)
+    );
+
+    crate::presence::test_seen(EXPORTER, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    assert!(agent.runs().iter().any(|run| {
+        run.node == EXPORTER
+            && run.kind == action::METRICS_EXPORTER_CONVERGE
+            && run.params["caddy_metrics"].is_null()
+    }));
+    assert!(
+        db::sql("SELECT 1 FROM metrics_exporters WHERE node = ?1 AND enabled = 1 AND caddy_metrics_port IS NULL")
+            .unwrap()
+            .bind(EXPORTER)
+            .select_one()
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[laravel::test(app = testing_native_exporters)]
+async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: Application) {
+    seed_metrics_node(&app).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let processes = db::processes::Owner::Node(EXPORTER.into());
+    let docker = app
+        .request(Method::PUT, EXPORTERS)
+        .json(json!({"mode": "docker"}))
+        .await;
+    settled(&app, &docker.json()["data"], "metrics.exporter_enable").await;
+    assert_eq!(
+        db::processes::list_processes(&processes, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
     let (port, server) = start_exporter("text/plain").await;
     let enabled = app
         .request(Method::PUT, EXPORTERS)
@@ -1227,14 +1374,10 @@ async fn metrics_probes_the_native_exporter_without_docker(app: Application) {
         .assert_json_path("data.exporters.0.node_exporter", "running")
         .assert_json_path("data.exporters.0.cadvisor", "missing");
     assert!(
-        !state(&app)
+        db::processes::list_processes(&processes, None, 10)
             .await
-            .bus
-            .agent()
             .unwrap()
-            .runs()
-            .iter()
-            .any(|run| run.kind == action::PROCESS_CREATE)
+            .is_empty()
     );
 
     server.abort();

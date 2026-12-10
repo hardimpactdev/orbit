@@ -13,7 +13,9 @@ curl -s "$GATEWAY/api/v1/metrics/status"
 
 Each entry in `data.exporters` includes the configured `mode` (`host`, `external`, or `docker`) and `port` (the `node_exporter` port). The `online` field reports whether the Orbit agent is online. An external exporter can report `running` while `online` is `false`.
 
-The Gateway probes host and external exporters concurrently at `/metrics`. A valid response reports `running`. For a host exporter, a refused connection or invalid response reports `missing`, and a timeout, network error, or changed WireGuard address reports `unreachable`. External mode uses `stopped` and `unknown` for the same outcomes.
+Disabled selections stay in the list with `enabled: false` and both exporter states set to `missing`. Discovery omits their scrape targets.
+
+The Gateway probes enabled host and external exporters concurrently at `/metrics`. A valid response reports `running`. For a host exporter, a refused connection or invalid response reports `missing`, and a timeout, network error, or changed WireGuard address reports `unreachable`. External mode uses `stopped` and `unknown` for the same outcomes.
 
 Host mode reports cAdvisor from its managed Docker Process. It reports `missing` when Docker was unavailable during convergence. External mode always reports cAdvisor as `missing`. Legacy Docker mode reads both exporters from their managed Processes.
 

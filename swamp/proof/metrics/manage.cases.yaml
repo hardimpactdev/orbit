@@ -158,6 +158,7 @@ cases:
       - "PUT /api/v1/metrics/exporters/{node} defaults to host mode with a native exporter and cAdvisor on Docker nodes"
       - "PUT /api/v1/metrics/exporters/{node} probes an independently managed external exporter"
       - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
+      - "DELETE /api/v1/metrics/exporters/{node} records the disabled selection in status and discovery still omits it after node convergence"
       - "DELETE /api/v1/metrics clears the Caddy metrics listener"
     summary: Verify native and external exporters, direct scraping, and hibernation-safe discovery.
     setup:
@@ -263,6 +264,38 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/converge
+          body: {roles: [app-prod]}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: metrics/status
+          expect:
+            status: 200
+            json:
+              - {path: data.exporters.1.node, equals: app-prod}
+              - {path: data.exporters.1.mode, equals: host}
+              - {path: data.exporters.1.enabled, equals: false}
+              - {path: data.exporters.1.node_exporter, equals: missing}
+              - {path: data.exporters.1.cadvisor, equals: missing}
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                not_contains: {targets: ["${prod_ip}:9100"], labels: {job: node_exporter, node: app-prod}}
+              - path: ""
+                not_contains: {targets: ["${prod_ip}:19102"], labels: {job: cadvisor, node: app-prod}}
+              - path: ""
+                not_contains: {targets: ["${prod_ip}:19101"], labels: {job: caddy, node: app-prod, __metrics_path__: /metrics}}
       - node_sh:
           on: app-prod
           cmd: >-

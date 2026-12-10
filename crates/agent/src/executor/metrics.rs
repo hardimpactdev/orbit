@@ -147,7 +147,7 @@ fn dropin_content(input: &ExporterConverge, iface: &str) -> String {
         wireguard_ip, port, ..
     } = input;
     format!(
-        "[Unit]\nAfter=wg-quick@{iface}.service\nWants=wg-quick@{iface}.service\n\n\
+        "[Unit]\nAfter=wg-quick@{iface}.service\nWants=wg-quick@{iface}.service\nStartLimitIntervalSec=0\n\n\
          [Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n\
          ExecStart=/usr/bin/{PACKAGE} --web.listen-address={wireguard_ip}:{port}\n"
     )
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(
             dropin_content(&input, settings.wireguard_interface()),
             concat!(
-                "[Unit]\nAfter=wg-quick@wg-test.service\nWants=wg-quick@wg-test.service\n\n",
+                "[Unit]\nAfter=wg-quick@wg-test.service\nWants=wg-quick@wg-test.service\nStartLimitIntervalSec=0\n\n",
                 "[Service]\nRestart=on-failure\nRestartSec=2\nExecStart=\n",
                 "ExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=10.6.0.8:9100\n"
             )
