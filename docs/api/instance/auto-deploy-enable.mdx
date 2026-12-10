@@ -2,10 +2,10 @@
 title: "instance:auto-deploy:enable"
 sidebarTitle: "instance:auto-deploy:enable"
 openapi: "/openapi.json POST /api/v1/instances/{instance}/auto-deploy/enable"
-description: "Turn automatic deployment on for a production Instance."
+description: "Turn automatic deployment on for a production or development default Instance."
 ---
 
-Turns automatic deployment on for an active production Instance and clears any pause left by a manual [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback). The Gateway evaluates enabled production Instances every minute and starts a release when a newer eligible commit appears on the deployment branch. Enabling deploys nothing right away and contacts no node.
+Turns automatic deployment on for an active production or development default Instance and clears any pause left by a manual [`instance:deploy`](/api/instance/deploy) or [`instance:rollback`](/api/instance/rollback). The Gateway starts an automatic deploy when it finds a newer eligible commit on the deployment branch.
 
 ```sh
 curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/enable
@@ -13,14 +13,13 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/enable
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Eligibility**: The numeric Instance ID must name an `active` production Instance with a deployment branch (`409 deployment_config.unavailable`). If `merge_check` is set, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`).
-- **Resume and blocks**: Sets `auto_deploy.enabled` to `true` and records `resumed_after` as the Instance's newest deployment history row ID, so an earlier manual deploy or rollback pause ends. Commits blocked by a rollback stay blocked.
-- **Warning without a gate**: When `merge_check` is `null`, the response includes `data.warning`: `"every new commit of the branch deploys without a merge check"`. Set a check run gate with [`instance:auto-deploy:policy:update`](/api/instance/auto-deploy-policy-update).
-- **Per-minute evaluation**: Every minute (at second 30) the Gateway reads the deployment branch head from GitHub's REST API (`ORBIT_GITHUB_API_URL`) and, when `merge_check` is set, walks up to 20 first-parent commits to find the newest unblocked commit descending from `live` whose Required check passed through the GitHub App (every matching run must come from `github-actions` on that exact commit; `missing` counts as `pending`).
-- **Backoff and blocking**: Early failures before deploy steps run (`recover`, `capacity`, `source`, or pre-step `build` failures) back off 10 minutes, then 20 minutes, and the third failure blocks the commit. Any failure in a deploy step or later (`deployment.step_failed`, `deployment.not_ready`, `deployment.switch_failed`, `deployment.cancelled`, `deployment.commit_not_on_branch`, `deployment.selection_invalid`) blocks the commit at once. `deployment.node_capacity` waits 10 minutes and never counts toward blocking.
-- **Admission recheck**: Before starting an automatic `instance.deploy` Operation, the Gateway re-checks the Instance in a transaction and refuses with `deployment.paused` (disabled, inactive, or paused by a manual deploy or rollback), `deployment.commit_blocked`, or `operation.target_busy`.
-- **Being built**: Activity entries (`auto_deploy.<result>`) and release alerts for automatic deploys, the 5-minute recheck cooldown for a failed gate, and a rollback superseding a queued deploy are being built.
+- **Authentication**. Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Eligibility**. The Instance must be an `active` production or development default Instance with a deployment branch (`409 deployment_config.unavailable`). If `merge_check` is set, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`).
+- **Resume and blocks**. Sets `auto_deploy.enabled` to `true` and records `resumed_after` as the Instance's newest deployment history row ID, so an earlier manual deploy or rollback pause ends. Commits blocked by a rollback stay blocked.
+- **Warning without a gate**. When `merge_check` is `null`, the response includes `data.warning`: `"every new commit of the branch deploys without a merge check"`. Set a check run gate with [`instance:auto-deploy:policy:update`](/api/instance/auto-deploy-policy-update).
+- **Evaluation**. The Gateway checks the deployment branch after a matching signed GitHub `push`, `check_suite`, `check_run`, or `status` event. Without a configured webhook, it checks every minute at second 30. A production Instance compares against its live commit. A development default compares against its seed commit, or its starting commit before it has a recorded seed. With `merge_check` set, the Gateway walks up to 20 first-parent commits to find the newest unblocked descendant that passed the check.
+- **Backoff and blocking**. Early failures before deploy steps run (`recover`, `capacity`, `source`, or pre-step `build` failures) back off 10 minutes, then 20 minutes, and the third failure blocks the commit. Any failure in a deploy step or later (`deployment.step_failed`, `deployment.not_ready`, `deployment.switch_failed`, `deployment.cancelled`, `deployment.commit_not_on_branch`, `deployment.selection_invalid`) blocks the commit at once. `deployment.node_capacity` waits 10 minutes and never counts toward blocking.
+- **Admission**. The Gateway rechecks policy before starting `instance.deploy`. If a node operation such as convergence is running on a development default's node, the deploy shows as `busy` and is reconsidered when the operation finishes. Tracked edits, untracked files that Git does not ignore, and branch divergence block the commit immediately.
 
 ## Flow
 
@@ -28,9 +27,8 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/enable
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`.
-- Replaced Swamp native schedule publication and vault read-token sync with the Gateway's own per-minute tick (`orbit-gateway` reads branch heads and Required checks from GitHub's REST API and starts `instance.deploy` over NATS JetStream).
+- The Gateway reads branch heads and checks from GitHub's REST API and starts `instance.deploy` over NATS JetStream.
 - Returns an optional `warning` field in `data` when no `merge_check` is set.
-- Activity entries (`auto_deploy.<result>`) and release alerts on failure, stalled commits, or pauses, the 5-minute recheck cooldown for a failed gate, and a rollback superseding a queued deploy are kept in the flow as not built yet.
 </Accordion>
 
 ## Error codes
@@ -39,6 +37,6 @@ curl -X POST  https://gateway.example/api/v1/instances/14/auto-deploy/enable
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
-| `409` | `deployment_config.unavailable` | The Instance is not an `active` production Instance with a deployment branch. |
+| `409` | `deployment_config.unavailable` | This endpoint requires an `active` production or development default Instance with a deployment branch. |
 | `409` | `instance.auto_deploy_gate_unreadable` | A `merge_check` is set, but the Project does not use the GitHub App on a `github.com/` repository. |
 | `500` | `internal` | Internal database error. |

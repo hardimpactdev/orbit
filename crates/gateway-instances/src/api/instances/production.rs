@@ -194,7 +194,7 @@ async fn update(
     crate::api::transaction(async move || {
         let i = find(&id).await?;
         if branch.is_some() || shared.is_some() {
-            super::deploy_steps::deployable(&i)?;
+            super::deploy_steps::production_deployable(&i)?;
             let branch = branch.or_else(|| i.deployment_branch.clone());
             let shared = shared.unwrap_or_else(|| i.shared_paths.clone());
             idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;

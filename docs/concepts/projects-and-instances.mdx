@@ -54,7 +54,7 @@ A Project can carry optional Markdown guidance in its `instructions` field for e
 An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
 
 <Note>
-  **What is built vs. being built:** Development Instance creation (including `seed_archive` imports and Conn Server setup), listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, dev deploy steps, teardown steps, sleep/wake/transfer/rename/logs, Routes, development container Processes, and database/websocket attachments are built. Production Instances ([`instance:clone`](/api/instance/clone), release [`instance:deploy`](/api/instance/deploy) including `after_activation` steps, capacity reservations across parallel deploys, and Schedule handover on switch, [`instance:rollback`](/api/instance/rollback), [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable), [`instance:destroy`](/api/instance/destroy), and [`process:*`](/concepts/processes) / [Schedule](/concepts/schedules) operations on live releases) are built. Guest-loopback SQL and Valkey listeners, automatic per-minute deploys for development defaults, and production sleep and wake are being built.
+  **What is built vs. being built:** Development Instance creation (including `seed_archive` imports and Conn Server setup), listing, inspection, `default` deploys (`instance:deploy`), destruction, setup steps, dev deploy steps, teardown steps, sleep/wake/transfer/rename/logs, Routes, development container Processes, and database/websocket attachments are built. Production Instances ([`instance:clone`](/api/instance/clone), release [`instance:deploy`](/api/instance/deploy) including `after_activation` steps, capacity reservations across parallel deploys, and Schedule handover on switch, [`instance:rollback`](/api/instance/rollback), [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable), [`instance:destroy`](/api/instance/destroy), and [`process:*`](/concepts/processes) / [Schedule](/concepts/schedules) operations on live releases) are built. Guest-loopback SQL and Valkey listeners and production sleep and wake are being built.
 </Note>
 
 ### Runtime inside each container
@@ -81,6 +81,8 @@ On an `app-dev` node, a Project's first Instance must be its **`default`** Insta
 1. Orbit creates the container from the stock image, checks out the default branch through the node's repository mirror, writes `.env`, runs the Project's setup steps, installs and starts FrankenPHP and matching development [Processes](/concepts/processes), and publishes its `.orbit` [Route](/concepts/routes).
 2. Orbit then snapshots the `default` container as **`seed-<commit>`**.
 3. Every additional development Instance of the Project copies that seed snapshot on the `default` Instance's node, checks out its branch, merges its own `.env`, installs its own Process records, and publishes its own Route.
+
+A development default can opt into [automatic deployment](/api/instance/auto-deploy-enable) when its branch advances. Each deployment refreshes the default's seed for new copies. Existing copies keep their own checkouts.
 
 You cannot destroy a `default` Instance while copies made from it still exist (`instance.default_has_copies`).
 

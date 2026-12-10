@@ -6,6 +6,8 @@ place and retakes `seed-<commit>`. Existing clones do not change; new clones sta
 The chart is Orbit's `docs/cli/instance/container/deploy-default.mmd`, copied, with Swamp replaced by agent orders. Changes
 are marked `deviation:`.
 
+A default can [enable automatic deploys](/api/instance/auto-deploy-enable). The Gateway compares the branch target with the recorded seed commit, or the starting commit before it has a seed. Signed GitHub pushes and check or status updates wake the policy. Without a configured webhook, the Gateway checks each minute. An eligible commit starts the same `instance.deploy` action. Node convergence defers admission until the Operation finishes.
+
 Orbit sources read:
 
 - `docs/cli/instance/container/deploy-default.mmd` (copied)
@@ -28,7 +30,7 @@ sequenceDiagram
   participant A as app-dev agent
   participant K as Container<br/>default Instance
   C->>G: instance:deploy DEFAULT [commit]
-  %%> deviation: manual deploy first; Orbit's every-minute policy (check eligible defaults, seed behind branch head, 10-minute hold after a failed commit) comes after the manual path is proven
+  Note over G: An enabled policy also starts this Operation on a GitHub wake or fallback tick
   Note over G: Capture source facts<br/>Instance lock · commit · read token
   %%> - one deploy at a time: an open Operation on the default answers operation.target_busy
   %%> - while it is open, a clone of the default refuses instance.default_seed_in_flight
@@ -52,9 +54,10 @@ sequenceDiagram
     %%> deviation: no `php` phase (PHP link and settings): Omega's runtime folder has one PHP
     G->>B: Check out in the container
     B->>A: git.fetch(at, bundle) · git.checkout(at) · git.repack(at) (new) · posix.acl.ensure(at)
-    A->>K: refuse dirty or diverged, check out, clean, repack
+    A->>K: Verify and check out the commit
     %%> - a dirty tree refuses deployment.checkout_dirty, a diverged branch deployment.branch_diverged
-    %%> - untracked files that Git does not ignore go, except .env (60 s); a failed clean fails the deploy
+    %%> - manual deploys clean untracked files that Git does not ignore, keeping .env
+    %%> - automatic deploys refuse untracked files that Git does not ignore with deployment.checkout_dirty
     %%> - bounded repack (30 s); a failed repack never fails the deploy
     %%> - root's workspace pass gives the group what the owner has
     Note over G: Decide the steps to skip
@@ -103,7 +106,7 @@ sequenceDiagram
 | Start | `incus.instance.ensure` `running`; `systemd.unit.read` (at) per boot unit | Running; boot units active | State before and after | Yes |
 | Probe and fetch | `git.fetch` (mirror, https + token); `git.history.read` (first-parent check); `git.worktree.read` (at) | Commit on the first-parent chain | Commit, workspace `HEAD`, at-or-past flag | Yes |
 | Prepare | `git.bundle.ensure` (prerequisite = newest shared commit, or the tip's parent); `file.ensure` (at) | Bundle in the container | — | Yes |
-| Checkout | `git.fetch` (at, bundle); `git.checkout` (at, as `agent`, clean, excludes `.env`); `git.repack` (at) **(new, best effort)**; `posix.acl.ensure` (at) | `HEAD` equals the commit; refusals as in the chart | Removed file names | Yes |
+| Checkout | `git.fetch` (at, bundle); `git.checkout` (at, as `agent`, manual clean excludes `.env`); `git.repack` (at) **(new, best effort)**; `posix.acl.ensure` (at) | `HEAD` equals the commit; refusals as in the chart | Removed file names | Yes |
 | Skip list | `git.worktree.read` (at) of `.git/orbit-deploy-steps` and the inputs' object IDs | — | Steps to skip | Yes (read only) |
 | Steps | `instance.run_step` **(new)** per step; then `file.ensure` (at) of the step record | Exit 0 when required | Exit code, seconds | Yes per step |
 | Processes | `file.ensure` (at) units and env files; `systemd.manager.ensure` (at); `systemd.unit.ensure` / `systemd.unit.restart` (at) | Running units active | States | Yes |
@@ -122,11 +125,10 @@ sequenceDiagram
 - No seed is taken, so clones keep starting from the last deployed commit. Nothing is restored.
 - A failed start or fetch changes no workspace; its code names the phase (`instance.container_start_failed`,
   `instance.container_fetch_failed`).
-- The policy counts the failure for that commit and waits its backoff; a manual deploy lifts the hold.
+- Automatic deployment applies its [retry policy](/api/instance/auto-deploy-enable) to the failed commit. A dirty checkout or diverged branch blocks the commit immediately. A manual deploy pauses automatic deployment until it is enabled again.
 
 ## Deviations
 
-- Manual `instance:deploy` first; Orbit's automatic policy is ported in slice 4 (same admission).
 - HTTP/MCP caller; no node-access check by WireGuard identity.
 - No sleep/wake, asleep marker, app-account swap, `php` phase, nested fleet refresh or proof seed hold: Omega has none of
   them in slice 2.
@@ -152,10 +154,8 @@ sequenceDiagram
 
 Original 2026-12-07 scope notes (operations & user-facing contracts). **Implementation mechanics are governed by [../architecture-charter.md](../architecture-charter.md)** (databases attached before setup steps, no 540s setup-step cap, no 10s dev `NRestarts` sleep, container-side `/__orbit/vite` in FrankenPHP).
 
-1. **Automatic deploys.** Decided: manual `instance:deploy` first. Orbit's per-minute automatic deploy policy is ported in
-   slice 4, with the same admission.
-2. **Clone during deploy.** Decided: keep Orbit's refusal (`instance.default_seed_in_flight`) for the whole deploy.
-3. **Orders.** Decided: one whole `instance.deploy` action on the agent, sent as one JetStream order with one receipt (see
+1. **Clone during deploy.** Decided: keep Orbit's refusal (`instance.default_seed_in_flight`) for the whole deploy.
+2. **Orders.** Decided: one whole `instance.deploy` action on the agent, sent as one JetStream order with one receipt (see
    [README](/design/flows#decided)). The steps above run inside it; the receipt and progress name the failed step.
 
 ## Built code compared
@@ -168,7 +168,7 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   agent runs `start`, `fetch` (verifying the branch's first-parent chain; `deployment.commit_not_on_branch`), `probe`
   (dirty -> `deployment.checkout_dirty`, wrong branch or diverged -> `deployment.branch_diverged`, ahead ->
   `deployment.commit_behind_checkout`; skips with `deployed: false` when already at `commit` with `seed-<commit>` and no
-  `next-<commit>`), `checkout` (delta bundle, checkout as `agent`, `git clean -f -d` keeping `.env` and ignored files,
+  `next-<commit>`), `checkout` (delta bundle, checkout as `agent`, manual cleanup keeps `.env` and ignored files,
   bounded 30 s geometric repack), `steps` (Project dev deploy steps, skipping unchanged steps via SHA-256 of Instance,
   command, and `inputs` object IDs in `/srv/workspace/.git/orbit-deploy-steps/done/<name>`, supporting `required: false`
   best-effort steps), `processes` (reconciling matching Project processes, marking removed ones `removing` and deleting
@@ -177,8 +177,6 @@ Original 2026-12-07 scope notes (operations & user-facing contracts). **Implemen
   restarts units and waits active, deletes older seeds).
 - **Differs:**
   - Runs as one whole `instance.deploy` action on the agent rather than one order per phase or step (as decided).
-  - Automatic every-minute deployment (`operations/auto_deploy.rs`) is built for production Instances, not yet for dev
-    defaults.
   - No `php_index` phase yet and no `php` link/settings phase (the runtime folder holds one PHP build).
   - `start` starts a stopped container directly rather than waking through the power helper (`instance.sleep` and
     `instance.wake` exist as separate Operations).

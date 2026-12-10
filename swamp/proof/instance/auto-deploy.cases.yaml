@@ -1,5 +1,4 @@
-# Swamp proof cases for Slice 6 production pipeline: `instance:auto-deploy:{enable,disable,policy:update}`
-# and rollback pause + enable resume semantics.
+# Automatic deployment policy on production and development default Instances.
 command: instance:auto-deploy:enable
 commands:
   - instance:auto-deploy:disable
@@ -14,11 +13,10 @@ cases:
   - id: auto-deploy-enable-disable-and-policy-update
     batch: prod-fleet
     exclusive: true
-    covers: [main, refused, policy]
+    covers: [main, policy]
     timeout: 600
     summary: >-
-      Dev Instance refuses auto-deploy endpoints with 409 deployment_config.unavailable. Production
-      Instance toggles enabled on/off, emits ungated warning when merge_check is null, updates and
+      A production Instance toggles enabled on/off, emits an ungated warning when merge_check is null, updates and
       clears merge_check via PUT /auto-deploy/policy, and rejects invalid merge_check values with 422.
     setup:
       - prod_candidate_fixture: {as: cand}
@@ -33,10 +31,6 @@ cases:
             status: 202
             operation: [{path: status, equals: succeeded}]
     act:
-      - api:
-          method: POST
-          path: "instances/${cand.id}/auto-deploy/enable"
-          expect: {status: 409, code: deployment_config.unavailable, request: none}
       - api:
           method: POST
           path: "instances/${prod_id}/auto-deploy/enable"
@@ -83,6 +77,71 @@ cases:
             json:
               - {path: data.auto_deploy.enabled, equals: false}
               - {path: data.auto_deploy.merge_check, is_null: true}
+
+  - id: auto-deploy-policy-on-the-development-default
+    batch: prod-fleet
+    exclusive: true
+    covers: [main, refused, policy]
+    timeout: 900
+    summary: A development default can set a gate, enable automatic deployment, and disable it. A feature copy refuses the same requests.
+    setup:
+      - prod_candidate_fixture: {as: dev}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${dev.project}", node: app-dev, name: feat-proof}
+          operation_seconds: 300
+          save: {data.input.instance_id: feature_id}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: PUT
+          path: "instances/${feature_id}/auto-deploy/policy"
+          body: {merge_check: "Required checks"}
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: POST
+          path: "instances/${feature_id}/auto-deploy/enable"
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: POST
+          path: "instances/${feature_id}/auto-deploy/disable"
+          expect: {status: 409, code: deployment_config.unavailable, request: none}
+      - api:
+          method: PUT
+          path: "instances/${dev.id}/auto-deploy/policy"
+          body: {merge_check: "Required checks"}
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}
+              - {path: data.auto_deploy.merge_check, equals: "Required checks"}
+      - api:
+          method: POST
+          path: "instances/${dev.id}/auto-deploy/enable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: true}
+              - {path: data.auto_deploy.merge_check, equals: "Required checks"}
+      - api:
+          method: POST
+          path: "instances/${dev.id}/auto-deploy/disable"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${dev.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.auto_deploy.enabled, equals: false}
+              - {path: data.auto_deploy.merge_check, equals: "Required checks"}
 
   - id: auto-deploy-pauses-on-rollback-and-resumes-on-enable
     batch: prod-fleet
