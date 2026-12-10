@@ -57,7 +57,10 @@ pub const DEFAULT_SUBJECT_PREFIX: &str = "orbit";
 
 /// Whether `token` can stand as one NATS subject token (a node name or the subject prefix).
 pub fn is_subject_token(token: &str) -> bool {
-    !token.is_empty() && !token.contains(['.', '*', '>', ' '])
+    !token.is_empty()
+        && !token
+            .chars()
+            .any(|c| matches!(c, '.' | '*' | '>') || c.is_whitespace() || c.is_control())
 }
 
 /// Whether `path` is a canonical absolute path a Process may name inside an Instance (a working
@@ -662,10 +665,12 @@ pub mod subject {
 
     /// Checks that a node supplied a reply subject inside its own private inbox.
     pub fn own_inbox(node: &str, reply: &str) -> bool {
-        reply
-            .strip_prefix(&inbox(node))
-            .and_then(|rest| rest.strip_prefix('.'))
-            .is_some_and(|rest| !rest.is_empty())
+        let mut tokens = reply.split('.');
+        super::is_subject_token(node)
+            && tokens.next() == Some("_INBOX")
+            && tokens.next() == Some(node)
+            && tokens.next().is_some_and(super::is_subject_token)
+            && tokens.all(super::is_subject_token)
     }
 
     /// `<prefix>.events.<type>`: one record event, such as `orbit.events.instance.updated`. Only the Gateway publishes
@@ -1280,6 +1285,40 @@ mod tests {
             None
         );
         assert_eq!(subject::inbox("beast"), "_INBOX.beast");
+    }
+
+    #[test]
+    fn replies_require_a_concrete_subject_in_the_nodes_own_inbox() {
+        for valid in ["_INBOX.a.x", "_INBOX.a.mux.request-01"] {
+            assert!(subject::own_inbox("a", valid), "{valid:?}");
+        }
+        for invalid in [
+            "_INBOX.b.x",
+            "_INBOX.ab.x",
+            "$JS.API.STREAM.DELETE.ORBIT_ORDERS",
+            "$KV.orbit_presence.victim",
+            "_INBOX.a",
+            "_INBOX.a.",
+            "_INBOX.a.x.",
+            "_INBOX.a..b",
+            "_INBOX.a.*",
+            "_INBOX.a.x.>",
+            "_INBOX.a.x*y",
+            "_INBOX.a.x y",
+            "_INBOX.a.x\ty",
+            "_INBOX.a.x\ny",
+            "_INBOX.a.x\0y",
+            "_INBOX.a.x\u{a0}y",
+            "_INBOX.a.x\u{7f}y",
+        ] {
+            assert!(!subject::own_inbox("a", invalid), "{invalid:?}");
+        }
+        for node in ["", "a.b", "*", ">", "a b", "a\tb", "a\0b"] {
+            assert!(
+                !subject::own_inbox(node, &format!("_INBOX.{node}.x")),
+                "{node:?}"
+            );
+        }
     }
 
     #[test]

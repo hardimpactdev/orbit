@@ -5,7 +5,7 @@
 //! recorded once: the node keeps its record until the Gateway answers `ok`, so a run can arrive again.
 
 use chrono::Utc;
-use futures::StreamExt;
+use orbit_gateway_core::node_requests::{NodeRequest, NodeRequests};
 use orbit_proto::{ScheduleRun, ScheduleRunReply, subject};
 
 use crate::{
@@ -15,39 +15,37 @@ use crate::{
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
     let sub = subscribe(&state).await?;
-    receive(state, sub).await
+    receive(sub).await;
+    anyhow::bail!("Schedule run subscription ended")
 }
 
-async fn subscribe(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
-    let sub = state
-        .nats
-        .subscribe(subject::schedule_runs_all(&state.subject_prefix))
-        .await?;
+async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
+    let sub = NodeRequests::subscribe(
+        &state.nats,
+        subject::schedule_runs_all(&state.subject_prefix),
+    )
+    .await?;
     state.nats.flush().await?;
     Ok(sub)
 }
 
-async fn receive(state: AppState, mut sub: async_nats::Subscriber) -> anyhow::Result<()> {
-    while let Some(msg) = sub.next().await {
-        let Some(reply) = msg.reply.clone() else {
-            continue;
-        };
-        let answer = answer(&state.subject_prefix, &msg.subject, &msg.payload).await;
-        let payload = serde_json::to_vec(&answer)?;
-        if let Err(err) = state.nats.publish(reply, payload.into()).await {
-            tracing::warn!(%err, "answer a Schedule run report");
-        }
-    }
-    anyhow::bail!("Schedule run subscription ended")
+async fn receive(
+    mut requests: NodeRequests<impl futures::Stream<Item = async_nats::Message> + Unpin>,
+) {
+    requests.serve(1, handle).await;
+}
+
+async fn handle(request: NodeRequest) -> anyhow::Result<()> {
+    request
+        .reply
+        .json(&answer(&request.node, &request.payload).await)
+        .await
 }
 
 /// The answer to one report: `ok` once the run is recorded, or when it can never be recorded (an unknown Schedule,
 /// another node's Schedule). A report that does not parse or a database failure answers `ok: false`, so the node keeps
 /// the run and sends it again.
-pub async fn answer(prefix: &str, subject: &str, payload: &[u8]) -> ScheduleRunReply {
-    let Some(node) = subject::schedule_runs_node(prefix, subject) else {
-        return ScheduleRunReply { ok: false };
-    };
+pub async fn answer(node: &str, payload: &[u8]) -> ScheduleRunReply {
     let run: ScheduleRun = match serde_json::from_slice(payload) {
         Ok(run) => run,
         Err(_) => {
@@ -148,14 +146,27 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn a_schedule_report_with_a_foreign_inbox_cannot_record_a_run(app: laravel::Application) {
+        let state = crate::api::tests::state(&app).await;
+        let schedule = schedule().await;
+        let message = orbit_gateway_core::node_requests::test_message(
+            subject::schedule_runs(PREFIX, "n1"),
+            Some("_INBOX.other.abc"),
+            report(&schedule, 1_765_000_000, Some(0)),
+        );
+        let requests =
+            NodeRequests::fixture(&state.nats, subject::schedule_runs_all(PREFIX), [message]);
+        receive(requests).await;
+        assert_eq!(
+            sdb::get(&schedule.id).await.unwrap().unwrap().last_run,
+            schedule.last_run
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn the_host_node_records_a_run_and_others_do_not() {
         let s = schedule().await;
-        let own = subject::schedule_runs(PREFIX, "n1");
-        assert!(
-            answer(PREFIX, &own, &report(&s, 1_765_000_000, Some(2)))
-                .await
-                .ok
-        );
+        assert!(answer("n1", &report(&s, 1_765_000_000, Some(2))).await.ok);
         let last = sdb::get(&s.id).await.unwrap().unwrap().last_run;
         assert_eq!(last.last_run_at.unwrap().timestamp(), 1_765_000_000);
         assert_eq!(last.last_run_status.as_deref(), Some("error"));
@@ -163,20 +174,11 @@ mod tests {
         assert_eq!(last.timer_state.as_deref(), Some("enabled"));
 
         // Another node's report is answered, so it stops, and changes nothing.
-        let other = subject::schedule_runs(PREFIX, "n2");
-        assert!(
-            answer(PREFIX, &other, &report(&s, 1_765_000_100, Some(0)))
-                .await
-                .ok
-        );
+        assert!(answer("n2", &report(&s, 1_765_000_100, Some(0))).await.ok);
         assert_eq!(sdb::get(&s.id).await.unwrap().unwrap().last_run, last);
 
         // A newer run replaces it; an unknown Schedule's run is dropped.
-        assert!(
-            answer(PREFIX, &own, &report(&s, 1_765_000_200, Some(0)))
-                .await
-                .ok
-        );
+        assert!(answer("n1", &report(&s, 1_765_000_200, Some(0))).await.ok);
         let newer = sdb::get(&s.id).await.unwrap().unwrap().last_run;
         assert_eq!(newer.last_run_status.as_deref(), Some("success"));
         assert_eq!(newer.last_run_exit_code, Some(0));
@@ -185,18 +187,13 @@ mod tests {
             ..s.clone()
         };
         assert!(
-            answer(PREFIX, &own, &report(&unknown, 1_765_000_300, Some(0)))
+            answer("n1", &report(&unknown, 1_765_000_300, Some(0)))
                 .await
                 .ok
         );
 
         // A report that does not parse stays with the node.
-        assert!(!answer(PREFIX, &own, b"{}").await.ok);
-        assert!(
-            !answer(PREFIX, "omega.agent.n1.state", &report(&s, 1, Some(0)))
-                .await
-                .ok
-        );
+        assert!(!answer("n1", b"{}").await.ok);
     }
     #[laravel::test(app = crate::app::testing)]
     #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
@@ -210,7 +207,7 @@ mod tests {
         gateway.nats = live.gateway.clone();
         gateway.subject_prefix = PREFIX.into();
         let sub = subscribe(&gateway).await.unwrap();
-        let listener = laravel::task::spawn(receive(gateway, sub));
+        let listener = laravel::task::spawn(receive(sub));
 
         let s = schedule().await;
         let msg = node

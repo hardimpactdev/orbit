@@ -11,9 +11,10 @@ use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
     rpc::{TaskMetrics, TaskMetricsReply, TaskTurn},
-    stream, subject,
+    stream,
 };
 
+use crate::node_requests::NodeRequests;
 use crate::{AppState, api, db, extensions};
 
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(50);
@@ -22,39 +23,25 @@ const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
 /// relay drops it. A refused observation must not hold the consumer's pending window.
 const HOOK_DELIVERIES: i64 = 5;
 
-pub async fn start(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
-    let requests = state
-        .nats
-        .subscribe(conn::inventory_subject(&state.subject_prefix, "*"))
-        .await?;
+pub async fn start(state: &AppState) -> anyhow::Result<NodeRequests> {
+    let requests = NodeRequests::subscribe(
+        &state.nats,
+        conn::inventory_subject(&state.subject_prefix, "*"),
+    )
+    .await?;
     state.nats.flush().await?;
     Ok(requests)
 }
 
-pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) {
-    while let Some(request) = requests.next().await {
-        if let Err(error) = answer(&state, request).await {
-            tracing::warn!(%error, "Conn inventory request failed");
-        }
-    }
-}
-
-async fn answer(state: &AppState, request: async_nats::Message) -> anyhow::Result<()> {
-    let Some(node) = request.subject.split('.').nth(2) else {
-        return Ok(());
-    };
-    let Some(reply) = request
-        .reply
-        .filter(|reply| subject::own_inbox(node, reply))
-    else {
-        return Ok(());
-    };
-    let inventory = inventory(node)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let payload = serde_json::to_vec(&inventory)?;
-    state.nats.publish(reply, payload.into()).await?;
-    Ok(())
+pub async fn serve(mut requests: NodeRequests) {
+    requests
+        .serve(1, |request| async move {
+            let inventory = inventory(&request.node)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            request.reply.json(&inventory).await
+        })
+        .await;
 }
 
 async fn inventory(node: &str) -> db::Result<conn::Inventory> {

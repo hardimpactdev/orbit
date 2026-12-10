@@ -488,12 +488,11 @@ mod tests {
         assert_eq!(replay["data"]["changed"], false);
         let (_, listed) = call(&s, Method::GET, &path, None).await;
         assert_eq!(listed["data"].as_array().unwrap().len(), 1);
-        let subject = orbit_proto::subject::power(&s.subject_prefix, "apps");
         let request = orbit_proto::IdleSleepRequest {
             idle_instance_id: id.unsigned_abs(),
         };
         assert!(
-            !crate::power_notices::idle_eligibility(&s, &subject, request)
+            !crate::power_notices::idle_eligibility("apps", request)
                 .await
                 .eligible
         );
@@ -543,7 +542,7 @@ mod tests {
         assert_eq!(detached.params["access"]["endpoints"], json!([]));
         assert!(targets::list(id).await.unwrap().is_empty());
         assert!(
-            crate::power_notices::idle_eligibility(&s, &subject, request)
+            crate::power_notices::idle_eligibility("apps", request)
                 .await
                 .eligible
         );

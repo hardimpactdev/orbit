@@ -425,12 +425,7 @@ async fn node_schedules_use_host_placement_and_keep_a_stable_timer_id(app: Appli
         timer_state: Some(orbit_proto::ScheduleTimerState::Disabled),
     };
     let payload = serde_json::to_vec(&report).unwrap();
-    let subject = orbit_proto::subject::schedule_runs(&s.subject_prefix, node);
-    assert!(
-        crate::schedule_runs::answer(&s.subject_prefix, &subject, &payload)
-            .await
-            .ok
-    );
+    assert!(crate::schedule_runs::answer(node, &payload).await.ok);
     assert_eq!(
         sdb::get(&first.id)
             .await

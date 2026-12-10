@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use async_nats::{HeaderMap, Message, jetstream};
+use async_nats::{HeaderMap, jetstream};
 use futures::{StreamExt as _, TryStreamExt as _};
+use orbit_gateway_core::node_requests::{NodeRequest, NodeRequests};
 use orbit_proto::{seal, websocket_apps as wire};
 
 use crate::{
@@ -152,7 +153,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-pub async fn start(state: &AppState) -> Result<async_nats::Subscriber> {
+pub async fn start(state: &AppState) -> Result<NodeRequests> {
     let js = jetstream::new(state.nats.clone());
     let name = wire::bucket(&state.subject_prefix);
     if js.get_key_value(&name).await.is_err() {
@@ -162,22 +163,17 @@ pub async fn start(state: &AppState) -> Result<async_nats::Subscriber> {
         })
         .await?;
     }
-    let requests = state
-        .nats
-        .subscribe(wire::snapshot_subject(&state.subject_prefix, "*"))
-        .await?;
+    let requests = NodeRequests::subscribe(
+        &state.nats,
+        wire::snapshot_subject(&state.subject_prefix, "*"),
+    )
+    .await?;
     state.nats.flush().await?;
     Ok(requests)
 }
 
-pub async fn serve(state: AppState, requests: async_nats::Subscriber) {
-    requests
-        .for_each_concurrent(16, |msg| async {
-            if let Err(err) = answer(&state, msg).await {
-                tracing::warn!(%err, "answer websocket registry snapshot");
-            }
-        })
-        .await;
+pub async fn serve(state: AppState, mut requests: NodeRequests) {
+    requests.serve(16, |request| answer(&state, request)).await;
 }
 
 /// Relay the latest-per-key KV snapshot using Gateway authority. Node JWTs can subscribe to
@@ -215,17 +211,8 @@ async fn snapshot_page(state: &AppState, after: Option<&str>) -> Result<wire::Pa
     })
 }
 
-async fn answer(state: &AppState, msg: Message) -> Result<()> {
-    let Some(node) = wire::request_node(&state.subject_prefix, msg.subject.as_str()) else {
-        return Ok(());
-    };
-    let Some(reply) = msg
-        .reply
-        .as_ref()
-        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))
-    else {
-        return Ok(());
-    };
+async fn answer(state: &AppState, msg: NodeRequest) -> Result<()> {
+    let node = &msg.node;
     if !authorized(node).await.map_err(database_error)? {
         return Ok(());
     }
@@ -241,8 +228,7 @@ async fn answer(state: &AppState, msg: Message) -> Result<()> {
     };
     let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(&page)?);
     let payload = seal::seal(&public, &plaintext)?;
-    state.nats.publish(reply.clone(), payload.into()).await?;
-    Ok(())
+    msg.reply.bytes(payload.into()).await
 }
 
 #[cfg(test)]
