@@ -67,8 +67,16 @@ async fn production(s: &TestState, merge_check: Option<&str>) -> i64 {
         .await
         .unwrap();
     idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
-    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    store_webhook_app(db::github::AUTO_DEPLOY_EVENTS).await;
     id
+}
+
+async fn store_webhook_app(events: &[&str]) {
+    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    let events: Vec<_> = events.iter().map(|event| (*event).to_owned()).collect();
+    db::github::observe_webhook_events(77, Some(&events))
+        .await
+        .unwrap();
 }
 
 async fn assert_admitted(id: i64) {
@@ -82,6 +90,241 @@ async fn assert_admitted(id: i64) {
         op.input,
         json!({"instance_id": id, "commit": HEAD, "origin": "automatic"})
     );
+}
+
+fn dev_default_token(request: &client::Request) -> Value {
+    let request: Value = serde_json::from_slice(request.body()).expect("token request body");
+    token(request["permissions"].clone())
+}
+
+fn dev_default_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, params| {
+            assert_eq!(kind, orbit_proto::action::INSTANCE_DEPLOY);
+            assert_eq!(params["branch"], "main");
+            assert_eq!(params["commit"], HEAD);
+            assert_eq!(params["origin"], "auto");
+            Ok(json!({
+                "deployed": true,
+                "commit": HEAD,
+                "seed": {"snapshot": format!("seed-{HEAD}")},
+                "started": [],
+            }))
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn dev_default(s: &TestState, merge_check: Option<&str>, starting: &str) -> i64 {
+    db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let id =
+        crate::api::tests::instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    idb::set_container(
+        id,
+        "instance-1",
+        "10.253.0.20",
+        "main",
+        starting,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_merge_check(id, merge_check, Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+    id
+}
+
+async fn default_state(id: i64) -> Value {
+    idb::get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .auto_deploy
+        .state
+        .expect("an enabled development default has a result after the wake")
+}
+
+async fn assert_default_deployed(s: &TestState, id: i64) {
+    let last = default_state(id).await;
+    assert_eq!(last["result"], "started", "{last}");
+    let operation = last["operation"].as_str().unwrap().parse().unwrap();
+    let op = crate::operations::wait_settled(s, operation, std::time::Duration::from_secs(5))
+        .await
+        .expect("the fake agent settles the deployment");
+    assert_eq!(op.kind, "instance.deploy");
+    assert_eq!(
+        op.input,
+        json!({"instance_id": id, "commit": HEAD, "origin": "auto"})
+    );
+    assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+
+    let instance = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(instance.seed_commit.as_deref(), Some(HEAD));
+    let history = db::deployments::for_instance(id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].origin, "automatic");
+    assert_eq!(history[0].from_commit.as_deref(), Some(LIVE));
+    assert_eq!(history[0].commit.as_deref(), Some(HEAD));
+    assert_eq!(history[0].status, "succeeded");
+}
+
+#[laravel::test(app = dev_default_app)]
+async fn dev_default_auto_deploy_tick_compares_the_seed_then_the_starting_commit(app: Application) {
+    let s = gateway_state(&app).await;
+    let id = dev_default(&s, None, LIVE).await;
+    store_app(TEST_KEY).await;
+    let _http = client::fake()
+        .with("api.github.com/repos/a/shop/installation", json!({"id": 8}))
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            dev_default_token,
+        )
+        .with(
+            "api.github.com/repos/a/shop/git/ref/heads/main",
+            client::sequence()
+                .push(json!({"object": {"sha": LIVE, "type": "commit"}}))
+                .when_empty(json!({"object": {"sha": HEAD, "type": "commit"}})),
+        )
+        .prevent_stray_requests();
+    let wake = app.resolve::<AutoDeployWake>().await;
+    assert!(
+        wake.run_notified(&s).await,
+        "initial tick with polling fallback"
+    );
+    let last = default_state(id).await;
+    assert_eq!(last["result"], "up_to_date", "{last}");
+    assert_eq!(last["commit"], LIVE);
+
+    wake.all();
+    assert!(wake.run_notified(&s).await);
+    assert_default_deployed(&s, id).await;
+    assert!(
+        wake.run_notified(&s).await,
+        "deployment completion wakes the tick"
+    );
+    let last = default_state(id).await;
+    assert_eq!(last["result"], "up_to_date", "{last}");
+    assert_eq!(last["commit"], HEAD);
+}
+
+#[laravel::test(app = dev_default_app)]
+async fn dev_default_auto_deploy_webhooks_wait_for_checks_and_node_convergence(app: Application) {
+    const GATE: &str = "Required checks";
+    let s = gateway_state(&app).await;
+    let id = dev_default(&s, Some(GATE), "1111111111111111111111111111111111111111").await;
+    idb::set_seed(id, &format!("seed-{LIVE}"), LIVE, Utc::now())
+        .await
+        .unwrap();
+    store_webhook_app(db::github::AUTO_DEPLOY_EVENTS).await;
+    let checks = |status, conclusion| {
+        json!({"total_count": 1, "check_runs": [{
+            "id": 1, "name": GATE, "head_sha": HEAD, "app": {"slug": "github-actions"},
+            "status": status, "conclusion": conclusion,
+        }]})
+    };
+    let _http = client::fake()
+        .with("api.github.com/repos/a/shop/installation", json!({"id": 8}))
+        .with(
+            "api.github.com/app/installations/8/access_tokens",
+            dev_default_token,
+        )
+        .with(
+            "api.github.com/repos/a/shop/git/ref/heads/main",
+            client::sequence()
+                .push(json!({"object": {"sha": LIVE, "type": "commit"}}))
+                .when_empty(json!({"object": {"sha": HEAD, "type": "commit"}})),
+        )
+        .with(
+            "api.github.com/repos/a/shop/commits?*",
+            json!([{"sha": HEAD, "parents": [{"sha": LIVE}]}, {"sha": LIVE, "parents": []}]),
+        )
+        .with(
+            "api.github.com/repos/a/shop/compare/*",
+            json!({"status": "ahead"}),
+        )
+        .with(
+            "api.github.com/repos/a/shop/commits/*/check-runs?*",
+            client::sequence()
+                .push(checks("in_progress", None))
+                .push(checks("completed", Some("failure")))
+                .when_empty(checks("completed", Some("success"))),
+        )
+        .prevent_stray_requests();
+
+    let wake = app.resolve::<AutoDeployWake>().await;
+    assert!(wake.run_notified(&s).await);
+    assert_eq!(default_state(id).await["result"], "up_to_date");
+
+    let mut op = crate::operations::record(
+        "*",
+        crate::operations::kind::NODE_CONVERGE,
+        json!({"nodes": ["other", "dev"], "full": false}),
+    )
+    .await
+    .unwrap();
+    for (event, payload, expected) in [
+        (
+            "push",
+            json!({"ref": "refs/heads/main", "after": HEAD}),
+            "gate_pending",
+        ),
+        (
+            "check_suite",
+            json!({"action": "completed", "check_suite": {
+                "head_branch": "main", "head_sha": HEAD, "conclusion": "failure",
+            }}),
+            "gate_failed",
+        ),
+        (
+            "status",
+            json!({"sha": HEAD, "context": GATE, "state": "success",
+                "branches": [{"name": "main"}],
+            }),
+            "busy",
+        ),
+        (
+            "check_run",
+            json!({"action": "completed", "check_run": {
+                "name": GATE, "head_sha": HEAD, "conclusion": "success",
+                "check_suite": {"head_branch": "main"},
+            }}),
+            "busy",
+        ),
+    ] {
+        accepted(
+            signed(&app, event, event, REPO, payload).await,
+            event,
+            "scheduled",
+        );
+        assert!(wake.run_notified(&s).await, "{event}");
+        let last = default_state(id).await;
+        assert_eq!(last["result"], expected, "{event}: {last}");
+        assert_eq!(last["commit"], HEAD);
+        assert!(last["error_code"].is_null(), "{event}: {last}");
+    }
+    assert!(db::deployments::for_instance(id).await.unwrap().is_empty());
+
+    op.status = db::Status::Succeeded;
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+    assert!(
+        wake.run_notified(&s).await,
+        "node completion wakes the deferred deploy"
+    );
+    assert_default_deployed(&s, id).await;
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -142,7 +385,7 @@ async fn signed_push_queues_only_a_matching_branch_and_repository(app: Applicati
     let duplicate = signed(&app, "main", "push", REPO, payload).await;
     assert_eq!(duplicate.0, StatusCode::OK);
     assert_eq!(duplicate.1["data"]["handled"], "duplicate");
-    time::pause();
+    // Keep Tokio's clock running so the SQLite acquisition deadline uses real time.
     assert!(wake.run_notified(&s).await);
     assert_admitted(id).await;
 }
@@ -246,7 +489,7 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
     let s = gateway_state(&app).await;
     let release = super::super::service().await.unwrap();
     let repo = "HardImpactDev/ORBIT";
-    store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+    store_webhook_app(db::github::RELEASE_EVENTS).await;
     let (status, _) = call(
         &s,
         Method::POST,
@@ -294,8 +537,7 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
         assert!(futures::poll!(&mut next).is_ready());
     }
 
-    time::pause();
-    let op = tick(
+    let op = tick_gateway(
         &s,
         || Some(LIVE.into()),
         async |live, _| {
@@ -333,15 +575,45 @@ async fn setting_and_clearing_the_webhook_switches_worker_modes(app: Application
     let deploy = app.resolve::<AutoDeployWake>().await;
     let release = super::super::service().await.unwrap();
     store_app(TEST_KEY).await;
-    assert!(!gdb::webhook_configured().await.unwrap());
+    let release_ready = async || {
+        gdb::webhook_events_ready(gdb::RELEASE_EVENTS)
+            .await
+            .unwrap()
+    };
+    let deploy_ready = async || {
+        gdb::webhook_events_ready(gdb::AUTO_DEPLOY_EVENTS)
+            .await
+            .unwrap()
+    };
+    assert!(!release_ready().await && !deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 
     gdb::set_webhook(77, SECRET, "hooks.example.com", 1, Utc::now())
         .await
         .unwrap();
-    let configured = gdb::webhook_configured().await.unwrap();
-    assert!(configured);
+    assert!(!release_ready().await && !deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&[])).await.unwrap();
+    assert!(!release_ready().await && !deploy_ready().await);
+    let events = |events: &[&str]| {
+        events
+            .iter()
+            .map(|event| (*event).to_owned())
+            .collect::<Vec<_>>()
+    };
+    gdb::observe_webhook_events(77, Some(&events(gdb::RELEASE_EVENTS)))
+        .await
+        .unwrap();
+    assert!(release_ready().await && !deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&events(gdb::AUTO_DEPLOY_EVENTS)))
+        .await
+        .unwrap();
+    assert!(!release_ready().await && deploy_ready().await);
+    gdb::observe_webhook_events(77, Some(&events(gdb::DEPLOYMENT_EVENTS)))
+        .await
+        .unwrap();
+    let configured = release_ready().await;
+    assert!(configured && deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 
@@ -355,8 +627,8 @@ async fn setting_and_clearing_the_webhook_switches_worker_modes(app: Application
 
     let (status, result) = call(&s, Method::DELETE, "/api/v1/github/app/webhook", None).await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    let configured = gdb::webhook_configured().await.unwrap();
-    assert!(!configured);
+    let configured = release_ready().await;
+    assert!(!configured && !deploy_ready().await);
     assert!(deploy.run_notified(&s).await);
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_ready());
 

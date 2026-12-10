@@ -3,25 +3,25 @@ title: "Metrics"
 description: "Prometheus and Grafana with native node exporters, HTTP Service Discovery, and WireGuard scrapes."
 ---
 
-**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) that runs Prometheus and Grafana as managed Docker [Processes](/concepts/processes). Prometheus uses the Gateway's HTTP Service Discovery feed to find exporters on the fleet.
+**Metrics** (`metrics`) is an Orbit [extension](/concepts/extensions) that runs Prometheus and Grafana as managed Docker [Processes](/concepts/processes). Prometheus uses the Gateway's HTTP Service Discovery feed to find exporters on the fleet. Use Grafana to view host, container, and web server metrics from Prometheus.
 
 ## Node exporter modes
 
 | Mode | Exporters |
 | --- | --- |
-| `host` (default) | Native `prometheus-node-exporter` on WireGuard port `9100`. Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. Requires an online Linux agent. |
+| `host` (default) | Native `prometheus-node-exporter` on WireGuard port `9100`. Orbit adds a cAdvisor Process on port `19102` when Docker is reachable. Installation requires an online Linux agent. |
 | `external` | An independently managed `node_exporter` on the node's WireGuard address. Defaults to port `9100`. Works on nodes without an online Orbit agent. |
-| `docker` | Legacy Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
+| `docker` | Docker `node_exporter` on port `19100` and cAdvisor on port `19102`. Requires an online Linux agent and Docker. |
 
-When the Metrics stack is ready, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, legacy Docker, and disabled selections. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To move a legacy Docker selection to host mode or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
+When the Metrics stack is ready, [`node:add`](/api/node/add) and [`node:converge`](/api/node/converge) enroll eligible Linux nodes in host mode. Node convergence reconciles existing enabled host selections and preserves external, Docker, and disabled selections. If an agent needs an upgrade, Orbit logs the exporter error and completes the node Operation. To move a Docker selection to host mode or re-enable a disabled exporter, use [`metrics:exporter:enable`](/api/metrics/exporter-enable).
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 
 ## Scrape paths
 
-Prometheus scrapes host exporters over WireGuard. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. It serves Caddy at `/metrics` and each awake routed Instance at `/frankenphp/<id>`. Scrapes stay off the application's public routes and exclude hibernating Instances. The Gateway's [scrape relay](/api/metrics/scrape) serves web metrics for Docker and external selections and for host nodes awaiting their Caddy metrics listener.
+Prometheus scrapes host exporters over WireGuard. On online host-mode nodes that serve Routes, Orbit configures a Caddy listener on port `19101` for the Metrics node's WireGuard IP. Prometheus reads Caddy metrics at `/metrics` and FrankenPHP metrics for each awake routed Instance at `/frankenphp/<id>`. Caddy forwards the Instance request to the guest's private metrics listener on port `19180`.
 
-Enabling the stack refreshes its scraper address on online host nodes that serve Routes. Disabling the stack clears their Caddy metrics listeners and keeps the selected node exporters. Offline nodes and nodes whose listener updates fail reconcile their listeners on the next successful convergence. [`node:metrics`](/api/node/metrics) continues to serve the node's own resource samples.
+Enabling the stack refreshes its scraper address on online host nodes that serve Routes. Disabling the stack clears their Caddy metrics listeners and keeps the selected node exporters. Offline nodes and nodes whose listener updates fail reconcile their listeners on the next successful convergence.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
@@ -37,6 +37,4 @@ Enabling the stack refreshes its scraper address on online host nodes that serve
 | [`metrics:credentials`](/api/metrics/credentials) | `metrics-credentials` | Read the Grafana administrator login. |
 | [`metrics:credentials:reset`](/api/metrics/credentials-reset) | `metrics-credentials-reset` | Rotate the Grafana administrator password. |
 | [`metrics:grafana:authorize`](/api/metrics/grafana-authorize) | `metrics-grafana-authorize` | Check a WireGuard peer's Grafana access. |
-| [`metrics:discovery`](/api/metrics/discovery) | `metrics-discovery` | Discover Prometheus scrape targets. |
-| [`metrics:scrape`](/api/metrics/scrape) | `metrics-scrape` | Scrape a managed Caddy or FrankenPHP web server. |
-| [`node:metrics`](/api/node/metrics) | `node-metrics` | Read live node resource usage. |
+| [`metrics:discovery`](/api/metrics/discovery) | | Discover Prometheus scrape targets. |

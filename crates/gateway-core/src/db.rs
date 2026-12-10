@@ -787,6 +787,30 @@ pub async fn queued_deploy(instance_id: i64) -> Result<Option<Operation>> {
     .transpose()
 }
 
+/// The targets covered by the node lifecycle admission check in [`has_running_node_operation`].
+fn node_operation_targets(op: &Operation) -> Vec<&str> {
+    use crate::operations::{kind, kinds};
+    match op.kind.as_str() {
+        kind::NODE_CONVERGE if op.node == kinds::CONVERGE_MANY => op.input["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        kinds::ROLE_RELOCATE => std::iter::once(op.node.as_str())
+            .chain(op.input["from"].as_str())
+            .collect(),
+        kind::NODE_ADD
+        | kind::NODE_REMOVE
+        | kind::ROLE_ADD
+        | kind::ROLE_REMOVE
+        | kind::NODE_CONVERGE => {
+            vec![op.node.as_str()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Records an Operation's outcome and forgets its steps ([`put_operation_step`]).
 pub async fn finish_operation(op: &Operation) -> Result<()> {
     crate::db::transaction(async |_| finish_operation_in_tx(op).await).await
@@ -817,7 +841,19 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .await?;
     }
     let id = op.id;
-    let instances = crate::operations::kinds::instances::held_instances(&op.kind, &op.input);
+    let mut instances: Vec<i64> =
+        crate::operations::kinds::instances::held_instances(&op.kind, &op.input)
+            .into_iter()
+            .filter_map(|instance| instance.1.parse().ok())
+            .collect();
+    let nodes = node_operation_targets(op);
+    if !nodes.is_empty() {
+        let defaults = instances::auto_deploying()
+            .await?
+            .into_iter()
+            .filter_map(|i| (i.is_default() && nodes.contains(&i.node.as_str())).then_some(i.id));
+        instances.extend(defaults);
+    }
     let wake_reason = if matches!(
         op.kind.as_str(),
         crate::operations::kinds::instances::DEPLOY | crate::operations::kinds::INSTANCE_ROLLBACK
@@ -832,9 +868,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             state.locks.release(id);
             if let Some(wake) = state.hooks.wake_auto_deploy {
                 for instance in instances {
-                    if let Ok(instance) = instance.1.parse() {
-                        wake(instance, wake_reason).await;
-                    }
+                    wake(instance, wake_reason).await;
                 }
             }
         }

@@ -35,14 +35,15 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     state.node_states.record(
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: name.into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools: map,
+            tool_names: BTreeMap::new(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -1517,4 +1518,131 @@ async fn failed_tool_writes_can_only_be_retried_by_their_verb(app: Application) 
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "tool.state_invalid");
     }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
+    let state = state(&app).await;
+    node("linux1").await;
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac1", "UMACKEY").await.unwrap();
+
+    // Platform gating: mas on Linux and apt on macOS are refused.
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "linux1", "manager": "mas", "package": "1663047912"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "tool.manager_unsupported");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "mac1", "manager": "apt", "package": "jq"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "tool.manager_unsupported");
+
+    // Invalid mas IDs (zero or non-numeric) are refused.
+    for bad in ["0", "bear"] {
+        let (status, body) = post(
+            &state,
+            "/api/v1/tools",
+            json!({"node": "mac1", "manager": "mas", "package": bad}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "tool.package_invalid");
+    }
+
+    // Adopting observed mas + brew packages succeeds and records ownership.
+    report(
+        &state,
+        "mac1",
+        &[
+            ("mas", "1663047912", "5.10.5"),
+            ("brew", "postgresql@17", "17.2"),
+        ],
+    );
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "mas", "package": "1663047912"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["manager"], "mas");
+    assert_eq!(body["data"]["tool"]["package"], "1663047912");
+    assert_eq!(body["data"]["tool"]["installed_version"], "5.10.5");
+
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools/adopt",
+        json!({"node": "mac1", "manager": "brew", "package": "postgresql@17"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["tool"]["package"], "postgresql@17");
+
+    // Installing a new mas app starts a tool.install Operation.
+    let (status, body) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "mac1", "manager": "mas", "package": "1091189122"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "tool.install");
+    let _ = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+
+    // Observing packages refreshes already-adopted tools' versions and display names without
+    // auto-adopting unadopted packages (`gh`) or deleting rows.
+    let observed = BTreeMap::from([
+        (
+            "brew".to_owned(),
+            BTreeMap::from([
+                ("postgresql@17".to_owned(), "17.4".to_owned()),
+                ("gh".to_owned(), "2.68.0".to_owned()),
+            ]),
+        ),
+        (
+            "mas".to_owned(),
+            BTreeMap::from([("1663047912".to_owned(), "5.10.8".to_owned())]),
+        ),
+    ]);
+    let names = BTreeMap::from([(
+        "mas".to_owned(),
+        BTreeMap::from([("1663047912".to_owned(), "Screens 5".to_owned())]),
+    )]);
+    assert!(
+        tdb::refresh_macos_observed("mac1", &observed, &names, Utc::now())
+            .await
+            .unwrap()
+    );
+    let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
+    let rows = list["data"].as_array().unwrap();
+    let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
+    assert_eq!(screens["display_name"], "Screens 5");
+    assert_eq!(screens["installed_version"], "5.10.8");
+    // Unadopted `gh` must stay out of managed tools.
+    assert!(!rows.iter().any(|r| r["package"] == "gh"));
+    // Failed install of 1091189122 is unowned and stays excluded from managed inventory.
+    let inv = orbit_gateway_core::managed::inventory("mac1")
+        .await
+        .unwrap();
+    let pkgs: Vec<(&str, &str)> = inv
+        .tools
+        .iter()
+        .map(|t| (t.manager.as_str(), t.package.as_str()))
+        .collect();
+    assert!(pkgs.contains(&("mas", "1663047912")));
+    assert!(pkgs.contains(&("brew", "postgresql@17")));
+    assert!(!pkgs.contains(&("brew", "gh")));
+    assert!(!pkgs.contains(&("mas", "1091189122")));
+    assert!(inv.processes.is_empty());
 }

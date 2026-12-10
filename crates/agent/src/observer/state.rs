@@ -27,7 +27,11 @@ use orbit_proto::{
 use sha2::{Digest, Sha256};
 
 use crate::executor::roles::{self, Settings, check};
-use crate::executor::{firewall, role};
+use crate::executor::{
+    firewall,
+    node_setup::{Files, fleet_root_ca},
+    role,
+};
 use orbit_agent_tools::agent_install::runtime;
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
@@ -87,6 +91,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         .collect();
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
+        fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
         reboot_required: crate::host_maintenance::reboot_required(
             std::env::consts::OS,
             Path::new("/var/run/reboot-required"),
@@ -95,6 +100,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         observed_at,
         roles,
         tools: tools(s, packages),
+        tool_names: BTreeMap::new(),
         settings: key.mark(&format!("{s:?}")),
         reserved: crate::executor::tools::reserved(s)
             .into_iter()
@@ -107,7 +113,6 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface()),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
-        metrics: None,
         instance_power: match instance_power(s) {
             Ok(power) => power,
             Err(error) => {
@@ -252,7 +257,6 @@ pub async fn run(
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
-    metrics: Arc<orbit_agent::node_metrics::Sampler>,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
@@ -276,7 +280,7 @@ pub async fn run(
             continue;
         }
         let (s, n, k) = (settings.clone(), node.clone(), key.clone());
-        let mut state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
+        let state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
@@ -295,13 +299,6 @@ pub async fn run(
         if !sender.due(&state, read_at) {
             continue;
         }
-        state.metrics = match super::node_metrics(&metrics, &settings).await {
-            Ok(sample) => Some(sample),
-            Err(error) => {
-                tracing::warn!(%error, "read node metrics");
-                None
-            }
-        };
         let payload = match serde_json::to_vec(&state) {
             Ok(payload) => payload,
             Err(err) => {

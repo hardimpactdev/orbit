@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::process::{Command, Output};
 
 use chrono::Utc;
-use orbit_proto::metrics::{ByteUsage, DiskUsage, Load, NodeMetrics, Pressure, Stall};
 use serde::{Deserialize, Serialize};
 
 /// Standard `PATH` including Apple Silicon and Intel Homebrew prefixes.
@@ -61,9 +60,27 @@ pub fn valid_brew_token(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('-')
+        && !name.contains("..")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.' | b'/'))
+}
+
+/// Positive numeric Mac App Store ID (e.g. `1091189122` for Bear); refuses `0` (TestFlight/dev).
+pub fn valid_mas_id(id: &str) -> bool {
+    (1..=20).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.bytes().any(|b| b != b'0')
+}
+
+/// Finds `program` in `BREW_PATH` and returns its full path when installed.
+pub fn find_program(program: &str) -> Option<String> {
+    BREW_PATH.split(':').find_map(|dir| {
+        let candidate = std::path::Path::new(dir).join(program);
+        candidate
+            .is_file()
+            .then(|| candidate.to_string_lossy().into_owned())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,10 +94,27 @@ pub struct HostMetricsSummary {
 pub struct ToolItem {
     pub name: String,
     pub kind: String,
+    /// Manager package key when different from display `name` (e.g. numeric App Store ID for `mas`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     pub current: String,
     pub latest: String,
     pub outdated: bool,
     pub needs_quit: bool,
+}
+
+impl ToolItem {
+    pub fn package_key(&self) -> &str {
+        self.package.as_deref().unwrap_or(&self.name)
+    }
+
+    pub fn manager(&self) -> &'static str {
+        match self.kind.as_str() {
+            "cask" => "brew-cask",
+            "mas" => "mas",
+            _ => "brew",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,58 +136,17 @@ pub fn os_version() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+struct ByteUsage {
+    used: u64,
+    total: u64,
+}
+
 pub fn host_metrics_summary() -> HostMetricsSummary {
     HostMetricsSummary {
         cpu_pct: cpu_usage_pct().unwrap_or(0),
         mem_pct: mem_usage().map_or(0, |m| pct(m.used, m.total)),
-        disk_pct: root_disk_usage().map_or(0, |d| pct(d.space.used, d.space.total)),
+        disk_pct: root_disk_usage().map_or(0, |d| pct(d.used, d.total)),
     }
-}
-
-pub fn node_metrics() -> NodeMetrics {
-    let memory = mem_usage().unwrap_or(ByteUsage { used: 0, total: 0 });
-    let disks = root_disk_usage().into_iter().collect();
-    let cpu = cpu_usage_pct().map(|p| f64::from(p) / 100.0);
-    let load = load_averages().unwrap_or(Load {
-        one: 0.0,
-        five: 0.0,
-        fifteen: 0.0,
-    });
-    NodeMetrics {
-        observed_at: Utc::now(),
-        cores: vec![cpu],
-        memory,
-        swap: ByteUsage { used: 0, total: 0 },
-        load,
-        uptime_seconds: system_uptime_secs().unwrap_or(0),
-        pressure: Pressure {
-            cpu: Stall { some_avg10: None },
-            memory: Stall { some_avg10: None },
-            io: Stall { some_avg10: None },
-        },
-        disks,
-        storage_pools: Vec::new(),
-        containers: Vec::new(),
-    }
-}
-
-pub fn load_averages() -> Option<Load> {
-    let mut cmd = Command::new("sysctl");
-    cmd.args(["-n", "vm.loadavg"]);
-    let raw = run_output(cmd).ok()?;
-    parse_loadavg(&raw)
-}
-
-pub fn parse_loadavg(raw: &str) -> Option<Load> {
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    let mut nums = trimmed
-        .split_whitespace()
-        .filter_map(|s| s.parse::<f64>().ok());
-    Some(Load {
-        one: nums.next()?,
-        five: nums.next()?,
-        fifteen: nums.next()?,
-    })
 }
 
 pub fn system_uptime_secs() -> Option<u64> {
@@ -178,7 +171,7 @@ fn pct(used: u64, total: u64) -> u8 {
     (((used as f64 / total as f64) * 100.0).round() as u8).min(100)
 }
 
-fn root_disk_usage() -> Option<DiskUsage> {
+fn root_disk_usage() -> Option<ByteUsage> {
     // On macOS APFS, user data lives on `/System/Volumes/Data` while `/` is the sealed OS snapshot.
     let target = if std::path::Path::new("/System/Volumes/Data").exists() {
         "/System/Volumes/Data"
@@ -188,10 +181,10 @@ fn root_disk_usage() -> Option<DiskUsage> {
     let mut cmd = Command::new("df");
     cmd.args(["-k", target]);
     let out = run_output(cmd).ok()?;
-    parse_df_k(&out, "/")
+    parse_df_k(&out)
 }
 
-pub fn parse_df_k(output: &str, mount: &str) -> Option<DiskUsage> {
+fn parse_df_k(output: &str) -> Option<ByteUsage> {
     let line = output.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() < 5 {
@@ -200,11 +193,7 @@ pub fn parse_df_k(output: &str, mount: &str) -> Option<DiskUsage> {
     let total = cols[1].parse::<u64>().ok()?.saturating_mul(1024);
     let avail = cols[3].parse::<u64>().ok()?.saturating_mul(1024);
     let used = total.saturating_sub(avail);
-    Some(DiskUsage {
-        mount: mount.into(),
-        filesystem: cols[0].into(),
-        space: ByteUsage { used, total },
-    })
+    Some(ByteUsage { used, total })
 }
 
 fn mem_usage() -> Option<ByteUsage> {
@@ -276,6 +265,8 @@ struct BrewFormulaInfo {
 #[derive(Deserialize)]
 struct BrewInstalledVersion {
     version: String,
+    #[serde(default)]
+    installed_on_request: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -306,7 +297,7 @@ struct BrewOutdatedEntry {
     current_version: String,
 }
 
-pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
+pub fn scan_brew_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
     let installed_json = run_output(user_command(
         primary_user,
         "brew",
@@ -318,6 +309,102 @@ pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
         &["outdated", "--json=v2"],
     ))?;
     parse_brew_tools(&installed_json, &outdated_json)
+}
+
+/// Scans Mac App Store apps via `mas` when installed; returns `Ok(None)` when `mas` is absent.
+pub fn scan_mas_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+    if find_program("mas").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_output(user_command(primary_user, "mas", &["list"]))?;
+    let outdated_out =
+        run_output(user_command(primary_user, "mas", &["outdated"])).unwrap_or_default();
+    Ok(Some(parse_mas_tools(&list_out, &outdated_out)))
+}
+
+/// Scans Homebrew (`formula`, `cask`) and Mac App Store (`mas`) tools together.
+pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
+    let mut items = scan_brew_tools(primary_user)?;
+    match scan_mas_tools(primary_user) {
+        Ok(Some(mas_items)) => items.extend(mas_items),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%err, "mas tool scan failed; keeping Homebrew inventory"),
+    }
+    items.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(items)
+}
+
+/// Parses `mas list` (`<id>  <name>  (<version>)`) and `mas outdated` (`<id>  <name>  (<cur> -> <new>)`).
+pub fn parse_mas_tools(list_output: &str, outdated_output: &str) -> Vec<ToolItem> {
+    let mut latest_by_id: BTreeMap<String, String> = BTreeMap::new();
+    for line in outdated_output.lines() {
+        let trimmed = line.trim();
+        let Some((id, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !valid_mas_id(id) {
+            continue;
+        }
+        let Some((_, parens)) = rest.rsplit_once('(') else {
+            continue;
+        };
+        let Some(inner) = parens.strip_suffix(')') else {
+            continue;
+        };
+        if let Some((_, new_ver)) = inner.split_once("->") {
+            let latest = new_ver.trim();
+            if !latest.is_empty() {
+                latest_by_id.insert(id.to_owned(), latest.to_owned());
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for line in list_output.lines() {
+        let trimmed = line.trim();
+        let Some((id, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !valid_mas_id(id) {
+            continue;
+        }
+        let Some((name_part, parens)) = rest.rsplit_once('(') else {
+            continue;
+        };
+        let Some(version_part) = parens.strip_suffix(')') else {
+            continue;
+        };
+        let name = name_part.trim();
+        let current = version_part.trim();
+        if name.is_empty() || current.is_empty() {
+            continue;
+        }
+        let latest = latest_by_id
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| current.to_owned());
+        let outdated = latest_by_id.contains_key(id);
+        items.push(ToolItem {
+            name: name.to_owned(),
+            kind: "mas".into(),
+            package: Some(id.to_owned()),
+            current: current.to_owned(),
+            latest,
+            outdated,
+            needs_quit: outdated,
+        });
+    }
+    items.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    items
 }
 
 pub fn parse_brew_tools(
@@ -333,6 +420,14 @@ pub fn parse_brew_tools(
 
     let mut items = Vec::with_capacity(info.formulae.len() + info.casks.len());
     for f in info.formulae {
+        // Only expose user-requested formulae, skipping transitive library dependencies.
+        let on_request = f
+            .installed
+            .iter()
+            .any(|i| i.installed_on_request.unwrap_or(true));
+        if !on_request {
+            continue;
+        }
         let current = f
             .installed
             .last()
@@ -349,6 +444,7 @@ pub fn parse_brew_tools(
             outdated: out_f.contains(f.name.as_str()),
             name: f.name,
             kind: "formula".into(),
+            package: None,
             current,
             latest,
             needs_quit: false,
@@ -366,6 +462,7 @@ pub fn parse_brew_tools(
         items.push(ToolItem {
             name: c.token,
             kind: "cask".into(),
+            package: None,
             current,
             latest,
             outdated: is_out,
@@ -376,20 +473,132 @@ pub fn parse_brew_tools(
     Ok(items)
 }
 
-/// Converts scanned Homebrew tools into the Gateway's `NodeState.tools` map (`brew`, `brew-cask`).
+/// Converts scanned macOS tools into the Gateway's `NodeState.tools` map (`brew`, `brew-cask`, `mas`).
 pub fn tools_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for item in items {
-        let mgr = if item.kind == "cask" {
-            "brew-cask"
-        } else {
-            "brew"
-        };
-        out.entry(mgr.into())
+        out.entry(item.manager().into())
             .or_default()
-            .insert(item.name.clone(), item.current.clone());
+            .insert(item.package_key().to_owned(), item.current.clone());
     }
     out
+}
+
+/// Human-readable display names for packages whose key differs from their display name (e.g. `mas`).
+pub fn tool_names_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for item in items {
+        let Some(pkg) = item.package.as_deref() else {
+            continue;
+        };
+        if pkg == item.name {
+            continue;
+        }
+        out.entry(item.manager().into())
+            .or_default()
+            .insert(pkg.to_owned(), item.name.clone());
+    }
+    out
+}
+
+/// Keeps only scanned tools that are explicitly adopted/managed in the Gateway.
+pub fn filter_managed_tools(
+    items: Vec<ToolItem>,
+    managed: &[orbit_proto::managed::Tool],
+) -> Vec<ToolItem> {
+    let by_key: std::collections::HashMap<(&str, &str), &orbit_proto::managed::Tool> = managed
+        .iter()
+        .map(|t| ((t.manager.as_str(), t.package.as_str()), t))
+        .collect();
+    items
+        .into_iter()
+        .filter_map(|mut item| {
+            let adopted = by_key.get(&(item.manager(), item.package_key()))?;
+            if let Some(display) = adopted.display_name.as_deref().filter(|s| !s.is_empty())
+                && item.name == item.package_key()
+            {
+                item.name = display.to_owned();
+            }
+            Some(item)
+        })
+        .collect()
+}
+
+/// Keeps only local services that correspond to a Gateway-managed Process on this node.
+pub fn filter_managed_processes(
+    items: Vec<ProcessItem>,
+    managed: &[orbit_proto::managed::Process],
+) -> Vec<ProcessItem> {
+    let names: HashSet<&str> = managed.iter().map(|p| p.name.as_str()).collect();
+    items
+        .into_iter()
+        .filter(|proc| names.contains(proc.name.as_str()) || names.contains(proc.label.as_str()))
+        .collect()
+}
+
+/// Resolves local upgrade targets strictly against Gateway-adopted tools.
+///
+/// Empty `targets` selects only outdated tools from `scanned_managed`. Named targets accept
+/// `<manager>:<package>` (`brew:`, `brew-cask:`, `mas:`) or a bare Homebrew package name, and
+/// fail if any requested target is not adopted.
+pub fn resolve_managed_upgrades(
+    targets: &[String],
+    scanned_managed: &[ToolItem],
+    managed: &[orbit_proto::managed::Tool],
+) -> Result<Vec<(String, String)>, String> {
+    if targets.is_empty() {
+        return Ok(scanned_managed
+            .iter()
+            .filter(|item| item.outdated)
+            .map(|item| (item.manager().to_owned(), item.package_key().to_owned()))
+            .collect());
+    }
+
+    let mut resolved: Vec<(String, String)> = Vec::with_capacity(targets.len());
+    for raw in targets {
+        let matched = if let Some((prefix, pkg)) = raw.split_once(':') {
+            let manager = match prefix {
+                "brew" | "formula" => "brew",
+                "brew-cask" | "cask" => "brew-cask",
+                "mas" => "mas",
+                other => return Err(format!("unsupported macOS tool manager: {other}")),
+            };
+            managed
+                .iter()
+                .find(|t| t.manager == manager && t.package == pkg)
+                .ok_or_else(|| format!("tool {raw} is not adopted; adopt it in Orbit first"))?
+        } else {
+            let mut matches = managed.iter().filter(|t| {
+                matches!(t.manager.as_str(), "brew" | "brew-cask") && t.package == *raw
+            });
+            let first = matches
+                .next()
+                .ok_or_else(|| format!("tool {raw} is not adopted; adopt it in Orbit first"))?;
+            if matches.next().is_some() {
+                return Err(format!(
+                    "ambiguous tool {raw}; specify brew:{raw} or brew-cask:{raw}"
+                ));
+            }
+            first
+        };
+        let key = (matched.manager.clone(), matched.package.clone());
+        if !resolved.contains(&key) {
+            resolved.push(key);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolves a local process label strictly against Gateway-managed Processes.
+pub fn resolve_managed_process<'a>(
+    label: &str,
+    managed: &'a [orbit_proto::managed::Process],
+) -> Result<&'a orbit_proto::managed::Process, String> {
+    let bare = label.strip_prefix("homebrew.mxcl.").unwrap_or(label);
+    managed
+        .iter()
+        .find(|p| p.name == label || p.name == bare)
+        .ok_or_else(|| format!("process {label} is not adopted by Orbit"))
 }
 
 pub fn scan_processes(primary_user: Option<&str>) -> Result<Vec<ProcessItem>, String> {
@@ -421,15 +630,73 @@ pub fn parse_brew_services(output: &str) -> Vec<ProcessItem> {
     procs
 }
 
-pub fn upgrade_tools(primary_user: Option<&str>, names: &[String]) -> Result<String, String> {
-    for name in names {
-        if !valid_brew_token(name) {
-            return Err(format!("invalid package name: {name}"));
-        }
+pub fn installed_tool_version(
+    primary_user: Option<&str>,
+    manager: &str,
+    package: &str,
+) -> Option<String> {
+    let items = match manager {
+        "brew" | "brew-cask" => scan_brew_tools(primary_user).ok()?,
+        "mas" => scan_mas_tools(primary_user).ok()??,
+        _ => return None,
+    };
+    let expected_kind = match manager {
+        "brew-cask" => "cask",
+        "mas" => "mas",
+        _ => "formula",
+    };
+    items
+        .into_iter()
+        .find(|item| item.kind == expected_kind && item.package_key() == package)
+        .map(|item| item.current)
+}
+
+/// Upgrades resolved adopted `(manager, package)` pairs individually.
+pub fn upgrade_managed_tools(
+    primary_user: Option<&str>,
+    targets: &[(String, String)],
+) -> Result<String, String> {
+    let mut outputs = Vec::with_capacity(targets.len());
+    for (manager, package) in targets {
+        outputs.push(upgrade_tool(primary_user, manager, package)?);
     }
-    let mut args = vec!["upgrade"];
-    args.extend(names.iter().map(String::as_str));
-    run_output(user_command(primary_user, "brew", &args))
+    Ok(outputs.join("\n"))
+}
+
+pub fn upgrade_tool(
+    primary_user: Option<&str>,
+    manager: &str,
+    package: &str,
+) -> Result<String, String> {
+    match manager {
+        "brew" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "brew",
+                &["upgrade", "--formula", package],
+            ))
+        }
+        "brew-cask" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "brew",
+                &["upgrade", "--cask", package],
+            ))
+        }
+        "mas" => {
+            if !valid_mas_id(package) {
+                return Err(format!("invalid mas app id: {package}"));
+            }
+            run_output(user_command(primary_user, "mas", &["upgrade", package]))
+        }
+        other => Err(format!("unsupported macOS tool manager: {other}")),
+    }
 }
 
 pub fn install_tool(
@@ -437,15 +704,35 @@ pub fn install_tool(
     manager: &str,
     package: &str,
 ) -> Result<String, String> {
-    if !valid_brew_token(package) {
-        return Err(format!("invalid package name: {package}"));
+    match manager {
+        "brew" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "brew",
+                &["install", "--formula", package],
+            ))
+        }
+        "brew-cask" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "brew",
+                &["install", "--cask", package],
+            ))
+        }
+        "mas" => {
+            if !valid_mas_id(package) {
+                return Err(format!("invalid mas app id: {package}"));
+            }
+            run_output(user_command(primary_user, "mas", &["install", package]))
+        }
+        other => Err(format!("unsupported macOS tool manager: {other}")),
     }
-    let args: Vec<&str> = match manager {
-        "brew" => vec!["install", "--formula", package],
-        "brew-cask" => vec!["install", "--cask", package],
-        other => return Err(format!("unsupported macOS tool manager: {other}")),
-    };
-    run_output(user_command(primary_user, "brew", &args))
 }
 
 pub fn remove_tool(
@@ -453,15 +740,48 @@ pub fn remove_tool(
     manager: &str,
     package: &str,
 ) -> Result<String, String> {
-    if !valid_brew_token(package) {
-        return Err(format!("invalid package name: {package}"));
+    match manager {
+        "brew" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            let out = run_output(user_command(
+                primary_user,
+                "brew",
+                &["uninstall", "--formula", package],
+            ))?;
+            // Clean up any transitive library dependencies no longer needed by other formulae.
+            let _ = run_output(user_command(primary_user, "brew", &["autoremove"]));
+            Ok(out)
+        }
+        "brew-cask" => {
+            if !valid_brew_token(package) {
+                return Err(format!("invalid package name: {package}"));
+            }
+            run_output(user_command(
+                primary_user,
+                "brew",
+                &["uninstall", "--cask", package],
+            ))
+        }
+        "mas" => {
+            if !valid_mas_id(package) {
+                return Err(format!("invalid mas app id: {package}"));
+            }
+            // `mas uninstall` requires root when moving App Store bundles out of /Applications.
+            let mut cmd = if is_root() {
+                let mut c = Command::new("mas");
+                c.env("PATH", BREW_PATH);
+                c.args(["uninstall", package]);
+                c
+            } else {
+                user_command(primary_user, "mas", &["uninstall", package])
+            };
+            let _ = &mut cmd;
+            run_output(cmd)
+        }
+        other => Err(format!("unsupported macOS tool manager: {other}")),
     }
-    let args: Vec<&str> = match manager {
-        "brew" => vec!["uninstall", "--formula", package],
-        "brew-cask" => vec!["uninstall", "--cask", package],
-        other => return Err(format!("unsupported macOS tool manager: {other}")),
-    };
-    run_output(user_command(primary_user, "brew", &args))
 }
 
 pub fn control_process(
@@ -515,4 +835,19 @@ pub fn local_hostname() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "mac".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_df_k;
+
+    #[test]
+    fn parses_root_disk_usage() {
+        let df = parse_df_k(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000 790 140 86% /System/Volumes/Data\n",
+        )
+        .unwrap();
+        assert_eq!(df.total, 1000 * 1024);
+        assert_eq!(df.used, 860 * 1024);
+    }
 }

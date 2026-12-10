@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/gateway/release-automation/enable"
 description: "Enable automatic Gateway releases."
 ---
 
-Enable automatic Gateway releases.
+Enable [automatic releases and fleet rollouts](/concepts/fleet-releases). A paused worker also needs a [resume](/api/gateway/auto-release-resume).
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/gateway/release-automation/enable"

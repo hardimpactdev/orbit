@@ -389,6 +389,7 @@ pub struct Hooks {
     pub restore_github_webhook_route: Option<RestoreGitHubWebhookRoute>,
     pub destroy_github_webhook_routes: Option<DestroyGitHubWebhookRoutes>,
     pub catchup_github_webhooks: Option<fn(AppState)>,
+    pub wake_fleet_rollout: Option<fn() -> BoxFuture<'static, ()>>,
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,

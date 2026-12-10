@@ -80,6 +80,11 @@ struct FlyoutView: View {
             state.startPolling()
             await state.refresh()
         }
+        .onChange(of: tab) { _, next in
+            if (next == .tools || next == .processes) && state.isOnline {
+                Task { await state.scanTools() }
+            }
+        }
     }
 
     // MARK: - "…" Toolbar Menu (matches OrbitFlyout.tsx)
@@ -88,11 +93,11 @@ struct FlyoutView: View {
     private var menuItems: some View {
         if tab == .tools {
             Button("Update All") {
-                requestUpdate(state.outdatedTools.map(\.name))
+                requestUpdate(state.outdatedTools.map(\.upgradeTarget))
             }
             .disabled(!state.daemonRunning || state.outdatedTools.isEmpty || state.isUpdating)
             Button("Check for Updates") {
-                Task { await state.scanTools() }
+                Task { await state.scanTools(manual: true) }
             }
             Divider()
         } else if tab == .overview {
@@ -125,7 +130,7 @@ struct FlyoutView: View {
             Divider()
         } else {
             Button("Check for Updates") {
-                Task { await state.scanTools() }
+                Task { await state.scanTools(manual: true) }
             }
             Divider()
         }
@@ -157,19 +162,18 @@ struct FlyoutView: View {
 
     @ViewBuilder
     private var overviewContent: some View {
-        // Resources row: equal spacing across all 4 stats (Status, CPU, Mem, Disk)
+        // Resources row: equal, airy spacing across all 4 stats (Status, CPU, Mem, Disk)
         HStack(spacing: 0) {
             statusStat
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("CPU", value: state.status?.metrics?.cpuPct ?? 0)
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("Mem", value: state.status?.metrics?.memPct ?? 0)
-            Spacer(minLength: 8)
+            Spacer(minLength: 12)
             meterRing("Disk", value: state.status?.metrics?.diskPct ?? 0)
         }
         .padding(.vertical, 12)
-        .padding(.leading, 15)
-        .padding(.trailing, 12)
+        .padding(.horizontal, 14)
 
         hairline
 
@@ -288,28 +292,28 @@ struct FlyoutView: View {
                 Text("Status")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.orbitSecondary)
-                ZStack(alignment: .leading) {
-                    Text("Connecting").opacity(0)
-                    Text(label).foregroundStyle(Color.orbitPrimary)
-                }
-                .font(.system(size: 13))
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.orbitPrimary)
+                    .lineLimit(1)
             }
+            .frame(minWidth: 38, alignment: .leading)
         }
     }
 
     private func meterRing(_ label: String, value: Int) -> some View {
         let high = value >= 85
         let color = high ? Color.orbitWarning : Color.orbitMeter
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             ZStack {
                 Circle()
-                    .stroke(Color.kitTile, lineWidth: 2.5)
+                    .stroke(Color.kitTile, lineWidth: 2.2)
                 Circle()
                     .trim(from: 0, to: CGFloat(min(max(value, 0), 100)) / 100.0)
-                    .stroke(color, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    .stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-            .frame(width: 21.5, height: 21.5)
+            .frame(width: 17.5, height: 17.5)
 
             VStack(alignment: .leading, spacing: 0) {
                 Text(label)
@@ -327,13 +331,19 @@ struct FlyoutView: View {
     @ViewBuilder
     private var toolsContent: some View {
         if state.tools.isEmpty {
-            emptyLine(state.daemonRunning ? "No Homebrew tools reported yet." : "Start the Orbit daemon to scan tools.")
+            if !state.daemonRunning {
+                emptyLine("Start the Orbit daemon to view tools.")
+            } else if !state.isOnline {
+                emptyLine("Connecting to Gateway…")
+            } else {
+                emptyLine("No adopted tools yet.")
+            }
         } else {
             if !state.outdatedTools.isEmpty {
                 sectionLabel("Updates", first: true)
                 ForEach(Array(state.outdatedTools.enumerated()), id: \.element.id) { idx, tool in
                     if idx > 0 { hairline }
-                    let busy = state.updatingTools.contains(tool.name)
+                    let busy = state.updatingTools.contains(tool.upgradeTarget)
                     rowItem(
                         leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
                         title: tool.name,
@@ -347,7 +357,7 @@ struct FlyoutView: View {
                                 help: "Update \(tool.name)",
                                 disabled: !state.daemonRunning
                             ) {
-                                requestUpdate([tool.name])
+                                requestUpdate([tool.upgradeTarget])
                             }
                         }
                     }
@@ -361,7 +371,7 @@ struct FlyoutView: View {
                     rowItem(
                         leading: { ToolIconTile(name: tool.name, kind: tool.kind) },
                         title: tool.name,
-                        detail: "\(tool.kind == "cask" ? "App" : "Formula") · \(tool.current)"
+                        detail: "\(tool.kindLabel) · \(tool.current)"
                     ) {
                         EmptyView()
                     }
@@ -375,7 +385,13 @@ struct FlyoutView: View {
     @ViewBuilder
     private var processesContent: some View {
         if state.processes.isEmpty {
-            emptyLine(state.daemonRunning ? "No managed services found." : "Start the Orbit daemon to view processes.")
+            if !state.daemonRunning {
+                emptyLine("Start the Orbit daemon to view processes.")
+            } else if !state.isOnline {
+                emptyLine("Connecting to Gateway…")
+            } else {
+                emptyLine("No adopted processes yet.")
+            }
         } else {
             let sorted = state.processes.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             ForEach(Array(sorted.enumerated()), id: \.element.id) { idx, proc in
@@ -516,13 +532,13 @@ struct FlyoutView: View {
 
     // MARK: - Row Primitives (exact `kit.tsx` metrics: 50 pt single-line row, 32 pt leading col)
 
-    private func requestUpdate(_ names: [String]) {
-        let quitNeeded = state.outdatedTools.filter { $0.needsQuit && names.contains($0.name) }
+    private func requestUpdate(_ targets: [String]) {
+        let quitNeeded = state.outdatedTools.filter { $0.needsQuit && targets.contains($0.upgradeTarget) }
         if !quitNeeded.isEmpty {
             confirmQuitApps = quitNeeded
-            pendingUpgradeNames = names
+            pendingUpgradeNames = targets
         } else {
-            Task { await state.upgrade(names: names) }
+            Task { await state.upgrade(names: targets) }
         }
     }
 

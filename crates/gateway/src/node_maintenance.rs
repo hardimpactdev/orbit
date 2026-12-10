@@ -306,7 +306,8 @@ async fn verify(
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, Utc::now()));
     let heartbeat = state.presence.online_heartbeat(&node.name);
-    let mut desired = converge::desired(node, &tools);
+    let fleet_root_ca = db::pki::root_certificate().await.map_err(db_err)?;
+    let mut desired = converge::desired(node, &tools, fleet_root_ca.as_deref());
     desired.runtimes = converge::runtimes_digest(node).await.map_err(db_err)?;
     let items = converge::items(
         &desired,

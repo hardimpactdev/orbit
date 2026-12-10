@@ -32,7 +32,7 @@ curl -sS -X POST "https://gateway.orbit/api/v1/github/app/install" \
 | `webhook_url` | no | omitted | Absolute `https://` URL (HTTPS only) where GitHub delivers App webhooks (typically `https://<gateway>/api/v1/github/webhook`). When set, the registration manifest includes `hook_attributes: { "url": webhook_url, "active": true }`. |
 
 - **Without an App (`step: "register"`)**: Generates a 64-character random `state`, stores only its SHA-256 digest with the registration details in SQLite (replacing any previous pending registration), and sets a 1-hour expiry. Returns `url: "{gateway_url}/api/v1/github/app/register?state={state}"`, `accounts: []`, `accounts_status: "unknown"`, and `observed_at: null`. Open `url` in a browser that can reach `gateway_url` to run [`github:app:register`](/api/github/app-register) and confirm on GitHub.
-- **With an App (`step: "install"`)**: Returns `url: "https://github.com/apps/{slug}/installations/new"` along with the recorded `accounts`, `accounts_status` (`unknown`, `current`, or `stale`), and `observed_at`. Open `url` in a browser to install the App on an account or adjust its repository selection, then call [`github:app:sync`](/api/github/app-sync) (or wait for an installation webhook) to update the stored list.
+- **With an App (`step: "install"`)**: Returns `url: "https://github.com/apps/{slug}/installations/new"` along with the recorded `accounts`, `accounts_status` (`unknown`, `current`, or `stale`), and `observed_at`. The Gateway also checks GitHub for updated webhook subscriptions. Open `url` in a browser to install the App on an account or adjust its repository selection, then call [`github:app:sync`](/api/github/app-sync) (or wait for an installation webhook) to update the stored list.
 
 ## Flow
 

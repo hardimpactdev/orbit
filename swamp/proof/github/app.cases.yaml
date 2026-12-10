@@ -141,6 +141,9 @@ cases:
                 json:
                   - {path: data.status, equals: pending}
                   - {path: data.webhook_configured, equals: false}
+                  - {path: data.events, equals: null}
+                  - {path: data.webhook_events_ok, equals: false}
+                  - {path: data.missing_events, equals: [push, check_suite, check_run, status, release]}
       - act:
           - api:
               method: GET

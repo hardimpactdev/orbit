@@ -35,14 +35,15 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
     state.node_states.record(
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             instance_power: Default::default(),
-            metrics: None,
             node: name.into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tools: map,
+            tool_names: BTreeMap::new(),
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,

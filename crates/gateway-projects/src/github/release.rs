@@ -57,16 +57,39 @@ impl Settings {
 
     /// The newest first-parent commit on main with a verified check result and an agent build.
     pub async fn latest_green_agent(&self, api: &str) -> Result<Option<String>> {
+        self.newer_green_agent(api, None).await
+    }
+
+    /// Finds the newest green agent build that advances the last rolled-out commit.
+    pub async fn newer_green_agent(
+        &self,
+        api: &str,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
         let source = &Source::open(self, api).await?;
         let commits = source.commits().await?;
         let builds = assets::Builds::open(self, api, source.token.clone()).await?;
-        let walk = release_candidates(&commits, "")?;
-        first_green(
-            walk.candidates,
-            |sha| builds.contains(Binary::Agent, sha),
-            |sha| async move { source.passed(&sha).await },
-        )
-        .await
+        let has_agent = |sha: &str| builds.contains(Binary::Agent, sha);
+        let passed = |sha: String| async move { source.passed(&sha).await };
+        if let Some(previous) = previous {
+            Ok(newest_green(
+                &commits,
+                previous,
+                &HashSet::new(),
+                has_agent,
+                passed,
+                |sha| async move { source.descends_from(&sha, previous).await },
+            )
+            .await?
+            .green)
+        } else {
+            first_green(
+                release_candidates(&commits, "")?.candidates,
+                has_agent,
+                passed,
+            )
+            .await
+        }
     }
 
     pub async fn manual_is_older(&self, api: &str, target: &str, current: &str) -> Result<bool> {

@@ -21,7 +21,11 @@ use orbit_proto::{ActionError, firewall::TransportPorts, is_role};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::{Context, role, roles};
+use super::{
+    Context,
+    node_setup::{Files, SetupError, SystemHost, fleet_root_ca::FleetRootCa},
+    role, roles,
+};
 use crate::observer::state::observe;
 
 #[derive(Deserialize)]
@@ -59,15 +63,19 @@ struct Params {
     /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
     #[serde(default)]
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
+    /// The public Fleet Root CA to install in the host trust store.
+    #[serde(default)]
+    fleet_root_ca: Option<String>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
-/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}}`.
+/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with(
         ctx,
         params,
         crate::host_maintenance::converge_unattended_upgrades,
+        |ca, prefix| ca.install(&Files::system(), &mut SystemHost, prefix),
         super::firewall::reconcile,
     )
 }
@@ -76,6 +84,7 @@ pub(super) fn converge_with(
     ctx: &Context,
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
+    install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
@@ -86,8 +95,17 @@ pub(super) fn converge_with(
         rs.validate()
             .map_err(|e| format!("invalid settings: {e}"))?;
     }
+    let fleet_root_ca = p
+        .fleet_root_ca
+        .as_deref()
+        .map(FleetRootCa::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let _lock = role::lock(&ctx.roles)?;
     configure_apt()?;
+    if let Some(ca) = &fleet_root_ca {
+        install_fleet_root_ca(ca, &ctx.roles.prefix).map_err(|e| e.to_string())?;
+    }
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?;
@@ -224,7 +242,7 @@ mod tests {
                 "transport_ports": {
                     "nats": nats, "agent_nats": agent, "realtime": realtime, "wireguard": wireguard,
                 },
-            }), || Ok(()), |roles, ports| kernel.configure(roles, ports)).unwrap()
+            }), || Ok(()), |_, _| unreachable!(), |roles, ports| kernel.configure(roles, ports)).unwrap()
         };
         run(4252, 4253, 4254, 51821);
         let before = kernel.ruleset();
@@ -285,7 +303,13 @@ mod tests {
     }
 
     fn converge_for_test(ctx: &Context, params: &Value) -> Result<Value, String> {
-        converge_with(ctx, params, || Ok(()), crate::executor::firewall::reconcile)
+        converge_with(
+            ctx,
+            params,
+            || Ok(()),
+            |_, _| unreachable!(),
+            crate::executor::firewall::reconcile,
+        )
     }
 
     #[test]

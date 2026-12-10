@@ -99,6 +99,26 @@ struct CreateParams {
     runtime: Option<instances::Selection>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeployOrigin {
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl DeployOrigin {
+    fn check_untracked(self, untracked: u32) -> Result<(), ActionError> {
+        if matches!(self, Self::Auto) && untracked > 0 {
+            return Err(ActionError::coded(
+                "deployment.checkout_dirty",
+                "the workspace has untracked files",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Params of `instance.deploy`.
 #[derive(Debug, Deserialize)]
 struct DeployParams {
@@ -112,6 +132,8 @@ struct DeployParams {
     /// The commit to deploy; none deploys the branch head.
     #[serde(default)]
     commit: Option<String>,
+    #[serde(default)]
+    origin: DeployOrigin,
     application: String,
     #[serde(default)]
     php_index: super::phpactor::Policy,
@@ -302,6 +324,7 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.source_token;
+    m.deploy_origin = p.origin;
     m.branch = Some(p.branch.clone());
     m.application = p.application;
     m.web = p.web;
@@ -395,6 +418,7 @@ struct Container<'a> {
     /// The GitHub App token the node fetches with, and at create the one the workspace gets.
     token: Option<String>,
     branch: Option<String>,
+    deploy_origin: DeployOrigin,
     source: Option<Source>,
     agent_home_files: Option<Vec<AgentHomeFile>>,
     seed_archive: Option<SeedArchive>,
@@ -442,6 +466,7 @@ impl<'a> Container<'a> {
             url,
             token: None,
             branch: None,
+            deploy_origin: DeployOrigin::Manual,
             source: None,
             agent_home_files: None,
             seed_archive: None,
@@ -459,6 +484,11 @@ impl<'a> Container<'a> {
             prefetched: None,
             runtime: None,
         }
+    }
+
+    fn worktree_state(&self) -> Result<WorktreeState, ActionError> {
+        let at = git_at(&self.project, &self.name)?;
+        read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))
     }
 
     /// Laravel's cached configuration in the application folder.
@@ -630,13 +660,14 @@ struct WorktreeTarget<'a> {
 ///    exclusive `flock` on `lock_file` (waiting up to `lock_wait_ms`) with `from_checkout` so any
 ///    tracked change or revision shift between inspection and checkout fails `deployment.checkout_dirty`.
 /// 3. Verifies the checked-out branch and commit read back as requested.
-/// 4. Cleans untracked non-ignored files through `orbit_git::checkout` (`clean: true, destructive: true`),
-///    keeping `.env` and ignored files intact, and returns the count of removed untracked entries.
+/// 4. Manual deploys clean untracked, non-ignored files and report how many were removed.
+///    Automatic deploys refuse untracked files and skip the clean.
 fn checkout_worktree(
     system: &orbit_git::NodeSystem,
     target: &WorktreeTarget<'_>,
     branch: &str,
     commit: &str,
+    origin: DeployOrigin,
 ) -> Result<u32, ActionError> {
     if let Some(parent) = std::path::Path::new(target.lock_file).parent() {
         std::fs::create_dir_all(parent)
@@ -649,6 +680,7 @@ fn checkout_worktree(
             "the workspace has tracked changes",
         ));
     }
+    origin.check_untracked(before.untracked)?;
     let Some(before_head) = before.workspace.head else {
         return Err(ActionError::coded(
             "deployment.branch_diverged",
@@ -694,7 +726,6 @@ fn checkout_worktree(
             ),
         ));
     }
-    // Untracked files Git does not ignore go, so the seed is clean; `.env` is excluded and ignored files stay.
     let after = read_worktree(system, target.worktree, target.at.as_ref())?;
     if after.workspace.branch.as_deref() != Some(branch)
         || after.workspace.head.as_deref() != Some(commit)
@@ -707,6 +738,11 @@ fn checkout_worktree(
             ),
         ));
     }
+    if matches!(origin, DeployOrigin::Auto) {
+        origin.check_untracked(after.untracked)?;
+        return Ok(0);
+    }
+    // Keep .env and ignored files when a manual deploy cleans the seed workspace.
     let clean_order =
         orbit_git::CheckoutInput::on_branch(target.worktree, branch, target.at.clone())
             .and_then(|input| {
@@ -1029,8 +1065,9 @@ impl Machine for Container<'_> {
     }
 
     fn workspace(&mut self) -> Result<Workspace, ActionError> {
-        let at = git_at(&self.project, &self.name)?;
-        Ok(read_worktree(&orbit_git::NodeSystem::new(), WORKSPACE, Some(&at))?.workspace)
+        let worktree = self.worktree_state()?;
+        self.deploy_origin.check_untracked(worktree.untracked)?;
+        Ok(worktree.workspace)
     }
 
     fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, ActionError> {
@@ -1089,7 +1126,7 @@ impl Machine for Container<'_> {
             lock_wait_ms: LOCK_WAIT_MS,
             at: Some(at),
         };
-        let removed = checkout_worktree(&system, &target, &branch, commit)?;
+        let removed = checkout_worktree(&system, &target, &branch, commit, self.deploy_origin)?;
         // A bounded geometric repack keeps the pack count low; `orbit_git` has no repack primitive, and it never fails the deploy.
         let _ = as_agent(
             &self.project,
@@ -1398,7 +1435,7 @@ fi
     }
 
     fn check(&mut self, commit: &str) -> Result<(), ActionError> {
-        let w = self.workspace()?;
+        let w = self.worktree_state()?.workspace;
         if w.branch.as_deref() != self.branch.as_deref() || w.head.as_deref() != Some(commit) {
             return Err(ActionError::coded(
                 "deployment.branch_changed",
@@ -1712,7 +1749,8 @@ mod tests {
                 lock_wait_ms: LOCK_WAIT_MS,
                 at: None,
             };
-            let removed = checkout_worktree(&system, &target, &self.branch, commit)?;
+            let removed =
+                checkout_worktree(&system, &target, &self.branch, commit, DeployOrigin::Manual)?;
             Ok(json!({"removed_count": removed, "repack": "ok"}))
         }
         fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, ActionError> {
@@ -1885,6 +1923,29 @@ mod tests {
     }
 
     #[test]
+    fn automatic_dev_checkout_preserves_untracked_files() {
+        let fx = git_fixture();
+        let work = PathBuf::from(&fx.worktree);
+        let untracked = work.join("local-notes.txt");
+        std::fs::write(&untracked, "keep my edits\n").expect("write local notes");
+        let target = WorktreeTarget {
+            worktree: &fx.worktree,
+            lock_file: &fx.checkout_lock,
+            lock_wait_ms: LOCK_WAIT_MS,
+            at: None,
+        };
+        let system = orbit_git::NodeSystem::new();
+        let refused = checkout_worktree(&system, &target, "main", &fx.c2, DeployOrigin::Auto)
+            .expect_err("automatic checkout must refuse untracked files");
+        assert_eq!(refused.code(), "deployment.checkout_dirty");
+        assert_eq!(
+            std::fs::read_to_string(&untracked).unwrap(),
+            "keep my edits\n"
+        );
+        assert_eq!(run_git(&work, &["rev-parse", "HEAD"]), fx.c1);
+    }
+
+    #[test]
     fn dirty_worktree_refuses_deploy_with_orbits_code_and_clean_preserves_env() {
         let fx = git_fixture();
         let snaps = Arc::new(Mutex::new(vec![format!("seed-{}", fx.c1)]));
@@ -1939,8 +2000,14 @@ mod tests {
             lock_wait_ms: LOCK_WAIT_MS,
             at: None,
         };
-        let err = checkout_worktree(&orbit_git::NodeSystem::new(), &target, "main", &fx.c2)
-            .expect_err("checkout_worktree dirty");
+        let err = checkout_worktree(
+            &orbit_git::NodeSystem::new(),
+            &target,
+            "main",
+            &fx.c2,
+            DeployOrigin::Manual,
+        )
+        .expect_err("checkout_worktree dirty");
         assert!(
             err.message().starts_with("deployment.checkout_dirty:"),
             "{err}"
@@ -2365,7 +2432,8 @@ mod tests {
                 lock_wait_ms: LOCK_WAIT_MS,
                 at: Some(at.clone()),
             };
-            let removed = checkout_worktree(&system, &target, "main", commit)?;
+            let removed =
+                checkout_worktree(&system, &target, "main", commit, DeployOrigin::Manual)?;
             Ok(json!({"commit": commit, "removed_count": removed}))
         };
 

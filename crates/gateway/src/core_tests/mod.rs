@@ -3,7 +3,6 @@
 mod core_encrypted_columns;
 mod core_nats_config;
 mod core_nats_websockets;
-mod core_node_metrics;
 mod core_node_params;
 mod core_operations;
 mod core_pki;

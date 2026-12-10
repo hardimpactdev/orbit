@@ -1,5 +1,5 @@
 # Metrics extension (Prometheus & Grafana stack, node exporters, service discovery,
-# Grafana auth check, web scrape relay, and Prometheus task-insights exposition).
+# Grafana auth check, and Prometheus task-insights exposition).
 command: metrics:status
 commands:
   - metrics:enable
@@ -10,7 +10,6 @@ commands:
   - metrics:exporter:disable
   - metrics:discovery
   - metrics:grafana:authorize
-  - metrics:scrape
   - metrics:task-insights
 chart: metrics/exporter-enable
 target: gateway
@@ -27,8 +26,8 @@ cases:
       - "GET /api/v1/metrics/discovery returns an empty target group array when unconfigured"
       - "GET /api/v1/metrics/grafana/authorize returns 204 for a caller with Gateway access"
       - "GET /api/v1/metrics/task-insights returns 200 Prometheus text exposition for a Gateway-authorized caller"
-      - "GET /api/v1/metrics/credentials, POST /api/v1/metrics/credentials/reset, and GET /api/v1/metrics/scrape/{node}/{source} refuse cleanly before stack deployment"
-    summary: Verify all Metrics read/auth/scrape endpoints in the unconfigured state.
+      - "GET /api/v1/metrics/credentials and POST /api/v1/metrics/credentials/reset refuse cleanly before stack deployment"
+    summary: Verify Metrics reads, Grafana authorization, and task insights before deployment.
     setup:
       - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
     act:
@@ -78,13 +77,6 @@ cases:
           expect:
             status: 409
             code: metrics.assignment_missing
-            request: none
-      - api:
-          method: GET
-          path: metrics/scrape/app-dev/caddy
-          expect:
-            status: 404
-            code: not_found
             request: none
     expect: []
 

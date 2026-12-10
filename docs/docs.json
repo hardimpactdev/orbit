@@ -70,6 +70,7 @@
             "pages": [
               "concepts/nodes-and-roles",
               "concepts/node-maintenance",
+              "concepts/fleet-releases",
               "concepts/projects-and-instances",
               "concepts/production-instances",
               "concepts/processes",
@@ -161,7 +162,7 @@
               "api/node/list",
               "api/node/add",
               "api/node/show",
-              "api/node/metrics",
+              "api/node/doctor",
               "api/node/update",
               "api/node/credentials",
               "api/node/remove",
@@ -475,8 +476,7 @@
               "api/metrics/credentials",
               "api/metrics/credentials-reset",
               "api/metrics/grafana-authorize",
-              "api/metrics/discovery",
-              "api/metrics/scrape"
+              "api/metrics/discovery"
             ]
           },
           {

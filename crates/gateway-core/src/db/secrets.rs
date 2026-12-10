@@ -389,6 +389,7 @@ mod tests {
                     &github_identity(),
                     "app-key-plain",
                     None,
+                    None,
                     chrono::Utc::now()
                 )
                 .await

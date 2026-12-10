@@ -2,10 +2,10 @@
 title: "node:converge"
 sidebarTitle: "node:converge"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/converge"
-description: "Bring a node's roles and Tools back to what Orbit expects, doing work only where the node differs."
+description: "Repair a node's roles, Tools, and host configuration where they differ from what Orbit expects."
 ---
 
-Use `node:converge` to repair a node: after a manual change, after an agent upgrade changed what a role installs, after you change a [Tool](/concepts/tools), or to retry a role that failed. Orbit compares the state the node last reported with what it should have and sends work only for the roles and Tools that differ. A node that already matches gets no work, and the Operation ends at once.
+Use `node:converge` to repair a node: after a manual change, after an agent upgrade changed what a role installs, after you change a [Tool](/concepts/tools), or to retry a role that failed. Orbit compares the state the node last reported with what it should have and sends work for roles, Tools, and host settings that need repair. A node that already matches gets no work, and the Operation ends at once.
 
 ```bash
 curl -X POST -H "Content-Type: application/json" \
@@ -19,11 +19,11 @@ To converge several nodes in one Operation, use `POST /api/v1/nodes/converge`. T
 
 ## Request body
 
-The body is optional. An empty body converges every assigned role and Tool.
+The body is optional. An empty body checks every assigned role, Tool, and managed host setting.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `roles` | array of role names | all assigned roles | Converge only these assigned roles, and no Tools. |
+| `roles` | array of role names | all assigned roles | Limit role work to the listed roles and skip Tools. Host checks still run. |
 | `full` | boolean | `false` | Run every role and Tool, even one the node reports as matching. |
 
 ## Converge several nodes
@@ -43,6 +43,8 @@ curl -X POST -H "Content-Type: application/json" \
 The Gateway holds every node or none: when another node lifecycle, role or converge Operation holds one of them, no node is converged (`409 operation.target_busy` ("Another Operation owns this target.")). The claim survives a Gateway stop and start. A node that fails does not stop the others. The Operation then fails, and its error lists each failed node, such as `web-2: role websocket: ...; web-3: node is offline`.
 
 ## How Orbit decides what to run
+
+When a Linux node's fresh report shows a missing or different Fleet Root CA, Orbit installs the Gateway's current CA in the system trust store. This applies to nodes with no assigned roles and to a converge scoped to selected roles. With `full: true`, Orbit also checks installation when the reported digest matches. The agent refreshes the trust store only when it needs to. See [node health and drift](/api/node/doctor) for what the Fleet Root CA check reports.
 
 Every node's agent reports its state at least every 30 seconds and right after each change. For each installed role, the report says whether the role was last applied with the steps the agent would run now and whether any of those steps drifted: a changed file, a stopped service, a service that runs from before its unit file or binary changed, a missing package, an Instance bridge missing `raw.dnsmasq=port=0`, a stale default profile `NO_PROXY`, a development container `app-dev` could not pin (`container address: <problem>`), or the container of an `active` database server that is down (`database server <slug> container running`; `database server containers` when Docker cannot be read). A converge of the `database` role starts each such container, on the binds it has. The converge sends the agent every database server on the node with its status, and the agent watches and starts only the `active` ones: never a server whose create failed. After converging roles, the agent re-syncs its netlink firewall table so any changed role ports or settings take effect immediately, and on Linux nodes stops and disables `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` so Orbit owns host `apt` updates (see [Linux `apt` ownership](/concepts/node-maintenance#linux-apt-ownership)). It also lists the installed packages per Tool Manager: the apt packages, the release Tools in place, and the agent's own version.
 
@@ -106,7 +108,7 @@ A node that needs work but is offline fails with `node is offline`. A role fails
 <Accordion title="Changes from Orbit">
 - Replaced Swamp, Ansible phases and SSH with one order over NATS JetStream to `orbit-agent`, carrying only the roles that differ (and running `node.role_converge` inside `node.converge` instead of a standalone `node:role:add --converge` run).
 - Replaced phase digests stored by the Gateway with the state the agent reports: the digest of each role's last successful apply, recorded on the node, and a drift check of its steps. Drift makes a role run again instead of failing an end check.
-- A node whose roles and Tools all match gets no request at all.
+- A node whose roles, Tools, and host settings all match gets no request at all.
 - Converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge` instead of one node at a time. It replaces `fleet:converge`.
 - Tools converge with the roles. The agent is a Tool, so a new agent version rolls out through converge: one node first, then the rest. Orbit's `fleet:rollout` is gone.
 - Removed `base`: `node:add` sets up the node's base layer (`node.setup`) when the node is added, and converge has no base phase.

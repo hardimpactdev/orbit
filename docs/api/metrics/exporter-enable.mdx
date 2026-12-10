@@ -5,7 +5,7 @@ openapi: "/openapi.json PUT /api/v1/metrics/exporters/{node}"
 description: "Enable Metrics exporters on a fleet node."
 ---
 
-Install the native `node_exporter` on an online Linux node. Orbit also runs cAdvisor when Docker is reachable. Exporters use the node's WireGuard address.
+Install the native `node_exporter` on an online Linux node's WireGuard address, on port `9100` by default. Orbit runs cAdvisor on port `19102` when Docker is reachable. When the Metrics stack is ready, Orbit configures a Caddy listener on port `19101` on host-mode nodes that serve Routes. Prometheus uses this listener to scrape Caddy and awake routed FrankenPHP Instances.
 
 ```bash
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
@@ -21,12 +21,12 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `mode` | string | `host` (default) manages the native service and optional cAdvisor. `external` registers an existing exporter. `docker` manages the legacy `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
+| `mode` | string | `host` (default) manages the native service and optional cAdvisor. `external` registers an existing exporter. `docker` manages `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
 | `port` | integer | Defaults to `9100` for `host` and `external`. Host mode reserves `19100`, `19101`, and `19102` for other Metrics listeners. Docker mode uses its fixed ports. |
 
 The Gateway probes the external exporter's `/metrics` endpoint before saving the selection. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
 
-Switching a Docker selection to host mode removes the legacy Docker `node_exporter` after the native service converges. Orbit keeps a running cAdvisor on Docker nodes. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
+Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. Orbit keeps a running cAdvisor on Docker nodes. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
 
 <div className="flow-at" data-chart="metrics/exporter-enable"></div>
 

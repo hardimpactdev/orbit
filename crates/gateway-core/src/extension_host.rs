@@ -11,9 +11,9 @@ use orbit_extension::{
     CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
-    Host, HostLock, HostResult, InstanceFacts, MetricsRead, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, WebMetrics, live::PendingEvent,
+    Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput,
+    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
+    RouteCreate, RouteFacts, Secret, StartProcess, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -840,36 +840,6 @@ impl<S: Resources> Host for GatewayHost<S> {
             rows.iter()
                 .map(|row| row.try_get(0).map_err(db_error))
                 .collect()
-        })
-    }
-
-    fn node_metrics<'a>(
-        &'a self,
-        node: &'a str,
-        read: MetricsRead,
-    ) -> BoxFuture<'a, HostResult<orbit_extension::NodeMetrics>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            crate::node_metrics::read(&self.state, node, read).await
-        })
-    }
-
-    fn web_metrics<'a>(
-        &'a self,
-        node: &'a str,
-        source: WebMetrics,
-    ) -> BoxFuture<'a, HostResult<String>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            crate::operations::call(&self.state, node, &source)
-                .await
-                .map_err(|_| {
-                    Refusal::new(
-                        503,
-                        "metrics.scrape_unavailable",
-                        "The web server metrics are unavailable.",
-                    )
-                })
         })
     }
 

@@ -37,7 +37,7 @@ use super::{
 use crate::{
     AppState,
     api::routes::mailpit,
-    converge::{Desired, MetTool, Plan, desired_tool, desired_tools, plan},
+    converge::{Desired, MetTool, Plan, agent_in_sync, desired_tool, desired_tools, plan},
     db::{self, Operation},
     locks::Claim,
 };
@@ -101,7 +101,7 @@ pub fn converge_runtimes<'a>(
             .collect();
         let scope = roles.clone();
         let target = Target::of(&n, Some(&scope));
-        let mut params = role_params(&target, &roles, false, &state.domain_suffix).await?;
+        let mut params = role_params(&target, &roles, false, &state.domain_suffix, None).await?;
         params["runtimes"] = json!(runtimes);
         let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
         if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
@@ -193,7 +193,13 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     };
     // Only the other agent changes wait for the first one.
     let agent_rollout = async {
-        let mut changes = agent_changes.into_iter();
+        let mut changes = agent_changes;
+        // A full converge can also schedule Tool checks for a binary already running.
+        // Prefer a node that actually needs a change before sending the rest.
+        if let Some(index) = changes.iter().position(|(_, p)| !p.agent_already_current) {
+            changes[..=index].rotate_right(1);
+        }
+        let mut changes = changes.into_iter();
         let Some(first) = changes.next() else {
             return Vec::new();
         };
@@ -266,6 +272,7 @@ struct Prepared {
     started: Instant,
     work: Plan,
     observed_at: Option<DateTime<Utc>>,
+    agent_already_current: bool,
 }
 
 /// A node's plan as the Operation's `plan` step records it.
@@ -273,6 +280,8 @@ struct Prepared {
 struct Stored {
     work: Plan,
     observed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    agent_already_current: bool,
 }
 
 /// The step that keeps the converge's plan: each node's work, before anything is sent.
@@ -294,6 +303,7 @@ async fn plans(
                         started: Instant::now(),
                         work: s.work,
                         observed_at: s.observed_at,
+                        agent_already_current: s.agent_already_current,
                     }),
                     Err(_) => prepare(state, target, full).await,
                 },
@@ -310,6 +320,7 @@ async fn plans(
             let stored = Stored {
                 work: p.work.clone(),
                 observed_at: p.observed_at,
+                agent_already_current: p.agent_already_current,
             };
             Some((t.node.clone(), serde_json::to_value(stored).ok()?))
         })
@@ -360,6 +371,7 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
+        fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     let heartbeat = state.presence.online_heartbeat(&target.node);
@@ -367,6 +379,7 @@ async fn prepare(
         started,
         work: plan(&desired, observed.as_ref(), heartbeat.as_ref(), full),
         observed_at: observed.as_ref().map(|s| s.observed_at),
+        agent_already_current: full && agent_in_sync(&desired, heartbeat.as_ref()),
     })
 }
 
@@ -381,6 +394,7 @@ async fn apply(
         started,
         work,
         observed_at,
+        ..
     } = p;
     let vpn_mode = if full {
         crate::vpn::PeerConverge::Full
@@ -445,8 +459,15 @@ async fn apply(
     let mut rebind = rebind;
     out["status"] = json!("converged");
     let mut role_outcomes = None;
-    if !work.roles.is_empty() || work.firewall || work.unattended_apt {
-        let params = role_params(target, &work.roles, full, &state.domain_suffix).await?;
+    if work.has_node_work() {
+        let params = role_params(
+            target,
+            &work.roles,
+            full,
+            &state.domain_suffix,
+            work.fleet_root_ca.as_deref(),
+        )
+        .await?;
         let res = send_order(
             state,
             &target.node,
@@ -536,11 +557,15 @@ pub(crate) async fn role_params(
     roles: &[String],
     full: bool,
     domain: &str,
+    fleet_root_ca: Option<&str>,
 ) -> Result<Value, String> {
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
     };
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    if let Some(pem) = fleet_root_ca {
+        params["fleet_root_ca"] = json!(pem);
+    }
     if let Some(pki) = node_pki(&node, domain).await? {
         params["pki"] = json!(pki);
     }

@@ -18,6 +18,7 @@ sequenceDiagram
   %%> What it carries:
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions, and a keyed digest of the agent settings
+  %%> - the SHA-256 of the Fleet Root CA PEM on Linux, or `missing` if its file is absent
   %%> When:
   %%> - after each action, when dpkg's status or a role mark changes (checked every 5 s), and at least every 30 s
   B-->>GW: Record node state<br/>KV watch · kept in memory
@@ -56,12 +57,13 @@ sequenceDiagram
   else admitted
     %% path: admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    Note over GW: Compare each node's state<br/>roles · Tools
+    Note over GW: Compare each node's state<br/>roles · Tools · host
     %%> What it does:
     %%> - a role matches when its last apply used its current steps and nothing has drifted
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when its heartbeat reports the desired runtime version and the confirmed binary digest
-    %%> - `full` runs every item. Without a node state report from the last 75 seconds, Orbit reapplies other Tools and roles.
+    %%> - compares the Fleet Root CA digest when the Gateway has a root and the node's fresh report includes the digest or `missing`
+    %%> - `full` runs every role and Tool and checks Fleet Root CA installation on nodes that report it. Without a node state report from the last 75 seconds, Orbit reapplies other Tools and roles.
     %% deviation: canary-first agent Tool rollout replaces fleet:rollout — agent is managed as a Tool
     opt the agent Tool differs on several nodes
       Note over GW: Converge one of them first<br/>wait for its new agent
@@ -77,6 +79,11 @@ sequenceDiagram
       %% path: converge
       GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order
+      opt Fleet Root CA differs or full requests a trust check
+        Note over N: Converge Fleet Root CA<br/>Linux system trust store
+        %%> - installs the Gateway's current Fleet Root CA PEM, including on nodes with no roles
+        %%> - skips the trust refresh when the file already matches and the system trusts it
+      end
       loop each role, in order
         Note over N: node.role_converge<br/>skip if in sync now
         %%> What it does:

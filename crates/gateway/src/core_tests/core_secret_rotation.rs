@@ -340,7 +340,7 @@ fn extension_key_rotation_covers_both_switch_states_and_rolls_back_on_bad_cipher
             .await
             .unwrap();
         assert!(
-            db::github::insert_app(&github_identity(), "app-key-plain", None, Utc::now())
+            db::github::insert_app(&github_identity(), "app-key-plain", None, None, Utc::now())
                 .await
                 .unwrap()
         );

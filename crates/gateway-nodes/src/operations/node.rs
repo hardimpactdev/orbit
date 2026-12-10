@@ -114,7 +114,8 @@ async fn add_node(
                 &target.login_user,
                 state.bootstrap.login_key(),
                 target.harden_ssh,
-            );
+            )
+            .await?;
             let out = send_action(state, &name, action::NODE_SETUP, params)
                 .await
                 .map_err(|e| e.map_message(|text| format!("node.setup: {text}")))?;
@@ -308,9 +309,18 @@ async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError>
     .map_err(|error| db_err(error).into())
 }
 
-/// The `node.setup` params: the login user must still hold the Gateway's key before root login closes.
-pub fn node_setup_params(login_user: &str, login_key: &str, harden_ssh: bool) -> Value {
-    json!({"login_user": login_user, "public_key": login_key, "harden_ssh": harden_ssh})
+/// Builds `node.setup` params with the Gateway's SSH login key and stored Fleet Root CA PEM.
+pub async fn node_setup_params(
+    login_user: &str,
+    login_key: &str,
+    harden_ssh: bool,
+) -> Result<Value, JobError> {
+    let mut params =
+        json!({"login_user": login_user, "public_key": login_key, "harden_ssh": harden_ssh});
+    if let Some(root) = db::pki::root().await.map_err(db_err)? {
+        params["fleet_root_ca"] = json!(root.certificate);
+    }
+    Ok(params)
 }
 
 /// node.role_add: the agent acknowledges `role.add`; the role becomes active, or failed.

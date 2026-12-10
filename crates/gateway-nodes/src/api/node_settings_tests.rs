@@ -323,16 +323,18 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         role_settings: rs.digest(),
         pki: None,
         runtimes: None,
+        fleet_root_ca: None,
         transport_ports: None,
     };
     let mut observed = orbit_proto::state::NodeState {
         apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
         reboot_required: false,
         wireguard_peer: None,
         instance_power: Default::default(),
-        metrics: None,
         node: "beast".into(),
         observed_at: Utc::now(),
+        tool_names: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
@@ -413,12 +415,13 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
     node("beast", &[]).await;
     let observed = orbit_proto::state::NodeState {
         apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
         reboot_required: true,
         wireguard_peer: None,
         instance_power: Default::default(),
-        metrics: None,
         node: "beast".into(),
         observed_at: Utc::now(),
+        tool_names: Default::default(),
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {

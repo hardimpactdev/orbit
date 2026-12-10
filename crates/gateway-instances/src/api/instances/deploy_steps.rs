@@ -55,16 +55,29 @@ pub fn routes(route: &mut crate::api::Api<'_>) {
     route.http_only("instance:deploy-step:destroy");
 }
 
-/// A production Instance that is cloning or active, with a branch: Orbit's "source-resolved or active".
+/// A production or development default Instance that is creating or active, with a deployment branch.
 pub(super) fn deployable(i: &Instance) -> Result<(), ApiError> {
-    if !i.is_production()
+    check_deployable(
+        i,
+        i.supports_deploy(),
+        "a production or development default Instance",
+    )
+}
+
+/// The deploy steps, deployment configuration and source endpoints apply to production releases.
+pub(super) fn production_deployable(i: &Instance) -> Result<(), ApiError> {
+    check_deployable(i, i.is_production(), "a production Instance")
+}
+
+fn check_deployable(i: &Instance, eligible: bool, required: &str) -> Result<(), ApiError> {
+    if !eligible
         || !matches!(i.status.as_str(), status::CREATING | status::ACTIVE)
         || i.deployment_branch().is_none()
     {
         return Err(ApiError::conflict(
             "deployment_config.unavailable",
             format!(
-                "instance {} is not a production Instance that is cloning or active with a branch",
+                "instance {} must be {required} in creating or active status with a deployment branch",
                 i.id
             ),
         ));
@@ -204,7 +217,7 @@ fn not_found(name: &str) -> ApiError {
 
 async fn list(Path(id): Path<String>) -> ApiResult {
     let i = find(&id).await?;
-    deployable(&i)?;
+    production_deployable(&i)?;
     Ok(data(sdb::deploy_steps(i.id).await?))
 }
 
@@ -214,7 +227,7 @@ async fn create(
 ) -> ApiResult<Response> {
     crate::api::transaction(async move || {
         let i = find(&id).await?;
-        deployable(&i)?;
+        production_deployable(&i)?;
         let Json(b) = body?;
         if !valid_name(&b.name) {
             return Err(ApiError::validation(
@@ -257,7 +270,7 @@ async fn update(
 ) -> ApiResult {
     crate::api::transaction(async move || {
         let i = find(&id).await?;
-        deployable(&i)?;
+        production_deployable(&i)?;
         let Json(b) = body?;
         let (before, after, new_phase) = (given(b.before), given(b.after), given(b.phase));
         if b.command.as_deref().is_none_or(str::is_empty)
@@ -318,7 +331,7 @@ async fn update(
 async fn destroy(Path((id, name)): Path<(String, String)>) -> ApiResult {
     crate::api::transaction(async move || {
         let i = find(&id).await?;
-        deployable(&i)?;
+        production_deployable(&i)?;
         let mut steps = sdb::deploy_steps(i.id).await?;
         let at = steps
             .iter()

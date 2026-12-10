@@ -119,7 +119,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "deployment_branch": i.deployment_branch,
         "selected_branch": i.branch,
         "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
-        "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
+        "auto_deploy": i.supports_deploy().then(|| auto_deploy::view(&i)),
         "power": i.power,
         "never_sleep": i.never_sleep,
         // The Instance's own minor overrides, and the minors it runs with: each override, else the Project's.
@@ -1060,8 +1060,7 @@ fn valid_commit(c: &str) -> bool {
     matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Starts instance.deploy of a Project's default, at `commit` or its branch's head. Manual only: Orbit's automatic
-/// policy comes later. Refuses another Instance, a default that is not active, and one another Operation holds.
+/// Starts a manual deploy of a production or development default Instance at `commit` or the branch head.
 async fn deploy(
     state: Inject<AppState>,
     Path(id): Path<String>,
@@ -1082,7 +1081,7 @@ async fn deploy(
     // The busy check and the record share one transaction, so two deploys cannot both pass the check.
     let (id, op) = crate::api::transaction(async || {
         let i = find(&id).await?;
-        if !i.is_default() && !i.is_production() {
+        if !i.supports_deploy() {
             return Err(ApiError::conflict(
                 "instance.deploy_unsupported",
                 "only a Project's default and production Instances deploy; other Instances copy the default's seed",
@@ -1102,12 +1101,7 @@ async fn deploy(
             ));
         }
         let manual = crate::db::deployments::origin::MANUAL;
-        let input = json!({"instance_id": i.id, "commit": commit, "origin": manual});
-        let op = if i.is_production() {
-            operations::record_queued_deploy(&i.node, input).await?
-        } else {
-            operations::record(&i.node, ops::DEPLOY, input).await?
-        };
+        let op = ops::record_deploy(&i, commit.as_deref(), manual).await?;
         Ok((i.id, op))
     })
     .await?;

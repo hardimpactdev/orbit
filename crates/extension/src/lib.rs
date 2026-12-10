@@ -16,7 +16,7 @@ pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
 pub use orbit_proto::instance::AgentHomeFile;
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, MetricsRead, NODE_EXPORTER_PORT, NodeMetrics,
+    ExporterConverged, NODE_EXPORTER_PORT,
 };
 pub mod live;
 mod rotation;
@@ -46,7 +46,7 @@ pub use host::{
     DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
     HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput, OperationStatus,
     PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate,
-    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, WebMetrics,
+    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 

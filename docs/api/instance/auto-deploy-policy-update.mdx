@@ -2,7 +2,7 @@
 title: "instance:auto-deploy:policy:update"
 sidebarTitle: "instance:auto-deploy:policy:update"
 openapi: "/openapi.json PUT /api/v1/instances/{instance}/auto-deploy/policy"
-description: "Set or clear the merge check that gates automatic deploys on a production Instance."
+description: "Set or clear the merge check that gates automatic deploys on a production or development default Instance."
 ---
 
 Sets the GitHub check run name (`merge_check`) whose passing result lets a commit deploy automatically, or clears it (`null`) so every new head on the deployment branch deploys. Contacts no node and starts no Operation.
@@ -23,17 +23,17 @@ Unknown fields are rejected with `422`.
 
 ## Behavior
 
-- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
-- **Gate check**: When `merge_check` is non-null, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`). During automatic deploys, every matching run of `merge_check` must come from `github-actions` and pass on that exact commit (`missing` counts as `pending`).
-- **Execution**: Saves `merge_check` without changing `auto_deploy.enabled` and returns HTTP `200 OK` with the Instance.
+- **Authentication**. Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Eligibility**. The Instance must be a production or development default Instance in `creating` or `active` status with a deployment branch (`409 deployment_config.unavailable`).
+- **Gate check**. When `merge_check` is non-null, the Project must use the GitHub App (`source_access: "github_app"`) with a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`). During automatic deploys, every matching run of `merge_check` must come from `github-actions` and pass on that exact commit (`missing` counts as `pending`).
+- **Execution**. Saves `merge_check` without changing `auto_deploy.enabled` and returns HTTP `200 OK` with the Instance.
 
 ## Flow
 
 <div className="flow-at" data-chart="instance/auto-deploy-policy-update"></div>
 
 <Accordion title="Changes from Orbit">
-- Accepts only `merge_check` in the request body instead of Swamp tick state fields (`history_version`, `route_operation_id`, `result`, `commit`, `head`, `pause`); the Gateway's own per-minute tick maintains tick state directly.
+- Accepts only `merge_check` in the request body instead of Swamp tick state fields (`history_version`, `route_operation_id`, `result`, `commit`, `head`, `pause`); the Gateway maintains evaluation state directly.
 - Validates that the Project uses the GitHub App on a `github.com/` repository when `merge_check` is non-null (`409 instance.auto_deploy_gate_unreadable`).
 </Accordion>
 
@@ -43,7 +43,7 @@ Unknown fields are rejected with `422`.
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
-| `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
+| `409` | `deployment_config.unavailable` | This endpoint requires a production or development default Instance in `creating` or `active` status with a deployment branch. |
 | `409` | `instance.auto_deploy_gate_unreadable` | `merge_check` is set, but the Project does not use the GitHub App on a `github.com/` repository. |
-| `422` | `validation.failed` | `"The request data is invalid."` — `merge_check` is missing, malformed, or the body holds unknown fields (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` The `error.details` fields identify missing or malformed values or unknown fields. |
 | `500` | `internal` | Internal database error. |

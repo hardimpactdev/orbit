@@ -74,7 +74,7 @@ pub struct Instance {
     pub deployment_branch: Option<String>,
     /// A production Instance's shared paths; `None` is the Project type's default.
     pub shared_paths: Option<Vec<String>>,
-    /// A production Instance's automatic deployment.
+    /// Automatic deployment policy and status.
     pub auto_deploy: AutoDeploy,
     /// `awake`, or `asleep` after instance:sleep until a wake.
     pub power: String,
@@ -86,7 +86,7 @@ pub struct Instance {
     pub bun_version: Option<String>,
 }
 
-/// Automatic deployment of a production Instance: on or off, the check run that gates a commit, the deployment history
+/// Automatic deployment policy for production and development default Instances. The deployment history
 /// row it resumed after (manual deploys and rollbacks after it pause it), and the last tick's result.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AutoDeploy {
@@ -97,9 +97,29 @@ pub struct AutoDeploy {
 }
 
 impl Instance {
-    /// The branch a production deploy takes: the override, else the branch the clone took.
+    /// The branch a deploy follows. Production can override the branch it was created from.
     pub fn deployment_branch(&self) -> Option<&str> {
-        self.deployment_branch.as_deref().or(self.branch.as_deref())
+        if self.is_production() {
+            self.deployment_branch.as_deref().or(self.branch.as_deref())
+        } else {
+            self.branch.as_deref()
+        }
+    }
+
+    /// Whether this type of Instance supports manual and automatic deployment.
+    pub fn supports_deploy(&self) -> bool {
+        self.is_production() || self.is_default()
+    }
+
+    /// The commit last deployed or checked out during default Instance creation.
+    pub fn deployed_commit(&self) -> Option<&str> {
+        if self.is_production() {
+            self.release_live.as_deref()
+        } else {
+            self.seed_commit
+                .as_deref()
+                .or(self.starting_commit.as_deref())
+        }
     }
 
     pub fn is_default(&self) -> bool {
@@ -587,14 +607,15 @@ pub async fn set_auto_deploy_state(id: i64, state: &Value, public_changed: bool)
     Ok(())
 }
 
-/// Active production Instances with automatic deployment on, in id order, without their environment.
+/// Active production and default Instances with automatic deployment on, in id order, without their environment.
 pub async fn auto_deploying() -> Result<Vec<Instance>> {
     let rows = sql(concat!(
         "SELECT ",
         columns!(),
-        " FROM instances WHERE kind = ?1 AND auto_deploy = 1 AND status = ?2 ORDER BY id"
+        " FROM instances WHERE (kind = ?1 OR name = ?2) AND auto_deploy = 1 AND status = ?3 ORDER BY id"
     ))?
     .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
     .bind(status::ACTIVE)
     .select()
     .await?;

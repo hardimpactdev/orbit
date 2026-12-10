@@ -32,14 +32,31 @@ pub struct MacContext {
 
 impl MacContext {
     pub fn build_node_state(&self) -> NodeState {
-        let scanned = host::scan_tools(self.primary_user.as_deref()).unwrap_or_default();
+        let user = self.primary_user.as_deref();
+        let mut items = Vec::new();
+        let mut tools: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        if let Ok(brew_items) = host::scan_brew_tools(user) {
+            tools.insert("brew".into(), BTreeMap::new());
+            tools.insert("brew-cask".into(), BTreeMap::new());
+            items.extend(brew_items);
+        }
+        if let Ok(Some(mas_items)) = host::scan_mas_tools(user) {
+            tools.insert("mas".into(), BTreeMap::new());
+            items.extend(mas_items);
+        }
+        for (mgr, pkgs) in host::tools_for_node_state(&items) {
+            tools.insert(mgr, pkgs);
+        }
+        let tool_names = host::tool_names_for_node_state(&items);
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             node: self.node.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
-            tools: host::tools_for_node_state(&scanned),
+            tools,
+            tool_names,
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
@@ -50,12 +67,11 @@ impl MacContext {
             firewall: None,
             wireguard_peer: None,
             instance_power: BTreeMap::new(),
-            metrics: Some(host::node_metrics()),
         }
     }
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.metrics`, `node.doctor`, `tool.scan`).
+/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
 }
@@ -67,26 +83,19 @@ impl MacRpcHandler {
 }
 
 impl rpc::Handler for MacRpcHandler {
-    async fn node_metrics(
-        &self,
-        _: rpc::SampleNodeMetrics,
-    ) -> Result<orbit_proto::metrics::NodeMetrics, String> {
-        tokio::task::spawn_blocking(host::node_metrics)
-            .await
-            .map_err(|_| "rpc.failed: metrics task panicked".to_owned())
-    }
-
     fn node_doctor(&self, _: rpc::NodeDoctor) -> Result<NodeState, String> {
         Ok(self.ctx.build_node_state())
     }
 
     fn tool_scan(&self, _: rpc::ToolScan) -> Result<ToolScanReply, String> {
-        let scanned = host::scan_tools(self.ctx.primary_user.as_deref())
-            .map_err(|err| format!("tool.scan_failed: {err}"))?;
-        let by_manager = host::tools_for_node_state(&scanned);
-        let mut managers = Vec::with_capacity(2);
+        let user = self.ctx.primary_user.as_deref();
+        let brew = host::scan_brew_tools(user).map_err(|err| format!("tool.scan_failed: {err}"))?;
+        let mas = host::scan_mas_tools(user).unwrap_or(None);
+        let by_brew = host::tools_for_node_state(&brew);
+
+        let mut managers = Vec::with_capacity(3);
         for name in ["brew", "brew-cask"] {
-            let packages: Vec<Value> = by_manager
+            let packages: Vec<Value> = by_brew
                 .get(name)
                 .into_iter()
                 .flat_map(|pkgs| pkgs.iter())
@@ -100,6 +109,38 @@ impl rpc::Handler for MacRpcHandler {
                 scan_state: ScanState::Complete,
                 facts,
             });
+        }
+        match mas {
+            Some(items) => {
+                let packages: Vec<Value> = items
+                    .into_iter()
+                    .map(|item| {
+                        json!({
+                            "name": item.package_key(),
+                            "display_name": item.name,
+                            "version": item.current,
+                        })
+                    })
+                    .collect();
+                let mut facts = Map::new();
+                facts.insert("scope".into(), json!("appstore"));
+                facts.insert("packages".into(), Value::Array(packages));
+                managers.push(ManagerScan {
+                    manager: "mas".into(),
+                    scan_state: ScanState::Complete,
+                    facts,
+                });
+            }
+            None => {
+                let mut facts = Map::new();
+                facts.insert("scope".into(), Value::Null);
+                facts.insert("packages".into(), Value::Array(Vec::new()));
+                managers.push(ManagerScan {
+                    manager: "mas".into(),
+                    scan_state: ScanState::NotObserved,
+                    facts,
+                });
+            }
         }
         Ok(ToolScanReply { managers })
     }
@@ -127,8 +168,84 @@ impl rpc::Handler for MacRpcHandler {
 
 #[derive(Deserialize)]
 struct ToolOrderParams {
+    #[serde(default)]
+    id: Option<i64>,
     manager: String,
     package: String,
+}
+
+#[derive(Deserialize)]
+struct ConvergeParams {
+    #[serde(default)]
+    tools: Vec<ToolOrderParams>,
+}
+
+fn supported_macos_manager(manager: &str) -> bool {
+    matches!(manager, "brew" | "brew-cask" | "mas")
+}
+
+fn apply_tool_write(
+    primary_user: Option<&str>,
+    p: &ToolOrderParams,
+    update: bool,
+) -> Result<Value, ActionError> {
+    if !supported_macos_manager(&p.manager) {
+        return Err(ActionError::coded(
+            "node.unsupported_platform",
+            format!("unsupported macOS tool manager: {}", p.manager),
+        ));
+    }
+    let before = host::installed_tool_version(primary_user, &p.manager, &p.package);
+    let res = if update || before.is_some() {
+        host::upgrade_tool(primary_user, &p.manager, &p.package)
+    } else {
+        host::install_tool(primary_user, &p.manager, &p.package)
+    };
+    res.map_err(|err| ActionError::coded("tool.manager_failed", err))?;
+    let after = host::installed_tool_version(primary_user, &p.manager, &p.package);
+    let outcome = if before.is_some() && before == after {
+        "unchanged"
+    } else {
+        "applied"
+    };
+    let mut out = json!({
+        "status": "installed",
+        "outcome": outcome,
+        "manager": p.manager,
+        "package": p.package,
+        "installed_version": after,
+    });
+    if let Some(id) = p.id {
+        out["id"] = json!(id);
+    }
+    Ok(out)
+}
+
+pub fn macos_tool_managers() -> Value {
+    let brew = host::find_program("brew");
+    let mas = host::find_program("mas");
+    json!({
+        "managers": [
+            {
+                "manager": "brew",
+                "state": if brew.is_some() { "active" } else { "uninstalled" },
+                "scope": brew,
+                "writes": true,
+            },
+            {
+                "manager": "brew-cask",
+                "state": if brew.is_some() { "active" } else { "uninstalled" },
+                "scope": brew,
+                "writes": true,
+            },
+            {
+                "manager": "mas",
+                "state": if mas.is_some() { "active" } else { "uninstalled" },
+                "scope": mas,
+                "writes": true,
+            },
+        ]
+    })
 }
 
 /// Dispatches one opened JetStream order on macOS.
@@ -144,27 +261,30 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 "platform": "macos",
             }),
         ),
+        action::TOOL_MANAGER_LIST => ActionResult::success(run_id, macos_tool_managers()),
         action::TOOL_INSTALL => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => {
-                match host::install_tool(ctx.primary_user.as_deref(), &p.manager, &p.package) {
-                    Ok(_) => ActionResult::success(
-                        run_id,
-                        json!({"status": "installed", "manager": p.manager, "package": p.package}),
-                    ),
-                    Err(err) => ActionResult::failure(
-                        run_id,
-                        ActionError::coded("tool.manager_failed", err),
-                    ),
-                }
-            }
+            Ok(p) => match apply_tool_write(ctx.primary_user.as_deref(), &p, false) {
+                Ok(out) => ActionResult::success(run_id, out),
+                Err(err) => ActionResult::failure(run_id, err),
+            },
             Err(err) => ActionResult::failure(
                 run_id,
                 ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
             ),
         },
         action::TOOL_UPDATE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
+            Ok(p) => match apply_tool_write(ctx.primary_user.as_deref(), &p, true) {
+                Ok(out) => ActionResult::success(run_id, out),
+                Err(err) => ActionResult::failure(run_id, err),
+            },
+            Err(err) => ActionResult::failure(
+                run_id,
+                ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
+            ),
+        },
+        action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
             Ok(p) => {
-                if !matches!(p.manager.as_str(), "brew" | "brew-cask") {
+                if !supported_macos_manager(&p.manager) {
                     return ActionResult::failure(
                         run_id,
                         ActionError::coded(
@@ -173,13 +293,10 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                         ),
                     );
                 }
-                match host::upgrade_tools(
-                    ctx.primary_user.as_deref(),
-                    std::slice::from_ref(&p.package),
-                ) {
+                match host::remove_tool(ctx.primary_user.as_deref(), &p.manager, &p.package) {
                     Ok(_) => ActionResult::success(
                         run_id,
-                        json!({"status": "installed", "manager": p.manager, "package": p.package}),
+                        json!({"status": "removed", "manager": p.manager, "package": p.package}),
                     ),
                     Err(err) => ActionResult::failure(
                         run_id,
@@ -192,19 +309,35 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
             ),
         },
-        action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => match host::remove_tool(ctx.primary_user.as_deref(), &p.manager, &p.package) {
-                Ok(_) => ActionResult::success(
-                    run_id,
-                    json!({"status": "removed", "manager": p.manager, "package": p.package}),
-                ),
-                Err(err) => {
-                    ActionResult::failure(run_id, ActionError::coded("tool.manager_failed", err))
+        action::TOOL_CONVERGE => match serde_json::from_value::<ConvergeParams>(params.clone()) {
+            Ok(p) => {
+                let mut results = Vec::with_capacity(p.tools.len());
+                for tool in &p.tools {
+                    match apply_tool_write(ctx.primary_user.as_deref(), tool, false) {
+                        Ok(out) => results.push(out),
+                        Err(err) => {
+                            let mut failed = json!({
+                                "status": "failed",
+                                "manager": tool.manager,
+                                "package": tool.package,
+                                "error_code": err.code(),
+                                "error": err.message(),
+                            });
+                            if let Some(id) = tool.id {
+                                failed["id"] = json!(id);
+                            }
+                            results.push(failed);
+                        }
+                    }
                 }
-            },
+                ActionResult::success(run_id, json!({"repositories": [], "tools": results}))
+            }
             Err(err) => ActionResult::failure(
                 run_id,
-                ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
+                ActionError::coded(
+                    "validation.failed",
+                    format!("invalid tool.converge params: {err}"),
+                ),
             ),
         },
         action::NODE_REMOVE => ActionResult::success(

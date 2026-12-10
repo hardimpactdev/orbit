@@ -17,12 +17,15 @@ pub const STATE_INTERVAL_SECS: u64 = 30;
 /// The Gateway trusts a state younger than this to skip work: two intervals and some slack.
 pub const STATE_FRESH_SECS: i64 = 75;
 
-/// What the agent observed on its node.
+/// What the agent observed on its node. Older reports may contain extra fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeState {
     /// Whether Linux unattended upgrade units are disabled and inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apt_auto_upgrades_disabled: Option<bool>,
+    /// SHA-256 of the installed Linux Fleet Root CA PEM bytes, or `missing` if no file can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_root_ca_sha256: Option<String>,
     /// Whether installed updates require a manual reboot.
     #[serde(default)]
     pub reboot_required: bool,
@@ -32,6 +35,9 @@ pub struct NodeState {
     pub roles: BTreeMap<String, RoleState>,
     /// Installed packages per Tool Manager: manager (`apt`) → package → version.
     pub tools: BTreeMap<String, BTreeMap<String, String>>,
+    /// Optional human-readable display names per manager (`mas` → `"1091189122"` → `"Bear"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_names: BTreeMap<String, BTreeMap<String, String>>,
     /// Keyed digest of the agent settings the role steps read (ports, names, proxy).
     pub settings: String,
     /// The apt packages no Tool may install, update, adopt or remove, each with the refusal's code:
@@ -63,9 +69,6 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
-    /// Resource usage recorded when the observer published this report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics: Option<crate::metrics::NodeMetrics>,
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -160,11 +163,13 @@ mod tests {
     fn state() -> NodeState {
         NodeState {
             apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
             reboot_required: false,
             wireguard_peer: None,
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
+            tool_names: BTreeMap::new(),
             tools: BTreeMap::from([(
                 "apt".into(),
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),
@@ -178,8 +183,28 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
-            metrics: None,
         }
+    }
+
+    #[test]
+    fn node_state_accepts_a_legacy_metrics_field() {
+        let state = state();
+        let mut report = serde_json::to_value(&state).unwrap();
+        report["metrics"] = serde_json::json!({"uptime_seconds": 3600, "cores": [0.25]});
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
+    }
+
+    #[test]
+    fn fleet_root_ca_observation_is_optional_in_node_state() {
+        let mut state = state();
+        let older = serde_json::to_value(&state).unwrap();
+        assert!(older.get("fleet_root_ca_sha256").is_none());
+        assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), state);
+
+        state.fleet_root_ca_sha256 = Some("missing".into());
+        let report = serde_json::to_value(&state).unwrap();
+        assert_eq!(report["fleet_root_ca_sha256"], "missing");
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
     }
 
     #[test]

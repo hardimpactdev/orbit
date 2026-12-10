@@ -9,13 +9,13 @@ pub mod wireguard;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::state::STATE_INTERVAL_SECS;
-use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc};
+use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc, subject};
 use tokio::sync::{Notify, watch};
 
 use crate::credentials;
@@ -93,6 +93,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let nats_connected = Arc::new(AtomicBool::new(false));
+    let nats_handle = Arc::new(RwLock::new(None));
+    let changed = Arc::new(Notify::new());
     let initial =
         (saved.node.is_some() && config::nats_key_path(&state_dir).exists()).then(|| saved.clone());
     let (enroll_tx, mut enroll_rx) = watch::channel(initial);
@@ -102,6 +104,8 @@ async fn run() -> anyhow::Result<()> {
         started_at,
         saved: Mutex::new(saved),
         nats_connected: nats_connected.clone(),
+        nats_handle: nats_handle.clone(),
+        changed: changed.clone(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg,
         enroll_tx,
@@ -153,7 +157,9 @@ async fn run() -> anyhow::Result<()> {
     let seal_public = seal.public();
 
     let flag = nats_connected.clone();
+    // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let client = async_nats::ConnectOptions::with_nkey(seed)
+        .custom_inbox_prefix(subject::inbox(&node))
         .name(format!("orbit-agent-{node}"))
         .retry_on_initial_connect()
         .event_callback(move |ev| {
@@ -175,12 +181,18 @@ async fn run() -> anyhow::Result<()> {
         client.connection_state() == async_nats::connection::State::Connected,
         Ordering::Relaxed,
     );
+    if let Ok(mut slot) = nats_handle.write() {
+        *slot = Some(ipc::NatsHandle {
+            client: client.clone(),
+            prefix: subject_prefix.clone(),
+            node: node.clone(),
+        });
+    }
     tracing::info!(node = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
 
     let js = async_nats::jetstream::new(client.clone());
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
-    let changed = Arc::new(Notify::new());
     let shutdown = Arc::new(Notify::new());
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
@@ -242,33 +254,59 @@ async fn run() -> anyhow::Result<()> {
         }
     });
 
-    let rpc_loop = tokio::spawn({
+    let _rpc_loop = tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
         let seal = Arc::clone(&seal);
         let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx)));
         async move {
-            if let Err(err) = rpc::serve(client, &prefix, &node, seal, handler).await {
-                tracing::error!(%err, "macOS RPC server stopped");
+            loop {
+                if let Err(err) = rpc::serve(
+                    client.clone(),
+                    &prefix,
+                    &node,
+                    Arc::clone(&seal),
+                    Arc::clone(&handler),
+                )
+                .await
+                {
+                    tracing::error!(%err, "macOS RPC server stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
     });
 
-    let orders_loop = tokio::spawn(nats::run_orders(
-        client.clone(),
-        subject_prefix,
-        Arc::clone(&seal),
-        Arc::clone(&ctx),
-        Arc::clone(&changed),
-        Arc::clone(&shutdown),
-    ));
+    let _orders_loop = tokio::spawn({
+        let client = client.clone();
+        let prefix = subject_prefix;
+        let seal = Arc::clone(&seal);
+        let ctx = Arc::clone(&ctx);
+        let changed = Arc::clone(&changed);
+        let shutdown = Arc::clone(&shutdown);
+        async move {
+            loop {
+                if let Err(err) = nats::run_orders(
+                    client.clone(),
+                    prefix.clone(),
+                    Arc::clone(&seal),
+                    Arc::clone(&ctx),
+                    Arc::clone(&changed),
+                    Arc::clone(&shutdown),
+                )
+                .await
+                {
+                    tracing::warn!(%err, "macOS order loop stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    });
 
     tokio::select! {
         _ = presence_loop => {}
         _ = state_loop => {}
-        _ = rpc_loop => {}
-        _ = orders_loop => {}
         _ = shutdown.notified() => tracing::info!("node removed; shutting down"),
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
@@ -282,7 +320,10 @@ mod tests {
     #[test]
     fn parses_brew_tools_and_services() {
         let installed = r#"{
-            "formulae": [{"name": "git", "installed": [{"version": "2.48.1"}], "versions": {"stable": "2.49.0"}}],
+            "formulae": [
+                {"name": "git", "installed": [{"version": "2.48.1", "installed_on_request": true}], "versions": {"stable": "2.49.0"}},
+                {"name": "libdep", "installed": [{"version": "1.0.0", "installed_on_request": false}], "versions": {"stable": "1.0.0"}}
+            ],
             "casks": [{"token": "ghostty", "installed": "1.1.2", "version": "1.1.3"}]
         }"#;
         let outdated = r#"{
@@ -295,6 +336,7 @@ mod tests {
         assert!(items[0].needs_quit);
         let map = host::tools_for_node_state(&items);
         assert_eq!(map["brew"]["git"], "2.48.1");
+        assert!(!map["brew"].contains_key("libdep"));
         assert_eq!(map["brew-cask"]["ghostty"], "1.1.2");
 
         let services = host::parse_brew_services(
@@ -306,18 +348,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_sysctl_loadavg_boottime_and_df() {
-        let load = host::parse_loadavg("{ 1.25 2.50 3.75 }\n").unwrap();
-        assert_eq!((load.one, load.five, load.fifteen), (1.25, 2.50, 3.75));
+    fn parses_mas_tools_and_skips_zero_ids() {
+        let list = "\
+1091189122  Bear                  (3.0.6)
+ 803453959  Slack                 (4.53.292)
+         0  Treadmill             (1.0)
+1663047912  Screens 5             (5.10.5)
+ 497799835  Xcode                 (27.2)
+";
+        let outdated = "\
+1091189122  Bear       (3.0.6    -> 3.0.7)
+1663047912  Screens 5  (5.10.5   -> 5.10.8)
+";
+        let items = host::parse_mas_tools(list, outdated);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].name, "Bear");
+        assert_eq!(items[0].package.as_deref(), Some("1091189122"));
+        assert_eq!(items[0].current, "3.0.6");
+        assert_eq!(items[0].latest, "3.0.7");
+        assert!(items[0].outdated);
+        assert!(items[0].needs_quit);
+
+        assert_eq!(items[1].name, "Screens 5");
+        assert_eq!(items[1].package.as_deref(), Some("1663047912"));
+        assert!(items[1].outdated);
+
+        assert_eq!(items[2].name, "Slack");
+        assert!(!items[2].outdated);
+        assert!(!items[2].needs_quit);
+
+        let map = host::tools_for_node_state(&items);
+        assert_eq!(map["mas"]["1091189122"], "3.0.6");
+        assert_eq!(map["mas"]["1663047912"], "5.10.5");
+        assert!(!map["mas"].contains_key("0"));
+        assert!(!host::valid_mas_id("0"));
+        assert!(!host::valid_mas_id("abc"));
+        assert!(host::valid_mas_id("1663047912"));
+    }
+
+    #[test]
+    fn parses_sysctl_boottime() {
         let boot = host::parse_boottime("{ sec = 1765350000, usec = 123456 } Thu Dec 10").unwrap();
         assert_eq!(boot, 1_765_350_000);
-        let df = host::parse_df_k(
-            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s5 1000 790 140 86% /System/Volumes/Data\n",
-            "/",
-        )
-        .unwrap();
-        assert_eq!(df.space.total, 1000 * 1024);
-        assert_eq!(df.space.used, 860 * 1024);
     }
 
     #[test]
@@ -331,6 +403,20 @@ mod tests {
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
         assert_eq!(ping.output["platform"], "macos");
+
+        let managers = nats::dispatch_order(
+            &ctx,
+            orbit_proto::action::TOOL_MANAGER_LIST,
+            &serde_json::json!({}),
+        );
+        assert!(managers.ok);
+        let names: Vec<&str> = managers.output["managers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["manager"].as_str())
+            .collect();
+        assert_eq!(names, vec!["brew", "brew-cask", "mas"]);
 
         let remove = nats::dispatch_order(
             &ctx,
@@ -377,5 +463,91 @@ mod tests {
         assert_eq!(list[0].name, "Home Orbit");
         assert_eq!(list[0].ip.as_deref(), Some("10.44.0.6"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_only_adopted_tools_and_processes_and_guards_actions() {
+        use orbit_proto::managed;
+
+        let scanned_tools = vec![
+            host::ToolItem {
+                name: "git".into(),
+                kind: "formula".into(),
+                package: None,
+                current: "2.48.0".into(),
+                latest: "2.49.0".into(),
+                outdated: true,
+                needs_quit: false,
+            },
+            host::ToolItem {
+                name: "ghostty".into(),
+                kind: "cask".into(),
+                package: None,
+                current: "1.3.0".into(),
+                latest: "1.4.0".into(),
+                outdated: true,
+                needs_quit: true,
+            },
+            host::ToolItem {
+                name: "Bear".into(),
+                kind: "mas".into(),
+                package: Some("1091189122".into()),
+                current: "3.0.6".into(),
+                latest: "3.0.7".into(),
+                outdated: true,
+                needs_quit: true,
+            },
+        ];
+        let adopted_tools = vec![
+            managed::Tool {
+                id: 1,
+                manager: "brew-cask".into(),
+                package: "ghostty".into(),
+                display_name: None,
+            },
+            managed::Tool {
+                id: 2,
+                manager: "mas".into(),
+                package: "1091189122".into(),
+                display_name: Some("Bear".into()),
+            },
+        ];
+
+        // Unadopted `git` is hidden from the Mac app and excluded from "Update All".
+        let visible = host::filter_managed_tools(scanned_tools, &adopted_tools);
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|t| t.name != "git"));
+
+        let all = host::resolve_managed_upgrades(&[], &visible, &adopted_tools).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("brew-cask".to_owned(), "ghostty".to_owned()),
+                ("mas".to_owned(), "1091189122".to_owned()),
+            ]
+        );
+
+        // Explicit upgrade of adopted tool succeeds; unadopted tool is refused.
+        let one = host::resolve_managed_upgrades(&["mas:1091189122".into()], &[], &adopted_tools)
+            .unwrap();
+        assert_eq!(one, vec![("mas".to_owned(), "1091189122".to_owned())]);
+        let refused =
+            host::resolve_managed_upgrades(&["git".into()], &[], &adopted_tools).unwrap_err();
+        assert!(refused.contains("not adopted"));
+
+        // Unadopted brew services are hidden and refused for start/stop/restart.
+        let scanned_procs = host::parse_brew_services(
+            "Name Status User File\ncaddy started nckrtl /tmp/c\ndnsmasq started nckrtl /tmp/d\n",
+        );
+        let adopted_procs = vec![managed::Process {
+            id: 9,
+            name: "caddy".into(),
+            runtime: "launchd".into(),
+        }];
+        let visible_procs = host::filter_managed_processes(scanned_procs, &adopted_procs);
+        assert_eq!(visible_procs.len(), 1);
+        assert_eq!(visible_procs[0].name, "caddy");
+        assert!(host::resolve_managed_process("homebrew.mxcl.caddy", &adopted_procs).is_ok());
+        assert!(host::resolve_managed_process("homebrew.mxcl.dnsmasq", &adopted_procs).is_err());
     }
 }

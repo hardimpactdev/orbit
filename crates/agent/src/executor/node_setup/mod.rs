@@ -5,7 +5,7 @@
 //! (`feat/gateway-rust-migration`), combined with Omega's root SSH hardening:
 //!
 //! 1. Validate request parameters (`login_user`, `public_key`, `harden_ssh`, optional `releases`,
-//!    `packages`, `dns_policy`).
+//!    `packages`, `dns_policy`, `fleet_root_ca`).
 //! 2. Verify `/etc/os-release` names Ubuntu on a supported codename (`resolute` by default) without
 //!    executing shell content.
 //! 3. Pre-flight account and sudoers path safety checks (refusing symlinks or unsafe paths before
@@ -13,7 +13,7 @@
 //! 4. Install Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`,
 //!    `openssh-client`, `sudo`, `wireguard`) under the role lock and WireGuard peer lock,
 //!    narrowly suspending and unconditionally restoring owned route-all DNS when package sources
-//!    do not resolve.
+//!    do not resolve. Install the Fleet Root CA in the host trust store when provided.
 //! 5. Ensure the login user's `.ssh`, `.orbit`, `authorized_keys`, and prefixed sudoers rule
 //!    (`/etc/sudoers.d/<prefix>-<user>`, validated by `visudo -cf`), preserving existing directory
 //!    modes and verifying sshd `StrictModes`.
@@ -21,6 +21,7 @@
 //!    (`PermitRootLogin no`) under `sshd.lock`, rolling back on validation or reload failure.
 
 mod account;
+pub(crate) mod fleet_root_ca;
 pub(crate) mod os_release;
 mod packages;
 mod sshd;
@@ -39,6 +40,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::Context;
+use fleet_root_ca::FleetRootCa;
 
 /// Orbit's base apt packages (`NodeBootstrapPackageCatalog::forNode`, without `ufw`: Orbit enforces firewall
 /// policy directly via netlink nftables in `orbit-firewall`).
@@ -281,6 +283,7 @@ pub struct Input {
     pub releases: Vec<String>,
     pub packages: Vec<String>,
     pub dns_policy: DnsPolicy,
+    fleet_root_ca: Option<FleetRootCa>,
 }
 
 fn valid_package_token(token: &str) -> bool {
@@ -348,6 +351,11 @@ impl Input {
                 .to_string());
             }
         };
+        let fleet_root_ca = match &params["fleet_root_ca"] {
+            Value::Null => None,
+            Value::String(pem) => Some(FleetRootCa::parse(pem).map_err(|e| e.to_string())?),
+            _ => return Err("params.fleet_root_ca must be a PEM string".into()),
+        };
         Ok(Self {
             login_user: login_user.to_owned(),
             public_key: public_key.to_owned(),
@@ -356,6 +364,7 @@ impl Input {
             releases,
             packages,
             dns_policy,
+            fleet_root_ca,
         })
     }
 }
@@ -395,6 +404,10 @@ pub fn run_setup(
         account::Presence::Optional,
     )?;
 
+    if let Some(ca) = &input.fleet_root_ca {
+        ca.preflight(files, &cfg.prefix)?;
+    }
+
     // 3. Base packages + narrowly suspended owned DNS (under role lock + WireGuard peer lock).
     let pkg_outcome = {
         let _role_lock = match &cfg.roles_lock {
@@ -418,7 +431,7 @@ pub fn run_setup(
             }
             None => None,
         };
-        packages::install_base_packages(
+        let outcome = packages::install_base_packages(
             files,
             host,
             recovery,
@@ -426,7 +439,11 @@ pub fn run_setup(
             &input.packages,
             input.dns_policy,
             cfg.peer_lock_wait,
-        )?
+        )?;
+        if let Some(ca) = &input.fleet_root_ca {
+            ca.install(files, host, &cfg.prefix)?;
+        }
+        outcome
     };
 
     // 4. Managed SSH account, `.orbit`, `authorized_keys`, sudoers rule, and StrictModes check.

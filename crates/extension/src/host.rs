@@ -4,14 +4,8 @@ use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::db::Connection;
-pub use orbit_proto::rpc::WebMetrics;
 
-use orbit_proto::{
-    HealthCheck,
-    docker::DockerStartup,
-    instance::AgentHomeFile,
-    metrics::{MetricsRead, NodeMetrics},
-};
+use orbit_proto::{HealthCheck, docker::DockerStartup, instance::AgentHomeFile};
 use uuid::Uuid;
 
 use crate::{
@@ -713,18 +707,6 @@ pub trait Host: Send + Sync + 'static {
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
     /// Awake, active web Instances whose metrics can be scraped on a node.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
-    /// Reads the resource sample recorded in node state or takes a new sample from the agent.
-    fn node_metrics<'a>(
-        &'a self,
-        node: &'a str,
-        read: MetricsRead,
-    ) -> BoxFuture<'a, HostResult<NodeMetrics>>;
-    /// Reads the Prometheus exposition of a managed web server on the node.
-    fn web_metrics<'a>(
-        &'a self,
-        node: &'a str,
-        source: WebMetrics,
-    ) -> BoxFuture<'a, HostResult<String>>;
     /// A Route by domain.
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;
     /// Creates a Route using the core Route family and returns its ID and Operation.

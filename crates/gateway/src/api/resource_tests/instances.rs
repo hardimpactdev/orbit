@@ -21,6 +21,69 @@ fn code(body: &Value) -> &str {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn dev_default_auto_deploy_policy_is_available_only_on_the_default(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let default = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let project_id = idb::get(default).await.unwrap().unwrap().project_id;
+    let feature = idb::insert(
+        &idb::NewInstance {
+            project_id,
+            node: "dev".into(),
+            name: "feat-shop".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: Some(default),
+            environment: Default::default(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id;
+    idb::set_status(feature, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+
+    let mut policy = Value::Null;
+    for (method, action, body, enabled) in [
+        (
+            Method::PUT,
+            "policy",
+            Some(json!({"merge_check": "Required checks"})),
+            false,
+        ),
+        (Method::POST, "enable", None, true),
+        (Method::POST, "disable", None, false),
+    ] {
+        let path = |id| format!("{I}/{id}/auto-deploy/{action}");
+        let (st, rejected) = call(&s, method.clone(), &path(feature), body.clone()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{rejected}");
+        assert_eq!(code(&rejected), "deployment_config.unavailable");
+        let (st, response) = call(&s, method, &path(default), body).await;
+        assert_eq!(st, StatusCode::OK, "{response}");
+        policy = response["data"]["auto_deploy"].clone();
+        assert_eq!(policy["enabled"], enabled);
+        assert_eq!(policy["merge_check"], "Required checks");
+    }
+    let (_, shown) = call(&s, Method::GET, &format!("{I}/{default}"), None).await;
+    assert_eq!(shown["data"]["auto_deploy"], policy);
+    let (_, shown) = call(&s, Method::GET, &format!("{I}/{feature}"), None).await;
+    assert_eq!(shown["data"]["auto_deploy"], Value::Null);
+    let (st, response) = call(
+        &s,
+        Method::GET,
+        &format!("{I}/{default}/deploy-steps"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{response}");
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_rollback_is_history_that_pauses_auto_deploy_and_blocks_the_rolled_away_commit(
     app: Application,
 ) {

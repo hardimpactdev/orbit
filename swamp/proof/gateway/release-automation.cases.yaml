@@ -13,7 +13,7 @@ cases:
   - id: controls-and-status-without-a-release
     batch: fresh-fleet
     exclusive: true
-    covers: [status, enable, disable, resume-refusal]
+    covers: [status, fleet-status, enable, disable, resume-refusal]
     summary: The clone can enable and disable native Gateway release automation and cannot resume without a pause.
     act:
       - mcp:
@@ -36,6 +36,9 @@ cases:
             json:
               - {path: data.enabled, equals: false}
               - {path: data.paused, equals: false}
+              - {path: data.fleet.last_rolled_out_gateway_sha, equals: null}
+              - {path: data.fleet.last_rolled_out_agent_sha, equals: null}
+              - {path: data.fleet.latest, equals: null}
       - api:
           method: POST
           path: gateway/release-automation/resume

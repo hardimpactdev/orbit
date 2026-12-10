@@ -1,7 +1,7 @@
-//! Automatic deployment of production Instances, driven by signed GitHub deliveries and local deadlines.
+//! Automatic deployment of production and default Instances, driven by signed GitHub deliveries and local deadlines.
 //! Without a webhook it runs every minute at second 30.
 //!
-//! For each active production Instance with automatic deployment on, the tick reads its deployment branch's head. With
+//! For each active Instance with automatic deployment on, the tick reads its deployment branch's head. With
 //! a `merge_check`, it walks the branch's first-parent history back to the live commit and takes the newest commit that
 //! descends from live, is not blocked and whose check passed; without one, the head. It then starts the same
 //! `instance.deploy` a caller starts, pinned to that commit, with the automatic origin.
@@ -164,6 +164,12 @@ impl History {
 
 /// A failure before any deploy step ran: the cause was the node or the network, not the commit.
 fn transient(d: &Deployment) -> bool {
+    if matches!(
+        d.error_code.as_deref(),
+        Some("deployment.checkout_dirty" | "deployment.branch_diverged")
+    ) {
+        return false;
+    }
     match d.failed_step.as_deref() {
         None => !matches!(
             d.error_code.as_deref(),
@@ -267,7 +273,7 @@ pub enum Decision {
     Rest(&'static str, Option<String>),
 }
 
-/// Orbit's production policy for one Instance whose live commit is `live`.
+/// Automatic deployment policy for an Instance whose deployed commit is `live`.
 pub fn decide(live: &str, facts: &Facts, h: &History, now: DateTime<Utc>) -> Decision {
     let head = facts.head.clone();
     if head == live {
@@ -484,7 +490,7 @@ fn same_policy(a: &Instance, b: &Instance) -> bool {
         && a.auto_deploy.resumed_after == b.auto_deploy.resumed_after
         && a.auto_deploy.merge_check == b.auto_deploy.merge_check
         && a.deployment_branch() == b.deployment_branch()
-        && a.release_live == b.release_live
+        && a.deployed_commit() == b.deployed_commit()
 }
 
 async fn store_and_notify(
@@ -611,7 +617,7 @@ async fn evaluate_instance(
     webhook_configured: bool,
     invalidate_gate: bool,
 ) -> Result<(), String> {
-    if !i.auto_deploy.enabled || !i.is_production() || i.status != idb::status::ACTIVE {
+    if !i.auto_deploy.enabled || !i.supports_deploy() || i.status != idb::status::ACTIVE {
         return Ok(());
     }
     let p = pdb::get_project_by_id(i.project_id)
@@ -643,7 +649,7 @@ async fn evaluate_instance(
         let mut next = result("paused", pause.commit.as_deref(), None);
         next["pause"] = pause.to_json();
         (next, None)
-    } else if let Some(live) = i.release_live.as_deref() {
+    } else if let Some(live) = i.deployed_commit() {
         if let Some(id) =
             state
                 .locks
@@ -654,7 +660,7 @@ async fn evaluate_instance(
                 .filter(|op| op.status.is_open())
         {
             let commit = ddb::commit_of(&id.to_string()).await.map_err(db_err)?;
-            let automatic = holder.input["origin"] == origin::AUTOMATIC;
+            let automatic = holder.input["origin"] == ops::automatic_deploy_origin(i);
             let name = if automatic { "deploying" } else { "busy" };
             let commit = commit
                 .as_deref()
@@ -748,6 +754,7 @@ async fn evaluate(
                 next["operation"] = json!(op.id);
                 next
             }
+            Err(("operation.target_busy", _)) => result("busy", Some(&commit), Some(&head)),
             Err((code, message)) => failure(code, &message, Some(&commit), Some(&head)),
         },
     }
@@ -777,7 +784,7 @@ async fn admit_checked(
                 "the Instance is gone".to_owned(),
             )));
         };
-        if !i.auto_deploy.enabled || !i.is_production() || i.status != idb::status::ACTIVE {
+        if !i.auto_deploy.enabled || !i.supports_deploy() || i.status != idb::status::ACTIVE {
             return Ok(Err((
                 "deployment.paused",
                 "automatic deployment is off".to_owned(),
@@ -816,19 +823,22 @@ async fn admit_checked(
                 "deployment evidence is no longer current".into(),
             )));
         }
-        let op = super::record_queued_deploy(
-            &i.node,
-            json!({"instance_id": id, "commit": commit, "origin": origin::AUTOMATIC}),
-        )
-        .await?;
-        Ok(Ok(op))
+        if i.is_default() && db::has_running_node_operation(&i.node).await? {
+            return Ok(Err((
+                "operation.target_busy",
+                format!("node {} is busy", i.node),
+            )));
+        }
+        let deploy_origin = ops::automatic_deploy_origin(&i);
+        let op = ops::record_deploy(&i, Some(commit), deploy_origin).await?;
+        Ok(Ok((op, deploy_origin)))
     })
     .await
     .map_err(internal)??;
-    let op = checked;
+    let (op, deploy_origin) = checked;
     let commit = commit.to_owned();
     super::run(state, op.clone(), move |s| {
-        ops::deploy(s, id, Some(commit), origin::AUTOMATIC.to_owned())
+        ops::deploy(s, id, Some(commit), deploy_origin.to_owned())
     });
     Ok(op)
 }
@@ -913,7 +923,7 @@ impl AutoDeployWake {
             return false;
         }
         let targets = self.take();
-        let configured = db::github::webhook_configured()
+        let configured = db::github::webhook_events_ready(db::github::AUTO_DEPLOY_EVENTS)
             .await
             .expect("test webhook mode");
         evaluate_targets(state, &targets, configured).await;
@@ -1079,17 +1089,21 @@ async fn evaluate_targets(state: &AppState, targets: &Pending, webhook_configure
 /// Checks once at startup, then waits for signals or the next due policy deadline.
 pub async fn run(state: AppState, wake: &AutoDeployWake) {
     let mut fallback = None;
-    let mut webhook_configured = true;
+
     let mut targets = Pending {
         all: true,
         ..Pending::default()
     };
     loop {
         let checked_at = Utc::now();
-        match db::github::webhook_configured().await {
-            Ok(configured) => webhook_configured = configured,
-            Err(_) => tracing::error!("auto-deploy: read GitHub webhook mode"),
-        }
+        let webhook_configured =
+            match db::github::webhook_events_ready(db::github::AUTO_DEPLOY_EVENTS).await {
+                Ok(configured) => configured,
+                Err(_) => {
+                    tracing::error!("auto-deploy: read GitHub webhook mode");
+                    false
+                }
+            };
         if webhook_configured {
             fallback = None;
         } else {
@@ -1269,6 +1283,18 @@ mod tests {
         d.failed_step = step.map(str::to_owned);
         d.error_code = Some(code.into());
         d
+    }
+
+    #[test]
+    fn checkout_refusals_block_the_commit_without_backoff() {
+        let rows = [
+            failed(1, 2, None, "deployment.checkout_dirty"),
+            failed(2, 3, Some("probe"), "deployment.branch_diverged"),
+        ];
+        let policy = history(&rows, 0);
+        assert_eq!(policy.blocked, BTreeSet::from([sha(2), sha(3)]));
+        assert!(policy.retry_at.is_empty());
+        assert!(policy.pause.is_none());
     }
 
     #[test]
