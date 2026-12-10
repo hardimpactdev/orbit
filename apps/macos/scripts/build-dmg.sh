@@ -52,6 +52,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
     <string>1</string>
     <key>LSUIElement</key>
     <true/>
+    <key>LSMultipleInstancesProhibited</key>
+    <true/>
 </dict>
 </plist>
 EOF
