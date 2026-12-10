@@ -37,5 +37,10 @@ let package = Package(
             dependencies: ["OrbitCore"],
             path: "Tests/OrbitCoreTests"
         ),
+        .testTarget(
+            name: "OrbitAppTests",
+            dependencies: ["OrbitApp"],
+            path: "Tests/OrbitAppTests"
+        ),
     ]
 )

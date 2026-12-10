@@ -3,6 +3,7 @@ import Foundation
 
 public enum AgentClientError: Error, LocalizedError, Sendable {
     case socketUnavailable(String)
+    case untrustedPeer(String)
     case ioFailed(String)
     case daemonError(String)
     case gatewayUnreachable(String)
@@ -12,6 +13,7 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .socketUnavailable(let path): "Orbit daemon socket not found at \(path)"
+        case .untrustedPeer(let msg): "Cannot verify Orbit daemon: \(msg)"
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
         case .gatewayUnreachable(let msg): "Can't reach gateway.orbit: \(msg)"
@@ -24,24 +26,17 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
 
 /// Pure-Swift client for `orbit-agent`'s local Unix socket IPC and `https://gateway.orbit/api/v1/nodes/whoami`.
 public struct AgentClient: Sendable {
-    public let socketPaths: [String]
+    static let daemonSocket = "/var/run/orbit-agent.sock"
+    private let socketPath: String
+    public var socketPaths: [String] { [socketPath] }
     public let gatewayBaseURL: URL
 
     public init(
         socketPath: String? = nil,
         gatewayBaseURL: URL? = nil
     ) {
-        if let socketPath {
-            self.socketPaths = [socketPath]
-        } else {
-            var candidates: [String] = []
-            if let env = ProcessInfo.processInfo.environment["ORBIT_IPC_SOCKET"], !env.isEmpty {
-                candidates.append(env)
-            }
-            candidates.append("/var/run/orbit-agent.sock")
-            candidates.append("/tmp/orbit-agent.sock")
-            self.socketPaths = candidates
-        }
+        let override = socketPath ?? ProcessInfo.processInfo.environment["ORBIT_IPC_SOCKET"]
+        self.socketPath = override.flatMap { $0.isEmpty ? nil : $0 } ?? Self.daemonSocket
         if let gatewayBaseURL {
             self.gatewayBaseURL = gatewayBaseURL
         } else if let env = ProcessInfo.processInfo.environment["ORBIT_GATEWAY_URL"],
@@ -156,15 +151,11 @@ public struct AgentClient: Sendable {
         )
     }
 
-    private func resolvedSocket() throws -> String {
-        for path in socketPaths where FileManager.default.fileExists(atPath: path) {
-            return path
-        }
-        throw AgentClientError.socketUnavailable(socketPaths.first ?? "/var/run/orbit-agent.sock")
+    static func trustsPeer(uid: uid_t, at path: String, currentUID: uid_t) -> Bool {
+        uid == 0 || (path != daemonSocket && uid == currentUID)
     }
 
     private func callRaw<T: Codable & Sendable>(method: String, params: [String: Any]) throws -> T {
-        let socketPath = try resolvedSocket()
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw AgentClientError.ioFailed("socket() failed")
@@ -193,14 +184,38 @@ public struct AgentClient: Sendable {
             throw AgentClientError.socketUnavailable(socketPath)
         }
 
+        var peerUid = uid_t.max
+        var peerGid = gid_t.max
+        guard Darwin.getpeereid(fd, &peerUid, &peerGid) == 0 else {
+            throw AgentClientError.untrustedPeer("cannot read peer credentials at \(socketPath)")
+        }
+        guard Self.trustsPeer(uid: peerUid, at: socketPath, currentUID: Darwin.geteuid()) else {
+            throw AgentClientError.untrustedPeer("unexpected uid \(peerUid) at \(socketPath)")
+        }
+
+        var enabled: Int32 = 1
+        var sendTimeout = timeval(tv_sec: 10, tv_usec: 0)
+        // Package scans and upgrades may take several minutes. Readiness probes should fail promptly.
+        var receiveTimeout = timeval(tv_sec: method.hasPrefix("tools.") ? 900 : (method == "status" ? 5 : 60), tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            throw AgentClientError.ioFailed("configure socket: \(String(cString: strerror(errno)))")
+        }
+
         let reqObj: [String: Any] = ["method": method, "params": params]
         var reqData = try JSONSerialization.data(withJSONObject: reqObj)
         reqData.append(0x0A)
         try reqData.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return }
-            let written = Darwin.write(fd, base, buf.count)
-            if written != buf.count {
-                throw AgentClientError.ioFailed("short write")
+            var offset = 0
+            while offset < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), buf.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else {
+                    throw AgentClientError.ioFailed("write: \(String(cString: strerror(errno)))")
+                }
+                offset += n
             }
         }
 
@@ -208,7 +223,13 @@ public struct AgentClient: Sendable {
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else {
+                throw AgentClientError.ioFailed("read: \(String(cString: strerror(errno)))")
+            }
+            guard n > 0 else {
+                throw AgentClientError.ioFailed("daemon closed the socket before replying")
+            }
             response.append(contentsOf: chunk[0 ..< n])
             if chunk[0 ..< n].contains(0x0A) { break }
         }

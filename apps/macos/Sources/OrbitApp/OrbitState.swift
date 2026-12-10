@@ -187,16 +187,59 @@ final class OrbitState {
         }
     }
 
+    /// Registration may return before launchd publishes the socket. Retry only connection failures.
+    func readyDaemon() async throws -> AgentStatus {
+        let service = SMAppService.daemon(plistName: daemonPlistName)
+        try Self.requireDaemonApproval(
+            status: { service.status },
+            register: { try service.register() },
+            openSettings: { SMAppService.openSystemSettingsLoginItems() }
+        )
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while true {
+            do {
+                return try await Task.detached { [client] in try client.status() }.value
+            } catch AgentClientError.socketUnavailable where ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    static func requireDaemonApproval(
+        status: () -> SMAppService.Status,
+        register: () throws -> Void,
+        openSettings: () -> Void
+    ) throws {
+        if status() == .notRegistered {
+            do {
+                try register()
+            } catch {
+                guard [.requiresApproval, .enabled].contains(status()) else { throw error }
+            }
+        }
+        switch status() {
+        case .enabled:
+            break
+        case .requiresApproval:
+            openSettings()
+            throw AgentClientError.daemonError("Allow Orbit in Login Items, then try again.")
+        default:
+            throw AgentClientError.daemonError("Orbit's background service is unavailable. Check that Orbit is installed in Applications.")
+        }
+    }
+
     func enrollAndStartDaemon() async throws {
-        // 1. Self-enroll with Gateway over WireGuard IP to obtain this Mac's per-node NATS nkey seed.
+        let daemon = try await readyDaemon()
+        if daemon.enrolled {
+            status = daemon
+            hasBeenEnrolled = true
+            showingOnboardingDone = true
+            return
+        }
         let enrolled = try await client.selfEnroll()
         whoami = enrolled.data
 
-        // 2. Register LaunchDaemon via SMAppService (native macOS approval).
-        let service = SMAppService.daemon(plistName: daemonPlistName)
-        try? service.register()
-
-        // 3. Hand config + one-time NATS seed to orbit-agent over local IPC (written mode 0600).
         let user = NSUserName()
         try await Task.detached { [client] in
             try client.enroll(who: enrolled.data, natsSeed: enrolled.credentials.natsSeed, primaryUser: user)
