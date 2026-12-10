@@ -53,6 +53,7 @@ mod project;
 mod read;
 mod shift;
 mod snapshot;
+mod trust;
 mod volume;
 
 #[cfg(test)]
@@ -113,6 +114,7 @@ pub use read::{
 pub use read::{Input as InstanceQuery, Readiness};
 pub use snapshot::snapshot_ensure;
 pub use snapshot::Input as SnapshotRequest;
+pub use trust::{certificate_fingerprint_pem, ServerInfo};
 pub use volume::volume_ensure;
 pub use volume::{
     Input as VolumeRequest, PeerTls, VolumeCopyScope, VolumePushRefresh,

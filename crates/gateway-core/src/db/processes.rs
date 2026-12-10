@@ -71,11 +71,11 @@ pub enum Owner {
     Instance(i64),
 }
 
-/// The node an Instance runs on, when the Instance exists.
+/// The node an Instance's Processes run on (`worker_node` when split, else `node`), when the Instance exists.
 pub async fn instance_node(instance_id: i64) -> Result<Option<String>> {
     Ok(crate::db::instances::get(instance_id)
         .await?
-        .map(|i| i.node))
+        .map(|i| i.effective_worker_node().to_owned()))
 }
 
 pub async fn get_process(id: i64) -> Result<Option<Process>> {

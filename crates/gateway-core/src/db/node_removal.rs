@@ -24,7 +24,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     let owns = async |query: &'static str| -> Result<bool> {
         Ok(sql(query)?.bind(node).scalar::<i64>().await?.unwrap_or(0) > 0)
     };
-    if owns("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1)").await? {
+    if owns("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1 OR worker_node = ?1)").await? {
         return Ok(Some(refusal(
             "node.has_instances",
             "The Node still owns Instances.",
@@ -127,7 +127,7 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
         _ => None,
     };
     if let Some(kind) = kind
-        && sql("SELECT EXISTS (SELECT 1 FROM instances WHERE node = ?1 AND kind = ?2)")?
+        && sql("SELECT EXISTS (SELECT 1 FROM instances WHERE (node = ?1 OR worker_node = ?1) AND kind = ?2)")?
             .bind(node)
             .bind(kind)
             .scalar::<i64>()

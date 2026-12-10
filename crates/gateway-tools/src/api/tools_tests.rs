@@ -957,6 +957,7 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         &db::instances::NewInstance {
             project_id: project,
             node: "n1".into(),
+            worker_node: None,
             name: "dev".into(),
             branch: Some("main".into()),
             root: None,
@@ -972,6 +973,7 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         &db::instances::NewInstance {
             project_id: project,
             node: "n1".into(),
+            worker_node: None,
             name: "prod-live".into(),
             branch: Some("main".into()),
             root: None,
@@ -1004,6 +1006,7 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         &db::instances::NewInstance {
             project_id: project,
             node: "n1".into(),
+            worker_node: None,
             name: "prod-pending".into(),
             branch: Some("main".into()),
             root: None,
@@ -1023,6 +1026,7 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         &db::instances::NewInstance {
             project_id: project,
             node: "n1".into(),
+            worker_node: None,
             name: "asleep".into(),
             branch: Some("main".into()),
             root: None,
@@ -1038,6 +1042,7 @@ async fn dependent_processes_are_live_ones_with_production_flavor(app: Applicati
         &db::instances::NewInstance {
             project_id: project,
             node: "n1".into(),
+            worker_node: None,
             name: "broken".into(),
             branch: Some("main".into()),
             root: None,

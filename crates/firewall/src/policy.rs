@@ -219,6 +219,17 @@ pub struct LanDatabase {
     pub port: std::num::NonZeroU16,
 }
 
+/// A peer Orbit node allowed to reach a host TCP port over a private IPv4 LAN (`/32` source).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct LanPeerPort {
+    /// Private IPv4 address of the peer node.
+    pub source: std::net::Ipv4Addr,
+    /// Host TCP destination port.
+    pub port: std::num::NonZeroU16,
+}
+
 /// Host-level firewall configuration rendered around operator rules in [`PolicyMode::Enforce`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostPolicy {
@@ -238,6 +249,9 @@ pub struct HostPolicy {
     pub role_ports: Vec<ServicePort>,
     /// TCP listeners reachable from the /24 of their LAN address.
     pub lan_databases: Vec<LanDatabase>,
+    /// Host TCP ports reachable from specific private IPv4 peer nodes (`/32`).
+    #[serde(default)]
+    pub lan_peers: Vec<LanPeerPort>,
 }
 
 impl HostPolicy {
@@ -259,6 +273,7 @@ impl HostPolicy {
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
             lan_databases: Vec::new(),
+            lan_peers: Vec::new(),
         }
     }
 
@@ -745,6 +760,16 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 let mut e = Vec::from(l4(svc.protocol.number()));
                 e.extend(port(&svc.port.to_string(), 2));
                 out.push(accept(format!("role-{}", svc.label), e));
+            }
+            for peer in host
+                .lan_peers
+                .iter()
+                .filter(|peer| peer.source.is_private())
+            {
+                let mut e = address(&peer.source.to_string());
+                e.extend(l4(Protocol::Tcp.number()));
+                e.extend(port(&peer.port.to_string(), 2));
+                out.push(accept("lan-peer".into(), e));
             }
         }
         "forward" => {

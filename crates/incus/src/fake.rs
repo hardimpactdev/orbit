@@ -393,6 +393,9 @@ fn answer(
                 let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
                 return FakeReply::sync(200, body, etag);
             }
+            if let Some(certs) = list_certificates(&state.docs, target) {
+                return FakeReply::sync(200, certs, None);
+            }
             if let Some(snapshots) = list_volume_snapshots(&state.docs, target) {
                 return FakeReply::sync(200, snapshots, None);
             }
@@ -446,6 +449,41 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
             operation,
             json!({"id": id, "class": "task", "status": "Running", "status_code": 103}),
         );
+    }
+    if collection == "/1.0/certificates" {
+        let Some(cert_pem) = body.get("certificate").and_then(Value::as_str) else {
+            return FakeReply::sync(400, json!({"error": "missing certificate"}), None);
+        };
+        let Ok(fingerprint) = crate::trust::certificate_fingerprint_pem(cert_pem) else {
+            return FakeReply::sync(400, json!({"error": "invalid certificate"}), None);
+        };
+        let key = format!("/1.0/certificates/{fingerprint}");
+        if state.docs.contains_key(&key) {
+            return FakeReply::sync(
+                409,
+                json!({"error": "Certificate already in trust store"}),
+                None,
+            );
+        }
+        let stored = json!({
+            "fingerprint": fingerprint,
+            "name": body.get("name").and_then(Value::as_str).unwrap_or(""),
+            "type": body.get("type").and_then(Value::as_str).unwrap_or("client"),
+            "restricted": body.get("restricted").and_then(Value::as_bool).unwrap_or(false),
+            "projects": body.get("projects").cloned().unwrap_or_else(|| json!([])),
+            "certificate": cert_pem,
+            "description": body.get("description").and_then(Value::as_str).unwrap_or(""),
+        });
+        state.docs.insert(
+            key,
+            Doc {
+                body: stored,
+                version: 1,
+                etag: true,
+                next_get: None,
+            },
+        );
+        return FakeReply::sync(200, Value::Null, None);
     }
     let Some(name) = body["name"].as_str() else {
         return FakeReply::sync(400, json!({"error": "no name"}), None);
@@ -565,6 +603,20 @@ fn write(
     };
     if if_match != Some(tag(doc.version).as_str()) {
         return FakeReply::sync(412, json!({"error": "etag"}), None);
+    }
+    if method == "PUT"
+        && target.starts_with("/1.0/certificates/")
+        && body
+            .get("type")
+            .and_then(Value::as_str)
+            .zip(doc.body.get("type").and_then(Value::as_str))
+            .is_some_and(|(next, prev)| next != prev)
+    {
+        return FakeReply::sync(
+            400,
+            json!({"error": "The certificate type cannot be changed"}),
+            None,
+        );
     }
     let version = doc.version + 1;
     let mut stored = doc.body.clone();
@@ -749,6 +801,31 @@ fn custom_volume_document(path: &str) -> bool {
         return false;
     };
     !pool.is_empty() && !after_pool.is_empty() && !after_pool.contains('/')
+}
+
+/// Lists stored certificate documents or URLs for `GET /1.0/certificates[?recursion=1]`.
+fn list_certificates(docs: &BTreeMap<String, Doc>, target: &str) -> Option<Value> {
+    let (path, query) = split_query(target);
+    if path != "/1.0/certificates" {
+        return None;
+    }
+    let recursion = query.is_some_and(|q| q.split('&').any(|part| part == "recursion=1"));
+    let prefix = "/1.0/certificates/";
+    let items: Vec<Value> = docs
+        .iter()
+        .filter_map(|(key, doc)| {
+            let segment = key.strip_prefix(prefix)?;
+            if segment.is_empty() || segment.contains(['/', '?']) {
+                return None;
+            }
+            if recursion {
+                Some(doc.body.clone())
+            } else {
+                Some(Value::String(key.clone()))
+            }
+        })
+        .collect();
+    Some(Value::Array(items))
 }
 
 /// Lists stored snapshot URLs for `GET /1.0/storage-pools/<pool>/volumes/custom/<vol>/snapshots`.

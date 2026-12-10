@@ -677,7 +677,16 @@ pub async fn admit(
         }
         Scope::Gateway | Scope::Conn(_) | Scope::Peer => None,
         Scope::Node(node) => db::get_node(node).await?.map(|n| n.name),
-        Scope::Instance(id) => db::instances::get(*id).await?.map(|i| i.node),
+        Scope::Instance(id) => {
+            if let Some(i) = db::instances::get(*id).await? {
+                let mut nodes = vec![i.node.as_str()];
+                if let Some(worker) = i.worker_node.as_deref() {
+                    nodes.push(worker);
+                }
+                return require_grants(consumer, &nodes).await;
+            }
+            None
+        }
     };
     match serving {
         Some(serving) => require_grants(consumer, &[&serving]).await,

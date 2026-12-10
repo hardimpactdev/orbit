@@ -173,7 +173,7 @@ impl Record<'_> {
         Some(match self {
             Self::Node(_) => "SELECT json_object('name', name) FROM nodes WHERE name = ?1",
             Self::Instance(_) => {
-                "SELECT json_object('id', id, 'name', name, 'project_id', project_id, 'node', node)
+                "SELECT json_object('id', id, 'name', name, 'project_id', project_id, 'node', node, 'worker_node', worker_node)
                  FROM instances WHERE id = ?1"
             }
             Self::Route(_) => {
@@ -184,7 +184,7 @@ impl Record<'_> {
                  FROM processes WHERE id = ?1"
             }
             Self::Schedule(_) => {
-                "SELECT json_object('id', s.id, 'name', s.name, 'node', COALESCE(s.node, i.node), 'instance_id', s.instance_id)
+                "SELECT json_object('id', s.id, 'name', s.name, 'node', COALESCE(s.node, i.worker_node, i.node), 'instance_id', s.instance_id)
                  FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
             }
             Self::Operation(_) | Self::Activity(_) => return None,
@@ -218,7 +218,7 @@ const NODE_SNAPSHOT: &str = "SELECT json_object(
 const INSTANCE_SNAPSHOT: &str = "SELECT json_object(
     'id', i.id, 'project_id', i.project_id,
     'project', COALESCE((SELECT slug FROM projects WHERE id = i.project_id), ''),
-    'node', i.node, 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
+    'node', i.node, 'worker_node', i.worker_node, 'name', i.name, 'status', i.status, 'branch', i.branch, 'domain', i.domain,
     'url', CASE WHEN i.domain IS NOT NULL THEN 'https://' || i.domain ELSE NULL END,
     'container', i.container, 'kind', i.kind, 'power', i.power, 'starting_commit', i.starting_commit,
     'created_at', i.created_at, 'updated_at', i.updated_at)
@@ -238,7 +238,7 @@ const PROCESS_SNAPSHOT: &str = "SELECT json_object(
     FROM processes p WHERE p.id = ?1";
 
 const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
-     'id', s.id, 'node', COALESCE(s.node, i.node),
+     'id', s.id, 'node', COALESCE(s.node, i.worker_node, i.node),
     'target_type', CASE WHEN s.node IS NULL THEN 'instance' ELSE 'node' END, 'target_id', s.instance_id,
     'instance_id', s.instance_id, 'working_directory', s.working_directory, 'user', s.user,
     'project_schedule_id', s.project_schedule_id, 'name', s.name, 'calendar', s.calendar,
@@ -459,6 +459,7 @@ struct StoredInstance {
     project_id: i64,
     project: String,
     node: String,
+    worker_node: Option<String>,
     name: String,
     status: String,
     branch: Option<String>,
@@ -633,6 +634,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "project": i.project,
                 "project_id": i.project_id,
                 "node": i.node,
+                "worker_node": i.worker_node,
                 "name": i.name,
                 "status": i.status,
                 "branch": i.branch,

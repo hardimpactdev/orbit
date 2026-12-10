@@ -234,7 +234,10 @@ async fn create(
             let i = schedule_instance(id).await?;
             require_active(&i)?;
             release_free(&i).await?;
-            (i.node, sdb::by_name(id, &b.name).await?)
+            (
+                i.effective_worker_node().to_owned(),
+                sdb::by_name(id, &b.name).await?,
+            )
         };
         let now = Utc::now();
         let s = match old {
@@ -406,7 +409,7 @@ async fn admit_placement(
             require_active(&i)?;
         }
         release_free(&i).await?;
-        Ok(i.node)
+        Ok(i.effective_worker_node().to_owned())
     } else {
         let node = schedule
             .node
@@ -537,7 +540,7 @@ async fn logs(
         }
         let production = i.is_production();
         (
-            i.node,
+            i.effective_worker_node().to_owned(),
             Some(id.unsigned_abs()),
             production,
             redact::values([&i.environment]),

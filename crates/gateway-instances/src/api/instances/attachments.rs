@@ -1280,6 +1280,7 @@ mod tests {
             &idb::NewInstance {
                 project_id: pid,
                 node: "dev".into(),
+                worker_node: None,
                 name: "default".into(),
                 branch: None,
                 root: None,

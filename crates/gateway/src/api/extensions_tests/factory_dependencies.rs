@@ -536,7 +536,7 @@ async fn live_nats_factory_instance_dependencies_round_trip_through_the_agent_rp
         let seal = Arc::new(orbit_proto::seal::SealKey::generate());
         db::record_seal_key(NODE, &seal.public()).await.unwrap();
         let instance = instances::insert(&instances::NewInstance {
-            project_id: project, node: NODE.into(), name: "work".into(), branch: Some("work".into()),
+            project_id: project, node: NODE.into(), worker_node: None, name: "work".into(), branch: Some("work".into()),
             root: None, domain: None, source_instance_id: None, environment: Default::default(),
         }, now).await.unwrap();
         let path = format!("/api/v1/instances/{}/dependencies", instance.id);
