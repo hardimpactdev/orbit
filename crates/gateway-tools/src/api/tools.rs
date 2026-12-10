@@ -138,19 +138,19 @@ fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
 
 /// Checks node eligibility (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
 /// (`tool.manager_unsupported`). `apt`, `release`, and `agent` run on Linux; `brew`, `brew-cask`,
-/// and `mas` run on macOS.
+/// `mas`, `composer`, and `bun` run on macOS.
 fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
     check_node_eligible(node)?;
     let supported = match manager {
         "apt" | "release" | tdb::AGENT_MANAGER => node.platform == "linux",
-        "brew" | "brew-cask" | "mas" => node.platform == "macos",
+        "brew" | "brew-cask" | "mas" | "composer" | "bun" => node.platform == "macos",
         _ => false,
     };
     if !supported {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask and mas run on macOS",
+                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask, mas, composer and bun run on macOS",
                 node.name, node.platform
             ),
         ));
@@ -324,7 +324,7 @@ fn check_pin(
     release: Option<&Release>,
 ) -> ApiResult<()> {
     match manager {
-        "apt" | "brew" | "brew-cask" | "mas" => {
+        "apt" | "brew" | "brew-cask" | "mas" | "composer" | "bun" => {
             if release.is_some() {
                 return Err(invalid(
                     "tool.package_invalid",
@@ -567,6 +567,14 @@ struct InstallBody {
 }
 
 fn valid_package_for_manager(manager: &str, package: &str) -> bool {
+    let lower_segment = |s: &str| {
+        !s.is_empty()
+            && !s.contains("..")
+            && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+    };
     match manager {
         "mas" => {
             (1..=20).contains(&package.len())
@@ -581,6 +589,28 @@ fn valid_package_for_manager(manager: &str, package: &str) -> bool {
                 && package.bytes().all(|b| {
                     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.' | b'/')
                 })
+        }
+        "composer" => {
+            let Some((vendor, name)) = package.split_once('/') else {
+                return false;
+            };
+            package.len() <= 128
+                && !name.contains('/')
+                && lower_segment(vendor)
+                && lower_segment(name)
+        }
+        "bun" => {
+            if package.is_empty() || package.len() > 128 || package.contains("..") {
+                return false;
+            }
+            if let Some(rest) = package.strip_prefix('@') {
+                let Some((scope, name)) = rest.split_once('/') else {
+                    return false;
+                };
+                !name.contains('/') && lower_segment(scope) && lower_segment(name)
+            } else {
+                !package.contains('/') && lower_segment(package)
+            }
         }
         _ => valid_package(package),
     }
@@ -896,10 +926,13 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         return Err(refuse("tool.core", "Orbit already owns the agent Tool"));
     }
     check_new(&node, &b.manager, &b.package)?;
-    if !matches!(b.manager.as_str(), "apt" | "brew" | "brew-cask" | "mas") {
+    if !matches!(
+        b.manager.as_str(),
+        "apt" | "brew" | "brew-cask" | "mas" | "composer" | "bun"
+    ) {
         return Err(refuse(
             "tool.adoption_unsupported",
-            "only apt, brew, brew-cask and mas packages can be adopted; install a release Tool",
+            "only apt, brew, brew-cask, mas, composer and bun packages can be adopted; install a release Tool",
         ));
     }
     check_pin(&b.manager, b.desired_version.as_deref(), None)?;

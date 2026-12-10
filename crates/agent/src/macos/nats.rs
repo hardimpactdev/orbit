@@ -44,6 +44,14 @@ impl MacContext {
             tools.insert("mas".into(), BTreeMap::new());
             items.extend(mas_items);
         }
+        if let Ok(Some(composer_items)) = host::scan_composer_tools(user) {
+            tools.insert("composer".into(), BTreeMap::new());
+            items.extend(composer_items);
+        }
+        if let Ok(Some(bun_items)) = host::scan_bun_tools(user) {
+            tools.insert("bun".into(), BTreeMap::new());
+            items.extend(bun_items);
+        }
         for (mgr, pkgs) in host::tools_for_node_state(&items) {
             tools.insert(mgr, pkgs);
         }
@@ -91,9 +99,11 @@ impl rpc::Handler for MacRpcHandler {
         let user = self.ctx.primary_user.as_deref();
         let brew = host::scan_brew_tools(user).map_err(|err| format!("tool.scan_failed: {err}"))?;
         let mas = host::scan_mas_tools(user).unwrap_or(None);
+        let composer = host::scan_composer_tools(user).unwrap_or(None);
+        let bun = host::scan_bun_tools(user).unwrap_or(None);
         let by_brew = host::tools_for_node_state(&brew);
 
-        let mut managers = Vec::with_capacity(3);
+        let mut managers = Vec::with_capacity(5);
         for name in ["brew", "brew-cask"] {
             let packages: Vec<Value> = by_brew
                 .get(name)
@@ -142,6 +152,39 @@ impl rpc::Handler for MacRpcHandler {
                 });
             }
         }
+        for (name, scope, scanned) in [("composer", "composer", composer), ("bun", "bun", bun)] {
+            match scanned {
+                Some(items) => {
+                    let packages: Vec<Value> = items
+                        .into_iter()
+                        .map(|item| {
+                            json!({
+                                "name": item.package_key(),
+                                "version": item.current,
+                            })
+                        })
+                        .collect();
+                    let mut facts = Map::new();
+                    facts.insert("scope".into(), json!(scope));
+                    facts.insert("packages".into(), Value::Array(packages));
+                    managers.push(ManagerScan {
+                        manager: name.into(),
+                        scan_state: ScanState::Complete,
+                        facts,
+                    });
+                }
+                None => {
+                    let mut facts = Map::new();
+                    facts.insert("scope".into(), Value::Null);
+                    facts.insert("packages".into(), Value::Array(Vec::new()));
+                    managers.push(ManagerScan {
+                        manager: name.into(),
+                        scan_state: ScanState::NotObserved,
+                        facts,
+                    });
+                }
+            }
+        }
         Ok(ToolScanReply { managers })
     }
 
@@ -181,7 +224,7 @@ struct ConvergeParams {
 }
 
 fn supported_macos_manager(manager: &str) -> bool {
-    matches!(manager, "brew" | "brew-cask" | "mas")
+    matches!(manager, "brew" | "brew-cask" | "mas" | "composer" | "bun")
 }
 
 fn apply_tool_write(
@@ -221,9 +264,11 @@ fn apply_tool_write(
     Ok(out)
 }
 
-pub fn macos_tool_managers() -> Value {
-    let brew = host::find_program("brew");
-    let mas = host::find_program("mas");
+pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
+    let brew = host::find_program_for_user(primary_user, "brew");
+    let mas = host::find_program_for_user(primary_user, "mas");
+    let composer = host::find_program_for_user(primary_user, "composer");
+    let bun = host::find_program_for_user(primary_user, "bun");
     json!({
         "managers": [
             {
@@ -244,6 +289,18 @@ pub fn macos_tool_managers() -> Value {
                 "scope": mas,
                 "writes": true,
             },
+            {
+                "manager": "composer",
+                "state": if composer.is_some() { "active" } else { "uninstalled" },
+                "scope": composer,
+                "writes": true,
+            },
+            {
+                "manager": "bun",
+                "state": if bun.is_some() { "active" } else { "uninstalled" },
+                "scope": bun,
+                "writes": true,
+            },
         ]
     })
 }
@@ -261,7 +318,9 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 "platform": "macos",
             }),
         ),
-        action::TOOL_MANAGER_LIST => ActionResult::success(run_id, macos_tool_managers()),
+        action::TOOL_MANAGER_LIST => {
+            ActionResult::success(run_id, macos_tool_managers(ctx.primary_user.as_deref()))
+        }
         action::TOOL_INSTALL => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
             Ok(p) => match apply_tool_write(ctx.primary_user.as_deref(), &p, false) {
                 Ok(out) => ActionResult::success(run_id, out),

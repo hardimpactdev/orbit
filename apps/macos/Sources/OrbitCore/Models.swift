@@ -76,6 +76,8 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
         switch kind {
         case "mas": "mas:\(package ?? name)"
         case "cask": "brew-cask:\(package ?? name)"
+        case "composer": "composer:\(package ?? name)"
+        case "bun": "bun:\(package ?? name)"
         default: "brew:\(package ?? name)"
         }
     }
@@ -84,6 +86,8 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
         switch kind {
         case "mas": "App Store"
         case "cask": "App"
+        case "composer": "Composer"
+        case "bun": "Bun"
         default: "Formula"
         }
     }

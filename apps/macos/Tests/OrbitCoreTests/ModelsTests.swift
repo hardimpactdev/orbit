@@ -48,4 +48,18 @@ import Testing
     """
     let formula = try JSONDecoder().decode(ToolItem.self, from: Data(formulaJson.utf8))
     #expect(formula.upgradeTarget == "brew:ripgrep")
+
+    let composerJson = """
+    {"name":"laravel/pint","kind":"composer","current":"1.27.0","latest":"1.28.0","outdated":true,"needs_quit":false}
+    """
+    let composer = try JSONDecoder().decode(ToolItem.self, from: Data(composerJson.utf8))
+    #expect(composer.upgradeTarget == "composer:laravel/pint")
+    #expect(composer.kindLabel == "Composer")
+
+    let bunJson = """
+    {"name":"@google/gemini-cli","kind":"bun","current":"0.40.1","latest":"0.73.0","outdated":true,"needs_quit":false}
+    """
+    let bun = try JSONDecoder().decode(ToolItem.self, from: Data(bunJson.utf8))
+    #expect(bun.upgradeTarget == "bun:@google/gemini-cli")
+    #expect(bun.kindLabel == "Bun")
 }

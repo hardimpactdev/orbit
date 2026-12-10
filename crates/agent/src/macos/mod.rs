@@ -416,7 +416,7 @@ mod tests {
             .iter()
             .filter_map(|m| m["manager"].as_str())
             .collect();
-        assert_eq!(names, vec!["brew", "brew-cask", "mas"]);
+        assert_eq!(names, vec!["brew", "brew-cask", "mas", "composer", "bun"]);
 
         let remove = nats::dispatch_order(
             &ctx,
@@ -549,5 +549,49 @@ mod tests {
         assert_eq!(visible_procs[0].name, "caddy");
         assert!(host::resolve_managed_process("homebrew.mxcl.caddy", &adopted_procs).is_ok());
         assert!(host::resolve_managed_process("homebrew.mxcl.dnsmasq", &adopted_procs).is_err());
+    }
+
+    #[test]
+    fn parses_composer_and_bun_tools() {
+        let comp_show = r#"{"installed":[{"name":"humbug/box","version":"4.6.10"},{"name":"laravel/pint","version":"1.27.0"}]}"#;
+        let comp_out =
+            r#"{"installed":[{"name":"humbug/box","version":"4.6.10","latest":"4.7.1"}]}"#;
+        let comp = host::parse_composer_tools(comp_show, comp_out).unwrap();
+        assert_eq!(comp.len(), 2);
+        assert_eq!(comp[0].name, "humbug/box");
+        assert_eq!(comp[0].kind, "composer");
+        assert!(comp[0].outdated);
+        assert_eq!(comp[0].latest, "4.7.1");
+        assert!(!comp[1].outdated);
+
+        let bun_ls = "\
+/Users/nckrtl/.bun/install/global node_modules (205)
+├── @google/gemini-cli@0.40.1
+└── ralph-tui@0.8.0
+";
+        let bun_out = "\
+bun outdated v1.4.0 (34cbb9a40)
+|--------------------------------------------------|
+| Package            | Current | Update  | Latest  |
+|--------------------|---------|---------|---------|
+| @google/gemini-cli | 0.40.1  | 0.40.1  | 0.73.0  |
+|--------------------------------------------------|
+";
+        let bun = host::parse_bun_tools(bun_ls, bun_out);
+        assert_eq!(bun.len(), 2);
+        assert_eq!(bun[0].name, "@google/gemini-cli");
+        assert_eq!(bun[0].kind, "bun");
+        assert!(bun[0].outdated);
+        assert_eq!(bun[0].latest, "0.73.0");
+        assert_eq!(bun[1].name, "ralph-tui");
+        assert!(!bun[1].outdated);
+
+        assert!(host::valid_composer_package("laravel/pint"));
+        assert!(!host::valid_composer_package("pint"));
+        assert!(!host::valid_composer_package("../bad/pkg"));
+        assert!(host::valid_bun_package("@google/gemini-cli"));
+        assert!(host::valid_bun_package("ralph-tui"));
+        assert!(!host::valid_bun_package("-bad"));
+        assert!(!host::valid_bun_package("@bad"));
     }
 }
