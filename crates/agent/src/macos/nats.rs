@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::{config, host};
+use super::{config, host, metrics};
 use crate::credentials;
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
@@ -409,6 +409,17 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 ),
             ),
         },
+        action::METRICS_EXPORTER_CONVERGE | action::METRICS_EXPORTER_REMOVE => {
+            let result = if kind == action::METRICS_EXPORTER_CONVERGE {
+                metrics::converge(ctx, params)
+            } else {
+                metrics::remove(params)
+            };
+            match result {
+                Ok(data) => ActionResult::success(run_id, data),
+                Err(err) => ActionResult::failure(run_id, err),
+            }
+        }
         action::NODE_REMOVE => ActionResult::success(
             run_id,
             json!({

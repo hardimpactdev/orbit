@@ -5,11 +5,13 @@ openapi: "/openapi.json PUT /api/v1/metrics/exporters/{node}"
 description: "Enable Metrics exporters on a fleet node."
 ---
 
-Install the native `node_exporter` on an online Linux node's WireGuard address, on port `9100` by default. Orbit runs cAdvisor on port `19102` when Docker is reachable. When the Metrics stack is ready, Orbit configures a Caddy listener on port `19101` on host-mode nodes that serve Routes. Prometheus uses this listener to scrape Caddy and awake routed FrankenPHP Instances.
+Install the native `node_exporter` on an online Linux or macOS node's WireGuard address, on port `9100` by default. On Linux, Orbit runs a systemd service and adds cAdvisor on port `19102` when Docker is reachable. When the Metrics stack is ready, Orbit configures a Caddy listener on port `19101` on host-mode nodes that serve Routes. Prometheus uses this listener to scrape Caddy and awake routed FrankenPHP Instances.
 
 ```bash
 curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/beast"
 ```
+
+On macOS, Orbit installs `node_exporter` through Homebrew and runs it under launchd with `KeepAlive` and a five-second restart throttle. When the Metrics stack is ready, a self-enrolled macOS node without an existing exporter selection gets host mode on its first agent check-in.
 
 To register an existing exporter, send `"mode": "external"`. Set `port` if it listens on a port other than `9100`.
 
@@ -21,10 +23,10 @@ curl -s -X PUT "$GATEWAY/api/v1/metrics/exporters/mini" \
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `mode` | string | `host` (default) manages the native service and optional cAdvisor. `external` registers an existing exporter. `docker` manages `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
+| `mode` | string | `host` (default) manages the native service, with optional cAdvisor on Linux. `external` registers an existing exporter. `docker` manages Linux `node_exporter` and cAdvisor Processes on ports `19100` and `19102`. |
 | `port` | integer | Defaults to `9100` for `host` and `external`. Host mode reserves `19100`, `19101`, and `19102` for other Metrics listeners. Docker mode uses its fixed ports. |
 
-The Gateway probes the external exporter's `/metrics` endpoint before saving the selection. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
+The Gateway probes `/metrics` before saving a host or external selection. For a host exporter, it retries briefly while the service starts. It requires HTTP `200` with `text/plain` or `application/openmetrics-text`. A failed probe reports `metrics.exporter_not_running`.
 
 Switching a Docker selection to host mode removes the Docker `node_exporter` after the native service converges. Orbit keeps a running cAdvisor on Docker nodes. An older agent reports `metrics.agent_upgrade_required` and the existing selection stays active.
 
@@ -44,5 +46,5 @@ Switching a Docker selection to host mode removes the Docker `node_exporter` aft
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Node not found. |
 | `409` | `extension.disabled` or `operation.target_busy` | The `metrics` switch is off, or another Operation holds the node. |
-| `409` | `metrics.node_unavailable` | The node has no WireGuard address or fails the online Linux requirement for a managed exporter. |
+| `409` | `metrics.node_unavailable` | The node has no WireGuard address or fails the selected mode's platform or online requirement. |
 | `422` | `validation.failed` | Malformed JSON, an unknown field or mode, an invalid port, a reserved host port, or a port supplied in Docker mode. |

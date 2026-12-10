@@ -19,7 +19,7 @@ use laravel::{Application, crypt::Encrypted};
 use orbit_extension::{Host, OperationStatus};
 use orbit_proto::{action, rpc};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
@@ -1021,7 +1021,15 @@ async fn metrics_grafana_authorization_requires_a_registered_peer_with_gateway_a
 }
 
 fn testing_native_exporters() -> Application {
-    crate::app::testing_mcp_with(|state| {
+    native_exporter_app(false)
+}
+
+fn testing_native_exporters_with_docker() -> Application {
+    native_exporter_app(true)
+}
+
+fn native_exporter_app(docker_available: bool) -> Application {
+    crate::app::testing_mcp_with(move |state| {
         state.node_http_address = Some((SERVING_IP, 8080).into());
         let attempts = AtomicUsize::new(0);
         let refresh_failed = AtomicBool::new(false);
@@ -1030,8 +1038,7 @@ fn testing_native_exporters() -> Application {
             action::PROCESS_CREATE => Ok(json!({"state": "running"})),
             rpc::kind::DOCKER_PROCESS_STATE => Ok(json!("running")),
             action::METRICS_EXPORTER_CONVERGE
-                if params["wireguard_ip"] == "10.44.0.11"
-                    && attempts.fetch_add(1, Ordering::Relaxed) == 0 =>
+                if docker_available && attempts.fetch_add(1, Ordering::Relaxed) == 0 =>
             {
                 Err(orbit_proto::ActionError::coded(
                     "action.unknown",
@@ -1051,7 +1058,7 @@ fn testing_native_exporters() -> Application {
                 let configured = params["caddy_metrics"].clone();
                 *listener.lock().unwrap() = configured.clone();
                 Ok(json!({
-                    "docker_available": params["wireguard_ip"] == "10.44.0.11",
+                    "docker_available": docker_available,
                     "caddy_metrics_configured": !configured.is_null()
                 }))
             }
@@ -1073,13 +1080,14 @@ fn testing_native_exporters() -> Application {
     })
 }
 
-#[laravel::test(app = testing_native_exporters)]
+#[laravel::test(app = testing_native_exporters_with_docker)]
 async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_targets(
     app: Application,
 ) {
     let _grafana = Grafana::start(&app, false).await;
     seed_metrics_node(&app).await;
-    seed_node(&app, EXPORTER, EXPORTER_IP).await;
+    seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
+    let (port, _exporter) = start_exporter("text/plain").await;
     db::sql(
         "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
         VALUES (42, 'Site', 'site', 'site', 'laravel', 'public', ?1, ?1)",
@@ -1117,7 +1125,11 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
         .assert_json_path("data.exporters.0.mode", "docker");
     discover().await.assert_exact_json(legacy.clone());
 
-    let old_agent = app.request(Method::PUT, EXPORTERS).await;
+    let put_host = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"port": port}))
+    };
+    let old_agent = put_host().await;
     let old_operation = old_agent.json();
     assert_eq!(
         outcome(&app, &old_operation["data"], "metrics.exporter_enable").await,
@@ -1139,13 +1151,13 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     );
     discover().await.assert_exact_json(legacy);
 
-    let host = app.request(Method::PUT, EXPORTERS).await;
+    let host = put_host().await;
     settled(&app, &host.json()["data"], "metrics.exporter_enable").await;
 
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.mode", "host")
-        .assert_json_path("data.exporters.0.port", 9100)
+        .assert_json_path("data.exporters.0.port", port)
         .assert_json_path("data.exporters.0.cadvisor", "running");
     let groups = discover().await.json();
     let node_groups: Vec<_> = groups
@@ -1157,10 +1169,10 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     assert_eq!(
         json!(node_groups),
         json!([
-            {"targets": ["10.44.0.11:9100"], "labels": {"job": "node_exporter", "node": EXPORTER}},
-            {"targets": ["10.44.0.11:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}},
-            {"targets": ["10.44.0.11:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}},
-            {"targets": ["10.44.0.11:19101"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": "/frankenphp/57", "orbit_instance": "57"}}
+            {"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}},
+            {"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}},
+            {"targets": ["127.0.0.1:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}},
+            {"targets": ["127.0.0.1:19101"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": "/frankenphp/57", "orbit_instance": "57"}}
         ])
     );
     let runs = agent.runs();
@@ -1245,7 +1257,7 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
     without_exporter.retain(|group| group["labels"]["node"] != EXPORTER);
     discover().await.assert_exact_json(json!(without_exporter));
 
-    let reenable = app.request(Method::PUT, EXPORTERS).await;
+    let reenable = put_host().await;
     settled(&app, &reenable.json()["data"], "metrics.exporter_enable").await;
     app.get(METRICS_STATUS)
         .await
@@ -1260,7 +1272,11 @@ async fn metrics_stack_changes_skip_offline_host_exporters(app: Application) {
     seed_node(&app, EXPORTER, Ipv4Addr::LOCALHOST).await;
     let enable = || app.post(METRICS).json(json!({"node": NODE}));
     let disable = || app.request(Method::DELETE, METRICS);
-    let put = || app.request(Method::PUT, EXPORTERS);
+    let (port, _exporter) = start_exporter("text/plain").await;
+    let put = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"port": port}))
+    };
     settled(&app, &enable().await.json()["data"], "metrics.enable").await;
     settled(&app, &put().await.json()["data"], "metrics.exporter_enable").await;
 
@@ -1354,4 +1370,184 @@ async fn metrics_probes_native_exporter_and_removes_stale_docker_processes(app: 
     app.get(METRICS_STATUS)
         .await
         .assert_json_path("data.exporters.0.node_exporter", "missing");
+}
+
+#[laravel::test(app = testing_native_exporters)]
+async fn metrics_enrolls_macos_on_first_check_in_and_manages_it_through_the_api(app: Application) {
+    const MAC: &str = "mini";
+    const MAC_EXPORTERS: &str = "/api/v1/metrics/exporters/mini";
+    let _grafana = Grafana::start(&app, false).await;
+    seed_metrics_node(&app).await;
+    let stack = app.post(METRICS).json(json!({"node": NODE})).await;
+    settled(&app, &stack.json()["data"], "metrics.enable").await;
+
+    let ip = Ipv4Addr::LOCALHOST;
+    let port = orbit_proto::metrics::NODE_EXPORTER_PORT;
+    let listener = TcpListener::bind((ip, port)).await.unwrap();
+    let probed = Arc::new(Notify::new());
+    let probes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route(
+        "/metrics",
+        get({
+            let probed = probed.clone();
+            let probes = probes.clone();
+            move || async move {
+                if probes.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        "",
+                    );
+                }
+                probed.notify_one();
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    METRICS_TEXT,
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let now = Utc::now();
+    let peer = Ipv4Addr::new(10, 44, 0, 41);
+    db::access::insert_operator_node(MAC, &peer.to_string(), "macos", now)
+        .await
+        .unwrap();
+    app.post("/api/v1/nodes/whoami/enroll")
+        .with_ip(peer)
+        .await
+        .assert_ok();
+    // Authentication requires a WireGuard peer address. The scrape server is local to the test.
+    db::access::set_address(MAC, Some(&ip.to_string()))
+        .await
+        .unwrap();
+    assert!(db::get_node(MAC).await.unwrap().unwrap().seal_key.is_none());
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let exporter_converges = || {
+        agent
+            .runs()
+            .iter()
+            .filter(|run| run.kind == action::METRICS_EXPORTER_CONVERGE)
+            .count()
+    };
+    let heartbeat = |node: &str| {
+        let mut beat = crate::presence::test_beat(node);
+        beat.seal_key = agent.seal_key(node);
+        serde_json::to_vec(&beat).unwrap()
+    };
+    let beat = heartbeat(MAC);
+    assert!(
+        crate::presence::take_put(&state, MAC, &beat, now, now)
+            .await
+            .unwrap()
+            .2
+    );
+    tokio::time::timeout(Duration::from_secs(5), probed.notified())
+        .await
+        .expect("the first macOS heartbeat should trigger a successful exporter probe");
+    // The probe runs while auto-enrollment holds this lock, through the selection write.
+    let host = app.resolve::<dyn Host>().await;
+    drop(host.lock("metrics", "exporter:mini").await.unwrap());
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+    let discover = || app.get(DISCOVERY).with_ip(NODE_IP);
+    let groups = discover().await.json();
+    let mac_targets: Vec<_> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["labels"]["node"] == MAC)
+        .collect();
+    assert_eq!(
+        json!(mac_targets),
+        json!([{"targets": ["127.0.0.1:9100"], "labels": {"job": "node_exporter", "node": MAC}}]),
+    );
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "host")
+        .assert_json_path("data.exporters.0.node_exporter", "running")
+        .assert_json_path("data.exporters.0.cadvisor", "missing");
+
+    let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
+    settled(&app, &disabled.json()["data"], "metrics.exporter_disable").await;
+    let runs = agent.runs();
+    let mac_runs: Vec<_> = runs.iter().filter(|run| run.node == MAC).collect();
+    assert_eq!(mac_runs.len(), 2);
+    assert_eq!(mac_runs[0].kind, action::METRICS_EXPORTER_CONVERGE);
+    assert_eq!(
+        mac_runs[0].params,
+        json!({"wireguard_ip": ip, "port": port, "caddy_metrics": null})
+    );
+    assert_eq!(mac_runs[1].kind, action::METRICS_EXPORTER_REMOVE);
+    let without_mac: Vec<_> = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|group| group["labels"]["node"] != MAC)
+        .collect();
+    discover().await.assert_exact_json(json!(without_mac));
+
+    orbit_gateway_core::extensions::node_converged(MAC).await;
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.enabled", false);
+    assert_eq!(exporter_converges(), 1);
+
+    app.request(Method::PUT, MAC_EXPORTERS)
+        .json(json!({"mode": "docker"}))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    for mode in [json!({}), json!({"mode": "host"})] {
+        let enabled = app.request(Method::PUT, MAC_EXPORTERS).json(mode).await;
+        settled(&app, &enabled.json()["data"], "metrics.exporter_enable").await;
+    }
+    discover().await.assert_exact_json(&groups);
+    let converges_before_wake = exporter_converges();
+    state.presence.forget(MAC);
+    assert!(
+        crate::presence::take_put(&state, MAC, &beat, now, now)
+            .await
+            .unwrap()
+            .2
+    );
+    assert_eq!(exporter_converges(), converges_before_wake);
+
+    let disabled = app.request(Method::DELETE, MAC_EXPORTERS).await;
+    settled(&app, &disabled.json()["data"], "metrics.exporter_disable").await;
+    let external = app
+        .request(Method::PUT, MAC_EXPORTERS)
+        .json(json!({"mode": "external"}))
+        .await;
+    settled(&app, &external.json()["data"], "metrics.exporter_enable").await;
+    let converges_before_skip = exporter_converges();
+    for (node, ip, platform) in [
+        ("offline-mac", "10.44.0.42", "macos"),
+        ("ipad", "10.44.0.43", "ipados"),
+        ("linux-node", "10.44.0.44", "linux"),
+    ] {
+        db::access::insert_operator_node(node, ip, platform, now)
+            .await
+            .unwrap();
+        let (key, _) = orbit_gateway_core::nats_auth::issue_node_key();
+        db::enable_node_agent(node, &key).await.unwrap();
+        if platform != "macos" {
+            assert!(
+                crate::presence::take_put(&state, node, &heartbeat(node), now, now)
+                    .await
+                    .is_some()
+            );
+        }
+    }
+    for node in [MAC, "offline-mac", "ipad"] {
+        orbit_gateway_core::extensions::node_converged(node).await;
+    }
+    assert_eq!(exporter_converges(), converges_before_skip);
+    app.get(METRICS_STATUS)
+        .await
+        .assert_json_path("data.exporters.0.mode", "external");
+    discover().await.assert_exact_json(&groups);
+    server.abort();
 }

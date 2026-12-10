@@ -43,7 +43,9 @@ impl<S> GatewayHost<S> {
             .await
             .map_err(|error| {
                 let code = match error.code() {
-                    "action.unknown" => "metrics.agent_upgrade_required",
+                    "action.unknown" | "node.unsupported_platform" => {
+                        "metrics.agent_upgrade_required"
+                    }
                     orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
                     _ => "metrics.exporter_action_failed",
                 };

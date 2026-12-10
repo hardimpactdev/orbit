@@ -147,7 +147,7 @@ cases:
     exclusive: true
     timeout: 1800
     covers:
-      - "PUT /api/v1/metrics/exporters/{node} defaults to host mode with a native exporter and cAdvisor on Docker nodes"
+      - "PUT /api/v1/metrics/exporters/{node} defaults to host mode, verifies the Linux native exporter, and starts cAdvisor on Docker nodes"
       - "PUT /api/v1/metrics/exporters/{node} probes an independently managed external exporter"
       - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
       - "DELETE /api/v1/metrics/exporters/{node} records the disabled selection in status and discovery still omits it after node convergence"

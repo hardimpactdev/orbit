@@ -17,7 +17,7 @@ Disabled selections stay in the list with `enabled: false` and both exporter sta
 
 The Gateway probes enabled host and external exporters concurrently at `/metrics`. A valid response reports `running`. For a host exporter, a refused connection or invalid response reports `missing`, and a timeout, network error, or changed WireGuard address reports `unreachable`. External mode uses `stopped` and `unknown` for the same outcomes.
 
-Host mode reports cAdvisor from its managed Docker Process. It reports `missing` when Docker was unavailable during convergence. External mode always reports cAdvisor as `missing`. Legacy Docker mode reads both exporters from their managed Processes.
+Host mode reports cAdvisor from its managed Docker Process. It reports `missing` on macOS and when Docker was unavailable during Linux convergence. External mode also reports cAdvisor as `missing`. Docker mode reads both exporters from their managed Processes.
 
 ## Behavior
 

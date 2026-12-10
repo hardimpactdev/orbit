@@ -163,13 +163,18 @@ pub(super) async fn enable(
     let lock = host.try_lock(SLUG, &format!("exporter:{node}"))?;
     let facts = host.node(&node).await?.ok_or_else(|| not_found(&node))?;
     let unavailable = match mode {
-        ExporterMode::Host => "Select an online Linux node with a WireGuard address.",
+        ExporterMode::Host => "Select an online Linux or macOS node with a WireGuard address.",
         ExporterMode::Docker => "Select an online Linux node with Docker and a WireGuard address.",
         ExporterMode::External => "Select a node with a WireGuard address.",
     };
+    let available = match mode {
+        ExporterMode::Host => native_exporter_available(&facts),
+        ExporterMode::Docker => facts.online && facts.platform == "linux",
+        ExporterMode::External => true,
+    };
     let address = facts
         .wireguard_address
-        .filter(|_| mode == ExporterMode::External || (facts.online && facts.platform == "linux"))
+        .filter(|_| available)
         .ok_or_else(|| Refusal::conflict("metrics.node_unavailable", unavailable))?;
     let db = host.database()?;
     let job_host = host.clone();
@@ -357,6 +362,7 @@ async fn converge_host(
             },
         )
         .await?;
+    verify_native_exporter(node, SocketAddrV4::new(address, port)).await?;
     selected.docker_available = result.docker_available;
     selected.caddy_metrics_port = caddy_metrics
         .filter(|_| result.caddy_metrics_configured)
@@ -443,6 +449,10 @@ pub(super) async fn refresh_listeners(
     Ok(())
 }
 
+fn native_exporter_available(facts: &NodeFacts) -> bool {
+    facts.online && matches!(facts.platform.as_str(), "linux" | "macos")
+}
+
 pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
     let db = host.database()?;
     let _lock = host.try_lock(SLUG, &format!("exporter:{node}"))?;
@@ -453,11 +463,7 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
     {
         return Ok(());
     }
-    let Some(facts) = host
-        .node(node)
-        .await?
-        .filter(|facts| facts.online && facts.platform == "linux")
-    else {
+    let Some(facts) = host.node(node).await?.filter(native_exporter_available) else {
         return Ok(());
     };
     let Some(address) = facts.wireguard_address else {
@@ -547,6 +553,29 @@ impl Runtime {
             runtime => runtime,
         }
     }
+}
+
+async fn verify_native_exporter(node: &str, endpoint: SocketAddrV4) -> HostResult<()> {
+    let startup_window = Duration::from_secs(3);
+    let client = probe_client(startup_window)?;
+    // The service manager can acknowledge startup before the listener is ready.
+    tokio::time::timeout(startup_window, async {
+        let mut retries = tokio::time::interval(Duration::from_millis(250));
+        retries.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            retries.tick().await;
+            if matches!(probe(&client, endpoint).await, Runtime::Running) {
+                break;
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        Refusal::conflict(
+            "metrics.exporter_not_running",
+            format!("Native node_exporter at {endpoint} did not answer /metrics on {node}."),
+        )
+    })
 }
 
 pub(super) fn probe_client(timeout: Duration) -> HostResult<Client> {

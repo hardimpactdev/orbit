@@ -18,6 +18,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+tempfile.workspace = true
 zeroize.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
@@ -31,7 +32,6 @@ orbit-agent-database = { path = "../agent-database" }
 orbit-agent-tools = { path = "../agent-tools" }
 orbit-agent-vpn = { path = "../agent-vpn" }
 orbit-caddy = { path = "../caddy" }
-tempfile.workspace = true
 orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
@@ -56,7 +56,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 
 [dev-dependencies]
 axum.workspace = true
-tempfile.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
