@@ -216,7 +216,7 @@ impl Readers {
                 state.readers.get(&self.id).is_some_and(|n| *n > 0)
             })
             .expect("restore pool lock poisoned");
-        !state.readers.get(&self.id).is_some_and(|n| *n > 0)
+        state.readers.get(&self.id).is_none_or(|n| *n == 0)
     }
     #[cfg(test)]
     pub(crate) fn active(&self) -> usize {

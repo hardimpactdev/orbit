@@ -327,7 +327,8 @@ mod socket {
         }
 
         fn reserve_buffer(&self, option: i32, force: i32, needed: i32) -> io::Result<()> {
-            let option_len = size_of::<i32>() as libc::socklen_t;
+            let option_len =
+                libc::socklen_t::try_from(size_of::<i32>()).map_err(io::Error::other)?;
             let current = || {
                 let mut size = 0i32;
                 let mut len = option_len;
@@ -338,7 +339,7 @@ mod socket {
                         libc::SOL_SOCKET,
                         option,
                         std::ptr::from_mut(&mut size).cast(),
-                        &mut len,
+                        &raw mut len,
                     )
                 };
                 if rc < 0 {

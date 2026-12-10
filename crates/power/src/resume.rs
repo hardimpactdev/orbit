@@ -188,7 +188,7 @@ pub(crate) fn restore(
         let read = unsafe {
             libc::process_vm_readv(
                 target.pid,
-                &local,
+                &raw const local,
                 1,
                 remaining.as_ptr(),
                 libc::c_ulong::try_from(remaining.len()).expect("an item has at most 1024 pages"),
@@ -319,6 +319,7 @@ fn tcp_ready_until(address: IpAddr, port: u16, deadline: Instant) -> bool {
 
 /// Whether the resumed container has an app port to check before visitors reach it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WebProbe {
     /// Require the app to answer an HTTP request with status below 500.
     Required,
@@ -332,8 +333,11 @@ pub enum WebProbe {
 /// never serialize addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeOutcome {
+    /// What the wake did, as the Gateway records it.
     pub receipt: WakeReceipt,
+    /// The container's `eth0` address after the wake, when it has one.
     pub address: Option<IpAddr>,
+    /// The address the container's NIC reserves, when it reserves one.
     pub pinned_address: Option<String>,
 }
 
@@ -537,6 +541,10 @@ impl Power {
 
     /// Whether the app answers within `bound`. A container without its address yet is read again until the deadline.
     /// Returns the address that answered on success.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer option says whether the app answered; the inner one is its address, absent without a web port"
+    )]
     fn web_ready(
         &self,
         api: &dyn Api,

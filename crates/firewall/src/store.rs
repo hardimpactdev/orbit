@@ -135,13 +135,13 @@ impl<N: Netfilter> Firewall<N> {
     /// # Errors
     ///
     /// Those of [`Firewall::converge`].
-    pub fn remove(&self, identity: Identity) -> Result<Value, Failure> {
+    pub fn remove(&self, identity: &Identity) -> Result<Value, Failure> {
         let stored = load(&self.dir)?.unwrap_or_default();
         let before = stored.rules.len();
         let next: Vec<FirewallRule> = stored
             .rules
             .into_iter()
-            .filter(|r| r.identity() != identity)
+            .filter(|r| r.identity() != *identity)
             .collect();
         let removed = next.len() != before;
         let changed = self.converge(&next)?;

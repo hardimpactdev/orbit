@@ -20,6 +20,10 @@ pub(crate) struct Range {
     pub start: u64,
     pub length: u64,
 }
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -131,8 +135,7 @@ fn capture_process(proc: &Path, pid: u32, page: u64, deadline: Instant) -> io::R
     let base = proc.join(pid.to_string());
     let comm = read(&base.join("comm")).unwrap_or_default();
     let cmdline = fs::read(base.join("cmdline"))
-        .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
-        .unwrap_or_default();
+        .map_or_default(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "));
     let priority = is_web_priority(&comm, &cmdline);
     let maps = read(&base.join("maps"))?;
     let pagemap = File::open(base.join("pagemap"))?;

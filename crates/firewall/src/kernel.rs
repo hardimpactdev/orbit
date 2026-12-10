@@ -157,7 +157,7 @@ mod tests {
         let kernel = NodeNetfilter;
         let operator_rules: Vec<_> = (0..rules::MAX_RULES)
             .map(|index| rules::FirewallRule {
-                id: index as u64 + 1,
+                id: u64::try_from(index).expect("rule index") + 1,
                 action: rules::Verdict::Allow,
                 port: format!("{}:{}", 20000 + index, 21000 + index),
                 protocol: rules::Transport::Any,

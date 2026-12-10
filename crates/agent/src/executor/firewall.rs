@@ -553,7 +553,7 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::Actio
     })?;
     let identity = rules::identity_input(input.rule)
         .map_err(|code| orbit_proto::ActionError::from(code).with_code(code))?;
-    with_firewall(&ctx.roles, |fw| fw.remove(identity))
+    with_firewall(&ctx.roles, |fw| fw.remove(&identity))
 }
 
 /// `firewall.list`.

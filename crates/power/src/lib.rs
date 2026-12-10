@@ -219,6 +219,10 @@ impl Power {
     }
 
     /// Holds Instance `id`'s lock until the guard drops: a sleep, wake or discard of one Instance never overlaps another.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a thread panicked while it held the map of Instance locks.
     pub fn lock(&self, id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
         std::sync::Arc::clone(
             self.targets
@@ -560,9 +564,7 @@ impl Power {
         let root = self.cgroups.join(&identity.cgroup);
         if instance.status == "running"
             && api.change(instance, "freeze").is_err()
-            && !api
-                .instance(id)?
-                .is_some_and(|live| live.status == "frozen")
+            && api.instance(id)?.is_none_or(|live| live.status != "frozen")
         {
             if !Self::kernel_frozen(&root)? {
                 self.close_limits(base, identity)?;

@@ -5,8 +5,8 @@
 //!
 //! - `input` at priority `filter` (0) and `forward` at `filter - 1`, ahead of Docker's iptables chains at `filter`.
 //! - On pure Orbit nodes ([`PolicyMode::Enforce`]), both base chains use `policy drop`, with a lockout floor
-//!   (loopback, established/related, invalid drop, ICMP/ICMPv6, DHCP, SSH, WireGuard UDP), operator rules in
-//!   `FirewallRuleOrder`, and host/role floor (WireGuard interface, Incus bridge host services and Docker/WireGuard
+//!   (loopback, established/related, invalid drop, ICMP/ICMPv6, DHCP, SSH, `WireGuard` UDP), operator rules in
+//!   `FirewallRuleOrder`, and host/role floor (`WireGuard` interface, Incus bridge host services and Docker/WireGuard
 //!   forwarding guarded by Incus NIC ACLs, WireGuard-to-Docker DNAT, public role ports including `ct status dnat`, and
 //!   Docker container outbound — keeping WAN locked out of managed database ports).
 //! - On shared hosts with an external active `ufw` ([`PolicyMode::Coexist`]), both base chains keep `policy accept`
@@ -226,9 +226,9 @@ pub struct HostPolicy {
     pub mode: PolicyMode,
     /// SSH TCP ports allowed in the lockout floor (always includes 22 on pure Orbit nodes).
     pub ssh_ports: Vec<u16>,
-    /// WireGuard interface name (such as `orbit`), if configured.
+    /// `WireGuard` interface name (such as `orbit`), if configured.
     pub wireguard_interface: Option<String>,
-    /// Configured WireGuard UDP listen ports allowed in the lockout floor.
+    /// Configured `WireGuard` UDP listen ports allowed in the lockout floor.
     pub wireguard_ports: Vec<u16>,
     /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
     pub incus_bridge: Option<String>,
@@ -440,10 +440,18 @@ fn range(first: &[u8], last: &[u8]) -> Vec<Expr> {
 
 /// `ip saddr`/`ip6 saddr` within a CIDR.
 fn address(text: &str) -> Vec<Expr> {
-    ip_address(text, false)
+    ip_address(text, Side::Source)
 }
 
-fn ip_address(text: &str, destination: bool) -> Vec<Expr> {
+/// Which address of a packet a match reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Source,
+    Destination,
+}
+
+fn ip_address(text: &str, side: Side) -> Vec<Expr> {
+    let destination = side == Side::Destination;
     let (ip, bits) = cidr(text).expect("checked");
     let (offset, len, net, mask): (u32, u32, Vec<u8>, Vec<u8>) = match ip {
         IpAddr::V4(v4) => (
@@ -604,8 +612,8 @@ const CHAINS: [(&str, Hook, i32); 2] = [("input", Hook::INPUT, 0), ("forward", H
 /// parameter problem (11-12).
 const ICMP: [(u8, u8); 3] = [(3, 3), (8, 8), (11, 12)];
 
-/// IPv6 ICMPv6 types allowed in enforce mode: errors 1-4 (PMTUD needs 2), echo request (128), MLD / neighbor discovery
-/// / redirect (130-137), MLDv2 reports (143).
+/// IPv6 `ICMPv6` types allowed in enforce mode: errors 1-4 (PMTUD needs 2), echo request (128), MLD / neighbor discovery
+/// / redirect (130-137), `MLDv2` reports (143).
 const ICMPV6: [(u8, u8); 4] = [(1, 4), (128, 128), (130, 137), (143, 143)];
 
 /// Docker bridge interface patterns for forward guardrails.
@@ -619,7 +627,7 @@ pub fn floor(chain: &str) -> Vec<(String, Vec<Expr>, Action)> {
 }
 
 /// Floor rules placed BEFORE operator rules: loopback, established/related, and (in [`PolicyMode::Enforce`]) invalid
-/// drop, ICMP/ICMPv6, DHCP, SSH, and WireGuard UDP lockout protection.
+/// drop, ICMP/ICMPv6, DHCP, SSH, and `WireGuard` UDP lockout protection.
 #[must_use]
 pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
     let mut out: Vec<(String, Vec<Expr>, Action)> = Vec::new();
@@ -694,7 +702,7 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
 }
 
 /// Floor rules placed AFTER operator rules and BEFORE default `policy drop` in [`PolicyMode::Enforce`]: trusted
-/// WireGuard interface, Incus bridge host services and Docker/WireGuard forwarding, WireGuard-to-Docker DNAT, public
+/// `WireGuard` interface, Incus bridge host services and Docker/WireGuard forwarding, WireGuard-to-Docker DNAT, public
 /// role ports (including pre-DNAT `ct status dnat`), and Docker container outbound. Empty in [`PolicyMode::Coexist`].
 #[must_use]
 pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Action)> {
@@ -751,7 +759,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 for net in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
                     let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
                     e.extend(l4(Protocol::Tcp.number()));
-                    e.extend(ip_address(net, true));
+                    e.extend(ip_address(net, Side::Destination));
                     out.push(accept("bridge-private-tcp".into(), e));
                 }
                 // Cross-node attached DB/Reverb over WireGuard, guarded by per-Instance Incus NIC ACLs.

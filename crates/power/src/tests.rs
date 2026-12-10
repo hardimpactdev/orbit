@@ -1233,21 +1233,13 @@ fn bound_port() -> (std::os::fd::OwnedFd, u16) {
     };
     let mut length =
         libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).expect("length");
-    // SAFETY: address is a valid sockaddr_in of `length` bytes for both calls.
-    unsafe {
-        assert_eq!(
-            libc::bind(fd.as_raw_fd(), (&raw const address).cast(), length),
-            0,
-            "bind: {}",
-            std::io::Error::last_os_error()
-        );
-        assert_eq!(
-            libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut length),
-            0,
-            "getsockname: {}",
-            std::io::Error::last_os_error()
-        );
-    }
+    // SAFETY: address is a valid sockaddr_in of `length` bytes.
+    let bound = unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), length) };
+    assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+    // SAFETY: address is a writable sockaddr_in and `length` holds its size.
+    let named =
+        unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut length) };
+    assert_eq!(named, 0, "getsockname: {}", std::io::Error::last_os_error());
     (fd, u16::from_be(address.sin_port))
 }
 
@@ -1665,6 +1657,21 @@ fn tcp_ready_upgrades_to_http_required_when_container_already_running() {
 
 #[test]
 fn instance_light_omits_recursion_and_verifies_init_pid_via_cgroup() {
+    struct LightApi<'a>(&'a Fake);
+    impl Api for LightApi<'_> {
+        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
+            self.0.instance(id)
+        }
+        fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
+            Ok(self.0.instance(id)?.map(|mut i| {
+                i.pid = 0;
+                i
+            }))
+        }
+        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
+            self.0.change(instance, action)
+        }
+    }
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("incus.socket");
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("unix");
@@ -1714,21 +1721,6 @@ fn instance_light_omits_recursion_and_verifies_init_pid_via_cgroup() {
     assert_eq!(inst.pinned_address.as_deref(), Some("10.253.0.5"));
 
     // Verify light-read wake validates `plan.init_pid` against `identity.cgroup` in `/proc/<pid>/cgroup`.
-    struct LightApi<'a>(&'a Fake);
-    impl Api for LightApi<'_> {
-        fn instance(&self, id: &str) -> io::Result<Option<Instance>> {
-            self.0.instance(id)
-        }
-        fn instance_light(&self, id: &str) -> io::Result<Option<Instance>> {
-            Ok(self.0.instance(id)?.map(|mut i| {
-                i.pid = 0;
-                i
-            }))
-        }
-        fn change(&self, instance: &Instance, action: &str) -> io::Result<()> {
-            self.0.change(instance, action)
-        }
-    }
     let (_dir, mut power, api) = fixture();
     power.web_port = web(200);
     let pid = std::process::id();

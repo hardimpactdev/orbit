@@ -75,7 +75,7 @@ impl Incus {
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(Duration::from_secs(read)))?;
         stream.set_write_timeout(Some(Duration::from_secs(6)))?;
-        let body = body.map(ToString::to_string).unwrap_or_default();
+        let body = body.map_or_default(ToString::to_string);
         write!(
             stream,
             "{method} {url} HTTP/1.1\r\nHost: incus\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

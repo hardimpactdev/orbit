@@ -193,7 +193,7 @@ fn admission_keeps_one_rule_per_identity() {
     // Overlap at another scope is how a port is restricted.
     let restricted = admit(&rules, rule(2, Deny, "25", Tcp, "203.0.113.9")).unwrap();
     assert_eq!(restricted.len(), 2);
-    let full: Vec<_> = (1..=MAX_RULES as u64)
+    let full: Vec<_> = (1..=u64::try_from(MAX_RULES).expect("rule limit"))
         .map(|id| rule(id, Allow, &id.to_string(), Tcp, "any"))
         .collect();
     assert_eq!(
