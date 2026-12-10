@@ -200,6 +200,11 @@ pub fn serve(
                 .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
             let conn = (*state).clone();
             laravel::task::spawn(crate::conn_relay::serve(conn, requests));
+            let managed_requests = crate::managed::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("managed inventory: {error:#}")))?;
+            let managed_state = (*state).clone();
+            laravel::task::spawn(crate::managed::serve(managed_state, managed_requests));
             let callout = (*state).clone();
             laravel::task::spawn(async move {
                 // Without the callout no agent can connect; systemd restarts the Gateway.

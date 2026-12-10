@@ -476,13 +476,13 @@ impl Follower {
             let tools = observed.tools.clone();
             let tool_names = observed.tool_names.clone();
             laravel::task::spawn(async move {
-                match db::tools::sync_macos_observed(&node_name, &tools, &tool_names, Utc::now())
+                match db::tools::refresh_macos_observed(&node_name, &tools, &tool_names, Utc::now())
                     .await
                 {
                     Ok(true) => node_updated(&node_name).await,
                     Ok(false) => {}
                     Err(err) => {
-                        tracing::warn!(node = %node_name, %err, "macos tool sync failed");
+                        tracing::warn!(node = %node_name, %err, "macos tool refresh failed");
                     }
                 }
             });

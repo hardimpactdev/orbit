@@ -36,4 +36,16 @@ import Testing
     #expect(item.upgradeTarget == "mas:1663047912")
     #expect(item.kindLabel == "App Store")
     #expect(item.id == "mas:1663047912")
+
+    let caskJson = """
+    {"name":"ghostty","kind":"cask","current":"1.3.0","latest":"1.4.0","outdated":true,"needs_quit":true}
+    """
+    let cask = try JSONDecoder().decode(ToolItem.self, from: Data(caskJson.utf8))
+    #expect(cask.upgradeTarget == "brew-cask:ghostty")
+
+    let formulaJson = """
+    {"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}
+    """
+    let formula = try JSONDecoder().decode(ToolItem.self, from: Data(formulaJson.utf8))
+    #expect(formula.upgradeTarget == "brew:ripgrep")
 }

@@ -1598,9 +1598,9 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert_eq!(body["data"]["kind"], "tool.install");
     let _ = finished(&state, body["data"]["id"].as_str().unwrap()).await;
 
-    // Auto-sync registers observed macOS tools with display_name, updates versions, prunes removed
-    // packages, and leaves unobserved managers & in-flight/failed tools intact.
-    let mut observed = BTreeMap::from([
+    // Observing packages refreshes already-adopted tools' versions and display names without
+    // auto-adopting unadopted packages (`gh`) or deleting rows.
+    let observed = BTreeMap::from([
         (
             "brew".to_owned(),
             BTreeMap::from([
@@ -1618,7 +1618,7 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         BTreeMap::from([("1663047912".to_owned(), "Screens 5".to_owned())]),
     )]);
     assert!(
-        tdb::sync_macos_observed("mac1", &observed, &names, Utc::now())
+        tdb::refresh_macos_observed("mac1", &observed, &names, Utc::now())
             .await
             .unwrap()
     );
@@ -1627,23 +1627,20 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
     assert_eq!(screens["display_name"], "Screens 5");
     assert_eq!(screens["installed_version"], "5.10.8");
-    assert!(rows.iter().any(|r| r["package"] == "gh"));
-    // Failed install of 1091189122 must not be pruned by sync.
-    assert!(rows.iter().any(|r| r["package"] == "1091189122"));
-
-    // Removing `gh` from brew prunes it, while omitting `mas` keeps `Screens 5` untouched.
-    observed.get_mut("brew").unwrap().remove("gh");
-    observed.remove("mas");
-    assert!(
-        tdb::sync_macos_observed("mac1", &observed, &names, Utc::now())
-            .await
-            .unwrap()
-    );
-    assert!(tdb::find("mac1", "brew", "gh").await.unwrap().is_none());
-    assert!(
-        tdb::find("mac1", "mas", "1663047912")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    // Unadopted `gh` must stay out of managed tools.
+    assert!(!rows.iter().any(|r| r["package"] == "gh"));
+    // Failed install of 1091189122 is unowned and stays excluded from managed inventory.
+    let inv = orbit_gateway_core::managed::inventory("mac1")
+        .await
+        .unwrap();
+    let pkgs: Vec<(&str, &str)> = inv
+        .tools
+        .iter()
+        .map(|t| (t.manager.as_str(), t.package.as_str()))
+        .collect();
+    assert!(pkgs.contains(&("mas", "1663047912")));
+    assert!(pkgs.contains(&("brew", "postgresql@17")));
+    assert!(!pkgs.contains(&("brew", "gh")));
+    assert!(!pkgs.contains(&("mas", "1091189122")));
+    assert!(inv.processes.is_empty());
 }

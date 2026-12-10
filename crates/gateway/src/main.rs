@@ -25,6 +25,7 @@ mod extensions;
 mod gateway_release;
 use orbit_gateway_core::lan;
 use orbit_gateway_core::locks;
+use orbit_gateway_core::managed;
 use orbit_gateway_projects::github;
 mod mcp;
 mod node_maintenance;

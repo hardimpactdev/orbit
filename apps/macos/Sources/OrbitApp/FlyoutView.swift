@@ -80,6 +80,11 @@ struct FlyoutView: View {
             state.startPolling()
             await state.refresh()
         }
+        .onChange(of: tab) { _, next in
+            if (next == .tools || next == .processes) && state.isOnline {
+                Task { await state.scanTools() }
+            }
+        }
     }
 
     // MARK: - "…" Toolbar Menu (matches OrbitFlyout.tsx)
@@ -92,7 +97,7 @@ struct FlyoutView: View {
             }
             .disabled(!state.daemonRunning || state.outdatedTools.isEmpty || state.isUpdating)
             Button("Check for Updates") {
-                Task { await state.scanTools() }
+                Task { await state.scanTools(manual: true) }
             }
             Divider()
         } else if tab == .overview {
@@ -125,7 +130,7 @@ struct FlyoutView: View {
             Divider()
         } else {
             Button("Check for Updates") {
-                Task { await state.scanTools() }
+                Task { await state.scanTools(manual: true) }
             }
             Divider()
         }
@@ -326,7 +331,13 @@ struct FlyoutView: View {
     @ViewBuilder
     private var toolsContent: some View {
         if state.tools.isEmpty {
-            emptyLine(state.daemonRunning ? "No tools reported yet." : "Start the Orbit daemon to scan tools.")
+            if !state.daemonRunning {
+                emptyLine("Start the Orbit daemon to view tools.")
+            } else if !state.isOnline {
+                emptyLine("Connecting to Gateway…")
+            } else {
+                emptyLine("No adopted tools yet.")
+            }
         } else {
             if !state.outdatedTools.isEmpty {
                 sectionLabel("Updates", first: true)
@@ -374,7 +385,13 @@ struct FlyoutView: View {
     @ViewBuilder
     private var processesContent: some View {
         if state.processes.isEmpty {
-            emptyLine(state.daemonRunning ? "No managed services found." : "Start the Orbit daemon to view processes.")
+            if !state.daemonRunning {
+                emptyLine("Start the Orbit daemon to view processes.")
+            } else if !state.isOnline {
+                emptyLine("Connecting to Gateway…")
+            } else {
+                emptyLine("No adopted processes yet.")
+            }
         } else {
             let sorted = state.processes.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             ForEach(Array(sorted.enumerated()), id: \.element.id) { idx, proc in

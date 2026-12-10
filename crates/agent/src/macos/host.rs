@@ -107,6 +107,14 @@ impl ToolItem {
     pub fn package_key(&self) -> &str {
         self.package.as_deref().unwrap_or(&self.name)
     }
+
+    pub fn manager(&self) -> &'static str {
+        match self.kind.as_str() {
+            "cask" => "brew-cask",
+            "mas" => "mas",
+            _ => "brew",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,12 +477,7 @@ pub fn parse_brew_tools(
 pub fn tools_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for item in items {
-        let mgr = match item.kind.as_str() {
-            "cask" => "brew-cask",
-            "mas" => "mas",
-            _ => "brew",
-        };
-        out.entry(mgr.into())
+        out.entry(item.manager().into())
             .or_default()
             .insert(item.package_key().to_owned(), item.current.clone());
     }
@@ -491,16 +494,111 @@ pub fn tool_names_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMa
         if pkg == item.name {
             continue;
         }
-        let mgr = match item.kind.as_str() {
-            "cask" => "brew-cask",
-            "mas" => "mas",
-            _ => "brew",
-        };
-        out.entry(mgr.into())
+        out.entry(item.manager().into())
             .or_default()
             .insert(pkg.to_owned(), item.name.clone());
     }
     out
+}
+
+/// Keeps only scanned tools that are explicitly adopted/managed in the Gateway.
+pub fn filter_managed_tools(
+    items: Vec<ToolItem>,
+    managed: &[orbit_proto::managed::Tool],
+) -> Vec<ToolItem> {
+    let by_key: std::collections::HashMap<(&str, &str), &orbit_proto::managed::Tool> = managed
+        .iter()
+        .map(|t| ((t.manager.as_str(), t.package.as_str()), t))
+        .collect();
+    items
+        .into_iter()
+        .filter_map(|mut item| {
+            let adopted = by_key.get(&(item.manager(), item.package_key()))?;
+            if let Some(display) = adopted.display_name.as_deref().filter(|s| !s.is_empty())
+                && item.name == item.package_key()
+            {
+                item.name = display.to_owned();
+            }
+            Some(item)
+        })
+        .collect()
+}
+
+/// Keeps only local services that correspond to a Gateway-managed Process on this node.
+pub fn filter_managed_processes(
+    items: Vec<ProcessItem>,
+    managed: &[orbit_proto::managed::Process],
+) -> Vec<ProcessItem> {
+    let names: HashSet<&str> = managed.iter().map(|p| p.name.as_str()).collect();
+    items
+        .into_iter()
+        .filter(|proc| names.contains(proc.name.as_str()) || names.contains(proc.label.as_str()))
+        .collect()
+}
+
+/// Resolves local upgrade targets strictly against Gateway-adopted tools.
+///
+/// Empty `targets` selects only outdated tools from `scanned_managed`. Named targets accept
+/// `<manager>:<package>` (`brew:`, `brew-cask:`, `mas:`) or a bare Homebrew package name, and
+/// fail if any requested target is not adopted.
+pub fn resolve_managed_upgrades(
+    targets: &[String],
+    scanned_managed: &[ToolItem],
+    managed: &[orbit_proto::managed::Tool],
+) -> Result<Vec<(String, String)>, String> {
+    if targets.is_empty() {
+        return Ok(scanned_managed
+            .iter()
+            .filter(|item| item.outdated)
+            .map(|item| (item.manager().to_owned(), item.package_key().to_owned()))
+            .collect());
+    }
+
+    let mut resolved: Vec<(String, String)> = Vec::with_capacity(targets.len());
+    for raw in targets {
+        let matched = if let Some((prefix, pkg)) = raw.split_once(':') {
+            let manager = match prefix {
+                "brew" | "formula" => "brew",
+                "brew-cask" | "cask" => "brew-cask",
+                "mas" => "mas",
+                other => return Err(format!("unsupported macOS tool manager: {other}")),
+            };
+            managed
+                .iter()
+                .find(|t| t.manager == manager && t.package == pkg)
+                .ok_or_else(|| format!("tool {raw} is not adopted; adopt it in Orbit first"))?
+        } else {
+            let mut matches = managed.iter().filter(|t| {
+                matches!(t.manager.as_str(), "brew" | "brew-cask") && t.package == *raw
+            });
+            let first = matches
+                .next()
+                .ok_or_else(|| format!("tool {raw} is not adopted; adopt it in Orbit first"))?;
+            if matches.next().is_some() {
+                return Err(format!(
+                    "ambiguous tool {raw}; specify brew:{raw} or brew-cask:{raw}"
+                ));
+            }
+            first
+        };
+        let key = (matched.manager.clone(), matched.package.clone());
+        if !resolved.contains(&key) {
+            resolved.push(key);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolves a local process label strictly against Gateway-managed Processes.
+pub fn resolve_managed_process<'a>(
+    label: &str,
+    managed: &'a [orbit_proto::managed::Process],
+) -> Result<&'a orbit_proto::managed::Process, String> {
+    let bare = label.strip_prefix("homebrew.mxcl.").unwrap_or(label);
+    managed
+        .iter()
+        .find(|p| p.name == label || p.name == bare)
+        .ok_or_else(|| format!("process {label} is not adopted by Orbit"))
 }
 
 pub fn scan_processes(primary_user: Option<&str>) -> Result<Vec<ProcessItem>, String> {
@@ -553,47 +651,14 @@ pub fn installed_tool_version(
         .map(|item| item.current)
 }
 
-/// Upgrades Homebrew tools and/or Mac App Store apps (`mas:<id>`). Empty `names` upgrades all.
-pub fn upgrade_tools(primary_user: Option<&str>, names: &[String]) -> Result<String, String> {
-    if names.is_empty() {
-        let mut outputs = Vec::new();
-        outputs.push(run_output(user_command(
-            primary_user,
-            "brew",
-            &["upgrade"],
-        ))?);
-        if find_program("mas").is_some() {
-            outputs.push(run_output(user_command(primary_user, "mas", &["upgrade"]))?);
-        }
-        return Ok(outputs.join("\n"));
-    }
-
-    let mut brew_targets = Vec::new();
-    let mut mas_targets = Vec::new();
-    for raw in names {
-        if let Some(id) = raw.strip_prefix("mas:") {
-            if !valid_mas_id(id) {
-                return Err(format!("invalid mas app id: {id}"));
-            }
-            mas_targets.push(id);
-        } else {
-            if !valid_brew_token(raw) {
-                return Err(format!("invalid package name: {raw}"));
-            }
-            brew_targets.push(raw.as_str());
-        }
-    }
-
-    let mut outputs = Vec::new();
-    if !brew_targets.is_empty() {
-        let mut args = vec!["upgrade"];
-        args.extend(brew_targets);
-        outputs.push(run_output(user_command(primary_user, "brew", &args))?);
-    }
-    if !mas_targets.is_empty() {
-        let mut args = vec!["upgrade"];
-        args.extend(mas_targets);
-        outputs.push(run_output(user_command(primary_user, "mas", &args))?);
+/// Upgrades resolved adopted `(manager, package)` pairs individually.
+pub fn upgrade_managed_tools(
+    primary_user: Option<&str>,
+    targets: &[(String, String)],
+) -> Result<String, String> {
+    let mut outputs = Vec::with_capacity(targets.len());
+    for (manager, package) in targets {
+        outputs.push(upgrade_tool(primary_user, manager, package)?);
     }
     Ok(outputs.join("\n"))
 }

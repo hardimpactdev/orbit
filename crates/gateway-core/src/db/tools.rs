@@ -277,35 +277,15 @@ pub async fn set_display_name(id: i64, display_name: Option<&str>) -> Result<()>
     Ok(())
 }
 
-/// macOS package managers synced automatically from a node's observed state.
+/// macOS package managers whose adopted Tools refresh their observed version and display name.
 pub const MACOS_MANAGERS: &[&str] = &["brew", "brew-cask", "mas"];
 
-fn valid_macos_package(manager: &str, package: &str) -> bool {
-    match manager {
-        "mas" => {
-            (1..=20).contains(&package.len())
-                && package.bytes().all(|b| b.is_ascii_digit())
-                && package.bytes().any(|b| b != b'0')
-        }
-        "brew" | "brew-cask" => {
-            !package.is_empty()
-                && package.len() <= 128
-                && !package.starts_with('-')
-                && !package.contains("..")
-                && package.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.' | b'/')
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Synchronizes observed macOS packages (`brew`, `brew-cask`, `mas`) into the node's `tools` table.
+/// Refreshes `installed_version` and `display_name` on already-adopted macOS Tools from a node's
+/// latest observed state.
 ///
-/// Only managers present as keys in `observed_tools` are reconciled, so an absent manager (such as
-/// `mas` when the CLI is not installed) never prunes previously recorded rows. Tools with in-flight
-/// or failed operations are left untouched. Returns `true` when any row was inserted, updated, or pruned.
-pub async fn sync_macos_observed(
+/// Unadopted packages are never inserted and existing rows are never deleted; adoption and removal
+/// remain explicit operations. Returns `true` when any adopted row changed.
+pub async fn refresh_macos_observed(
     node: &str,
     observed_tools: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     observed_names: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
@@ -319,72 +299,28 @@ pub async fn sync_macos_observed(
     }
     super::transaction(async |_| {
         let existing = list(node).await?;
-        let by_key: std::collections::HashMap<(&str, &str), &Tool> = existing
-            .iter()
-            .map(|t| ((t.manager.as_str(), t.package.as_str()), t))
-            .collect();
         let mut changed = false;
 
-        for &manager in MACOS_MANAGERS {
-            let Some(pkgs) = observed_tools.get(manager) else {
+        for t in existing.iter().filter(|t| {
+            t.status == "installed" && t.owned && MACOS_MANAGERS.contains(&t.manager.as_str())
+        }) {
+            let Some(version) = observed_tools
+                .get(&t.manager)
+                .and_then(|pkgs| pkgs.get(&t.package))
+                .filter(|v| !v.is_empty())
+            else {
                 continue;
             };
-            let names = observed_names.get(manager);
-            for (package, version) in pkgs {
-                if !valid_macos_package(manager, package) || version.is_empty() {
-                    continue;
-                }
-                let display_name = names.and_then(|m| m.get(package)).map(String::as_str);
-                match by_key.get(&(manager, package.as_str())) {
-                    None => {
-                        let inserted = insert(
-                            &NewTool {
-                                node,
-                                manager,
-                                package,
-                                desired_version: None,
-                                version_constraint: None,
-                                apt_repository_id: None,
-                                release: None,
-                                status: "installed",
-                                installed_version: Some(version),
-                                owned: true,
-                            },
-                            now,
-                        )
-                        .await?;
-                        if display_name.is_some() {
-                            set_display_name(inserted.id, display_name).await?;
-                        }
-                        changed = true;
-                    }
-                    Some(t) if t.status == "installed" && t.owned => {
-                        let ver_changed = t.installed_version.as_deref() != Some(version.as_str());
-                        let name_changed = t.display_name.as_deref() != display_name;
-                        if ver_changed {
-                            set_installed(t.id, Some(version), None, now).await?;
-                            changed = true;
-                        }
-                        if name_changed {
-                            set_display_name(t.id, display_name).await?;
-                            changed = true;
-                        }
-                    }
-                    Some(_) => {}
-                }
+            let display_name = observed_names
+                .get(&t.manager)
+                .and_then(|m| m.get(&t.package))
+                .map(String::as_str);
+            if t.installed_version.as_deref() != Some(version.as_str()) {
+                set_installed(t.id, Some(version), None, now).await?;
+                changed = true;
             }
-
-            for t in existing
-                .iter()
-                .filter(|t| t.manager == manager && t.status == "installed" && t.owned)
-            {
-                if pkgs.contains_key(&t.package) {
-                    continue;
-                }
-                if has_open_removal(t.id).await? || !dependents(t.id).await?.is_empty() {
-                    continue;
-                }
-                delete(t.id).await?;
+            if t.display_name.as_deref() != display_name {
+                set_display_name(t.id, display_name).await?;
                 changed = true;
             }
         }

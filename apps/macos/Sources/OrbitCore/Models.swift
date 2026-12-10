@@ -73,7 +73,11 @@ public struct ToolItem: Codable, Sendable, Equatable, Identifiable {
     public let needsQuit: Bool
 
     public var upgradeTarget: String {
-        kind == "mas" ? "mas:\(package ?? name)" : name
+        switch kind {
+        case "mas": "mas:\(package ?? name)"
+        case "cask": "brew-cask:\(package ?? name)"
+        default: "brew:\(package ?? name)"
+        }
     }
 
     public var kindLabel: String {

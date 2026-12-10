@@ -86,8 +86,8 @@ public struct AgentClient: Sendable {
         try callRaw(method: "status", params: [:])
     }
 
-    public func scanTools() throws -> ScanResult {
-        try callRaw(method: "tools.scan", params: [:])
+    public func scanTools(manual: Bool = false) throws -> ScanResult {
+        try callRaw(method: "tools.scan", params: manual ? ["manual": true] : [:])
     }
 
     public func selfEnroll() async throws -> SelfEnrollEnvelope {

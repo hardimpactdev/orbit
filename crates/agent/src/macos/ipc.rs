@@ -3,18 +3,29 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use orbit_proto::managed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::config::{self, SavedConfig};
 use super::host;
 use super::wireguard::WireGuardManager;
+
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct NatsHandle {
+    pub client: async_nats::Client,
+    pub prefix: String,
+    pub node: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivityEntry {
@@ -32,6 +43,8 @@ pub struct IpcState {
     pub started_at: DateTime<Utc>,
     pub saved: Mutex<SavedConfig>,
     pub nats_connected: Arc<AtomicBool>,
+    pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
+    pub changed: Arc<Notify>,
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
@@ -63,6 +76,10 @@ impl IpcState {
 
     fn saved_clone(&self) -> SavedConfig {
         self.saved.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn nats_clone(&self) -> Option<NatsHandle> {
+        self.nats_handle.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -96,14 +113,7 @@ pub async fn run(socket_path: PathBuf, state: Arc<IpcState>) -> anyhow::Result<(
                     continue;
                 }
                 let resp = match serde_json::from_str::<IpcRequest>(&line) {
-                    Ok(req) => {
-                        let s = state.clone();
-                        tokio::task::spawn_blocking(move || handle(&s, &req))
-                            .await
-                            .unwrap_or_else(
-                                |e| json!({"ok": false, "error": format!("panic: {e}")}),
-                            )
-                    }
+                    Ok(req) => handle(state.clone(), req).await,
                     Err(e) => json!({"ok": false, "error": format!("invalid json: {e}")}),
                 };
                 if let Ok(mut bytes) = serde_json::to_vec(&resp) {
@@ -117,15 +127,150 @@ pub async fn run(socket_path: PathBuf, state: Arc<IpcState>) -> anyhow::Result<(
     }
 }
 
-fn handle(state: &IpcState, req: &IpcRequest) -> Value {
-    match handle_inner(state, req) {
+async fn fetch_managed(state: &IpcState) -> Result<managed::Inventory, String> {
+    let Some(handle) = state.nats_clone() else {
+        return Err("not connected to Gateway".into());
+    };
+    let subj = managed::subject(&handle.prefix, &handle.node);
+    let reply = tokio::time::timeout(
+        MANAGED_TIMEOUT,
+        handle.client.request(subj, Vec::new().into()),
+    )
+    .await
+    .map_err(|_| "timed out querying Gateway for adopted tools".to_owned())?
+    .map_err(|err| format!("failed to query Gateway for adopted tools: {err}"))?;
+    serde_json::from_slice(&reply.payload)
+        .map_err(|err| format!("invalid managed inventory from Gateway: {err}"))
+}
+
+async fn handle(state: Arc<IpcState>, req: IpcRequest) -> Value {
+    match handle_inner(state, req).await {
         Ok(data) => json!({ "ok": true, "data": data }),
         Err(error) => json!({ "ok": false, "error": error }),
     }
 }
 
-fn handle_inner(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
-    let primary_user = state.saved_clone().primary_user;
+async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, String> {
+    match req.method.as_str() {
+        "tools.scan" => {
+            let manual = req.params["manual"].as_bool().unwrap_or(false);
+            let managed = match fetch_managed(&state).await {
+                Ok(inv) => inv,
+                Err(err) => {
+                    tracing::debug!(%err, "managed inventory unavailable; hiding unadopted items");
+                    return Ok(json!({ "tools": [], "processes": [] }));
+                }
+            };
+            if managed.tools.is_empty() && managed.processes.is_empty() {
+                if manual {
+                    state.record_activity(
+                        "scan",
+                        "Checked for updates",
+                        Some("0 adopted tools".into()),
+                        "ok",
+                    );
+                }
+                return Ok(json!({ "tools": [], "processes": [] }));
+            }
+            let primary_user = state.saved_clone().primary_user;
+            let (tools, processes) = tokio::task::spawn_blocking(move || {
+                let tools = if managed.tools.is_empty() {
+                    Vec::new()
+                } else {
+                    let scanned = host::scan_tools(primary_user.as_deref())?;
+                    host::filter_managed_tools(scanned, &managed.tools)
+                };
+                let processes = if managed.processes.is_empty() {
+                    Vec::new()
+                } else {
+                    let scanned = host::scan_processes(primary_user.as_deref())?;
+                    host::filter_managed_processes(scanned, &managed.processes)
+                };
+                Ok::<_, String>((tools, processes))
+            })
+            .await
+            .map_err(|e| format!("panic: {e}"))??;
+            if manual {
+                let outdated = tools.iter().filter(|t| t.outdated).count();
+                state.record_activity(
+                    "scan",
+                    "Checked for updates",
+                    Some(format!("{} tools · {outdated} outdated", tools.len())),
+                    "ok",
+                );
+            }
+            Ok(json!({ "tools": tools, "processes": processes }))
+        }
+        "tools.upgrade" => {
+            let names: Vec<String> = req.params["names"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let managed = fetch_managed(&state).await?;
+            let primary_user = state.saved_clone().primary_user;
+            let (upgraded, out) = tokio::task::spawn_blocking(move || {
+                let scanned_managed = if names.is_empty() {
+                    let scanned = host::scan_tools(primary_user.as_deref())?;
+                    host::filter_managed_tools(scanned, &managed.tools)
+                } else {
+                    Vec::new()
+                };
+                let resolved =
+                    host::resolve_managed_upgrades(&names, &scanned_managed, &managed.tools)?;
+                let out = host::upgrade_managed_tools(primary_user.as_deref(), &resolved)?;
+                let labels: Vec<String> = resolved
+                    .into_iter()
+                    .map(|(m, p)| format!("{m}:{p}"))
+                    .collect();
+                Ok::<_, String>((labels, out))
+            })
+            .await
+            .map_err(|e| format!("panic: {e}"))??;
+            if !upgraded.is_empty() {
+                state.changed.notify_one();
+                state.record_activity("update", "Updated tools", None, "ok");
+            }
+            Ok(json!({ "upgraded": upgraded, "output": out.trim() }))
+        }
+        "process.start" | "process.stop" | "process.restart" => {
+            let verb = req
+                .method
+                .strip_prefix("process.")
+                .unwrap_or("restart")
+                .to_owned();
+            let label = req.params["label"]
+                .as_str()
+                .ok_or("params.label is required")?
+                .to_owned();
+            let managed = fetch_managed(&state).await?;
+            host::resolve_managed_process(&label, &managed.processes)?;
+            let primary_user = state.saved_clone().primary_user;
+            let label_for_cmd = label.clone();
+            let verb_for_cmd = verb.clone();
+            let out = tokio::task::spawn_blocking(move || {
+                host::control_process(primary_user.as_deref(), &label_for_cmd, &verb_for_cmd)
+            })
+            .await
+            .map_err(|e| format!("panic: {e}"))??;
+            let past = match verb.as_str() {
+                "start" => "Started",
+                "stop" => "Stopped",
+                _ => "Restarted",
+            };
+            state.record_activity("restart", format!("{past} {label}"), None, "ok");
+            Ok(json!({ "label": label, "output": out.trim() }))
+        }
+        _ => tokio::task::spawn_blocking(move || handle_sync(&state, &req))
+            .await
+            .map_err(|e| format!("panic: {e}"))?,
+    }
+}
+
+fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
     match req.method.as_str() {
         "status" => {
             let saved = state.saved_clone();
@@ -228,55 +373,6 @@ fn handle_inner(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
         "networks.disconnect" => {
             state.wireguard.disconnect()?;
             Ok(json!({ "active": null }))
-        }
-        "tools.scan" => {
-            let tools = host::scan_tools(primary_user.as_deref())?;
-            let processes = host::scan_processes(primary_user.as_deref())?;
-            let outdated = tools.iter().filter(|t| t.outdated).count();
-            state.record_activity(
-                "scan",
-                "Checked for updates",
-                Some(format!("{} tools · {outdated} outdated", tools.len())),
-                "ok",
-            );
-            Ok(json!({ "tools": tools, "processes": processes }))
-        }
-        "tools.upgrade" => {
-            let names: Vec<String> = req.params["names"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let out = host::upgrade_tools(primary_user.as_deref(), &names)?;
-            state.record_activity("update", "Updated tools", None, "ok");
-            Ok(json!({ "upgraded": names, "output": out.trim() }))
-        }
-        "process.start" => {
-            let label = req.params["label"]
-                .as_str()
-                .ok_or("params.label is required")?;
-            let out = host::control_process(primary_user.as_deref(), label, "start")?;
-            state.record_activity("restart", format!("Started {label}"), None, "ok");
-            Ok(json!({ "label": label, "output": out.trim() }))
-        }
-        "process.stop" => {
-            let label = req.params["label"]
-                .as_str()
-                .ok_or("params.label is required")?;
-            let out = host::control_process(primary_user.as_deref(), label, "stop")?;
-            state.record_activity("restart", format!("Stopped {label}"), None, "ok");
-            Ok(json!({ "label": label, "output": out.trim() }))
-        }
-        "process.restart" => {
-            let label = req.params["label"]
-                .as_str()
-                .ok_or("params.label is required")?;
-            let out = host::control_process(primary_user.as_deref(), label, "restart")?;
-            state.record_activity("restart", format!("Restarted {label}"), None, "ok");
-            Ok(json!({ "label": label, "output": out.trim() }))
         }
         other => Err(format!("unknown ipc method: {other}")),
     }

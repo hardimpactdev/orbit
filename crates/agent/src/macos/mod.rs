@@ -9,7 +9,7 @@ pub mod wireguard;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -93,6 +93,8 @@ async fn run() -> anyhow::Result<()> {
     }
 
     let nats_connected = Arc::new(AtomicBool::new(false));
+    let nats_handle = Arc::new(RwLock::new(None));
+    let changed = Arc::new(Notify::new());
     let initial =
         (saved.node.is_some() && config::nats_key_path(&state_dir).exists()).then(|| saved.clone());
     let (enroll_tx, mut enroll_rx) = watch::channel(initial);
@@ -102,6 +104,8 @@ async fn run() -> anyhow::Result<()> {
         started_at,
         saved: Mutex::new(saved),
         nats_connected: nats_connected.clone(),
+        nats_handle: nats_handle.clone(),
+        changed: changed.clone(),
         activity: Mutex::new(Vec::new()),
         wireguard: wg,
         enroll_tx,
@@ -177,12 +181,18 @@ async fn run() -> anyhow::Result<()> {
         client.connection_state() == async_nats::connection::State::Connected,
         Ordering::Relaxed,
     );
+    if let Ok(mut slot) = nats_handle.write() {
+        *slot = Some(ipc::NatsHandle {
+            client: client.clone(),
+            prefix: subject_prefix.clone(),
+            node: node.clone(),
+        });
+    }
     tracing::info!(node = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
 
     let js = async_nats::jetstream::new(client.clone());
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
-    let changed = Arc::new(Notify::new());
     let shutdown = Arc::new(Notify::new());
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
@@ -453,5 +463,91 @@ mod tests {
         assert_eq!(list[0].name, "Home Orbit");
         assert_eq!(list[0].ip.as_deref(), Some("10.44.0.6"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_only_adopted_tools_and_processes_and_guards_actions() {
+        use orbit_proto::managed;
+
+        let scanned_tools = vec![
+            host::ToolItem {
+                name: "git".into(),
+                kind: "formula".into(),
+                package: None,
+                current: "2.48.0".into(),
+                latest: "2.49.0".into(),
+                outdated: true,
+                needs_quit: false,
+            },
+            host::ToolItem {
+                name: "ghostty".into(),
+                kind: "cask".into(),
+                package: None,
+                current: "1.3.0".into(),
+                latest: "1.4.0".into(),
+                outdated: true,
+                needs_quit: true,
+            },
+            host::ToolItem {
+                name: "Bear".into(),
+                kind: "mas".into(),
+                package: Some("1091189122".into()),
+                current: "3.0.6".into(),
+                latest: "3.0.7".into(),
+                outdated: true,
+                needs_quit: true,
+            },
+        ];
+        let adopted_tools = vec![
+            managed::Tool {
+                id: 1,
+                manager: "brew-cask".into(),
+                package: "ghostty".into(),
+                display_name: None,
+            },
+            managed::Tool {
+                id: 2,
+                manager: "mas".into(),
+                package: "1091189122".into(),
+                display_name: Some("Bear".into()),
+            },
+        ];
+
+        // Unadopted `git` is hidden from the Mac app and excluded from "Update All".
+        let visible = host::filter_managed_tools(scanned_tools, &adopted_tools);
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|t| t.name != "git"));
+
+        let all = host::resolve_managed_upgrades(&[], &visible, &adopted_tools).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("brew-cask".to_owned(), "ghostty".to_owned()),
+                ("mas".to_owned(), "1091189122".to_owned()),
+            ]
+        );
+
+        // Explicit upgrade of adopted tool succeeds; unadopted tool is refused.
+        let one = host::resolve_managed_upgrades(&["mas:1091189122".into()], &[], &adopted_tools)
+            .unwrap();
+        assert_eq!(one, vec![("mas".to_owned(), "1091189122".to_owned())]);
+        let refused =
+            host::resolve_managed_upgrades(&["git".into()], &[], &adopted_tools).unwrap_err();
+        assert!(refused.contains("not adopted"));
+
+        // Unadopted brew services are hidden and refused for start/stop/restart.
+        let scanned_procs = host::parse_brew_services(
+            "Name Status User File\ncaddy started nckrtl /tmp/c\ndnsmasq started nckrtl /tmp/d\n",
+        );
+        let adopted_procs = vec![managed::Process {
+            id: 9,
+            name: "caddy".into(),
+            runtime: "launchd".into(),
+        }];
+        let visible_procs = host::filter_managed_processes(scanned_procs, &adopted_procs);
+        assert_eq!(visible_procs.len(), 1);
+        assert_eq!(visible_procs[0].name, "caddy");
+        assert!(host::resolve_managed_process("homebrew.mxcl.caddy", &adopted_procs).is_ok());
+        assert!(host::resolve_managed_process("homebrew.mxcl.dnsmasq", &adopted_procs).is_err());
     }
 }
