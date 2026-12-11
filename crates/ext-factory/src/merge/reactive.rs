@@ -140,7 +140,10 @@ async fn consider(
             return Ok(false);
         }
         let head = reviewed_head(&**reviews, task, &pull).await?;
-        if !ci_green(&repository, &head).await? || queued(&repository, &pull, &head).await? {
+        // Like `admit`, a conflicted head goes to a merge round first: its CI may stay red until it merges the base.
+        if pull.mergeable != Some(false)
+            && (!ci_green(&repository, &head).await? || queued(&repository, &pull, &head).await?)
+        {
             return Ok(false);
         }
         auto_merge_enabled(&**host, project).await?;

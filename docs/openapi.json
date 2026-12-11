@@ -14545,11 +14545,33 @@
         "tags": [
           "Extensions"
         ],
+        "description": "Starts a `vault.teardown` Operation that removes Orbit-managed items from the Vaultwarden collection and then deletes the stored Vault setup and item mappings. Without `force`, a Vaultwarden failure fails the Operation and keeps the setup. With `force: true`, the Gateway state is removed even when Vaultwarden or the collection cannot be reached; items it could not remove stay in Vaultwarden.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Remove the Gateway's Vault setup even when Vaultwarden or the collection is gone. Items Orbit could not remove stay in Vaultwarden."
+                  }
+                },
+                "example": {
+                  "force": true
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "The vault.teardown Operation was started."
@@ -14559,6 +14581,9 @@
           },
           "409": {
             "description": "The extension is disabled or another Vault Operation is running."
+          },
+          "422": {
+            "description": "The body is not empty or a JSON object whose only field is the boolean `force` (`validation.failed`)."
           }
         }
       }

@@ -1,9 +1,10 @@
 use futures::future::BoxFuture;
-use orbit_extension::{Host, HostResult, StartProcess, ci_places::CiPlaces};
+use laravel::db::Connection;
+use orbit_extension::{Host, HostResult, Refusal, StartProcess, ci_places::CiPlaces};
 use uuid::Uuid;
 
 use super::{
-    disabled, ensure_running, lock_key, process, settle,
+    disabled, ensure_running, lock_key, process, schedule_reconcile, settle,
     store::{self, Place},
 };
 use crate::SLUG;
@@ -59,17 +60,44 @@ impl CiPlaces for Pool {
             let _lock = host.lock(SLUG, &lock_key(node)).await?;
             let db = host.database()?;
             let places = store::list(&db, Some(node)).await?;
-            if let Some(place) = places.iter().find(|place| place.proof_copy == Some(copy)) {
-                if let Some(runner) = &place.runner
-                    && host.extension_enabled(SLUG).await?
-                {
-                    ensure_running(host, place, runner).await?;
+            let Some(place) = places.iter().find(|place| place.proof_copy == Some(copy)) else {
+                return Ok(());
+            };
+            let restart = async {
+                match &place.runner {
+                    Some(runner) if host.extension_enabled(SLUG).await? => {
+                        ensure_running(host, place, runner).await
+                    }
+                    _ => Ok(()),
                 }
-                store::set_claim(&db, place, None).await?;
+            };
+            if release_place(&db, place, restart).await?.is_some() {
+                // Reconcile restarts unclaimed runners once this lock is free.
+                schedule_reconcile();
             }
             Ok(())
         })
     }
+}
+
+/// Frees a proof copy's place, then restarts its GitHub runner.
+///
+/// The claim clears first, so a failed restart never traps the place: reconcile restarts the runner later. Returns
+/// the restart failure for the caller to schedule that reconcile.
+pub(super) async fn release_place(
+    db: &Connection,
+    place: &Place,
+    restart: impl Future<Output = HostResult<()>>,
+) -> HostResult<Option<Refusal>> {
+    store::set_claim(db, place, None).await?;
+    Ok(restart.await.err().inspect(|error| {
+        tracing::warn!(
+            node = place.node,
+            place = place.number,
+            code = error.code,
+            "Could not restart the GitHub runner after releasing its CI place"
+        );
+    }))
 }
 
 async fn make_available(host: &dyn Host, place: &Place) -> HostResult<bool> {

@@ -6,7 +6,8 @@ mod workload;
 use std::time::Duration;
 
 use orbit_extension::{
-    Host, HostResult, OperationFacts, OperationStatus, ProcessFacts, Refusal, StartProcess,
+    GitHubRunner, Host, HostResult, OperationFacts, OperationStatus, ProcessFacts, Refusal,
+    StartProcess,
 };
 
 use crate::SLUG;
@@ -85,7 +86,10 @@ async fn teardown(host: &dyn Host, place: &Place) -> HostResult<()> {
     let Some(runner) = &place.runner else {
         return Ok(());
     };
-    let registration = host.github_runner(&runner.repository, &runner.name).await?;
+    let registration = teardown_registration(
+        place,
+        host.github_runner(&runner.repository, &runner.name).await,
+    )?;
     if registration.is_some_and(|registration| registration.busy) {
         return Err(busy());
     }
@@ -97,6 +101,44 @@ async fn teardown(host: &dyn Host, place: &Place) -> HostResult<()> {
             .await?;
     }
     Ok(())
+}
+
+/// The GitHub App refuses runner access when the repository is gone or the App was uninstalled from it.
+const GITHUB_ACCESS_GONE: &str = "github.runner_access_required";
+
+/// Reads the runner registration a retiring place still has on GitHub.
+///
+/// Without repository access GitHub can no longer schedule a job on the runner, and the Gateway can neither see
+/// nor remove its registration. The local container and row are then removed anyway, so a deleted repository or
+/// an uninstalled App never wedges the place, its node or its Project.
+fn teardown_registration(
+    place: &Place,
+    registration: HostResult<Option<GitHubRunner>>,
+) -> HostResult<Option<GitHubRunner>> {
+    match registration {
+        Err(error) if error.code == GITHUB_ACCESS_GONE => {
+            tracing::warn!(
+                node = place.node,
+                place = place.number,
+                repository = place
+                    .runner
+                    .as_ref()
+                    .map(|runner| runner.repository.as_str()),
+                "GitHub runner access is gone; tearing down the local runner without removing its registration"
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// Runs [`reconcile`] in the background, outside the caller's node lock.
+fn schedule_reconcile() {
+    laravel::task::spawn(async {
+        if let Err(error) = reconcile().await {
+            tracing::warn!(%error, "factory runner reconciliation failed");
+        }
+    });
 }
 
 pub(super) async fn reconcile() -> HostResult<()> {
@@ -143,3 +185,6 @@ pub(super) async fn reconcile() -> HostResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
