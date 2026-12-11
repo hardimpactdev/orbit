@@ -1,8 +1,10 @@
 //! Local Unix-socket IPC (`Orbit.app` ↔ `orbit-agent` LaunchDaemon on macOS).
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -126,11 +128,71 @@ impl PeerPolicy {
     }
 }
 
-/// Binds the IPC socket and limits who may open it. An error here must stop the daemon: a socket left with other
-/// permissions would let any local account reach the root daemon.
-pub fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
+/// Bound local IPC socket paired with its exclusive advisory lock file.
+///
+/// Keeping `_lock` open for the life of the listener prevents a second `orbit-agent` from unlinking
+/// or taking over a live socket; the kernel releases the lock automatically if the daemon exits.
+#[derive(Debug)]
+pub struct IpcListener {
+    listener: UnixListener,
+    _lock: File,
+}
+
+fn lock_path(socket_path: &Path) -> PathBuf {
+    let mut path = socket_path.as_os_str().to_os_string();
+    path.push(".lock");
+    PathBuf::from(path)
+}
+
+/// Binds the IPC socket exclusively and limits who may open it. Refuses to start when another
+/// `orbit-agent` already holds the socket (either via its lock file or by actively listening), and
+/// stops the daemon if socket permissions cannot be restricted.
+///
+/// # Errors
+///
+/// Returns an error if another daemon already owns `socket_path`, if the socket cannot be bound, or
+/// if restricting socket permissions fails.
+pub fn bind(socket_path: &Path) -> anyhow::Result<IpcListener> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let lock_file_path = lock_path(socket_path);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_file_path)
+        .with_context(|| format!("open {}", lock_file_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!(
+                "another orbit-agent is already running on {}",
+                socket_path.display()
+            );
+        }
+        Err(TryLockError::Error(err)) => {
+            return Err(err).with_context(|| format!("lock {}", lock_file_path.display()));
+        }
+    }
+    // Also detect an older daemon that bound the socket without a companion lock file.
+    match StdUnixStream::connect(socket_path) {
+        Ok(_) => {
+            anyhow::bail!(
+                "another orbit-agent is already listening on {}",
+                socket_path.display()
+            );
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("probe existing {}", socket_path.display()));
+        }
     }
     match std::fs::remove_file(socket_path) {
         Ok(()) => {}
@@ -147,7 +209,10 @@ pub fn bind(socket_path: &Path) -> anyhow::Result<UnixListener> {
         return Err(err);
     }
     tracing::info!(path = %socket_path.display(), "local IPC listening");
-    Ok(listener)
+    Ok(IpcListener {
+        listener,
+        _lock: lock,
+    })
 }
 
 /// The root LaunchDaemon's socket is `root:admin` mode `0660`, so `Orbit.app` of an administrator can connect. A
@@ -164,17 +229,18 @@ fn restrict_socket(socket_path: &Path, root_daemon: bool) -> anyhow::Result<()> 
         .with_context(|| format!("set permissions of {}", socket_path.display()))
 }
 
-pub async fn serve(listener: UnixListener, state: Arc<IpcState>) -> anyhow::Result<()> {
-    serve_with(listener, state, PeerPolicy::current).await
+pub async fn serve(ipc: IpcListener, state: Arc<IpcState>) -> anyhow::Result<()> {
+    serve_with(ipc, state, PeerPolicy::current).await
 }
 
 async fn serve_with(
-    listener: UnixListener,
+    ipc: IpcListener,
     state: Arc<IpcState>,
     policy: fn(&IpcState) -> PeerPolicy,
 ) -> anyhow::Result<()> {
+    let _lock = ipc._lock;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = ipc.listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
             let policy = {
@@ -635,5 +701,48 @@ mod tests {
     fn a_socket_whose_permissions_cannot_be_set_fails_startup() {
         let dir = tempfile::tempdir().unwrap();
         assert!(restrict_socket(&dir.path().join("missing.sock"), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_a_second_instance_and_recovers_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("single.sock");
+
+        let first = bind(&socket).expect("first daemon binds socket");
+        let second = bind(&socket).expect_err("second daemon must be refused while first holds it");
+        assert!(
+            second.to_string().contains("already running"),
+            "unexpected error: {second}"
+        );
+
+        let task = tokio::spawn(serve(first, state(dir.path())));
+        let answers = call(&socket).await;
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["error"], "unknown ipc method: nope");
+
+        // Abort the server task to release the lock and close the socket, leaving a stale socket path.
+        task.abort();
+        let _ = task.await;
+        assert!(socket.exists(), "stale socket path remains on disk");
+
+        let rebound = bind(&socket).expect("daemon rebinds after prior instance exits");
+        drop(rebound);
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_a_live_socket_without_a_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("legacy.sock");
+        let _legacy = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+        let err = bind(&socket).expect_err("live socket without lock file must not be unlinked");
+        assert!(
+            err.to_string().contains("already listening"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            StdUnixStream::connect(&socket).is_ok(),
+            "existing listener socket must remain intact"
+        );
     }
 }

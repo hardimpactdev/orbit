@@ -1,8 +1,46 @@
+import AppKit
+import Darwin
+import OrbitCore
 import SwiftUI
 
 @main
 struct OrbitMacApp: App {
-    @State private var state = OrbitState()
+    @MainActor private static var instanceLock: SingleInstanceLock?
+    @State private var state: OrbitState
+
+    init() {
+        guard Self.ensureSingleInstance() else {
+            Darwin.exit(0)
+        }
+        _state = State(initialValue: OrbitState())
+    }
+
+    @MainActor
+    private static func ensureSingleInstance() -> Bool {
+        let bundleID = Bundle.main.bundleIdentifier ?? SingleInstanceLock.defaultBundleIdentifier
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if let existing = NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { $0.processIdentifier != selfPID && !$0.isTerminated })
+        {
+            existing.activate()
+            return false
+        }
+        do {
+            guard let lock = try SingleInstanceLock.tryAcquire() else {
+                NSRunningApplication
+                    .runningApplications(withBundleIdentifier: bundleID)
+                    .first(where: { $0.processIdentifier != selfPID && !$0.isTerminated })?
+                    .activate()
+                return false
+            }
+            Self.instanceLock = lock
+            return true
+        } catch {
+            fputs("orbit: could not acquire single-instance lock: \(error)\n", stderr)
+            return false
+        }
+    }
 
     var body: some Scene {
         MenuBarExtra {
