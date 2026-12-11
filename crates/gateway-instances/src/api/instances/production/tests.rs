@@ -21,7 +21,6 @@ async fn a_clone_records_a_production_instance_with_its_route_and_secret_env(app
         &db::clusters::Fields {
             name: "Production".into(),
             tld: Some("prod".into()),
-            old_orbit_upstream: None,
         },
         now,
     )

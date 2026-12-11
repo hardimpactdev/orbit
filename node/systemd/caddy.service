@@ -15,6 +15,9 @@ Group={{prefix}}-caddy
 Environment=XDG_CONFIG_HOME=/var/lib/{{prefix}}/caddy XDG_DATA_HOME=/var/lib/{{prefix}}/caddy
 RuntimeDirectory={{prefix}}-caddy
 ExecStart={{caddy}} run --resume --config {{config}}
+# Caddy resumes its saved configuration, so a crash or an out-of-memory kill only costs a short outage.
+Restart=on-failure
+RestartSec=2
 TimeoutStopSec=5s
 LimitNOFILE=1048576
 PrivateTmp=true

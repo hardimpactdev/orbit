@@ -2524,13 +2524,6 @@
                       "null"
                     ],
                     "description": "One DNS label other than orbit. Leading and trailing whitespace is removed and letters are lowercased. An empty string or null clears the TLD."
-                  },
-                  "old_orbit_upstream": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "A lowercase DNS name or IPv4 address followed by a port from 1 to 65535. Requires a TLD. An empty string or null clears it."
                   }
                 }
               }
@@ -2626,7 +2619,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Updates the name, TLD or legacy routing upstream (`old_orbit_upstream`). Omitted fields keep their values. Clear the upstream when you clear the TLD. A repeated update returns the current record with meta.skipped. Requires Gateway authority.",
+        "description": "Updates the name or TLD. Omitted fields keep their values. A repeated update returns the current record with meta.skipped. Requires Gateway authority.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2646,13 +2639,6 @@
                       "null"
                     ],
                     "description": "One DNS label other than orbit. Leading and trailing whitespace is removed and letters are lowercased. An empty string or null clears the TLD."
-                  },
-                  "old_orbit_upstream": {
-                    "type": [
-                      "string",
-                      "null"
-                    ],
-                    "description": "A lowercase DNS name or IPv4 address followed by a port from 1 to 65535. Requires a TLD. An empty string or null clears it."
                   }
                 },
                 "minProperties": 1
@@ -2854,7 +2840,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Deactivates the Cluster. For a routed Cluster, an Operation opens direct member access, restores private DNS, waits for cached answers to expire, then withdraws Router sites. The Cluster keeps its Router assignment. Requires Gateway authority.",
+        "description": "Deactivates the Cluster. For a routed Cluster, an Operation opens direct member access, restores private DNS, waits for cached answers to expire, then withdraws Router sites. An offline or unreachable Router does not block deactivation: the Operation result reports the failed withdrawal. The Cluster keeps its Router assignment. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -3088,7 +3074,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Assigns a managed Linux member with a WireGuard IPv4 address as the Router. When the Cluster is active, Orbit prepares managed Caddy, stages member access and Router sites, verifies TLS, switches private DNS, and waits for the DNS cache before withdrawing the previous Router. A configured wildcard under `old.<tld>` forwards to the configured Orbit upstream with the original hostname. Requires Gateway authority.",
+        "description": "Assigns a managed Linux member with a WireGuard IPv4 address as the Router. When the Cluster is active, Orbit prepares managed Caddy, stages member access and Router sites, verifies TLS, switches private DNS, and waits for the DNS cache, limits member access to the new Router, then withdraws the previous Router. An unreachable previous Router does not block the change: the Operation result reports the failed withdrawal. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -3166,7 +3152,7 @@
         "tags": [
           "Clusters"
         ],
-        "description": "Clears the Router assignment and withdraws its Cluster sites. Deactivate the Cluster first if it has a TLD or private Routes. Requires Gateway authority.",
+        "description": "Clears the Router assignment and withdraws its Cluster sites. Deactivate the Cluster first if it has a TLD or private Routes. A Cluster stuck in `activating` or `deactivating` (for example, after its Router died) recovers here: the Operation opens member access, withdraws private DNS and every Router best-effort, and leaves the Cluster inactive without a Router. An offline Router does not block the unset. Requires Gateway authority.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ClusterId"
@@ -21590,7 +21576,6 @@
           "router",
           "router_status",
           "retiring_router",
-          "old_orbit",
           "nodes",
           "created_at",
           "updated_at"
@@ -21640,24 +21625,6 @@
             "type": [
               "string",
               "null"
-            ]
-          },
-          "old_orbit": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "properties": {
-              "domain": {
-                "type": "string"
-              },
-              "upstream": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "domain",
-              "upstream"
             ]
           },
           "nodes": {

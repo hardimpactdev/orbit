@@ -3,7 +3,7 @@ title: "Clusters"
 description: "Group fleet nodes under a shared private TLD and Cluster Router with ordered zero-downtime router cutover, Fleet Root CA TLS, and Caddy admin.sock."
 ---
 
-A **Cluster** groups fleet nodes under a shared private TLD (such as `.test` or `*.old.<tld>`) and an optional **Cluster Router** node that fronts private HTTPS traffic for the cluster.
+A **Cluster** groups fleet nodes under a shared private TLD (such as `.test`) and an optional **Cluster Router** node that fronts private HTTPS traffic for the cluster.
 
 ## Membership and activation
 
@@ -15,7 +15,9 @@ A **Cluster** groups fleet nodes under a shared private TLD (such as `.test` or 
 
 Set or change a Cluster's Router with [`cluster:router:set`](/api/cluster/router-set) and clear it with [`cluster:router:unset`](/api/cluster/router-unset):
 
-- **Zero-downtime cutover:** When moving a Cluster Router from one node to another, Orbit converges the new router's Caddy configuration over `admin.sock` (with leaf certificates issued under the Fleet Root CA), updates private DNS on the `vpn` node, and only then withdraws routes from the previous router.
+- **Zero-downtime cutover:** When moving a Cluster Router from one node to another, Orbit converges the new router's Caddy configuration over `admin.sock` (with leaf certificates issued under the Fleet Root CA), updates private DNS on the `vpn` node, limits member access to the new router, and only then withdraws routes from the previous router.
+- **Dead routers:** Withdrawing a previous or deactivated router is best-effort, so a router that is gone never blocks the change. The Operation result reports a failed withdrawal. A Cluster left in `activating` or `deactivating` recovers with a forced [`cluster:router:unset`](/api/cluster/router-unset), which leaves it inactive without a router.
+- **Certificates:** A router obtains certificates only for the names it serves, never on demand.
 - **No Caddyfiles or `openssl` CLI:** All TLS certificates are issued in-process under the Fleet Root CA and loaded into Caddy via its JSON `admin.sock` API.
 
 ## Endpoints

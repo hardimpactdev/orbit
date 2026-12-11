@@ -30,10 +30,15 @@ pub fn unit(s: &Settings) -> String {
     format!("{}-proxy.service", s.prefix)
 }
 
+/// The agent folder's `current` link: a self-update flips it to the new version.
+pub fn current(s: &Settings) -> String {
+    format!("{}/current", s.agent_folder())
+}
+
 /// Stable `orbit-agent` binary path (`<agent folder>/current/bin/orbit-agent`) used by
 /// `<prefix>-proxy.service` so agent version swaps never rewrite the proxy unit file.
 pub fn binary(s: &Settings) -> String {
-    format!("{}/current/bin/orbit-agent", s.agent_folder())
+    format!("{}/bin/orbit-agent", current(s))
 }
 
 /// The proxy URL containers use on their bridge: `http://<gateway>:3128`.
@@ -68,6 +73,8 @@ pub struct Config {
     pub prefix: String,
     pub user: String,
     pub unit: String,
+    /// The agent folder's `current` link, which the unit runs through [`Config::binary`].
+    pub current: String,
     pub binary: String,
     pub port: u16,
     pub upstream_proxy: Option<UpstreamProxy>,
@@ -83,10 +90,17 @@ impl Config {
             prefix: s.prefix.clone(),
             user: user(s),
             unit: unit(s),
+            current: current(s),
             binary: binary(s),
             port: PORT,
             upstream_proxy,
         }
+    }
+
+    /// The paths whose change asks the running proxy to restart: its unit file in `unit_dir` and the agent's
+    /// `current` link, so a self-update also moves the proxy to the new binary.
+    pub fn restart_paths(&self, unit_dir: &str) -> Vec<String> {
+        vec![format!("{unit_dir}/{}", self.unit), self.current.clone()]
     }
 }
 
@@ -261,7 +275,7 @@ struct UnitActions<R, D, E, S> {
 
 fn converge_unit<R, D, E, S>(
     proxy_unit: &str,
-    proxy_unit_path: &str,
+    restart_paths: &[String],
     unit_changed: bool,
     clock: &check::Clock,
     ops: &mut UnitActions<R, D, E, S>,
@@ -282,10 +296,9 @@ where
     let started = (ops.unit_ensure)(proxy_unit)?;
     changed |= started;
     if !started {
-        let restart_paths = [proxy_unit_path.to_owned()];
         let is_stale = before
             .as_ref()
-            .is_some_and(|u| check::stale(u, &restart_paths, clock));
+            .is_some_and(|u| check::stale(u, restart_paths, clock));
         if unit_changed || is_stale {
             (ops.restart_unit)(proxy_unit)?;
             changed = true;
@@ -329,7 +342,8 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
         },
         restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),
     };
-    changed |= converge_unit(&cfg.unit, &proxy_unit_path, unit_changed, &clock, &mut ops)?;
+    let restart_paths = cfg.restart_paths("/etc/systemd/system");
+    changed |= converge_unit(&cfg.unit, &restart_paths, unit_changed, &clock, &mut ops)?;
 
     wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
     require_active(&cfg.unit)?;
@@ -588,6 +602,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let unit_path = dir.join("orbit-proxy.service");
         std::fs::write(&unit_path, b"[Unit]\n").unwrap();
+        let current = dir.join("current");
+        std::os::unix::fs::symlink("v1", &current).unwrap();
+        let restart_paths = [
+            unit_path.to_str().unwrap().to_owned(),
+            current.to_str().unwrap().to_owned(),
+        ];
 
         let clock = check::Clock::now();
         let fresh_start = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
@@ -616,7 +636,7 @@ mod tests {
             };
             let changed = converge_unit(
                 "orbit-proxy.service",
-                unit_path.to_str().unwrap(),
+                &restart_paths,
                 unit_changed,
                 &clock,
                 &mut ops,
@@ -637,6 +657,24 @@ mod tests {
         let (changed, log) = run(true);
         assert!(changed);
         assert_eq!(log, vec!["daemon-reload", "restart:orbit-proxy.service"]);
+
+        // An agent self-update flips `current` after the proxy started -> restart onto the new binary.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&unit_path)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        state.borrow_mut().started_us = stale_start;
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink("v2", &current).unwrap();
+        let (changed, log) = run(false);
+        assert!(changed);
+        assert_eq!(log, vec!["restart:orbit-proxy.service"]);
+        let (changed, log) = run(false);
+        assert!(!changed);
+        assert!(log.is_empty(), "{log:?}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

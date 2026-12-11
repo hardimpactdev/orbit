@@ -141,11 +141,7 @@ async fn cluster_events_publish_committed_snapshots_and_audit_records_targets(ap
     assert!(rolled_back.is_err());
     assert_eq!(realtime::drain(&s, |_, _| ready(true)).await, 0);
 
-    let created = create(
-        &s,
-        json!({"name": "Lab", "tld": "test", "old_orbit_upstream": "192.168.6.20:443"}),
-    )
-    .await;
+    let created = create(&s, json!({"name": "Lab", "tld": "test"})).await;
     let (status, added) = call(&s, Method::PUT, NODE_A, None).await;
     assert_eq!(status, StatusCode::OK);
     call(&s, Method::PUT, NODE_A, None).await;
@@ -341,6 +337,8 @@ async fn an_active_cluster_without_a_router_refuses_private_routes(app: Applicat
 }
 
 static FAIL_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Nodes whose agent never answers again. Only `dead_routers_never_wedge_the_cluster` names its own nodes here.
+static DEAD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 fn router_agent() -> Application {
     use crate::bus::{Bus, fake::Agent};
@@ -353,7 +351,11 @@ fn router_agent() -> Application {
     crate::app::testing_with(|state| {
         let fail_join = AtomicBool::new(true);
         let fail_detach = AtomicBool::new(true);
-        let agent = Agent::new(move |kind, params| match kind {
+        let agent = Agent::new_with_node(move |node, kind, params| match kind {
+            _ if DEAD.lock().unwrap().contains(&node) => Err(orbit_proto::ActionError::coded(
+                "node.unreachable",
+                "test Node is gone",
+            )),
             action::VPN_CONVERGE
                 if params["dns"]["records"]["detach.prod"] == "10.44.0.12"
                     && fail_detach.swap(false, Ordering::SeqCst) =>
@@ -1095,11 +1097,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     let cert = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.crt");
     let key = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.key");
     crate::pki::import(cert, key, false).await.unwrap();
-    let cluster = create(
-        &s,
-        json!({"name": "Production", "tld": "prod", "old_orbit_upstream": "192.168.6.20:443"}),
-    )
-    .await;
+    let cluster = create(&s, json!({"name": "Production", "tld": "prod"})).await;
     assert_eq!(cluster["id"], 1);
     for name in ["a", "b", "member"] {
         let (status, reply) = call(
@@ -1200,8 +1198,8 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             ("b", action::CLUSTER_CADDY_CONFIGURE),
             ("b", action::CLUSTER_ROUTER_PROBE),
             ("vpn", action::VPN_CONVERGE),
-            ("a", action::CLUSTER_CADDY_CONFIGURE),
             ("member", action::CLUSTER_CADDY_CONFIGURE),
+            ("a", action::CLUSTER_CADDY_CONFIGURE),
         ]
     );
     let pki: NodePki = serde_json::from_value(steps[0].params["pki"].clone()).unwrap();
@@ -1217,12 +1215,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
     );
     let router: Configure = serde_json::from_value(steps[2].params.clone()).unwrap();
     let sites = router.config.unwrap().proxies;
-    let old = sites
-        .iter()
-        .find(|site| site.domain == "*.old.prod")
-        .unwrap();
-    assert_eq!(old.upstream, "192.168.6.20:443");
-    assert_eq!(old.upstream_name(), "{http.regexp.old_orbit.1}.prod");
+    assert!(sites.iter().all(|site| !site.domain.contains(".old.")));
     assert!(
         sites
             .iter()
@@ -1233,11 +1226,11 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
         steps[4].params["dns"]["overrides"]["member"]["prod"],
         "192.168.6.11"
     );
-    assert_eq!(steps[5].params["config"]["proxies"], json!([]));
     assert_eq!(
-        steps[6].params["config"]["member_sources"],
+        steps[5].params["config"]["member_sources"],
         json!(["10.44.0.11", "192.168.6.11"])
     );
+    assert_eq!(steps[6].params["config"]["proxies"], json!([]));
     let cluster = clusters::get(1).await.unwrap().unwrap();
     assert_eq!(cluster.router.as_deref(), Some("b"));
     assert!(cluster.retiring_router.is_none());
@@ -1314,4 +1307,160 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             .contains("PRIVATE KEY")
     }));
     crate::api::tests::assert_operations_hold_none_of(&["PRIVATE KEY"]).await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn dead_routers_never_wedge_the_cluster(app: Application) {
+    use crate::db::clusters::State;
+
+    let s = state(&app).await;
+    let now = Utc::now();
+    for (name, wg, lan) in [
+        ("vpn", "10.44.0.1", None),
+        ("doomed", "10.44.0.20", Some("192.168.6.20")),
+        ("spare", "10.44.0.21", Some("192.168.6.21")),
+        ("host", "10.44.0.22", Some("192.168.6.22")),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::record_seal_key(name, &s.bus.agent().unwrap().seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let cert = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.key");
+    crate::pki::import(cert, key, false).await.unwrap();
+    create(&s, json!({"name": "Production", "tld": "prod"})).await;
+    for member in ["doomed", "spare", "host"] {
+        clusters::add_member(1, member, now).await.unwrap();
+    }
+    for (method, url, kind) in [
+        (Method::POST, "/api/v1/vpn/converge", "vpn.converge"),
+        (
+            Method::PUT,
+            "/api/v1/clusters/1/router/doomed",
+            "cluster.router_set",
+        ),
+    ] {
+        let op = router_operation(&s, method, url, None, kind).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    db::set_role("host", "app-prod", "active", now)
+        .await
+        .unwrap();
+    private_route(&s, "host", "store.prod").await;
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    // The Router dies for good. Replacing it finishes once DNS and the member point at the new Router.
+    DEAD.lock().unwrap().push("doomed");
+    let op = router_operation(
+        &s,
+        Method::PUT,
+        "/api/v1/clusters/1/router/spare",
+        None,
+        "cluster.router_set",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["result"]["withdrawn"]["node"], "doomed");
+    assert_eq!(
+        op["result"]["withdrawn"]["error"],
+        "node.unreachable: test Node is gone"
+    );
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.router.as_deref(), Some("spare"));
+    assert_eq!(cluster.router_status.as_deref(), Some("active"));
+    assert!(cluster.retiring_router.is_none());
+
+    // The new Router dies too and goes offline: deactivation still withdraws DNS and opens the member.
+    DEAD.lock().unwrap().push("spare");
+    crate::presence::test_seen("spare", "0.1.0", now - chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/deactivate",
+        None,
+        "cluster.deactivate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["result"]["withdrawn"]["node"], "spare");
+    assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.state, State::Inactive);
+    assert_eq!(cluster.router_status.as_deref(), Some("active"));
+
+    // A Cluster left between two dead Routers recovers only through a forced unset.
+    let unset = "/api/v1/clusters/1/router";
+    for status in ["activating", "deactivating"] {
+        clusters::set_router(
+            1,
+            Some("spare"),
+            Some(status),
+            (status == "activating").then_some("doomed"),
+            State::Active,
+            now,
+        )
+        .await
+        .unwrap();
+        if status == "activating" {
+            refuse(
+                &s,
+                Method::POST,
+                "/api/v1/clusters/1/deactivate",
+                None,
+                StatusCode::CONFLICT,
+                "cluster.router_transition_conflict",
+            )
+            .await;
+        }
+        let op = router_operation(
+            &s,
+            Method::DELETE,
+            unset,
+            Some(json!({"force": true})),
+            "cluster.router_unset",
+        )
+        .await;
+        assert_eq!(op["status"], "succeeded", "{status}: {op}");
+        let cluster = clusters::get(1).await.unwrap().unwrap();
+        assert!(cluster.router.is_none(), "{status}");
+        assert!(cluster.router_status.is_none(), "{status}");
+        assert!(cluster.retiring_router.is_none(), "{status}");
+        assert_eq!(cluster.state, State::Inactive, "{status}");
+        assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
+    }
 }

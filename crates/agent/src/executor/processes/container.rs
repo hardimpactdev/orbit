@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use orbit_incus::{FileKind, FileOwner, FilePath, Local, LocalCommand};
 
-use super::unit::{self, Control, Converged, Desired, Files, Node, Output, ProcessError, Programs};
+use super::unit::{
+    self, Control, Converged, Desired, Files, Node, Output, ProcessError, Programs, UNIT_MODE,
+};
 use crate::executor::instance::incus::incus_error;
 
 /// How long one command in the container may take. systemd may wait out a unit's stop timeout (90 s by default) before
@@ -133,7 +135,7 @@ impl Programs for Container {
                 .make_dir(&node.candidates, 0o755)
                 .map_err(|error| file_failure("prepare-unit-candidate", error))?;
             node.files
-                .write_root(&candidate, &files.content, 0o644)
+                .write_root(&candidate, &files.content, UNIT_MODE)
                 .map_err(|error| file_failure("stage-unit", error))?;
         }
         let path = |path| path_text(path).map_err(|error| file_failure("stage-unit", error));
@@ -264,7 +266,7 @@ exec systemctl is-active -- "$2"
             let installed = node.units.join(&files.unit);
             if let Err(error) = node
                 .files
-                .write_root(&candidate, &files.content, 0o644)
+                .write_root(&candidate, &files.content, UNIT_MODE)
                 .map_err(|error| file_failure("stage-unit", error))
             {
                 for p in &staged_paths {
@@ -451,6 +453,9 @@ if [ "$change" = reload ]; then
 else
     systemd-analyze verify "$candidate" >/dev/null || fail verify-unit
     if [ "$change" = replace ]; then
+        # The rollback puts the replaced unit back in the state it had, not the desired one.
+        was_enabled=no; systemctl is-enabled --quiet -- "$unit" && was_enabled=yes
+        was_active=no; systemctl is-active --quiet -- "$unit" && was_active=yes
         cp --preserve=mode,ownership,timestamps -- "$installed" "$backup" || fail backup-unit
     fi
     mv -f -T -- "$candidate" "$installed" || fail activate-unit
@@ -473,8 +478,11 @@ if ! activate; then
         systemctl disable --now -- "$unit" >/dev/null || fail stop-replacement-unit
         restore
         if [ "$change" = replace ]; then
-            if [ "$desired" = stopped ]; then verb=disable; else verb=enable; fi
-            systemctl "$verb" --now -- "$unit" >/dev/null || fail restore-service-state
+            if [ "$was_enabled" = yes ]; then verb=enable; else verb=disable; fi
+            systemctl "$verb" --quiet -- "$unit" >/dev/null || fail restore-service-state
+            if [ "$was_active" = yes ]; then
+                systemctl start -- "$unit" >/dev/null || fail restore-service-state
+            fi
         fi
     fi
     if [ "$desired" = stopped ]; then fail stop; else fail start; fi
@@ -708,4 +716,95 @@ fn changing_a_container_process_uses_one_exec() {
     );
     assert!(node.units.join("orbit-process-21-queue.service").exists());
     assert!(node.units.join("orbit-process-22-vp-dev.service").exists());
+}
+
+/// A replacement that does not start puts the previous unit back as it was: a stopped, disabled unit stays stopped.
+#[cfg(test)]
+#[test]
+fn a_failed_container_replacement_restores_the_previous_state() {
+    use super::render::{Placement, Spec};
+    use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, sync::Arc};
+
+    let scratch = tempfile::tempdir().expect("scratch unit store");
+    let root = scratch.path();
+    let units = root.join("units");
+    let bin = root.join("bin");
+    let log = root.join("systemctl.log");
+    fs::create_dir(&units).expect("unit folder");
+    fs::create_dir(&bin).expect("fake programs");
+    let systemctl = format!(
+        "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+         is-active) [ \"$2\" = --quiet ] && exit 3; echo inactive; exit 3 ;;\n\
+         is-enabled) exit 1 ;;\n\
+         restart) exit 1 ;;\nesac\nexit 0\n",
+        log = log.display()
+    );
+    for (name, script) in [
+        ("getent", "#!/bin/sh\nexit 0\n".to_owned()),
+        ("systemd-analyze", "#!/bin/sh\nexit 0\n".to_owned()),
+        ("systemctl", systemctl),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, script).expect("fake program");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    }
+    let mut guest = Container::new("orbit-dev".into(), "instance-7".into());
+    guest.runner = Some(TestRunner {
+        calls: Arc::default(),
+        path: format!("{}:/usr/bin:/bin", bin.display()),
+    });
+    let mut node = Node {
+        prefix: "orbit".into(),
+        units: units.clone(),
+        candidates: root.join("candidates"),
+        programs: guest,
+        files: unit::Local,
+    };
+    let mut spec = Spec {
+        id: 7,
+        name: "queue".into(),
+        user: "agent".into(),
+        working_directory: Some("/srv/workspace".into()),
+        command: vec!["/usr/bin/true".into()],
+        environment: BTreeMap::new(),
+        required_mount_paths: Vec::new(),
+        restart_policy: "on-failure".into(),
+        environment_file: None,
+        instance_env: None,
+        placement: Placement::Container {
+            home: "/home/agent".into(),
+            path: "/usr/bin:/bin".into(),
+        },
+    };
+    let env = root.join("env");
+    let env = env.to_str().expect("UTF-8 path");
+    super::create(&mut node, env, spec.clone(), false).expect("create a stopped Process");
+    let installed = units.join("orbit-process-7-queue.service");
+    assert_eq!(
+        fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::write(&log, "").unwrap();
+
+    spec.command = vec!["/usr/bin/false".into()];
+    assert!(super::create(&mut node, env, spec, true).is_err());
+    let calls = fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    assert!(
+        calls.ends_with(&[
+            "disable --now -- orbit-process-7-queue.service",
+            "daemon-reload",
+            "disable --quiet -- orbit-process-7-queue.service",
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.starts_with("start ")),
+        "{calls:?}"
+    );
+    assert!(
+        fs::read_to_string(&installed)
+            .unwrap()
+            .contains("/usr/bin/true")
+    );
 }

@@ -367,6 +367,11 @@ fn the_websocket_role_adds_its_listener() {
     assert_eq!(inner[0]["match"], json!([{"path": ["/internal/*"]}]));
     assert_eq!(inner[0]["handle"][0]["status_code"], 403);
     assert_eq!(dials(&inner[1]), vec!["127.0.0.1:8790"]);
+    // Reverb is local: the node's egress proxy never carries it.
+    assert_eq!(
+        inner[1]["handle"][0]["transport"],
+        json!({"protocol": "http", "network_proxy": {"from": "none"}})
+    );
     // The listener's name comes from the internal authority.
     assert_eq!(
         config["apps"]["tls"]["automation"]["policies"],
@@ -480,7 +485,6 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
             proxies: vec![orbit_proto::cluster::Proxy {
                 domain: "shop-omega.prod".into(),
                 upstream: "10.0.0.4:8443".into(),
-                forward_tld: None,
             }],
         },
     );
@@ -584,7 +588,8 @@ fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_in
                     "match": [{"path": ["/frankenphp/7"]}],
                     "handle": [
                         {"handler": "rewrite", "uri": "/metrics"},
-                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.7:19180"}]}
+                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.7:19180"}],
+                            "transport": {"protocol": "http", "network_proxy": {"from": "none"}}}
                     ],
                     "terminal": true
                 },
@@ -592,7 +597,8 @@ fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_in
                     "match": [{"path": ["/frankenphp/9"]}],
                     "handle": [
                         {"handler": "rewrite", "uri": "/metrics"},
-                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.9:19180"}]}
+                        {"handler": "reverse_proxy", "upstreams": [{"dial": "10.0.0.9:19180"}],
+                            "transport": {"protocol": "http", "network_proxy": {"from": "none"}}}
                     ],
                     "terminal": true
                 },
@@ -608,4 +614,75 @@ fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_in
         config["admin"]["listen"],
         "unix//run/orbit-caddy/admin.sock"
     );
+}
+
+fn fleet_authority() -> Base {
+    let mut b = base(80, 443);
+    b.authority = Some(Authority {
+        root: KeyPair {
+            certificate: "/var/lib/orbit/pki/root.crt".into(),
+            private_key: None,
+            format: "pem_file".into(),
+        },
+        intermediate: None,
+    });
+    b
+}
+
+#[test]
+fn a_router_only_obtains_certificates_for_the_names_it_serves() {
+    let mut st = state(&[json!({
+        "id": 1, "domain": "local.orbit", "publication": "private", "upstream": "http://10.0.0.2:8080"
+    })]);
+    st.clusters.insert(
+        1,
+        orbit_proto::cluster::Config {
+            member_sources: vec![],
+            router_sources: vec!["10.44.0.0/24".into()],
+            proxies: vec![orbit_proto::cluster::Proxy {
+                domain: "shop.prod".into(),
+                upstream: "10.0.0.4:443".into(),
+            }],
+        },
+    );
+    let config = json_of(&config(&fleet_authority(), &st));
+    // One finite list of names, never on demand: a client cannot make Caddy mint a certificate for any other name.
+    assert_eq!(
+        config["apps"]["tls"]["automation"]["policies"],
+        json!([{"subjects": ["local.orbit", "shop.prod"],
+            "issuers": [{"module": "internal", "ca": "orbit"}]}])
+    );
+    let server = &config["apps"]["http"]["servers"]["orbit"];
+    assert!(server.get("tls_connection_policies").is_none());
+    let hosts: Vec<&Value> = server["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| &route["match"][0]["host"])
+        .collect();
+    assert_eq!(hosts, [&json!(["local.orbit"]), &json!(["shop.prod"])]);
+    assert!(config["apps"]["http"]["servers"]["orbit_http"].is_null());
+}
+
+#[test]
+fn a_node_in_several_clusters_admits_every_clusters_router() {
+    let mut st = state(&[json!({
+        "id": 8, "domain": "shop.prod", "publication": "private", "release": 5
+    })]);
+    for (id, router) in [(1, "10.0.0.8"), (2, "10.0.1.8")] {
+        st.clusters.insert(
+            id,
+            orbit_proto::cluster::Config {
+                router_sources: vec![router.into(), "10.44.0.0/24".into()],
+                ..Default::default()
+            },
+        );
+    }
+    let config = json_of(&config(&base(80, 443), &st));
+    let routes = &config["apps"]["http"]["servers"]["orbit"]["routes"][0]["handle"][0]["routes"];
+    assert_eq!(
+        routes[0]["match"][0]["not"][0]["remote_ip"]["ranges"],
+        json!(["10.0.0.8", "10.44.0.0/24", "10.0.1.8", "127.0.0.0/8", "::1"])
+    );
+    assert_eq!(routes[0]["handle"][0]["status_code"], 421);
 }

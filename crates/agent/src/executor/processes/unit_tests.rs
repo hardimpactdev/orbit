@@ -10,6 +10,7 @@ struct Fake {
     calls: Vec<String>,
     failing: Vec<String>,
     active: String,
+    disabled: bool,
 }
 
 fn error(stderr: &str) -> Output {
@@ -33,6 +34,14 @@ impl Programs for Fake {
                 exit_code: if self.active == "active" { 0 } else { 3 },
                 stdout: format!("{}\n", self.active),
                 stderr: String::new(),
+            },
+            ("systemctl", ["is-active", "--quiet", _]) => Output {
+                exit_code: if self.active == "active" { 0 } else { 3 },
+                ..Output::default()
+            },
+            ("systemctl", ["is-enabled", "--quiet", _]) => Output {
+                exit_code: i32::from(self.disabled),
+                ..Output::default()
             },
             _ => Output::default(),
         }
@@ -124,7 +133,7 @@ fn staging_leaves_an_unchanged_unit_and_writes_a_verified_candidate() {
     assert_eq!(Change::after(&staged), Change::Replace);
     let candidate = sandbox.node.candidates.join(UNIT);
     assert_eq!(fs::read_to_string(&candidate).unwrap(), unit("new"));
-    assert_eq!(fs::metadata(&candidate).unwrap().mode() & 0o777, 0o644);
+    assert_eq!(fs::metadata(&candidate).unwrap().mode() & 0o777, 0o600);
     assert_eq!(fs::read_to_string(&path).unwrap(), unit("old"));
 
     sandbox
@@ -182,6 +191,7 @@ fn a_replacement_that_does_not_start_restores_the_previous_unit_and_state() {
     let mut sandbox = sandbox();
     let path = sandbox.node.units.join(UNIT);
     fs::write(&path, unit("old")).unwrap();
+    sandbox.node.programs.active = "active".into();
     stage(&mut sandbox.node, 7, UNIT, &unit("new")).unwrap();
     sandbox
         .node
@@ -199,8 +209,44 @@ fn a_replacement_that_does_not_start_restores_the_previous_unit_and_state() {
     assert!(calls.ends_with(&[
         format!("systemctl disable --now {UNIT}"),
         "systemctl daemon-reload".to_string(),
-        format!("systemctl enable --now {UNIT}"),
+        format!("systemctl enable {UNIT}"),
+        format!("systemctl start {UNIT}"),
     ]));
+}
+
+#[test]
+fn a_failed_replacement_leaves_a_stopped_unit_stopped() {
+    let mut sandbox = sandbox();
+    let path = sandbox.node.units.join(UNIT);
+    fs::write(&path, unit("old")).unwrap();
+    sandbox.node.programs.active = "inactive".into();
+    sandbox.node.programs.disabled = true;
+    stage(&mut sandbox.node, 7, UNIT, &unit("new")).unwrap();
+    sandbox
+        .node
+        .programs
+        .failing
+        .push(format!("systemctl restart {UNIT}"));
+    let result = activate(&mut sandbox.node, UNIT, Change::Replace, Desired::Running);
+    assert!(matches!(
+        result,
+        Err(ProcessError::ActivationFailed { ref step, .. }) if step == "start"
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), unit("old"));
+    let calls = &sandbox.node.programs.calls;
+    assert!(
+        calls.ends_with(&[
+            format!("systemctl disable --now {UNIT}"),
+            "systemctl daemon-reload".to_string(),
+            format!("systemctl disable {UNIT}"),
+        ]),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.contains("start ") && !call.contains("restart"))
+    );
 }
 
 #[test]

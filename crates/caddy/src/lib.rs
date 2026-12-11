@@ -302,17 +302,42 @@ impl Caddy {
         for (id, route) in routes {
             let previous = self.admin.route(&id).await.map_err(|e| e.to_string())?;
             if previous != route {
-                changes.push((id, previous, route));
+                changes.push((Object::Route(id), json(&previous)?, json(&route)?));
+            }
+        }
+        // A live release or a swap changes which Instances the metrics listener proxies.
+        let mut metrics_stale = false;
+        let metrics = |config: &config::Config| {
+            config
+                .apps
+                .http
+                .servers
+                .get(build::METRICS)
+                .map(|server| server.routes.clone())
+        };
+        if let Some(wanted) = metrics(&config)
+            && metrics(&build::config(&self.base(), held.state())).as_ref() != Some(&wanted)
+        {
+            match self.admin.get::<Vec<config::Route>>(METRICS_ROUTES).await {
+                Ok(previous) if previous != wanted => {
+                    changes.push((Object::MetricsRoutes, json(&previous)?, json(&wanted)?));
+                }
+                Ok(_) => {}
+                // The switch still serves the release. The next whole load brings the listener back.
+                Err(error) => {
+                    tracing::warn!(%error, "caddy metrics listener unreadable, not patching it");
+                    metrics_stale = true;
+                }
             }
         }
         let cached = held.guard.applied.take();
         let mut attempted = 0;
         let mut state_write_attempted = false;
         let result = async {
-            for (id, _, route) in &changes {
+            for (object, _, value) in &changes {
                 attempted += 1;
-                self.admin
-                    .patch_id(id, route)
+                object
+                    .patch(&self.admin, value)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -326,9 +351,9 @@ impl Caddy {
 
         if let Err(mut error) = result {
             // A lost response can mean a patch took effect. Restore even the last attempted object.
-            for (id, previous, _) in changes[..attempted].iter().rev() {
-                if let Err(failure) = self.admin.patch_id(id, previous).await {
-                    error.push_str(&format!("; restoring {id} failed: {failure}"));
+            for (object, previous, _) in changes[..attempted].iter().rev() {
+                if let Err(failure) = object.patch(&self.admin, previous).await {
+                    error.push_str(&format!("; restoring {object} failed: {failure}"));
                 }
             }
             // Publishing the state may fail at the directory sync after the rename has already happened.
@@ -345,7 +370,7 @@ impl Caddy {
         }
         held.guard.state = Some(next);
         // A switch only verifies its own objects, so it cannot initialize the whole-config cache.
-        if cached.is_some() {
+        if cached.is_some() && !metrics_stale {
             held.guard.applied = Some(config);
         }
         Ok(if changes.is_empty() {
@@ -496,6 +521,44 @@ impl Held<'_> {
         self.guard.applied = None;
         self.caddy.calendar_changed.notify_one();
         Ok(())
+    }
+}
+
+/// The metrics listener's routes in Caddy's configuration.
+const METRICS_ROUTES: &str = "apps/http/servers/orbit_metrics/routes";
+
+/// An object a switch patches in place.
+#[derive(Debug)]
+enum Object {
+    /// A top-level route by its `@id`.
+    Route(String),
+    /// Every route of the metrics listener.
+    MetricsRoutes,
+}
+
+impl Object {
+    async fn patch(
+        &self,
+        admin: &Admin,
+        value: &serde_json::Value,
+    ) -> Result<(), client::AdminError> {
+        match self {
+            Self::Route(id) => admin.patch_id(id, value).await,
+            Self::MetricsRoutes => admin.patch_config(METRICS_ROUTES, value).await,
+        }
+    }
+}
+
+fn json<T: Serialize>(value: &T) -> Result<serde_json::Value, String> {
+    serde_json::to_value(value).map_err(|e| format!("caddy object: {e}"))
+}
+
+impl std::fmt::Display for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Route(id) => f.write_str(id),
+            Self::MetricsRoutes => f.write_str(build::METRICS),
+        }
     }
 }
 

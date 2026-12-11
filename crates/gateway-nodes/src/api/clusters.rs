@@ -60,7 +60,7 @@ pub fn routes(route: &mut Api<'_>) {
     );
 }
 
-const FIELDS: &[&str] = &["name", "tld", "old_orbit_upstream"];
+const FIELDS: &[&str] = &["name", "tld"];
 
 fn object(body: &[u8], allowed: &[&str]) -> ApiResult<Map<String, Value>> {
     if body.iter().all(u8::is_ascii_whitespace) {
@@ -112,37 +112,7 @@ fn fields(body: &Map<String, Value>, current: Option<&Cluster>) -> ApiResult<Fie
             _ => return Err(ApiError::validation("tld", "Expected a string or null.")),
         };
     }
-    if let Some(value) = body.get("old_orbit_upstream") {
-        fields.old_orbit_upstream = match value {
-            Value::Null => None,
-            Value::String(upstream) if upstream.is_empty() => None,
-            Value::String(upstream) if valid_upstream(upstream) => Some(upstream.clone()),
-            _ => {
-                return Err(ApiError::validation(
-                    "old_orbit_upstream",
-                    "Use an IPv4 address or a DNS name followed by a port.",
-                ));
-            }
-        };
-    }
-    if fields.old_orbit_upstream.is_some() && fields.tld.is_none() {
-        return Err(ApiError::validation(
-            "old_orbit_upstream",
-            "The upstream requires a TLD.",
-        ));
-    }
     Ok(fields)
-}
-
-fn valid_upstream(upstream: &str) -> bool {
-    let Some((host, port)) = upstream.rsplit_once(':') else {
-        return false;
-    };
-    let host_ok = host.parse::<Ipv4Addr>().is_ok()
-        || crate::validation::domain::normalize_domain(host).as_deref() == Some(host);
-    host_ok
-        && port.bytes().all(|byte| byte.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 async fn check_unique(fields: &Fields, except: Option<i64>) -> ApiResult<()> {
@@ -262,7 +232,7 @@ async fn update(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "cluster.update_required",
-                "Give at least one of name, tld or old_orbit_upstream.",
+                "Give at least one of name or tld.",
             ));
         }
         let fields = fields(&body, Some(&cluster))?;
@@ -271,10 +241,7 @@ async fn update(
             return Ok(skipped(cluster, "cluster.update_unchanged"));
         }
         check_unique(&fields, Some(id)).await?;
-        if cluster.state == State::Active
-            && (fields.tld != previous.tld
-                || fields.old_orbit_upstream != previous.old_orbit_upstream)
-        {
+        if cluster.state == State::Active && fields.tld != previous.tld {
             refuse_router_change(&cluster)?;
             require_no_tld(fields.tld.as_deref())?;
         }
@@ -464,14 +431,20 @@ async fn router_unset(
     let id = cluster_id(&id)?;
     let claim = claim(&state, id, None)?;
     let cluster = find(id).await?;
-    if cluster.retiring_router.is_some()
-        || !matches!(cluster.router_status.as_deref(), None | Some("active"))
+    // A Cluster stuck between Routers (a dead Router) recovers through a forced unset: it ends inactive without one.
+    let stuck = jobs::stuck(&cluster);
+    if !stuck
+        && (cluster.retiring_router.is_some()
+            || !matches!(cluster.router_status.as_deref(), None | Some("active")))
     {
         return Err(transition_conflict());
     }
     let Some(router) = cluster.router.clone() else {
         return skip_with_receipt(receipt, cluster, "cluster.router_unchanged").await;
     };
+    if stuck {
+        return start_router(&state, claim, cluster, router, jobs::Change::Unset, receipt).await;
+    }
     if cluster.state == State::Active && cluster.tld.is_some() {
         return Err(ApiError::conflict(
             "cluster.active_router_required",
@@ -495,10 +468,13 @@ async fn start_router(
     change: jobs::Change,
     receipt: Option<Extension<ClusterKey>>,
 ) -> ApiResult<Response> {
-    let candidate = super::nodes::find_node(&node).await?;
-    super::require_online_at_request(state, &candidate, || {
-        ApiError::conflict("node.unreachable", "The Router Node is offline.")
-    })?;
+    // Withdrawing a Router is best-effort, so a dead Router can still be deactivated or cleared.
+    if matches!(change, jobs::Change::Set | jobs::Change::Activate) {
+        let candidate = super::nodes::find_node(&node).await?;
+        super::require_online_at_request(state, &candidate, || {
+            ApiError::conflict("node.unreachable", "The Router Node is offline.")
+        })?;
+    }
     let nodes = super::nodes::claim_node_operation(state, &cluster.nodes)?;
     let id = cluster.id;
     let op = transaction(async || {

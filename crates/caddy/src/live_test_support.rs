@@ -16,7 +16,7 @@ use crate::{Base, Caddy, Site, State, build};
 /// A port nothing listens on, never the same twice in this process. Caddy binds its ports with `SO_REUSEPORT`, so two
 /// test Caddys given the same port would share its connections. The port lies below the kernel's ephemeral range, so no
 /// outgoing connection or `:0` listener of the tests takes it before Caddy binds it.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let ephemeral: u32 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()

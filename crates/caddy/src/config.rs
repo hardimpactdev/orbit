@@ -80,26 +80,11 @@ pub struct Server {
     pub trusted_proxies: Option<TrustedProxies>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxies_strict: Option<u8>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tls_connection_policies: Vec<TlsConnectionPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AutomaticHttps {
     pub disable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct TlsConnectionPolicy {
-    #[serde(rename = "match")]
-    pub matches: SniMatcher,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SniMatcher {
-    Sni(Vec<String>),
-    SniRegexp(Regexp),
 }
 
 /// Forwarded headers are trusted from these sources only.
@@ -132,17 +117,8 @@ pub struct Matcher {
     pub path: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vars_regexp: BTreeMap<String, Regexp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<Matcher>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Regexp {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub pattern: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,14 +256,12 @@ pub struct Automation {
     pub policies: Vec<Policy>,
 }
 
-/// Who issues certificates for `subjects`.
+/// Who issues certificates for `subjects`. Caddy only obtains certificates for the listed names, never on demand.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Policy {
     pub subjects: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issuers: Vec<Issuer>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub on_demand: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

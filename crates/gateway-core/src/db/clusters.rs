@@ -23,13 +23,6 @@ impl State {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct OldOrbit {
-    /// The forwarding namespace. Its wildcard represents every depth below `old.<tld>`.
-    pub domain: String,
-    pub upstream: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct Cluster {
     pub id: i64,
     pub name: String,
@@ -38,7 +31,6 @@ pub struct Cluster {
     pub router: Option<String>,
     pub router_status: Option<String>,
     pub retiring_router: Option<String>,
-    pub old_orbit: Option<OldOrbit>,
     pub nodes: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -61,7 +53,6 @@ impl Cluster {
 pub struct Fields {
     pub name: String,
     pub tld: Option<String>,
-    pub old_orbit_upstream: Option<String>,
 }
 
 impl From<&Cluster> for Fields {
@@ -69,7 +60,6 @@ impl From<&Cluster> for Fields {
         Self {
             name: cluster.name.clone(),
             tld: cluster.tld.clone(),
-            old_orbit_upstream: cluster.old_orbit.as_ref().map(|old| old.upstream.clone()),
         }
     }
 }
@@ -77,7 +67,7 @@ impl From<&Cluster> for Fields {
 async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
     sql(
         "SELECT c.id, c.name, c.tld, c.state, c.router, c.router_status,
-                c.retiring_router, c.old_orbit_upstream, c.created_at, c.updated_at,
+                c.retiring_router, c.created_at, c.updated_at,
                 (SELECT json_group_array(node) FROM
                     (SELECT node FROM cluster_nodes WHERE cluster_id = c.id ORDER BY node))
          FROM clusters c WHERE ?1 IS NULL OR c.id = ?1 ORDER BY c.name, c.id",
@@ -91,12 +81,6 @@ async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
 }
 
 fn row(row: &Row) -> Result<Cluster> {
-    let tld: Option<String> = row.try_get(2)?;
-    let upstream: Option<String> = row.try_get(7)?;
-    let old_orbit = upstream.zip(tld.as_ref()).map(|(upstream, tld)| OldOrbit {
-        domain: format!("*.old.{tld}"),
-        upstream,
-    });
     let state = match row.try_get::<String>(3)?.as_str() {
         "inactive" => State::Inactive,
         "active" => State::Active,
@@ -105,15 +89,14 @@ fn row(row: &Row) -> Result<Cluster> {
     Ok(Cluster {
         id: row.try_get(0)?,
         name: row.try_get(1)?,
-        tld,
+        tld: row.try_get(2)?,
         state,
         router: row.try_get(4)?,
         router_status: row.try_get(5)?,
         retiring_router: row.try_get(6)?,
-        old_orbit,
-        nodes: json(row, 10)?,
-        created_at: time(row, 8)?,
-        updated_at: time(row, 9)?,
+        nodes: json(row, 9)?,
+        created_at: time(row, 7)?,
+        updated_at: time(row, 8)?,
     })
 }
 
@@ -140,13 +123,10 @@ pub async fn conflicts(fields: &Fields, except: Option<i64>) -> Result<(bool, bo
 }
 
 pub async fn insert(fields: &Fields, now: DateTime<Utc>) -> Result<i64> {
-    sql(
-        "INSERT INTO clusters (name, tld, old_orbit_upstream, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?4) RETURNING id",
-    )?
+    sql("INSERT INTO clusters (name, tld, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3) RETURNING id")?
     .bind(&fields.name)
     .bind(&fields.tld)
-    .bind(&fields.old_orbit_upstream)
     .bind(ts(now))
     .insert_returning_id()
     .await?
@@ -154,11 +134,11 @@ pub async fn insert(fields: &Fields, now: DateTime<Utc>) -> Result<i64> {
 }
 
 pub async fn update(id: i64, fields: &Fields, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE clusters SET name = ?2, tld = ?3, old_orbit_upstream = ?4, updated_at = ?5 WHERE id = ?1")?
+    // The retired `old_orbit_upstream` column requires a TLD while it is set, so an update clears it.
+    sql("UPDATE clusters SET name = ?2, tld = ?3, old_orbit_upstream = NULL, updated_at = ?4 WHERE id = ?1")?
         .bind(id)
         .bind(&fields.name)
         .bind(&fields.tld)
-        .bind(&fields.old_orbit_upstream)
         .bind(ts(now))
         .statement()
         .await?;
