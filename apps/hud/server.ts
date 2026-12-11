@@ -4,14 +4,15 @@
  *
  * Environment:
  *   ORBIT_GATEWAY_URL   the Gateway, e.g. https://gateway.example:8080 (required)
- *   ORBIT_HUD_ORIGIN    the HUD's public origin when a reverse proxy changes the request scheme or host
+ *   ORBIT_HUD_ORIGIN    the HUD's public origin when a reverse proxy changes the request scheme or host; without
+ *                       it only loopback names (and HOST when bound to one address) may reach /api/* and /realtime
  *   ORBIT_HUD_NATS_URL  a ws(s):// NATS listener; defaults to the Gateway's realtime discovery URL
  *   HOST, PORT          where to listen; default 127.0.0.1:5207
  */
 import { existsSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { REALTIME_AUTH_PATH, isHudReadPath } from "./apiAllowlist";
-import { allowRealtimeAuth, relayUpstream } from "./natsRelay";
+import { type HudAccess, allowApiRead, allowHost, allowRealtimeAuth, hudAccess, relayUpstream } from "./natsRelay";
 
 const PORT = Number(process.env.PORT ?? "5207");
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -44,10 +45,18 @@ function forbiddenOrigin(): Response {
   return Response.json({ error: { code: "hud.origin_forbidden", message: "Same-origin request required" } }, { status: 403 });
 }
 
-async function proxyApi(req: Request, url: URL): Promise<Response> {
+function forbiddenHost(): Response {
+  return Response.json({ error: { code: "hud.host_forbidden", message: "Host does not name this HUD" } }, { status: 403 });
+}
+
+let hudNames: HudAccess | undefined;
+
+async function proxyApi(req: Request, url: URL, access: HudAccess): Promise<Response> {
   const mint = req.method === "POST" && url.pathname === REALTIME_AUTH_PATH;
   if (mint) {
-    if (!allowRealtimeAuth(req, PUBLIC_ORIGIN)) return forbiddenOrigin();
+    if (!allowRealtimeAuth(req, access)) return forbiddenOrigin();
+  } else if (!allowApiRead(req, access)) {
+    return forbiddenOrigin();
   } else if (!isHudReadPath(url.pathname)) {
     return Response.json(
       { error: { code: "hud.path_forbidden", message: "Orbit HUD does not proxy this path" } },
@@ -92,8 +101,14 @@ const server = Bun.serve<RelayData>({
   port: PORT,
   async fetch(req, srv) {
     const url = new URL(req.url);
+    // The port is known only once the server listens (PORT=0 picks one).
+    hudNames ??= hudAccess(srv.port ?? PORT, HOST, PUBLIC_ORIGIN);
+    const access = hudNames;
+    if ((url.pathname === "/realtime" || url.pathname.startsWith("/api/")) && !allowHost(req, access)) {
+      return forbiddenHost();
+    }
     if (url.pathname === "/realtime") {
-      if (!allowRealtimeAuth(req, PUBLIC_ORIGIN)) return forbiddenOrigin();
+      if (!allowRealtimeAuth(req, access)) return forbiddenOrigin();
       const data: RelayData = { upstream: null };
       if (srv.upgrade(req, { data })) return undefined;
       return new Response("WebSocket upgrade expected", { status: 426 });
@@ -103,7 +118,7 @@ const server = Bun.serve<RelayData>({
     }
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await proxyApi(req, url);
+        return await proxyApi(req, url, access);
       } catch (err) {
         return Response.json(
           { error: { code: "hud.gateway_unreachable", message: err instanceof Error ? err.message : String(err) } },
