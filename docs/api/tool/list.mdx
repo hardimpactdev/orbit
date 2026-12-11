@@ -25,10 +25,14 @@ curl "https://gateway.example/api/v1/tools?node=web-1"
 | --- | --- |
 | `id` | Numeric Tool ID. |
 | `node` | The node the Tool belongs to. |
-| `manager` | `apt`, `release`, or `agent`. |
-| `package` | The package name, such as `jq`, `conn-server`, or `orbit-agent`. |
+| `manager` | `apt`, `release`, `agent`, or a macOS manager (`brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm`). |
+| `package` | The package name, such as `jq`, `conn-server`, `orbit-agent`, or a Mac App Store ID. |
+| `display_name` | Optional human-readable name (such as `"Screens 5"` for a `mas` package), or `null`. |
 | `status` | `installing`, `installed`, `updating`, `removing`, or `failed`. |
 | `installed_version` | The last reported installed version, or `null`. For the agent Tool, this is the running version reported by the node. |
+| `available_version` | A newer version reported by the node's Tool Manager when an update is available, or `null` when up to date or not yet checked. |
+| `needs_quit` | `true` when updating this Tool requires closing a running macOS desktop app, otherwise `false`. |
+| `updates_checked_at` | UTC timestamp when the node last checked upstream update availability for this Tool, or `null`. |
 | `failed_operation` | `install`, `update`, or `remove` when the last action failed, otherwise `null`. |
 | `error_code` | The code of the last failure, such as `tool.package_held`, or `null`. |
 | `repository` | The name of the [apt repository](/api/tool/apt-repository-list) the package comes from, or `null`. |
@@ -37,6 +41,7 @@ curl "https://gateway.example/api/v1/tools?node=web-1"
 | `release` | The release pin `{url, sha256, source, unit?}` of a `release` or `agent` Tool, or `null`. |
 | `owned` | `true` when Orbit installed or adopted the package on this node. |
 | `core` | `true` for the agent Tool, which cannot be removed or disabled. |
+| `pinned` | `true` when nightly and on-demand node maintenance skips this Tool. |
 | `created_at`, `updated_at` | Timestamps for the Tool record. |
 
 A Tool whose removal failed (`status: "failed"`, `failed_operation: "remove"`) stays listed until [`tool:remove`](/api/tool/remove) succeeds.
