@@ -72,7 +72,7 @@ sequenceDiagram
     end
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
-    %%> - `public`: probes every active Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json` and `inventory.json` (`live` and `old`)
+    %%> - `public`: probes every active Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json`, records the release as verified, and writes `inventory.json` (`live` and `old`); a recovery that finds `inventory.json` already naming the candidate retires instead of switching back
     alt public check passes
       Note over A: Park preparation and run after_activation steps<br/>park · after phase · best-effort · never run twice
       %%> What it does:
@@ -82,7 +82,7 @@ sequenceDiagram
       %%> - a best-effort step (`required: false`) is recorded in `best_effort_failed` and continues; a step interrupted by a crash never runs twice
       Note over A: Drain, stop previous live, remove earlier old<br/>stop web · stop old · discard prior old
       %%> What it does:
-      %%> - `retire`: stops the previous live's web server (which finishes its in-flight requests), stops the previous live as `old`, and deletes the earlier `old` release
+      %%> - `retire`: stops the previous live's web server (which finishes its in-flight requests), waits up to 300 s for an in-flight Schedule run to finish (a longer run is never killed: retire fails with `deployment.schedule_running` and the next attempt waits again), stops the previous live as `old`, and deletes the earlier `old` release
       A-->>N: Publish receipt<br/>commit · artifact · address · phases
     else any phase fails before verification
       Note over A: Switch back and release unused<br/>restore previous live · discard candidate and seal · stop preparation

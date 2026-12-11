@@ -682,6 +682,18 @@ pub struct Node<'a> {
     step_records_pruned: bool,
 }
 
+impl Drop for Node<'_> {
+    /// Joins an origin fetch that an early error left running, so no detached `git fetch` keeps writing the mirror after
+    /// the release lock is gone.
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_fetch.take()
+            && let Err(error) = handle.join().map_err(|_| "fetch thread panicked")
+        {
+            tracing::warn!(instance = self.id, error, "abandoned origin fetch failed");
+        }
+    }
+}
+
 impl<'a> Node<'a> {
     pub fn new(
         ctx: &'a Context,
@@ -2077,17 +2089,13 @@ impl Releases for Node<'_> {
 
     fn stop_work(&mut self, sha: &str, units: &[String]) -> Result<(), ActionError> {
         let name = self.name(sha);
-        // Orbit's handover: the timers close first, so no timer of the other release fires beside them; a Schedule run
-        // that already started finishes on its own. Then the Processes stop.
-        let script = r#"for t in "$@"; do case "$t" in *.timer) systemctl disable --now -- "$t";; esac; done
-for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl disable --now -- "$u" >/dev/null 2>&1 || true
-  if systemctl is-active --quiet -- "$u"; then echo "$u still runs" >&2; exit 5; fi;; esac; done"#
-            .replace("$PREFIX", &self.s().prefix);
-        let script = script.as_str();
-        let args: Vec<&str> = units.iter().map(String::as_str).collect();
-        self.sh(&name, 300, script, &args)
-            .map(drop)
-            .map_err(|e| ActionError::coded("deployment.step_failed", format_args!("{e}")))
+        stop_work_in(
+            &name,
+            &self.s().prefix,
+            units,
+            |name| self.status(name),
+            |name, script, args| self.sh(name, 300, script, args),
+        )
     }
 
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError> {
@@ -2229,6 +2237,16 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     fn retire(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
         self.set_autostart(sha, false)?;
+        if self.status(&name)?.as_deref() == Some("Running") {
+            let pattern = format!("{}-schedule-*.service", self.s().prefix);
+            wait_schedule_runs(
+                &name,
+                SCHEDULE_DRAIN_TIMEOUT,
+                SCHEDULE_DRAIN_POLL,
+                || active_schedule_runs(&self.project, &name, &pattern),
+                &orbit_host::NodeSystem::new(),
+            )?;
+        }
         stop_release(None, &self.project, &name)?;
         super::super::power::discard_release(self.s(), &name)?;
         self.queue_schedule_runs(&name)
@@ -2501,6 +2519,98 @@ fi
 } | sha256sum | cut -d' ' -f1"#;
 
 /// `systemctl disable` without `--now`: prevents boot start while keeping FrankenPHP serving until Caddy switches away.
+/// Orbit's handover in `name`: the timers close first, so no timer of the other release fires beside them; a Schedule
+/// run that already started finishes on its own (`retire` waits for it, [`wait_schedule_runs`]). Then the Processes
+/// stop. A release that is not running has no work to stop: a stopped candidate never wedges a switch-back or recovery.
+fn stop_work_in(
+    name: &str,
+    prefix: &str,
+    units: &[String],
+    status: impl FnOnce(&str) -> Result<Option<String>, ActionError>,
+    sh: impl FnOnce(&str, &str, &[&str]) -> Result<String, ActionError>,
+) -> Result<(), ActionError> {
+    if status(name)?.as_deref() != Some("Running") {
+        return Ok(());
+    }
+    let script = r#"for t in "$@"; do case "$t" in *.timer) systemctl disable --now -- "$t";; esac; done
+for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl disable --now -- "$u" >/dev/null 2>&1 || true
+  if systemctl is-active --quiet -- "$u"; then echo "$u still runs" >&2; exit 5; fi;; esac; done"#
+        .replace("$PREFIX", prefix);
+    let args: Vec<&str> = units.iter().map(String::as_str).collect();
+    sh(name, &script, &args)
+        .map(drop)
+        .map_err(|e| ActionError::coded("deployment.step_failed", format_args!("{e}")))
+}
+
+/// How long `retire` waits for a Schedule run that started before the handover to finish on its own.
+const SCHEDULE_DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
+const SCHEDULE_DRAIN_POLL: Duration = Duration::from_secs(2);
+
+/// The Schedule services (`pattern`) in `name` that run now: active, activating, deactivating or reloading.
+fn active_schedule_runs(
+    project: &str,
+    name: &str,
+    pattern: &str,
+) -> Result<Vec<String>, ActionError> {
+    let out = exec(
+        project,
+        name,
+        30,
+        &[
+            "systemctl",
+            "list-units",
+            "--type=service",
+            "--state=active,activating,deactivating,reloading",
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+            "--",
+            pattern,
+        ],
+    )?;
+    Ok(parse_unit_list(&out))
+}
+
+/// The first column (unit name) of `systemctl list-units --plain --no-legend` output.
+fn parse_unit_list(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|unit| unit.ends_with(".service"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits until no Schedule run is in flight in `name`, polling `active` every `poll` for at most `timeout`. A run that
+/// outlasts the wait is never killed: the retire fails with `deployment.schedule_running` and leaves the former live
+/// running (web server stopped, Processes stopped, timers disabled, autostart off), and the next attempt (the
+/// Operation's retry or the next Operation's recovery) waits again before it stops the release.
+fn wait_schedule_runs(
+    name: &str,
+    timeout: Duration,
+    poll: Duration,
+    mut active: impl FnMut() -> Result<Vec<String>, ActionError>,
+    clock: &impl orbit_host::System,
+) -> Result<(), ActionError> {
+    let deadline = clock.now() + timeout;
+    loop {
+        let runs = active()?;
+        if runs.is_empty() {
+            return Ok(());
+        }
+        if clock.now() >= deadline {
+            return Err(ActionError::coded(
+                "deployment.schedule_running",
+                format_args!(
+                    "{} still running in {name} after {}s; left running, retire retries on the next attempt",
+                    runs.join(", "),
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        clock.sleep(poll);
+    }
+}
+
 fn disable_web_argv(web: &str) -> [&str; 4] {
     ["systemctl", "disable", "--", web]
 }
@@ -3108,6 +3218,121 @@ mod tests {
                 "{role:?} must reload FrankenPHP: {calls:?}"
             );
         }
+    }
+
+    #[test]
+    fn stop_work_skips_a_release_that_is_not_running() {
+        for status in [Some("Stopped"), Some("Frozen"), None] {
+            let ran = Cell::new(false);
+            stop_work_in(
+                "instance-7-aaaaaaaaaaaa",
+                "orbit",
+                &["orbit-process-1.service".into()],
+                |_| Ok(status.map(str::to_owned)),
+                |_, _, _| {
+                    ran.set(true);
+                    Ok(String::new())
+                },
+            )
+            .expect("a stopped release has no work to stop");
+            assert!(!ran.get(), "{status:?} ran the stop script");
+        }
+        let args = std::cell::RefCell::new(Vec::new());
+        stop_work_in(
+            "instance-7-aaaaaaaaaaaa",
+            "orbit",
+            &["orbit-schedule-1.timer".into()],
+            |_| Ok(Some("Running".into())),
+            |name, script, a| {
+                assert_eq!(name, "instance-7-aaaaaaaaaaaa");
+                assert!(script.contains("\"orbit\"-schedule-*"), "{script}");
+                args.borrow_mut().extend(a.iter().map(|s| (*s).to_owned()));
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(args.into_inner(), ["orbit-schedule-1.timer"]);
+    }
+
+    #[test]
+    fn schedule_drain_waits_for_an_in_flight_run_to_finish() {
+        let clock = FakeProbeSystem::new(Vec::new());
+        use orbit_host::System as _;
+        let start = clock.now();
+        let polls = Cell::new(0);
+        wait_schedule_runs(
+            "instance-7-aaaaaaaaaaaa",
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+            || {
+                polls.set(polls.get() + 1);
+                Ok(if polls.get() < 4 {
+                    vec!["orbit-schedule-1.service".into()]
+                } else {
+                    Vec::new()
+                })
+            },
+            &clock,
+        )
+        .expect("the run finished within the wait");
+        assert_eq!(polls.get(), 4);
+        assert_eq!(clock.now() - start, Duration::from_secs(6));
+    }
+
+    #[test]
+    fn schedule_drain_times_out_without_killing_the_run() {
+        let clock = FakeProbeSystem::new(Vec::new());
+        use orbit_host::System as _;
+        let start = clock.now();
+        let err = wait_schedule_runs(
+            "instance-7-aaaaaaaaaaaa",
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            || Ok(vec!["orbit-schedule-1.service".into()]),
+            &clock,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "deployment.schedule_running");
+        assert!(err.message().contains("orbit-schedule-1.service"), "{err}");
+        assert_eq!(clock.now() - start, Duration::from_secs(10));
+        assert!(clock.curls().is_empty(), "the drain ran no command");
+    }
+
+    #[test]
+    fn parse_unit_list_reads_unit_names() {
+        let out = "orbit-schedule-1.service loaded activating start start Orbit Schedule 1\n\
+                   orbit-schedule-2.service loaded active running Orbit Schedule 2\n\n";
+        assert_eq!(
+            parse_unit_list(out),
+            ["orbit-schedule-1.service", "orbit-schedule-2.service"]
+        );
+        assert!(parse_unit_list("").is_empty());
+    }
+
+    #[test]
+    fn dropping_a_node_joins_its_pending_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::executor::tests::ctx();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let node = Node {
+            ctx: &ctx,
+            id: 7,
+            project: project(&ctx.roles),
+            paths: Paths {
+                root: dir.path().to_owned(),
+                private: dir.path().join(".release"),
+            },
+            plan: None,
+            pending_fetch: Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            })),
+            step_records_pruned: false,
+        };
+        drop(node);
+        assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

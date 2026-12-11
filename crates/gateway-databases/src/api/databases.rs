@@ -1967,7 +1967,11 @@ async fn user_create(
         }
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
-        if ddb::username_elsewhere(server.id, d.id, &body.username).await? {
+        // The login is this connection's from admission on, before the node may make or alter it: a second
+        // connection on the server gets a conflict instead of the same engine login.
+        if ddb::username_elsewhere(server.id, d.id, &body.username).await?
+            || !ddb::reserve_username(server.id, d.id, &body.username, Utc::now()).await?
+        {
             return Err(ApiError::conflict(
                 "database.name_conflict",
                 format!(
@@ -1998,6 +2002,13 @@ async fn user_create(
     });
     Ok(accepted(op))
 }
+
+/// Node error codes of `database_user.create` that it answers before it creates or alters any login.
+const USER_CREATE_MADE_NOTHING: &[&str] = &[
+    "database.driver_unsupported",
+    "database.user_reserved",
+    "database.wal_level_not_logical",
+];
 
 /// A database user to make, without its password, which its Operation keeps.
 struct NewUser {
@@ -2035,7 +2046,31 @@ async fn user_create_job(
         "replication": user.replication,
         "recorded_read_only": recorded.as_ref().map(|u| u.read_only),
     });
-    let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
+    // Never alter an engine login another connection reserved. A reservation lost since admission (none recorded) is
+    // taken again only while it is free.
+    if !ddb::reserve_username(d.server_id, d.id, &user.username, Utc::now())
+        .await
+        .map_err(db_err)?
+    {
+        return Err(operations::JobError::coded(
+            "database.name_conflict",
+            format_args!("login {} is reserved by another database", user.username),
+        ));
+    }
+    let out =
+        match operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await {
+            Ok(out) => out,
+            Err(err) => {
+                // Only a refusal before the node touched any login gives the reservation back. An unknown answer
+                // (timeout, lost reply, restart, a failure after the role changed) keeps it.
+                if USER_CREATE_MADE_NOTHING.contains(&err.code()) {
+                    ddb::release_username(d.server_id, d.id, &user.username)
+                        .await
+                        .map_err(db_err)?;
+                }
+                return Err(err);
+            }
+        };
     let user = User {
         username: user.username,
         password: crate::db::encrypt(password).await.map_err(db_err)?,
@@ -2928,6 +2963,12 @@ mod tests {
                             "registered": true
                         })
                     }
+                    action::DATABASE_USER_CREATE if params["password"] == "no-wal" => {
+                        return Err(orbit_proto::ActionError::coded(
+                            "database.wal_level_not_logical",
+                            "replication needs wal_level=logical",
+                        ));
+                    }
                     action::DATABASE_USER_CREATE if params["password"] == "fail-once" => {
                         return Err(orbit_proto::ActionError::coded(
                             "database.query_failed",
@@ -3367,6 +3408,23 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{exhausted}");
         assert_eq!(exhausted["error"]["code"], "database.test_pool_exhausted");
 
+        // A connection a destroy marked `removing` leases nothing.
+        ddb::set_database_status(db1.id, "removing", Utc::now())
+            .await
+            .unwrap();
+        let (status, removing) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop-main/test-pool/lease",
+            Some(json!({"holder": "pest-worker-4"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{removing}");
+        assert_eq!(removing["error"]["code"], "database.connection_inactive");
+        ddb::set_database_status(db1.id, "active", Utc::now())
+            .await
+            .unwrap();
+
         // Destroying while leased is refused with 409 database.test_pool_leased.
         let (status, refused) = call(
             &s,
@@ -3577,6 +3635,120 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+    }
+
+    /// A login a user create reserved belongs to its database from admission on: another database on the same server
+    /// cannot create or alter it, also while the first create's answer is unknown. Only an answer that made nothing gives
+    /// it back.
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn a_user_login_stays_with_the_database_that_reserved_it(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg = active_agent_pg_server(&agent).await;
+        let server = ddb::upsert_server("my", "mysql", "db", "8.4", 3306, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(server, "my-root-pw").await.unwrap();
+        ddb::set_server_active(server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for slug in ["one", "two"] {
+            let id = ddb::insert_database(
+                &ddb::NewDatabase {
+                    slug,
+                    driver: "mysql",
+                    server_id: server,
+                    database: slug,
+                    locale: None,
+                    username: slug,
+                    password: "owner-pw",
+                    acl_rules: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            ddb::set_database_status(id, "active", Utc::now())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let (one, two) = (ids[0], ids[1]);
+        let create = async |slug: &str, username: &str, password: &str| {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/database-connections/{slug}/users"),
+                Some(json!({"username": username, "password": password})),
+            )
+            .await;
+            if status != StatusCode::ACCEPTED {
+                return (status, res);
+            }
+            let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            (status, done)
+        };
+        let sent = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.kind == action::DATABASE_USER_CREATE)
+                .count()
+        };
+
+        // The node's answer leaves it unknown whether the login changed: the reservation stays.
+        let (_, done) = create("one", "analytics", "fail-once").await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(ddb::list_users(one).await.unwrap().is_empty());
+        assert_eq!(
+            ddb::username_reserved_by(server, "analytics")
+                .await
+                .unwrap(),
+            Some(one)
+        );
+        // The other database on the server cannot take over the login.
+        let before = sent();
+        let (status, res) = create("two", "analytics", "hijack").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.name_conflict");
+        assert_eq!(sent(), before);
+        // A job whose reservation another database holds never sends the order.
+        ddb::reserve_username(server, two, "late", Utc::now())
+            .await
+            .unwrap();
+        let err = user_create_job(
+            (*s).clone(),
+            "pw".into(),
+            "db".into(),
+            "one".into(),
+            NewUser {
+                username: "late".into(),
+                read_only: false,
+                replication: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "database.name_conflict");
+        assert_eq!(sent(), before);
+        assert_eq!(
+            ddb::username_reserved_by(server, "late").await.unwrap(),
+            Some(two)
+        );
+        // A definite refusal that made nothing gives the login back.
+        let (_, done) = create("two", "reporter", "no-wal").await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            ddb::username_reserved_by(server, "reporter").await.unwrap(),
+            None
+        );
+        // The owner retries and completes its login.
+        let (_, done) = create("one", "analytics", "pw1").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(ddb::list_users(one).await.unwrap().len(), 1);
     }
 
     #[laravel::test(app = ok_db_agent_app)]

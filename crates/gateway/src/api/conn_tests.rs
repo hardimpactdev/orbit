@@ -346,6 +346,171 @@ fn transferring_a_conn_server_revokes_only_consumers_without_destination_access(
     });
 }
 
+fn publish_conn_always_fails(
+    kind: &str,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
+    if kind == action::INSTANCE_TRANSFER_PUBLISH_CONN {
+        return Err(orbit_proto::ActionError::coded(
+            "conn.publish_failed",
+            "the proxy did not move",
+        ));
+    }
+    answer(kind, params)
+}
+
+fn publish_conn_fails_twice(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    static FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if kind == action::INSTANCE_TRANSFER_PUBLISH_CONN
+        && FAILURES.fetch_add(1, Ordering::Relaxed) < 2
+    {
+        return Err(orbit_proto::ActionError::coded(
+            "conn.publish_failed",
+            "the proxy did not move",
+        ));
+    }
+    answer(kind, params)
+}
+
+fn import_fails(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    if kind == action::INSTANCE_TRANSFER_IMPORT {
+        return Err(orbit_proto::ActionError::coded(
+            "instance.transfer_archive_mismatch",
+            "not the one sent",
+        ));
+    }
+    answer(kind, params)
+}
+
+async fn start_transfer(s: &TestState, id: i64, node: &str) -> Value {
+    let (status, body) = call(
+        s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": node})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    finished(s, body["data"]["id"].as_str().unwrap()).await
+}
+
+/// Once the records moved, the destination may serve visits and take writes: a Conn step that keeps failing after
+/// cutover fails the transfer as incomplete, never destroys the destination and never wakes the stale source again.
+#[test]
+fn a_conn_failure_after_cutover_never_destroys_the_destination() {
+    with_agent(publish_conn_always_fails, async |s, agent| {
+        let id = fleet(&agent).await;
+        let done = start_transfer(&s, id, "shark").await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let error = done["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("instance.transfer_incomplete"), "{error}");
+
+        let runs = agent.runs();
+        let ran = |node: &str, kind: &str| runs.iter().any(|r| r.node == node && r.kind == kind);
+        assert!(!ran("shark", action::INSTANCE_DESTROY), "{runs:?}");
+        assert!(!ran("sabre", action::INSTANCE_TRANSFER_RESTORE), "{runs:?}");
+        assert!(!ran("sabre", action::INSTANCE_DESTROY), "{runs:?}");
+        // Each attempt sends a fresh order: a journaled failure never answers the next attempt.
+        let publishes: Vec<&str> = runs
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_TRANSFER_PUBLISH_CONN)
+            .map(|r| r.order.as_str())
+            .collect();
+        assert_eq!(publishes.len(), 5, "{publishes:?}");
+        let mut distinct = publishes.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), publishes.len(), "{publishes:?}");
+
+        let i = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(i.node, "shark");
+        assert_eq!(i.address.as_deref(), Some("10.253.1.20"));
+        let server = cdb::get(id).await.unwrap().unwrap();
+        assert_eq!(server.node, "shark");
+        // The source's port stays held while its old container exists.
+        assert_eq!(
+            cdb::held_ports(id).await.unwrap(),
+            [("sabre".to_owned(), 3800)]
+        );
+    });
+}
+
+/// A Conn publication that fails after cutover is tried again forward, and the transfer finishes on the destination.
+#[test]
+fn conn_publication_after_cutover_is_retried_forward() {
+    with_agent(publish_conn_fails_twice, async |s, agent| {
+        let id = fleet(&agent).await;
+        let done = start_transfer(&s, id, "shark").await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        assert_eq!(of(&runs, action::INSTANCE_TRANSFER_PUBLISH_CONN).len(), 3);
+        assert!(
+            !runs
+                .iter()
+                .any(|r| r.node == "shark" && r.kind == action::INSTANCE_DESTROY)
+        );
+        assert!(
+            runs.iter()
+                .any(|r| r.node == "sabre" && r.kind == action::INSTANCE_DESTROY)
+        );
+        assert_eq!(cdb::get(id).await.unwrap().unwrap().node, "shark");
+        // Settled: no port stays held.
+        assert!(cdb::held_ports(id).await.unwrap().is_empty());
+    });
+}
+
+/// Admission holds the destination's Conn port, so no server created there meanwhile takes it; a rollback before
+/// cutover lets it go and leaves the server on the source.
+#[test]
+fn a_transfer_holds_the_destination_conn_port_until_it_settles() {
+    with_agent(import_fails, async |s, agent| {
+        let id = fleet(&agent).await;
+        let now = Utc::now();
+        let other = orbit_gateway_test_support::instance_on(
+            "shark",
+            "blog",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+
+        // A held port is skipped by the next server and refused to another Instance's transfer.
+        assert!(cdb::hold_port(id, "shark", 3800, now).await.unwrap());
+        assert!(cdb::hold_port(id, "shark", 3800, now).await.unwrap());
+        assert!(!cdb::hold_port(other, "shark", 3800, now).await.unwrap());
+        assert_eq!(
+            cdb::free_port("shark", (3800, 3999)).await.unwrap(),
+            Some(3801)
+        );
+        let server = cdb::reserve(other, "shark", "192.168.6.11", (3800, 3999), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.port, 3801);
+        // A port another server uses cannot be held.
+        assert!(!cdb::hold_port(id, "shark", 3801, now).await.unwrap());
+        cdb::release_port(id, "shark", 3800).await.unwrap();
+        assert!(cdb::held_ports(id).await.unwrap().is_empty());
+
+        let done = start_transfer(&s, id, "shark").await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let runs = agent.runs();
+        let import = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_TRANSFER_IMPORT)
+            .unwrap();
+        // The import publishes on the port admission held: the next free one after the other server's.
+        assert_eq!(import.params["conn"]["port"], 3802);
+        assert!(
+            runs.iter()
+                .any(|r| r.node == "sabre" && r.kind == action::INSTANCE_TRANSFER_RESTORE)
+        );
+        let server = cdb::get(id).await.unwrap().unwrap();
+        assert_eq!((server.node.as_str(), server.port), ("sabre", 3800));
+        assert!(cdb::held_ports(id).await.unwrap().is_empty());
+    });
+}
+
 #[test]
 fn upgrading_held_sessions_preserves_only_existing_node_identities() {
     with_agent(answer, async |_, agent| {

@@ -80,7 +80,9 @@ mod transfer;
 pub(super) use power::ensure_live_awake;
 pub use power::{power_discard, power_forget, sleep, sleep_idle, wake, wake_on_visit, wake_socket};
 pub use rootfs::log_root;
-pub use transfer::{transfer_export, transfer_import, transfer_publish_conn, transfer_restore};
+pub use transfer::{
+    sweep_seed_archives, transfer_export, transfer_import, transfer_publish_conn, transfer_restore,
+};
 
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;

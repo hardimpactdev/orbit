@@ -459,7 +459,8 @@ async fn sql_name_conflicts(
     if check_username {
         let user_taken: bool = sql(
             "SELECT EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-             WHERE c.server_id = ?1 AND u.username = ?2)",
+             WHERE c.server_id = ?1 AND u.username = ?2)
+             OR EXISTS (SELECT 1 FROM database_user_reservations WHERE server_id = ?1 AND username = ?2)",
         )?
         .bind(server_id)
         .bind(username)
@@ -651,7 +652,8 @@ pub async fn release_reserved(id: i64) -> Result<bool> {
     crate::db::transaction(async |_| {
         let held: bool = sql(
             "SELECT EXISTS (SELECT 1 FROM database_connection_targets WHERE database_connection_id = ?1)
-             OR EXISTS (SELECT 1 FROM database_users WHERE connection_id = ?1)",
+             OR EXISTS (SELECT 1 FROM database_users WHERE connection_id = ?1)
+             OR EXISTS (SELECT 1 FROM database_user_reservations WHERE connection_id = ?1)",
         )?
         .bind(id)
         .scalar()
@@ -906,7 +908,7 @@ pub async fn list_users(connection_id: i64) -> Result<Vec<User>> {
     .collect()
 }
 
-/// Whether `username` is a login another database on the same server owns or uses.
+/// Whether `username` is a login another database on the same server owns, uses or reserved, or this database's owner.
 pub async fn username_elsewhere(
     server_id: i64,
     connection_id: i64,
@@ -914,7 +916,54 @@ pub async fn username_elsewhere(
 ) -> Result<bool> {
     sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?3)
              OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                        WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)")?.bind(server_id).bind(connection_id).bind(username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
+                        WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)
+             OR EXISTS (SELECT 1 FROM database_user_reservations
+                        WHERE server_id = ?1 AND connection_id <> ?2 AND username = ?3)")?.bind(server_id).bind(connection_id).bind(username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))
+}
+
+/// Reserves login `username` on `server_id` for `connection_id`, or keeps the reservation it already holds. Answers
+/// whether the login is this connection's: false when another connection holds it. Call it inside the admission
+/// transaction, before any order that may make or alter the login is sent.
+pub async fn reserve_username(
+    server_id: i64,
+    connection_id: i64,
+    username: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    sql(
+        "INSERT INTO database_user_reservations (server_id, username, connection_id, created_at)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (server_id, username) DO NOTHING",
+    )?
+    .bind(server_id)
+    .bind(username)
+    .bind(connection_id)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(username_reserved_by(server_id, username).await? == Some(connection_id))
+}
+
+/// The connection that reserved login `username` on `server_id`, if any.
+pub async fn username_reserved_by(server_id: i64, username: &str) -> Result<Option<i64>> {
+    sql("SELECT connection_id FROM database_user_reservations WHERE server_id = ?1 AND username = ?2")?
+        .bind(server_id)
+        .bind(username)
+        .scalar()
+        .await
+}
+
+/// Gives back `connection_id`'s reservation of `username` on `server_id` when the create made nothing and the
+/// connection records no such user. Answers whether it went.
+pub async fn release_username(server_id: i64, connection_id: i64, username: &str) -> Result<bool> {
+    let n = sql("DELETE FROM database_user_reservations
+         WHERE server_id = ?1 AND connection_id = ?2 AND username = ?3
+           AND NOT EXISTS (SELECT 1 FROM database_users WHERE connection_id = ?2 AND username = ?3)")?
+    .bind(server_id)
+    .bind(connection_id)
+    .bind(username)
+    .delete()
+    .await?;
+    Ok(n > 0)
 }
 
 /// Records a user or updates its password and privileges.
@@ -1012,9 +1061,24 @@ pub async fn list_expired_test_leases(
     .collect()
 }
 
+/// Why [`acquire_test_lease`] leased no slot.
+#[derive(Debug, PartialEq)]
+pub enum LeaseRefused {
+    /// The connection is gone or not `active` (`removing`, `failed`, ...): its status.
+    Inactive(String),
+    /// The connection's test pool changed since the caller read it.
+    PoolChanged,
+    /// A destroy of the connection or its server is running.
+    Destroying,
+    /// Every slot is leased or awaits cleanup.
+    Exhausted,
+}
+
 /// Atomically leases the lowest free worker slot (`1..=test_processes`) for `connection_id`.
 /// Slots with expired leases stay held until cleanup wipes their database, so a caller never
-/// inherits dirty tables from a crashed run.
+/// inherits dirty tables from a crashed run. The same write transaction re-reads the connection: it must still be
+/// `active` with the pool the caller read, on an `active` server, with no destroy of it or its server running. A
+/// `database.destroy` admission marks the connection `removing` in its own transaction, so the two serialize.
 pub async fn acquire_test_lease(
     connection_id: i64,
     test_database: &str,
@@ -1023,8 +1087,52 @@ pub async fn acquire_test_lease(
     holder: &str,
     ttl_seconds: i64,
     now: DateTime<Utc>,
-) -> Result<Option<TestLease>> {
+) -> Result<std::result::Result<TestLease, LeaseRefused>> {
     crate::db::transaction(async |_| {
+        let Some(row) = sql(
+            "SELECT c.status, c.test_database, c.test_processes, s.status, c.slug, c.server_id
+             FROM database_connections c JOIN database_servers s ON s.id = c.server_id
+             WHERE c.id = ?1",
+        )?
+        .bind(connection_id)
+        .select_one()
+        .await?
+        else {
+            return Ok(Err(LeaseRefused::Inactive("removed".into())));
+        };
+        let status: String = row.try_get(0)?;
+        if status != "active" {
+            return Ok(Err(LeaseRefused::Inactive(status)));
+        }
+        if row.try_get::<Option<String>>(1)?.as_deref() != Some(test_database)
+            || row.try_get::<Option<i64>>(2)? != Some(test_processes)
+        {
+            return Ok(Err(LeaseRefused::PoolChanged));
+        }
+        let server_status: String = row.try_get(3)?;
+        if server_status != "active" {
+            return Ok(Err(LeaseRefused::Inactive(format!(
+                "on a {server_status} server"
+            ))));
+        }
+        let slug: String = row.try_get(4)?;
+        let server_id: i64 = row.try_get(5)?;
+        let destroying: bool = sql("SELECT EXISTS (
+                 SELECT 1 FROM operations
+                 WHERE status IN ('queued', 'running')
+                   AND ((kind = ?1 AND json_extract(params, '$.slug') = ?3)
+                     OR (kind = ?2 AND json_extract(params, '$.server_id') = ?4))
+             )")?
+        .bind(crate::operations::kinds::databases::DESTROY)
+        .bind(crate::operations::kinds::databases::SERVER_DESTROY)
+        .bind(&slug)
+        .bind(server_id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        if destroying {
+            return Ok(Err(LeaseRefused::Destroying));
+        }
         let taken: Vec<i64> =
             sql("SELECT slot FROM database_test_leases WHERE connection_id = ?1 ORDER BY slot")?
                 .bind(connection_id)
@@ -1034,7 +1142,7 @@ pub async fn acquire_test_lease(
                 .map(|r| r.try_get::<i64>(0))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
         let Some(slot) = (1..=test_processes).find(|s| !taken.contains(s)) else {
-            return Ok(None);
+            return Ok(Err(LeaseRefused::Exhausted));
         };
         let database_name = slot_database_name(test_database, slot);
         let expires_at = now + chrono::TimeDelta::seconds(ttl_seconds);
@@ -1051,7 +1159,7 @@ pub async fn acquire_test_lease(
         .insert_returning_id()
         .await?
         .ok_or_else(|| laravel::Error::msg("insert lease returned no id"))?;
-        Ok(Some(TestLease {
+        Ok(Ok(TestLease {
             id,
             connection_id,
             slot,
@@ -1371,5 +1479,153 @@ mod tests {
         );
         delete_server(server).await.unwrap();
         assert!(get_server("pg").await.unwrap().is_none());
+    }
+
+    /// A login reserved for one connection blocks every other connection on the server, survives until given back,
+    /// and is given back only while the connection records no such user.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_reserved_login_belongs_to_one_connection_per_server() {
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let server = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let new = |slug, username| NewDatabase {
+            slug,
+            driver: "pgsql",
+            server_id: server,
+            database: slug,
+            locale: None,
+            username,
+            password: "secret",
+            acl_rules: None,
+        };
+        let one = insert_database(&new("one", "one"), now)
+            .await
+            .unwrap()
+            .unwrap();
+        let two = insert_database(&new("two", "two"), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reserve_username(server, one, "reader", now).await.unwrap());
+        // Retrying on the same connection keeps its reservation.
+        assert!(reserve_username(server, one, "reader", now).await.unwrap());
+        assert!(!reserve_username(server, two, "reader", now).await.unwrap());
+        assert_eq!(
+            username_reserved_by(server, "reader").await.unwrap(),
+            Some(one)
+        );
+        assert!(username_elsewhere(server, two, "reader").await.unwrap());
+        assert!(!username_elsewhere(server, one, "reader").await.unwrap());
+        // A new database's owner cannot take the reserved login, nor does a reserved row go back.
+        assert_eq!(
+            insert_database(&new("three", "reader"), now).await.unwrap(),
+            Err(DatabaseTaken::Name)
+        );
+        assert!(!release_reserved(one).await.unwrap());
+        // Another connection cannot give it back.
+        assert!(!release_username(server, two, "reader").await.unwrap());
+        // A recorded user keeps the reservation.
+        upsert_user(
+            one,
+            &User {
+                username: "reader".into(),
+                password: crate::db::encrypt("p".to_owned()).await.unwrap(),
+                read_only: true,
+                replication: false,
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!release_username(server, one, "reader").await.unwrap());
+        assert!(reserve_username(server, one, "writer", now).await.unwrap());
+        assert!(release_username(server, one, "writer").await.unwrap());
+        assert!(reserve_username(server, two, "writer", now).await.unwrap());
+        // Deleting a connection gives back its reservations.
+        delete_database(one).await.unwrap();
+        assert_eq!(username_reserved_by(server, "reader").await.unwrap(), None);
+    }
+
+    /// A lease re-reads the connection in its own transaction: a `removing` or destroying connection, or a changed
+    /// pool, leases nothing.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_test_lease_needs_an_active_connection_in_its_own_transaction() {
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let server = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        set_server_status(server, "active", None, now)
+            .await
+            .unwrap();
+        let id = insert_database_with_pool(
+            &NewDatabase {
+                slug: "shop",
+                driver: "pgsql",
+                server_id: server,
+                database: "shop",
+                locale: None,
+                username: "shop",
+                password: "secret",
+                acl_rules: None,
+            },
+            Some(&PoolSpec {
+                owner_instance_id: 1,
+                test_database: "shop_test",
+                test_processes: 2,
+                shared_owner: false,
+            }),
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let lease = async || acquire_test_lease(id, "shop_test", 2, None, "w", 60, now).await;
+        // Pending is not active.
+        assert_eq!(
+            lease().await.unwrap(),
+            Err(LeaseRefused::Inactive("pending".into()))
+        );
+        set_database_status(id, "active", now).await.unwrap();
+        assert_eq!(
+            acquire_test_lease(id, "shop_test", 3, None, "w", 60, now)
+                .await
+                .unwrap(),
+            Err(LeaseRefused::PoolChanged)
+        );
+        assert_eq!(lease().await.unwrap().unwrap().slot, 1);
+        // A running destroy of the connection refuses a lease.
+        let op = crate::operations::record(
+            "n1",
+            crate::operations::kinds::databases::DESTROY,
+            serde_json::json!({"server_id": server, "slug": "shop"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lease().await.unwrap(), Err(LeaseRefused::Destroying));
+        sql("UPDATE operations SET status = 'failed' WHERE id = ?1")
+            .unwrap()
+            .bind(op.id)
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(lease().await.unwrap().unwrap().slot, 2);
+        assert_eq!(lease().await.unwrap(), Err(LeaseRefused::Exhausted));
+        // A destroy marks it `removing`: no lease, even with a free slot.
+        sql("DELETE FROM database_test_leases")
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        set_database_status(id, "removing", now).await.unwrap();
+        assert_eq!(
+            lease().await.unwrap(),
+            Err(LeaseRefused::Inactive("removing".into()))
+        );
+        assert!(list_test_leases(id).await.unwrap().is_empty());
     }
 }

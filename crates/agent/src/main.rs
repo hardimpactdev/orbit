@@ -354,6 +354,8 @@ async fn serve() -> anyhow::Result<()> {
         session_key.clone(),
         changed.clone(),
     ));
+    // A seed download the last run cut off left its archive behind; no order runs yet.
+    executor::instance::sweep_seed_archives(&config.roles.state);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::path::PathBuf::from(
         std::env::var("ORBIT_AGENT_JOURNAL")

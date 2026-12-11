@@ -30,7 +30,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult, accepted, data},
     db::{
-        databases::{self as ddb, Database, Server, TestLease},
+        databases::{self as ddb, Database, LeaseRefused, Server, TestLease},
         instances as idb,
     },
     operations::{self, JobResult, attach},
@@ -187,17 +187,40 @@ pub(super) async fn lease(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
     let now = Utc::now();
-    let Some(leased) =
-        ddb::acquire_test_lease(d.id, test_db, processes, instance_id, &holder, ttl, now).await?
-    else {
-        return Err(ApiError::conflict(
-            "database.test_pool_exhausted",
-            format!(
-                "all {processes} test database slots for {} are leased or awaiting cleanup",
-                d.slug
-            ),
-        ));
-    };
+    // The lease's own transaction re-checks the connection, so a destroy admitted after `find` refuses it.
+    let leased =
+        match ddb::acquire_test_lease(d.id, test_db, processes, instance_id, &holder, ttl, now)
+            .await?
+        {
+            Ok(leased) => leased,
+            Err(LeaseRefused::Inactive(status)) => {
+                return Err(ApiError::conflict(
+                    "database.connection_inactive",
+                    format!("database {} is {status}", d.slug),
+                ));
+            }
+            Err(LeaseRefused::Destroying) => {
+                return Err(ApiError::conflict(
+                    "database.connection_inactive",
+                    format!("database {} is being destroyed", d.slug),
+                ));
+            }
+            Err(LeaseRefused::PoolChanged) => {
+                return Err(ApiError::conflict(
+                    "operation.target_busy",
+                    format!("the test database pool of {} changed; retry", d.slug),
+                ));
+            }
+            Err(LeaseRefused::Exhausted) => {
+                return Err(ApiError::conflict(
+                    "database.test_pool_exhausted",
+                    format!(
+                        "all {processes} test database slots for {} are leased or awaiting cleanup",
+                        d.slug
+                    ),
+                ));
+            }
+        };
     let mut view = lease_view(&d, &server, &leased, now);
     // When leased for an Instance, compute the container-reachable host (bridge on same node, else private IP).
     if let Some(inst) = &instance

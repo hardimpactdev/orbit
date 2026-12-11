@@ -373,8 +373,9 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
         .position(|x| *x == ("b", action::INSTANCE_WAKE))
         .unwrap();
     assert!(import_at < env_at && env_at < wake_at, "{kinds:?}");
-    // The export goes into the source's out-bucket; the Gateway hands it to the destination's in-bucket, which the
-    // destination reads through the relay, and drops it there once imported.
+    // The export goes into the source's out-bucket; the Gateway copies it to the destination's in-bucket, which the
+    // destination reads through the relay. The source's copy goes only once the copy is recorded, and the destination's
+    // once imported.
     let p = &s.subject_prefix;
     let export_at = kinds
         .iter()
@@ -386,7 +387,8 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     assert_eq!(
         agent.object_moves(),
         vec![
-            format!("{p}-out-a -> {p}-in-b: {transfer}"),
+            format!("{p}-out-a -> {p}-in-b (kept): {transfer}"),
+            format!("{p}-out-a -> deleted: {transfer}"),
             format!("{p}-in-b -> deleted: {transfer}"),
         ]
     );

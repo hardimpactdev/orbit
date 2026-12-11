@@ -1356,7 +1356,20 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
 /// triggered the rollback has cleared before the restart.
 #[test]
 fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The destination's wake fails until the first Gateway stops: a transient failure before cutover.
+    static DESTINATION_WAKE_FAILS: AtomicBool = AtomicBool::new(true);
+
     fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        if kind == action::INSTANCE_WAKE
+            && params["address"] == "10.253.0.99"
+            && DESTINATION_WAKE_FAILS.load(Ordering::Relaxed)
+        {
+            return Err(orbit_proto::ActionError::coded(
+                "instance.wake_failed",
+                "the destination did not serve in time",
+            ));
+        }
         Ok(match kind {
             action::INSTANCE_TRANSFER_EXPORT => {
                 json!({"sha256": "a".repeat(64), "bytes": 4096})
@@ -1378,7 +1391,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
     let agent = Agent::new(transfer_answer);
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
-    let (op_id, inst_id, blocker_id, route_id) = laravel::testing::__run(first.scope(async || {
+    let (op_id, inst_id, route_id) = laravel::testing::__run(first.scope(async || {
         crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         let now = Utc::now();
@@ -1399,7 +1412,6 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             idb::status::ACTIVE,
         )
         .await;
-        let pid = idb::get(inst_id).await.unwrap().unwrap().project_id;
         idb::rename(inst_id, None, Some("shop.orbit"), now)
             .await
             .unwrap();
@@ -1433,30 +1445,8 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             .unwrap()
             .unwrap();
 
-        // A second Instance on `dst` occupies port 3800 so `conn::relocate` fails after
-        // `idb::move_to(dst)` runs, triggering rollback — and we release this blocker before
-        // restart so an unfixed resume would replay forward steps, destroy `src`, and succeed.
-        let blocker_id = idb::insert(
-            &idb::NewInstance {
-                project_id: pid,
-                node: "dst".into(),
-                worker_node: None,
-                name: "other".into(),
-                branch: Some("main".into()),
-                root: None,
-                domain: None,
-                source_instance_id: None,
-                environment: Map::new(),
-            },
-            now,
-        )
-        .await
-        .unwrap()
-        .id;
-        crate::db::conn::reserve(blocker_id, "dst", "10.0.0.12", (3800, 3810), now)
-            .await
-            .unwrap()
-            .unwrap();
+        // The destination's wake fails after the import made its container, triggering rollback; the failure
+        // clears before restart so an unfixed resume would replay forward steps, destroy `src`, and succeed.
 
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let plan = operations::transfer::Plan {
@@ -1514,11 +1504,10 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .unwrap()
                 .is_some()
         );
-        // Clear the transient port conflict before restart so unfixed code would falsely succeed.
-        idb::delete(blocker_id).await.unwrap();
-        (op_id, inst_id, blocker_id, route_id)
+        // Clear the transient wake failure before restart so unfixed code would falsely succeed.
+        DESTINATION_WAKE_FAILS.store(false, Ordering::Relaxed);
+        (op_id, inst_id, route_id)
     }));
-    let _ = blocker_id;
     agent.hold(false);
 
     let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
@@ -1531,7 +1520,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             done["error"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("conn.port_unavailable"),
+                .contains("instance.wake_failed"),
             "{done}"
         );
 
@@ -2608,6 +2597,13 @@ fn a_short_operation_keeps_its_secret_out_of_the_database() {
             assert_eq!(tables, 0);
             let d = ddb::get_database("shop").await.unwrap().unwrap();
             assert!(ddb::list_users(d.id).await.unwrap().is_empty());
+            // The login may exist on the server: the database keeps its reservation.
+            assert_eq!(
+                ddb::username_reserved_by(d.server_id, "reader")
+                    .await
+                    .unwrap(),
+                Some(d.id)
+            );
             assert_operations_hold_none_of(&[SECRET]).await;
         },
     );

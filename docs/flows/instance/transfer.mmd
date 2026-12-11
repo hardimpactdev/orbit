@@ -27,7 +27,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
   %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
-  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), and a free Conn Server port on destination if Conn is attached (`409 conn.port_unavailable`)
+  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
@@ -42,21 +42,29 @@ sequenceDiagram
     %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
     %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
     S-->>GW: Receipt · sha256 · bytes
-    Note over GW: Hand over the export<br/>check its metadata · copy to orbit-in-{dest} · drop the source copy
+    Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+    %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
     GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
     %%> What it does:
     %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
     %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
     %%> - starts it through the power path and reserves the address the destination's bridge gives it
     %%> - when the import or a later step fails, removes the container and the ACL this import made
+    %%> - once started, writes an import receipt (transfer, container, address) before it drops its claim: a redelivered order answers that container and address again
     D-->>GW: Receipt · container · address
     GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
-    Note over GW: Move records<br/>Instance · Processes · Routes to destination
+    Note over GW: Cutover<br/>one transaction: Instance · Processes · Routes · Conn record to destination · record forward.cutover
+    %%> From cutover on, the destination may serve visits and take writes: the transfer never destroys it and never goes back to the source.
+    %%> Each step after cutover records itself and is tried again with fresh order ids (5 attempts).
     GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
     D-->>GW: Receipt
     GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
     S-->>GW: Receipt
+    opt Conn attached
+      GW->>D: conn.session_revoke · instance.transfer_publish_conn orders
+      D-->>GW: Receipts
+    end
     GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container
     S-->>GW: Receipt
     alt every step succeeded
@@ -65,8 +73,8 @@ sequenceDiagram
       opt Re-register Schedules (not built yet)
         Note over GW: Restore Schedule triggers on destination
       end
-    else a step before cleanup failed
-      Note over GW: Move records back<br/>render both nodes' Routes
+    else a step before cutover failed
+      Note over GW: Nothing moved<br/>let go of the held Conn ports
       opt the import made a container
         GW->>D: instance.destroy order
       end
@@ -76,6 +84,8 @@ sequenceDiagram
       GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · dev_env · wait until source serves
       Note over GW: Record power: awake
       Note over GW: Operation failed<br/>Instance stays on source
+    else a step after cutover kept failing
+      Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
     else only cleanup failed
       Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
     end
