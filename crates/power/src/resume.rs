@@ -668,9 +668,6 @@ impl Power {
     /// Close exactly the recorded limits, without a disk sync. A record of another incarnation names cgroups that are gone: it
     /// is dropped and nothing is written.
     fn close_wake_limits(&self, base: &Path, identity: &Identity) -> io::Result<()> {
-        match self.close_limits_unsynced(base, identity) {
-            Err(error) if error.to_string() == "stale_limits" => remove(&base.join("limits.json")),
-            other => other,
-        }
+        self.close_limits_unsynced(base, identity)
     }
 }

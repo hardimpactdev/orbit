@@ -365,11 +365,8 @@ impl Power {
 
     fn open_limits(&self, base: &Path, identity: &Identity) -> io::Result<()> {
         let path = base.join("limits.json");
-        if path.exists() {
+        if path.exists() && Self::drop_stale_limits(&path, identity)? {
             let record: Limits = load(&path)?;
-            if record.identity != *identity {
-                return Err(invalid("stale_limits"));
-            }
             // The record precedes every write, so repeating all of them finishes an interrupted open.
             for limit in &record.opened {
                 fs::write(
@@ -421,16 +418,25 @@ impl Power {
         File::open(base)?.sync_all()
     }
 
-    /// Restore exactly the recorded limits and drop the record. The wake calls this without a disk sync.
+    /// Whether the limits record at `path` is the current incarnation's. A record of another boot or incarnation names
+    /// cgroups that are gone, so it is removed without writing any limit (`false`): it never blocks a later sleep.
+    fn drop_stale_limits(path: &Path, identity: &Identity) -> io::Result<bool> {
+        let record: Limits = load(path)?;
+        if record.identity == *identity {
+            return Ok(true);
+        }
+        remove(path)?;
+        Ok(false)
+    }
+
+    /// Restore exactly the recorded limits and drop the record; a stale record is dropped without writing. The wake calls
+    /// this without a disk sync.
     fn close_limits_unsynced(&self, base: &Path, identity: &Identity) -> io::Result<()> {
         let path = base.join("limits.json");
-        if !path.exists() {
+        if !path.exists() || !Self::drop_stale_limits(&path, identity)? {
             return Ok(());
         }
         let record: Limits = load(&path)?;
-        if record.identity != *identity {
-            return Err(invalid("stale_limits"));
-        }
         for limit in record.opened {
             if limit
                 .relative

@@ -251,6 +251,12 @@ fn bad(why: impl Into<String>) -> ConstraintError {
     ConstraintError(why.into())
 }
 
+/// The number after `n`: a bound past `u64::MAX` has no version, so the constraint is refused rather than wrapped.
+fn next(n: u64) -> Result<u64, ConstraintError> {
+    n.checked_add(1)
+        .ok_or_else(|| bad(format!("version number {n} has no successor")))
+}
+
 /// A partial version: 1 to 3 numbers, each of which may be a wildcard (`x`, `X`, `*`) after the first wildcard.
 struct Partial {
     numbers: Vec<u64>,
@@ -299,13 +305,13 @@ impl Partial {
     }
 
     /// The first version past every version this partial names: `1.2` → `1.3.0-0`.
-    fn ceiling(&self) -> Option<Version> {
-        match self.numbers.as_slice() {
+    fn ceiling(&self) -> Result<Option<Version>, ConstraintError> {
+        Ok(match self.numbers.as_slice() {
             [] => None,
-            [major] => Some(Version::plain(major + 1, 0, 0).lowest()),
-            [major, minor] => Some(Version::plain(*major, minor + 1, 0).lowest()),
+            [major] => Some(Version::plain(next(*major)?, 0, 0).lowest()),
+            [major, minor] => Some(Version::plain(*major, next(*minor)?, 0).lowest()),
             _ => None,
-        }
+        })
     }
 
     fn is_full(&self) -> bool {
@@ -317,7 +323,7 @@ impl Partial {
         let floor = self.floor();
         if !self.is_full() {
             // A wildcard or short version: a range over what it names.
-            let Some(ceiling) = self.ceiling() else {
+            let Some(ceiling) = self.ceiling()? else {
                 // `*`: everything, as `>=0.0.0-0`.
                 return Ok(match op {
                     "" | "=" | ">=" | "<=" | "^" | "~" => {
@@ -337,7 +343,7 @@ impl Partial {
                 "<=" => vec![Comparator::new(Op::Lt, ceiling)],
                 "^" => vec![
                     Comparator::new(Op::Gte, floor.clone()),
-                    Comparator::new(Op::Lt, caret(&floor, self.numbers.len())),
+                    Comparator::new(Op::Lt, caret(&floor, self.numbers.len())?),
                 ],
                 "~" => vec![
                     Comparator::new(Op::Gte, floor),
@@ -353,14 +359,14 @@ impl Partial {
             "<" => vec![Comparator::new(Op::Lt, floor)],
             "<=" => vec![Comparator::new(Op::Lte, floor)],
             "^" => {
-                let upper = caret(&floor, 3);
+                let upper = caret(&floor, 3)?;
                 vec![
                     Comparator::new(Op::Gte, floor),
                     Comparator::new(Op::Lt, upper),
                 ]
             }
             "~" => {
-                let upper = Version::plain(floor.major, floor.minor + 1, 0).lowest();
+                let upper = Version::plain(floor.major, next(floor.minor)?, 0).lowest();
                 vec![
                     Comparator::new(Op::Gte, floor),
                     Comparator::new(Op::Lt, upper),
@@ -372,14 +378,14 @@ impl Partial {
 }
 
 /// node-semver's caret ceiling: the first version that changes the left-most non-zero number of the given ones.
-fn caret(floor: &Version, given: usize) -> Version {
-    if floor.major > 0 || given == 1 {
-        Version::plain(floor.major + 1, 0, 0).lowest()
+fn caret(floor: &Version, given: usize) -> Result<Version, ConstraintError> {
+    Ok(if floor.major > 0 || given == 1 {
+        Version::plain(next(floor.major)?, 0, 0).lowest()
     } else if floor.minor > 0 || given == 2 {
-        Version::plain(0, floor.minor + 1, 0).lowest()
+        Version::plain(0, next(floor.minor)?, 0).lowest()
     } else {
-        Version::plain(0, 0, floor.patch + 1).lowest()
-    }
+        Version::plain(0, 0, next(floor.patch)?).lowest()
+    })
 }
 
 /// Splits `term` into its operator and the rest.
@@ -408,7 +414,7 @@ fn term(raw: &str) -> Result<Term, ConstraintError> {
         // Composer's `~1.2`: at least 1.2, below the next major.
         vec![
             Comparator::new(Op::Gte, partial.floor()),
-            Comparator::new(Op::Lt, Version::plain(partial.floor().major + 1, 0, 0)),
+            Comparator::new(Op::Lt, Version::plain(next(partial.floor().major)?, 0, 0)),
         ]
     } else if numeric {
         let padded = Partial {
@@ -439,7 +445,7 @@ fn hyphen(raw: &str) -> Result<Term, ConstraintError> {
     let mut all = vec![Comparator::new(Op::Gte, from.floor())];
     if to.is_full() {
         all.push(Comparator::new(Op::Lte, to.floor()));
-    } else if let Some(ceiling) = to.ceiling() {
+    } else if let Some(ceiling) = to.ceiling()? {
         all.push(Comparator::new(Op::Lt, ceiling));
     }
     Ok(Term {
@@ -538,6 +544,37 @@ mod tests {
         for bad in ["1.0+dfsg-1", "x:1.0-1", "9.6p1-3", "1.2~rc1-1", "20240101"] {
             assert_eq!(n(bad), None, "{bad}");
         }
+    }
+
+    /// A bound past `u64::MAX` is refused as an invalid constraint; it never panics or wraps to a range near zero.
+    #[test]
+    fn a_bound_past_the_largest_number_is_refused_not_wrapped() {
+        let max = u64::MAX;
+        for raw in [
+            format!("^{max}"),
+            format!("^{max}.0.0"),
+            format!("^0.{max}"),
+            format!("^0.0.{max}"),
+            format!("~{max}"),
+            format!("~1.{max}.0"),
+            format!("{max}.x"),
+            format!("1.{max}.x"),
+            format!(">{max}.x"),
+            format!("1.0.0 - {max}"),
+        ] {
+            let error = Constraint::parse(&raw).expect_err(&raw);
+            assert!(error.0.contains("no successor"), "{raw}: {error:?}");
+        }
+        // The largest numbers still work where no successor is needed.
+        assert!(allows(&format!(">={max}.0.0"), &format!("{max}.0.0")));
+        assert!(allows(
+            &format!("={max}.{max}.{max}"),
+            &format!("{max}.{max}.{max}")
+        ));
+        assert!(allows(
+            &format!("~{}.{max}", max - 1),
+            &format!("{}.{max}.3", max - 1)
+        ));
     }
 
     #[test]

@@ -86,12 +86,31 @@ fn shifted_file(path: &Path, user: u32, group: u32) {
 /// shifted ids of user 5 and group 6.
 struct Pool {
     dir: tempfile::TempDir,
+    /// The folder that holds `containers`: the scratch folder itself, or Incus's mount of a file-backed pool in it.
+    base: PathBuf,
 }
 
 impl Pool {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("a scratch pool");
-        let pool = Self { dir };
+        let base = dir.path().to_path_buf();
+        Self::laid_out(dir, base)
+    }
+
+    /// A file-backed pool: `orbit-releases.img` is its source, and `storage-pools/default` stands in for Incus's mount
+    /// of it, which this thread's `unshift` reads in place of `/var/lib/incus/storage-pools`.
+    fn file_backed() -> Self {
+        let dir = tempfile::tempdir().expect("a scratch pool");
+        std::fs::write(dir.path().join("orbit-releases.img"), "image").expect("an image");
+        let mounts = dir.path().join("storage-pools");
+        let base = mounts.join("default");
+        super::instance::TEST_STORAGE_POOLS
+            .with(|pools| *pools.borrow_mut() = Some(mounts.display().to_string()));
+        Self::laid_out(dir, base)
+    }
+
+    fn laid_out(dir: tempfile::TempDir, base: PathBuf) -> Self {
+        let pool = Self { dir, base };
         std::fs::create_dir_all(pool.root().join("etc")).expect("the root");
         shifted_file(&pool.file(), BASE + 5, BASE + 6);
         pool
@@ -101,8 +120,16 @@ impl Pool {
         self.dir.path().display().to_string()
     }
 
+    fn image(&self) -> String {
+        self.dir
+            .path()
+            .join("orbit-releases.img")
+            .display()
+            .to_string()
+    }
+
     fn root(&self) -> PathBuf {
-        self.dir.path().join("containers/throwaway_copy-1/rootfs")
+        self.base.join("containers/throwaway_copy-1/rootfs")
     }
 
     fn file(&self) -> PathBuf {
@@ -278,6 +305,75 @@ fn shifts_a_stopped_copy_back_after_its_marker_and_before_its_start_then_a_repea
         Ok(0)
     );
     assert_eq!(named(&pool.file()), (5, 6));
+}
+
+#[test]
+fn a_file_backed_pool_is_walked_through_its_incus_mount() {
+    let pool = Pool::file_backed();
+    let fake = fake_at(&pool.image());
+
+    assert_eq!(
+        incus_fixture!(instance_ensure, &unshift_order(&fake)),
+        Ok(3),
+        "the copy, the shift and the start"
+    );
+
+    assert_eq!(named(&pool.file()), (5, 6));
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Running")
+    );
+}
+
+#[test]
+fn a_file_backed_pool_without_its_mount_refuses_before_any_change() {
+    let pool = Pool::file_backed();
+    let fake = fake_at(&pool.image());
+    let order = existing(&fake);
+    let mounts = pool.dir.path().join("storage-pools");
+    std::fs::rename(&mounts, pool.dir.path().join("elsewhere")).expect("a move");
+    std::fs::create_dir_all(&mounts).expect("the mounts");
+    std::fs::write(mounts.join("default"), "not a folder").expect("a file");
+
+    let failure = incus_fixture!(instance_ensure, &order).expect_err("no mount");
+
+    assert_eq!(failure.code, "incus.idmap_unshift_failed", "{failure:?}");
+    assert!(
+        failure.detail.contains("storage-pools/default"),
+        "{failure:?}"
+    );
+    assert!(!patched(&fake), "no marker");
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Stopped")
+    );
+}
+
+#[test]
+fn the_pool_folder_is_the_source_folder_or_the_mount_of_an_image() {
+    let pool = Pool::file_backed();
+    let source = pool.source();
+    assert_eq!(
+        super::instance::pool_folder("default", &source),
+        Ok(source.clone())
+    );
+    assert_eq!(
+        super::instance::pool_folder("default", &pool.image()),
+        Ok(pool.base.display().to_string())
+    );
+    let missing = format!("{source}/missing");
+    assert_eq!(
+        super::instance::pool_folder("default", &missing),
+        Ok(missing.clone()),
+        "a missing source is left to the open of the root"
+    );
+    let link = pool.dir.path().join("link");
+    std::os::unix::fs::symlink(pool.dir.path(), &link).expect("a link");
+    assert!(super::instance::pool_folder("default", &link.display().to_string()).is_err());
+    assert!(
+        super::instance::pool_folder("other", &pool.image()).is_err(),
+        "no mount for other"
+    );
 }
 
 #[test]

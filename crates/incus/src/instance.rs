@@ -14,6 +14,8 @@ use crate::Failure;
 
 /// The socket of a system Incus, used when the input names none.
 pub(crate) const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
+/// Where Incus mounts each storage pool; a pool whose source is a disk image or block device is reached here.
+pub(crate) const STORAGE_POOLS: &str = "/var/lib/incus/storage-pools";
 /// The instance key that records the snapshot a copy came from, as `<project>/<instance>/<snapshot>`.
 pub(crate) const SOURCE_KEY: &str = "user.source_snapshot";
 /// The code for a root the walk could not shift back.
@@ -559,6 +561,52 @@ thread_local! {
     pub(crate) static TEST_DEFAULT_SOCKET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The folder Incus mounts its storage pools in.
+#[cfg(not(test))]
+fn storage_pools() -> String {
+    STORAGE_POOLS.to_owned()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's scratch folder in place of Incus's storage-pool mounts, on the thread that sets it.
+    pub(crate) static TEST_STORAGE_POOLS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn storage_pools() -> String {
+    TEST_STORAGE_POOLS
+        .with(|pools| pools.borrow().clone())
+        .unwrap_or_else(|| STORAGE_POOLS.to_owned())
+}
+
+/// The folder that holds a Btrfs pool's `containers`: its `source` when that is a folder, or Incus's mount of the pool
+/// when the source is a disk image or block device (a file-backed pool). Any other source fails; a missing one is left
+/// for the open of the root to report.
+pub(crate) fn pool_folder(name: &str, source: &str) -> Result<String, Failure> {
+    use std::os::unix::fs::FileTypeExt;
+    let failed = |detail: String| Failure::new(UNSHIFT_FAILED, detail);
+    let kind = match std::fs::symlink_metadata(source) {
+        Ok(metadata) => metadata.file_type(),
+        Err(_) => return Ok(source.to_owned()),
+    };
+    if kind.is_dir() {
+        return Ok(source.to_owned());
+    }
+    if !(kind.is_file() || kind.is_block_device()) {
+        return Err(failed(format!(
+            "pool {name} source {source} is neither a folder, a disk image nor a block device"
+        )));
+    }
+    let mounted = format!("{}/{name}", storage_pools().trim_end_matches('/'));
+    match std::fs::symlink_metadata(&mounted) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(mounted),
+        _ => Err(failed(format!(
+            "pool {name} is backed by {source}, and its mount {mounted} is not a folder"
+        ))),
+    }
+}
+
 #[cfg(test)]
 fn default_socket() -> std::path::PathBuf {
     TEST_DEFAULT_SOCKET
@@ -680,7 +728,8 @@ fn metadata(incus: &NodeSystem, url: &str) -> Result<Option<Value>, Failure> {
 /// the copy's `user.source_snapshot` must name the source, and an earlier walk on the copy must not have begun: a walk that
 /// stopped cannot be resumed, so the flow deletes such a copy and copies again. The root is Incus's own layout under the
 /// pool of the disk mounted at `/`, which must be btrfs: `<config.source>/containers/<project>_<name>/rootfs`, or
-/// `<name>` alone in the `default` project. The marker goes on the copy before the walk's first change, by a `PATCH` with
+/// `<name>` alone in the `default` project; a file-backed pool (its source a disk image or block device) is read through
+/// Incus's mount of it, `/var/lib/incus/storage-pools/<pool>`. The marker goes on the copy before the walk's first change, by a `PATCH` with
 /// `If-Match` and the `ETag` of the read that found no marker and no map: when another walk claimed the copy since, Incus
 /// answers 412 and nothing changes. The walk stops at a mount point inside the root before that entry changes.
 ///
@@ -755,6 +804,7 @@ fn unshift(
         (Some(pool), None) if crate::NAME.is_match(pool) => pool,
         _ => return Err(failed(format!("{url} has no one root disk on a pool"))),
     };
+    let pool_name = pool;
     let pool_url = format!("/1.0/storage-pools/{pool}");
     let pool =
         metadata(incus, &pool_url)?.ok_or_else(|| failed(format!("{pool_url} is missing")))?;
@@ -769,6 +819,7 @@ fn unshift(
         .and_then(Value::as_str)
         .filter(|base| plain_path(base))
         .ok_or_else(|| failed(format!("{pool_url} has no plain source")))?;
+    let base = pool_folder(pool_name, base)?;
     let folder = if input.project == "default" {
         input.name.clone()
     } else {

@@ -701,3 +701,68 @@ async fn create_and_update_refuse_reserved_hostnames_wildcards_and_single_labels
         assert_eq!(res["error"]["code"], "validation.failed", "{body}");
     }
 }
+
+/// A route:update whose domain another Route takes before it commits (a Mailpit Route moves to it, outside the update's
+/// reservation) fails `route.domain_conflict` and withdraws what it published: the node renders the previous Route
+/// again, and the Instance keeps its previous domain and `APP_URL`.
+#[test]
+fn an_update_that_loses_its_domain_at_commit_withdraws_its_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (i, r) = dev_instance_with_route(&agent).await;
+        let mailpit = rdb::insert_mailpit(
+            &rdb::NewRoute {
+                domain: "mail.orbit".into(),
+                publication: "private".into(),
+                node: "prod".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.0.0.9:8025".into()),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        agent.hold_kind(action::ROUTE_CADDY_CONVERGE);
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{r}"),
+            Some(json!({"domain": "store.orbit"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        agent.wait_for_held_receipt().await;
+        let mut taken = rdb::get(mailpit).await.unwrap().unwrap();
+        taken.domain = "store.orbit".into();
+        rdb::activate_mailpit(&taken, Utc::now()).await.unwrap();
+        s.bus.release_held();
+
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], "route.domain_conflict", "{done}");
+        assert_eq!(rdb::get(r).await.unwrap().unwrap().domain, "shop.orbit");
+        let inst = idb::get(i).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("shop.orbit"));
+        assert_eq!(app_url(&inst), "https://shop.orbit");
+        let runs = agent.runs();
+        let withdraw = runs
+            .iter()
+            .rfind(|run| run.kind == action::ROUTE_CADDY_CONVERGE)
+            .expect("a converge after the conflict");
+        assert!(withdraw.order.ends_with("withdraw"), "{}", withdraw.order);
+        let sites = withdraw.params["sites"].as_array().unwrap();
+        assert!(
+            sites
+                .iter()
+                .any(|site| site["id"] == r && site["domain"] == "shop.orbit"),
+            "the previous Route is rendered again: {sites:?}"
+        );
+    }));
+}

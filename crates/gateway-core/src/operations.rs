@@ -404,6 +404,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     let database_key = |slug: &str| Key::new(ResourceKind::DatabaseConnection, slug);
     match kind {
         kinds::ROLE_RELOCATE => keys.extend(kinds::relocate_keys(input)),
+        kinds::WEBSOCKET_APP_ROTATE => keys.extend(kinds::websocket_rotate_keys(input)),
         attach::kind::DATABASE_ADD => {
             keys.extend(input["slug"].as_str().map(database_key));
         }
@@ -713,6 +714,7 @@ pub async fn resume(
     state: &AppState,
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
+    interrupt::release_restored().await?;
     let running = db::running_operations().await?;
     // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
     // when it is marked failed.
@@ -911,6 +913,23 @@ pub async fn send_order(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A `websocket.app_rotate` holds each Instance its rollout reaches, also when it resumes from its input, and counts
+    /// as an Instance-holding kind for every admission that waits for one.
+    #[test]
+    fn a_websocket_rotation_holds_its_attached_instances() {
+        let rotate = kinds::WEBSOCKET_APP_ROTATE;
+        assert!(kinds::instances::holding_kinds().contains(&rotate));
+        assert!(kinds::instances::busy_kinds().contains(&rotate));
+        assert_eq!(
+            held_keys(rotate, &json!({"name": "chat", "instance_ids": [4, 9]})),
+            [
+                kinds::instances::instance_key(4),
+                kinds::instances::instance_key(9)
+            ]
+        );
+        assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
 
     /// The agent's worst case for a database action touching `names` databases and logins: the sum
     /// of the bounded waits on its longest path, each at its limit

@@ -802,6 +802,14 @@ pub async fn handle(request: Request, next: Next) -> laravel::http::Response {
     } else {
         decode_unique_json(&bytes)
     };
+    // A body that repeats a top-level key has no one meaning: the fingerprint and the handler could read different
+    // values. Refuse it before any lookup, so the handler never runs it unguarded.
+    if parsed.is_none()
+        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|value| value.is_object())
+    {
+        return ApiError::validation("body", "The JSON body repeats a top-level key.")
+            .into_response();
+    }
     let Some(scope) = endpoint.scope.resolve(parsed.as_ref()) else {
         return next.run(Request::from_http(http)).await;
     };

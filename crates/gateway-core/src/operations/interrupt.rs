@@ -24,6 +24,22 @@ pub const CODE: &str = "operation.interrupted";
 pub const ERROR: &str =
     "operation.interrupted: the Gateway restarted while this Operation ran; run it again";
 
+/// The error code of an Operation a Gateway database restore ended: the snapshot held it running, and no restored
+/// Gateway replays it.
+pub const RESTORE_CODE: &str = "operation.interrupted_by_database_restore";
+
+/// After a Gateway database restore: the records each Operation the restore ended had captured (a Route `removing`, a
+/// role `pending`) take the state its failure path leaves, as after a restart, so none stays busy. Runs once per
+/// Operation: the restore leaves its `finished_at` empty, and this records it.
+pub async fn release_restored() -> db::Result<()> {
+    for op in db::unreleased_restored_operations(RESTORE_CODE).await? {
+        tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "releasing an Operation the database restore ended");
+        release(&op).await?;
+        db::mark_restored_operation_released(op.id, Utc::now()).await?;
+    }
+    Ok(())
+}
+
 /// Puts the records `op` changed into the state its failure path leaves.
 pub async fn release(op: &Operation) -> db::Result<()> {
     let now = Utc::now();
@@ -237,4 +253,70 @@ async fn fail_removal_if_removing(node: &str, role: &str) -> db::Result<()> {
         db::fail_role_removal(node, role, Utc::now()).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A route:destroy the snapshot held running ends with its Route `removing`. The first startup after the restore
+    /// gives the Route back its previous status, so a retry is admitted, and records the release so no later
+    /// startup touches the Route again.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_startup_releases_the_routes_a_database_restore_left_removing() {
+        let now = Utc::now();
+        db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
+        let id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "prod".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.0.0.9:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(id, "removing", now).await.unwrap();
+        let op = crate::operations::record(
+            "prod",
+            route::DESTROY,
+            json!({"route_id": id, "previous": "active"}),
+        )
+        .await
+        .unwrap();
+        // What the restore writes for an Operation the snapshot held running.
+        db::sql(
+            "UPDATE operations SET status = 'failed', error = ?2, error_code = ?2, finished_at = NULL WHERE id = ?1",
+        )
+        .unwrap()
+        .bind(op.id.to_string())
+        .bind(RESTORE_CODE)
+        .update()
+        .await
+        .unwrap();
+
+        release_restored().await.unwrap();
+
+        assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "active");
+        assert!(
+            db::unreleased_restored_operations(RESTORE_CODE)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let finished = db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, db::Status::Failed);
+        assert_eq!(finished.error_code.as_deref(), Some(RESTORE_CODE));
+        assert!(finished.finished_at.is_some());
+
+        // A later removal is not the restored Operation's: another startup leaves it alone.
+        rdb::set_status(id, "removing", now).await.unwrap();
+        release_restored().await.unwrap();
+        assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "removing");
+    }
 }

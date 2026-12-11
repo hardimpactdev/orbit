@@ -202,12 +202,19 @@ impl Movement<'_> {
             Ok::<(), JobError>(())
         })
         .await;
-        if let Err(cleanup) = rollback {
-            error = error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
+        // The target held no role before the relocation. A clean rollback leaves nothing on it, so its pending row
+        // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
+        // left the role on the host keeps it, `failed`, for an operator to remove.
+        match rollback {
+            Ok(()) => db::delete_role(self.to, self.role).await.map_err(db_err)?,
+            Err(cleanup) => {
+                error =
+                    error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
+                db::fail_role_removal(self.to, self.role, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
         }
-        db::fail_role_removal(self.to, self.role, Utc::now())
-            .await
-            .map_err(db_err)?;
         Err(error)
     }
 

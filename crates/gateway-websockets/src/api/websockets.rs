@@ -34,7 +34,7 @@ use crate::{
 pub mod kind {
     pub const APP_CREATE: &str = "websocket.app_create";
     pub const APP_DESTROY: &str = "websocket.app_destroy";
-    pub const APP_ROTATE: &str = "websocket.app_rotate";
+    pub const APP_ROTATE: &str = crate::operations::kinds::WEBSOCKET_APP_ROTATE;
     pub const SYNC: &str = "websocket.sync";
 }
 
@@ -278,8 +278,20 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
                 "The websocket role is being relocated.",
             ));
         }
-        let version = wdb::advance().await?;
         let ids = wdb::attached_instance_ids(app.id).await?;
+        // The rollout holds every attached Instance; one that another Operation changes now would get the new
+        // credentials beside that change, or lose them to it.
+        if let Some(busy) = ids.iter().find(|&&id| {
+            state
+                .locks
+                .held_by_other(&crate::operations::kinds::instances::instance_key(id), None)
+        }) {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("Instance {busy} is busy with another Operation; rotate after it ends."),
+            ));
+        }
+        let version = wdb::advance().await?;
         let input = json!({
             "name": name, "app_id": app.app_id, "revision": version.revision,
             "credential_generation": app.credential_generation, "instance_ids": ids,
