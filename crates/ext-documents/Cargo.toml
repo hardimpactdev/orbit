@@ -20,6 +20,7 @@ laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
 percent-encoding = "2"
 regex.workspace = true
+orbit-http = { path = "../http" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rusqlite = { version = "0.43", default-features = false }
 serde.workspace = true

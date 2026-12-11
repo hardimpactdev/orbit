@@ -16,6 +16,7 @@ data-encoding = "2"
 hmac.workspace = true
 laravel-rust.workspace = true
 nkeys.workspace = true
+orbit-http = { path = "../http" }
 reqwest = { workspace = true, features = ["stream"] }
 ring = "0.17"
 serde.workspace = true

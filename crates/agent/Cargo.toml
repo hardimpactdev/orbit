@@ -20,6 +20,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+orbit-http = { path = "../http" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

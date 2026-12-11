@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt as _, TryStreamExt as _};
+use futures::{Stream, TryStreamExt as _};
 use orbit_proto::conn::{LineDiff, Usage};
 use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -138,17 +138,10 @@ impl Session {
                 response.status()
             ));
         }
-        let mut body = Vec::new();
-        let mut chunks = response.bytes_stream();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|_| invalid)?;
-            // The final reply, including both metrics, must fit in one NATS message.
-            if body.len() + chunk.len() > MAX_METRIC_BYTES {
-                return Err(invalid.into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| invalid.into())
+        // The final reply, including both metrics, must fit in one NATS message.
+        orbit_http::read_bounded_json(response, MAX_METRIC_BYTES)
+            .await
+            .map_err(|_| invalid.into())
     }
 }
 
@@ -318,15 +311,9 @@ async fn tool<T: DeserializeOwned>(
         .headers()
         .get("content-type")
         .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|_| MCP_INVALID)?;
-        if body.len() + chunk.len() > MAX_MCP_REPLY {
-            return Err(MCP_INVALID.into());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = orbit_http::read_bounded_bytes(response, MAX_MCP_REPLY)
+        .await
+        .map_err(|_| MCP_INVALID)?;
     let reply: Rpc = if sse {
         // Conn can precede the answer with a tools/list_changed notification.
         std::str::from_utf8(&body)

@@ -55,8 +55,8 @@ impl Builds {
             api: api.trim_end_matches('/').into(),
             repository: settings.repository.path(),
             token: Zeroizing::new(token),
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
+            // Refuses redirects: `follow_download` makes the storage request itself, without the token.
+            client: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(30))
                 .timeout(Duration::from_secs(120))
                 .build()
                 .map_err(|_| GitHubError::Unavailable)?,
@@ -136,38 +136,21 @@ impl Builds {
     }
 
     async fn checksum(&self, asset: &Asset, checksum: &Asset) -> Result<String> {
-        let mut response = self.download_response(checksum).await?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let response = self.download_response(checksum).await?;
+        let bytes = orbit_http::read_bounded_bytes(response, MAX_CHECKSUM as usize)
             .await
-            .map_err(|_| GitHubError::Unavailable)?
-        {
-            if bytes.len() + chunk.len() > MAX_CHECKSUM as usize {
-                return Err(GitHubError::Unavailable);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+            .map_err(|_| GitHubError::Unavailable)?;
         parse_checksum(&bytes, &asset.name)
     }
 }
 
 async fn json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
-    let mut response = response
+    let response = response
         .error_for_status()
         .map_err(|_| GitHubError::Unavailable)?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    orbit_http::read_bounded_json(response, super::super::BODY_LIMIT)
         .await
-        .map_err(|_| GitHubError::Unavailable)?
-    {
-        if bytes.len() + chunk.len() > super::super::BODY_LIMIT {
-            return Err(GitHubError::Unavailable);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| GitHubError::Unavailable)
+        .map_err(|_| GitHubError::Unavailable)
 }
 
 async fn follow_download(client: &Client, response: Response) -> Result<Response> {

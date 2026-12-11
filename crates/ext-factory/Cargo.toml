@@ -14,6 +14,7 @@ orbit-proto = { path = "../proto" }
 futures.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
+orbit-http = { path = "../http" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

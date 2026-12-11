@@ -118,11 +118,9 @@ async fn lookup_at(url: &str, packages: &[Package]) -> HostResult<Vec<Option<BTr
         return Ok(matched);
     }
 
-    laravel_core::tls::install_crypto_provider();
-    let client = Client::builder()
+    let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(8))
         .user_agent("orbit-gateway")
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| unavailable())?;
     let mut queries = queries.into_iter().peekable();
@@ -147,7 +145,7 @@ async fn query_batch(
     let mut pending = (0..indices.len()).collect::<Vec<_>>();
     let mut ids = vec![BTreeSet::new(); indices.len()];
     for _ in 0..MAX_PAGES {
-        let mut response = client
+        let response = client
             .post(url)
             .json(&QueryBatch { queries: &queries })
             .send()
@@ -156,14 +154,9 @@ async fn query_batch(
         if !response.status().is_success() {
             return Err(unavailable());
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-            if chunk.len() > MAX_BATCH_BYTES - bytes.len() {
-                return Err(unavailable());
-            }
-            bytes.extend(chunk);
-        }
-        let result: BatchResult = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let result: BatchResult = orbit_http::read_bounded_json(response, MAX_BATCH_BYTES)
+            .await
+            .map_err(|_| unavailable())?;
         if result.results.len() != queries.len() {
             return Err(unavailable());
         }

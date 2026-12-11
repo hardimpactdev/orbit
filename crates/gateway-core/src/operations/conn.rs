@@ -33,6 +33,9 @@ pub const HOLD: &str = "conn.session_hold";
 pub const REVOKE: &str = "conn.pairing_revoke";
 
 const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
+const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
+const HOST_BODY_LIMIT: usize = 1024 * 1024;
 const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const TOKEN_TYPE_BOOTSTRAP: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
 const TOKEN_TYPE_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
@@ -54,9 +57,7 @@ pub fn node_held_label(consumer: &str) -> String {
 }
 
 fn host_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+    orbit_http::hardened_client(HOST_CONNECT_TIMEOUT, HOST_CONN_TIMEOUT)
         .timeout(HOST_CONN_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
@@ -110,12 +111,14 @@ pub async fn verify_host_registration(
             ),
         ));
     }
-    let env_body: Value = env_resp.json().await.map_err(|e| {
-        JobError::coded(
-            "conn.host_invalid",
-            format!("invalid Conn Server descriptor JSON: {e}"),
-        )
-    })?;
+    let env_body: Value = orbit_http::read_bounded_json(env_resp, HOST_BODY_LIMIT)
+        .await
+        .map_err(|e| {
+            JobError::coded(
+                "conn.host_invalid",
+                format!("invalid Conn Server descriptor JSON: {e}"),
+            )
+        })?;
     let reported_id = env_body["environmentId"].as_str().ok_or_else(|| {
         JobError::coded(
             "conn.host_invalid",
@@ -152,12 +155,14 @@ pub async fn verify_host_registration(
             ),
         ));
     }
-    let session_body: Value = session_resp.json().await.map_err(|e| {
-        JobError::coded(
-            "conn.host_invalid",
-            format!("invalid session JSON from {url}: {e}"),
-        )
-    })?;
+    let session_body: Value = orbit_http::read_bounded_json(session_resp, HOST_BODY_LIMIT)
+        .await
+        .map_err(|e| {
+            JobError::coded(
+                "conn.host_invalid",
+                format!("invalid session JSON from {url}: {e}"),
+            )
+        })?;
     if session_body["authenticated"].as_bool() != Some(true) {
         return Err(JobError::coded(
             "conn.admin_session_invalid",
@@ -187,12 +192,14 @@ pub async fn verify_host_registration(
             ),
         ));
     }
-    let clients: Vec<Value> = clients_resp.json().await.map_err(|e| {
-        JobError::coded(
-            "conn.host_invalid",
-            format!("invalid /api/auth/clients JSON from {url}: {e}"),
-        )
-    })?;
+    let clients: Vec<Value> = orbit_http::read_bounded_json(clients_resp, HOST_BODY_LIMIT)
+        .await
+        .map_err(|e| {
+            JobError::coded(
+                "conn.host_invalid",
+                format!("invalid /api/auth/clients JSON from {url}: {e}"),
+            )
+        })?;
     let prior_gateway_session_ids = clients
         .iter()
         .filter(|entry| {
@@ -282,12 +289,14 @@ pub async fn issue_host_held_session(
             ),
         ));
     }
-    let pairing_body: Value = pairing_resp.json().await.map_err(|e| {
-        JobError::coded(
-            "conn.session_failed",
-            format!("invalid pairing token response from {}: {e}", env.node),
-        )
-    })?;
+    let pairing_body: Value = orbit_http::read_bounded_json(pairing_resp, HOST_BODY_LIMIT)
+        .await
+        .map_err(|e| {
+            JobError::coded(
+                "conn.session_failed",
+                format!("invalid pairing token response from {}: {e}", env.node),
+            )
+        })?;
     let credential = pairing_body["credential"].as_str().ok_or_else(|| {
         JobError::coded(
             "conn.session_failed",
@@ -331,12 +340,14 @@ pub async fn issue_host_held_session(
             ),
         ));
     }
-    let token_body: Value = token_resp.json().await.map_err(|e| {
-        JobError::coded(
-            "conn.session_failed",
-            format!("invalid token exchange JSON from {}: {e}", env.node),
-        )
-    })?;
+    let token_body: Value = orbit_http::read_bounded_json(token_resp, HOST_BODY_LIMIT)
+        .await
+        .map_err(|e| {
+            JobError::coded(
+                "conn.session_failed",
+                format!("invalid token exchange JSON from {}: {e}", env.node),
+            )
+        })?;
     let token = Zeroizing::new(
         token_body["access_token"]
             .as_str()
@@ -374,8 +385,7 @@ async fn lookup_host_session_id(
             resp.status()
         ));
     }
-    let list: Vec<Value> = resp
-        .json()
+    let list: Vec<Value> = orbit_http::read_bounded_json(resp, HOST_BODY_LIMIT)
         .await
         .map_err(|e| format!("invalid /api/auth/clients JSON at {url}: {e}"))?;
     Ok(list

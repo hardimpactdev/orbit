@@ -2,7 +2,7 @@ use std::{error::Error, io, time::Duration};
 
 use laravel::db::Connection;
 use orbit_extension::{Host, HostResult, Refusal, Secret};
-use reqwest::{Certificate, Client, StatusCode, redirect::Policy};
+use reqwest::{Certificate, Client, StatusCode};
 use rustls::{AlertDescription, Error as TlsError};
 use serde::Serialize;
 use tryhard::RetryPolicy;
@@ -18,16 +18,16 @@ impl Grafana {
     pub(super) async fn connect(host: &dyn Host, placement: &Stack) -> HostResult<Self> {
         let tls = host.private_route_tls(&placement.node).await?;
         let root = Certificate::from_pem(tls.certificate.as_bytes()).map_err(|_| unavailable())?;
-        let client = Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .local_address(tls.source)
-            .redirect(Policy::none())
-            .tls_certs_only([root])
-            .resolve(&placement.domain, tls.destination)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| unavailable())?;
+        let client =
+            orbit_http::HardenedClient::new(Duration::from_secs(5), Duration::from_secs(5))
+                .root_certificate(root)
+                .builder()
+                .https_only(true)
+                .local_address(tls.source)
+                .resolve(&placement.domain, tls.destination)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_| unavailable())?;
         Ok(Self {
             client,
             origin: format!("https://{}:{}", placement.domain, tls.destination.port()),

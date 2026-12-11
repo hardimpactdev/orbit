@@ -18,6 +18,7 @@ chrono.workspace = true
 futures.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
+orbit-http = { path = "../http" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
