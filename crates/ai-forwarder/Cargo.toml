@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tokio = { workspace = true, features = ["sync"] }
+orbit-http1-server = { path = "../http1-server" }
 
 [lints]
 workspace = true

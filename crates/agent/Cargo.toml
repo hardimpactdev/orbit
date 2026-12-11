@@ -39,6 +39,7 @@ orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
 orbit-git = { path = "../git" }
 orbit-host = { path = "../host" }
+orbit-http1-server = { path = "../http1-server" }
 orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 orbit-proxy = { path = "../proxy" }

@@ -15,7 +15,8 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
+use orbit_http1_server::Limits;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -30,8 +31,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum time to wait for a client's HTTP request headers on a connection.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Backoff after a transient `accept` error (such as file descriptor exhaustion).
-const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
+/// Default cap on concurrently served client connections (each `CONNECT` tunnel holds one).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
 /// Resolves hostnames and opens TCP connections to validated socket addresses.
 ///
@@ -92,11 +93,13 @@ pub struct Config {
     pub policies: PolicyMap,
     /// Timeout applied to upstream TCP connections and parent `CONNECT` handshakes.
     pub connect_timeout: Duration,
+    /// How many client connections are served at once; further clients wait in the listen backlog.
+    pub max_connections: usize,
 }
 
 impl Config {
-    /// Builds a configuration with Orbit's default private TLDs, an empty [`PolicyMap`], and
-    /// [`DEFAULT_CONNECT_TIMEOUT`].
+    /// Builds a configuration with Orbit's default private TLDs, an empty [`PolicyMap`],
+    /// [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`].
     pub fn new(listen: SocketAddr, client_cidr: Ipv4Cidr) -> Self {
         Self {
             listen,
@@ -108,6 +111,7 @@ impl Config {
                 .collect(),
             policies: crate::policy::empty_policy_map(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -125,8 +129,8 @@ struct SharedState {
 ///
 /// # Errors
 ///
-/// Currently never returns an error once bound; returns `io::Result<()>` for API symmetry with
-/// [`crate::serve`].
+/// Returns the `accept` error once the listener can no longer accept connections. Transient
+/// `accept` errors (file descriptor exhaustion, aborted connections) back off and keep serving.
 pub async fn serve_listener(
     listener: TcpListener,
     config: Config,
@@ -142,51 +146,25 @@ pub async fn serve_listener(
         dialer,
     });
 
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            () = &mut shutdown => {
-                tracing::info!("orbit-proxy shutting down");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        tracing::warn!(%err, "accept failed");
-                        tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
-                        continue;
-                    }
-                };
-                if !state.client_cidr.contains(peer.ip()) {
-                    log_deny(peer.ip(), "-", "-", DenyReason::ClientNotInCidr);
-                    drop(stream);
-                    continue;
-                }
-                let state = Arc::clone(&state);
-                tokio::spawn(async move {
-                    serve_connection(stream, peer.ip(), state).await;
-                });
-            }
+    let limits = Limits::new(config.max_connections, HEADER_READ_TIMEOUT).with_upgrades();
+    let admit = |_: &TcpStream, peer: &SocketAddr| {
+        if state.client_cidr.contains(peer.ip()) {
+            Some(peer.ip())
+        } else {
+            log_deny(peer.ip(), "-", "-", DenyReason::ClientNotInCidr);
+            None
         }
-    }
-    Ok(())
-}
-
-async fn serve_connection(stream: TcpStream, client_ip: IpAddr, state: Arc<SharedState>) {
-    let io = TokioIo::new(stream);
-    let service = service_fn(move |req: Request<Incoming>| {
+    };
+    let make_service = |client_ip: IpAddr| {
         let state = Arc::clone(&state);
-        async move { Ok::<_, std::convert::Infallible>(handle_request(req, client_ip, state).await) }
-    });
-    let conn = hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_READ_TIMEOUT)
-        .serve_connection(io, service)
-        .with_upgrades();
-    if let Err(err) = conn.await {
-        tracing::debug!(client = %client_ip, %err, "client connection closed");
-    }
+        service_fn(move |req: Request<Incoming>| {
+            let state = Arc::clone(&state);
+            async move { Ok::<_, std::convert::Infallible>(handle_request(req, client_ip, state).await) }
+        })
+    };
+    orbit_http1_server::serve(listener, limits, admit, make_service, shutdown).await?;
+    tracing::info!("orbit-proxy shutting down");
+    Ok(())
 }
 
 type ProxyBody = CountingBody<BoxBody<Bytes, hyper::Error>>;

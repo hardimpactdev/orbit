@@ -20,7 +20,9 @@ pub use policy::{
     ConfigError, DEFAULT_PRIVATE_TLDS, DenyReason, DomainPolicy, Ipv4Cidr, PolicyMap,
     UpstreamProxy, empty_policy_map, is_global_ipv4, is_private_tld, normalize_host,
 };
-pub use server::{Config, DEFAULT_CONNECT_TIMEOUT, Dialer, SystemDialer, serve_listener};
+pub use server::{
+    Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Dialer, SystemDialer, serve_listener,
+};
 
 /// Binds `config.listen` and serves egress proxy requests until `SIGINT` or `SIGTERM`.
 ///

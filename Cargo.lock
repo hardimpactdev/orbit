@@ -3128,6 +3128,7 @@ dependencies = [
  "orbit-git",
  "orbit-host",
  "orbit-http",
+ "orbit-http1-server",
  "orbit-incus",
  "orbit-power",
  "orbit-proto",
@@ -3231,6 +3232,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nkeys",
+ "orbit-http1-server",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3884,6 +3886,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-http1-server"
+version = "0.1.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "orbit-incus"
 version = "0.1.0"
 dependencies = [
@@ -3944,6 +3958,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "orbit-http1-server",
  "tokio",
  "tracing",
 ]

@@ -1,6 +1,7 @@
 //! Serves a node-local Unix socket for development Instance GitHub credentials.
 
 use std::{
+    convert::Infallible,
     fs::{self, File},
     future::Future,
     io,
@@ -14,21 +15,18 @@ use std::{
 };
 
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::{
-    Method, Request, Response, StatusCode, body::Bytes, server::conn::http1, service::service_fn,
-};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Request, Response, StatusCode, body::Bytes, service::service_fn};
+use orbit_http1_server::Limits;
 use orbit_proto::{github_credentials as wire, seal::SealKey, subject};
-use tokio::{
-    net::{UnixListener, UnixStream},
-    sync::Semaphore,
-};
+use tokio::net::{UnixListener, UnixStream};
 
 use crate::executor::roles::Settings;
 use crate::executor::{Context, instance};
 
-const TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_CONNECTIONS: usize = 32;
+/// One request per connection, which may take 12 seconds in all and 5 to send its headers.
+const LIMITS: Limits = Limits::new(32, Duration::from_secs(5))
+    .connection_timeout(Duration::from_secs(12))
+    .one_request_per_connection();
 // The owner and repository each fit in 100 bytes, with a slash and optional .git.
 const MAX_REPOSITORY_PATH: usize = 205;
 
@@ -40,44 +38,45 @@ pub fn bind(prefix: &str) -> io::Result<UnixListener> {
     ))
 }
 
+/// Answers credential requests until the listener fails. Only an Instance's agent user gets a connection slot.
 pub async fn run(
     listener: UnixListener,
     ctx: Arc<Context>,
     key: Arc<SealKey>,
 ) -> anyhow::Result<()> {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let Some(caller) = peer_instance(&stream, &ctx.roles) else {
-            continue;
-        };
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-            continue;
-        };
-        let ctx = Arc::clone(&ctx);
-        let key = Arc::clone(&key);
-        tokio::spawn(async move {
-            let _permit = permit;
-            serve_connection(stream, caller, |request| relay(&ctx, &key, request)).await;
-        });
-    }
+    orbit_http1_server::serve(
+        listener,
+        LIMITS,
+        |stream: &UnixStream, _: &_| peer_instance(stream, &ctx.roles),
+        |caller| {
+            let ctx = Arc::clone(&ctx);
+            let key = Arc::clone(&key);
+            service_fn(move |request| {
+                let ctx = Arc::clone(&ctx);
+                let key = Arc::clone(&key);
+                async move {
+                    Ok::<_, Infallible>(
+                        respond(caller, request, |request| relay(&ctx, &key, request)).await,
+                    )
+                }
+            })
+        },
+        std::future::pending(),
+    )
+    .await?;
+    Ok(())
 }
 
+/// Serves one connection from `caller` under the same limits as [`run`], for tests.
+#[cfg(test)]
 pub(crate) async fn serve_connection<F: Future<Output = Credential>>(
     stream: UnixStream,
     caller: u64,
     relay: impl Fn(wire::Request) -> F,
 ) {
-    let service = service_fn(|request| async {
-        Ok::<_, std::convert::Infallible>(respond(caller, request, &relay).await)
-    });
-    let _ = tokio::time::timeout(
-        TIMEOUT,
-        http1::Builder::new()
-            .keep_alive(false)
-            .serve_connection(TokioIo::new(stream), service),
-    )
-    .await;
+    let service =
+        service_fn(|request| async { Ok::<_, Infallible>(respond(caller, request, &relay).await) });
+    let _ = orbit_http1_server::serve_connection(stream, &LIMITS, service).await;
 }
 
 /// The development Instance the peer runs in as its designated agent user.

@@ -1,0 +1,259 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Request, Response};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+use super::*;
+
+/// A listener that yields what the test sends it, then waits forever.
+struct Scripted(mpsc::UnboundedReceiver<io::Result<(DuplexStream, &'static str)>>);
+
+impl Accept for Scripted {
+    type Stream = DuplexStream;
+    type Addr = &'static str;
+
+    async fn accept(&mut self) -> io::Result<(Self::Stream, Self::Addr)> {
+        match self.0.recv().await {
+            Some(next) => next,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+type Script = mpsc::UnboundedSender<io::Result<(DuplexStream, &'static str)>>;
+
+fn ok_service(
+    peer: &'static str,
+) -> impl HttpService<Incoming, ResBody = Full<Bytes>, Future: Send> + Send + 'static {
+    hyper::service::service_fn(move |_: Request<Incoming>| async move {
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(peer))))
+    })
+}
+
+/// Serves `limits` on a scripted listener; admits every peer except `"refused"`.
+fn scripted(limits: Limits) -> (Script, tokio::task::JoinHandle<io::Result<()>>) {
+    let (script, accepts) = mpsc::unbounded_channel();
+    let server = tokio::spawn(serve(
+        Scripted(accepts),
+        limits,
+        |_: &DuplexStream, peer: &&'static str| (*peer != "refused").then_some(*peer),
+        ok_service,
+        std::future::pending(),
+    ));
+    (script, server)
+}
+
+fn connect(script: &Script, peer: &'static str) -> DuplexStream {
+    let (client, server) = tokio::io::duplex(4096);
+    script.send(Ok((server, peer))).unwrap();
+    client
+}
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+
+async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> String {
+    stream.write_all(REQUEST).await.unwrap();
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn os_error(code: i32) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+#[test]
+fn accept_errors_are_classified() {
+    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        assert_eq!(AcceptFailure::of(&os_error(code)), AcceptFailure::Backoff);
+    }
+    for code in [
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::EAGAIN,
+        libc::EINTR,
+        libc::EPROTO,
+    ] {
+        assert_eq!(AcceptFailure::of(&os_error(code)), AcceptFailure::Retry);
+    }
+    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+        assert_eq!(AcceptFailure::of(&os_error(code)), AcceptFailure::Fatal);
+    }
+    let aborted = io::Error::from(io::ErrorKind::ConnectionAborted);
+    assert_eq!(AcceptFailure::of(&aborted), AcceptFailure::Retry);
+    assert_eq!(
+        AcceptFailure::of(&io::Error::other("unknown")),
+        AcceptFailure::Backoff
+    );
+}
+
+#[test]
+fn backoff_doubles_to_its_cap_and_resets() {
+    let mut backoff = AcceptBackoff::default();
+    let waits: Vec<_> = (0..10).map(|_| backoff.next_wait()).collect();
+    assert_eq!(waits[0], MIN_ACCEPT_BACKOFF);
+    assert_eq!(waits[1], MIN_ACCEPT_BACKOFF * 2);
+    assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert_eq!(*waits.last().unwrap(), MAX_ACCEPT_BACKOFF);
+    backoff.reset();
+    assert_eq!(backoff.next_wait(), MIN_ACCEPT_BACKOFF);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_accept_errors_back_off_and_the_loop_keeps_serving() {
+    let (script, server) = scripted(Limits::new(4, Duration::from_secs(5)));
+    for code in [
+        libc::EMFILE,
+        libc::ECONNABORTED,
+        libc::ENFILE,
+        libc::ECONNRESET,
+        libc::EAGAIN,
+    ] {
+        script.send(Err(os_error(code))).unwrap();
+    }
+    let started = tokio::time::Instant::now();
+    let client = connect(&script, "after-errors");
+    let response = answer(client).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("after-errors"), "{response}");
+    // EMFILE then ENFILE waited the first two backoffs; the connection errors did not wait.
+    assert!(started.elapsed() >= MIN_ACCEPT_BACKOFF * 3);
+    assert!(!server.is_finished());
+}
+
+#[tokio::test]
+async fn a_fatal_accept_error_ends_the_loop() {
+    let (script, server) = scripted(Limits::new(4, Duration::from_secs(5)));
+    script.send(Err(os_error(libc::EBADF))).unwrap();
+    let error = server.await.unwrap().unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+}
+
+#[tokio::test]
+async fn the_slot_cap_bounds_connections_and_refused_peers_never_wait_for_one() {
+    let (script, _server) = scripted(Limits::new(2, Duration::from_secs(60)));
+    // Two admitted peers that never send a request take both slots.
+    let first = connect(&script, "first");
+    let second = connect(&script, "second");
+    // A refused peer is closed at once although every slot is taken.
+    let mut refused = connect(&script, "refused");
+    let mut buf = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut buf)).await;
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "refused peer: {closed:?}"
+    );
+    // A third admitted peer waits for a slot.
+    let third = tokio::spawn(answer(connect(&script, "third")));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!third.is_finished(), "a third connection was served");
+    // Once one slot frees, the waiting peer is served.
+    drop(first);
+    let response = tokio::time::timeout(Duration::from_secs(5), third)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.ends_with("third"), "{response}");
+    drop(second);
+}
+
+/// Serves `limits` on loopback TCP, with a service that answers after `delay`.
+async fn tcp(limits: Limits, delay: Duration) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve(
+        listener,
+        limits,
+        |_: &TcpStream, _: &std::net::SocketAddr| Some(()),
+        move |()| {
+            hyper::service::service_fn(move |_: Request<Incoming>| async move {
+                tokio::time::sleep(delay).await;
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            })
+        },
+        std::future::pending(),
+    ));
+    address
+}
+
+#[tokio::test]
+async fn header_read_timeout_closes_a_slowloris_connection() {
+    let address = tcp(Limits::new(4, Duration::from_millis(300)), Duration::ZERO).await;
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: test\r\nX-Slow: ")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut out)).await;
+    assert!(closed.is_ok(), "the slow connection stayed open");
+    assert!(
+        !String::from_utf8_lossy(&out).contains("200 OK"),
+        "a request without complete headers was served"
+    );
+    // A prompt client is still served.
+    let response = answer(TcpStream::connect(address).await.unwrap()).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+}
+
+#[tokio::test]
+async fn connection_timeout_closes_a_connection_that_runs_too_long() {
+    let address = tcp(
+        Limits::new(4, Duration::from_secs(5)).connection_timeout(Duration::from_millis(300)),
+        Duration::from_secs(30),
+    )
+    .await;
+    let closed = tokio::time::timeout(
+        Duration::from_secs(5),
+        answer(TcpStream::connect(address).await.unwrap()),
+    )
+    .await;
+    let response = closed.expect("the connection outlived its total timeout");
+    assert!(!response.contains("200 OK"), "{response}");
+}
+
+#[tokio::test]
+async fn without_keep_alive_each_connection_carries_one_request() {
+    let address = tcp(
+        Limits::new(4, Duration::from_secs(5)).one_request_per_connection(),
+        Duration::ZERO,
+    )
+    .await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .expect("the server kept the connection open")
+        .unwrap();
+    let response = String::from_utf8_lossy(&out);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        response.to_ascii_lowercase().contains("connection: close"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_loop() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(
+        listener,
+        Limits::new(1, Duration::from_secs(5)),
+        |_: &TcpStream, _: &std::net::SocketAddr| Some("peer"),
+        ok_service,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
