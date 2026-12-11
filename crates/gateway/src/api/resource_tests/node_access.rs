@@ -87,6 +87,44 @@ async fn an_unknown_address_is_refused_and_a_bearer_token_does_not_help(app: App
     assert_eq!(res.status(), StatusCode::OK);
 }
 
+fn testing_with_trusted_proxy() -> Application {
+    crate::app::testing_builder(|_| {})
+        .with_config(|config, _| {
+            config.set(access::TrustedProxies::parse("10.44.0.2").expect("valid trusted proxy IP"));
+        })
+        .create()
+}
+
+#[laravel::test(app = testing_with_trusted_proxy)]
+async fn trusted_proxy_preserves_forwarded_headers_through_http_kernel(app: Application) {
+    record_serving().await;
+    let proxy = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 2));
+
+    // A proxied request from the configured trusted proxy keeps X-Forwarded-For and
+    // X-Forwarded-Proto through laravel-rust's kernel and authenticates the WireGuard peer.
+    let ok = app
+        .request(Method::GET, "/api/v1/gateway/status")
+        .with_ip(proxy)
+        .header("host", "gateway.orbit")
+        .header("origin", "https://gateway.orbit")
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", crate::api::tests::SERVING_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK, "{}", ok.text());
+
+    // A request from an untrusted peer still has its forwarded headers stripped and is refused.
+    let untrusted = app
+        .request(Method::GET, "/api/v1/gateway/status")
+        .with_ip(IpAddr::V4(Ipv4Addr::new(10, 44, 0, 99)))
+        .header("x-forwarded-for", crate::api::tests::SERVING_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .await;
+    assert_eq!(untrusted.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_str(&untrusted.text()).unwrap();
+    assert_eq!(body["error"]["code"], "peer.identity_unknown");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
     let (status, body) = from(
