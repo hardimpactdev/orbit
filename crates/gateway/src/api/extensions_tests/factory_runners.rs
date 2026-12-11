@@ -35,6 +35,10 @@ struct Fixture {
     registered: Option<String>,
     busy: bool,
     state: Option<&'static str>,
+    /// The repository is deleted or the App uninstalled: GitHub answers 404.
+    gone: bool,
+    /// The node refuses to start the runner container.
+    start_fails: bool,
 }
 
 type Shared = Arc<Mutex<Fixture>>;
@@ -95,6 +99,12 @@ fn app(fixture: &Shared) -> Application {
                         }
                         action::PROCESS_START => {
                             assert_eq!(fixture.state, Some("exited"));
+                            if fixture.start_fails {
+                                return Err(orbit_proto::ActionError::coded(
+                                    "docker.start_failed",
+                                    "the container did not start",
+                                ));
+                            }
                             fixture.state = Some("running");
                             json!({"state": "running"})
                         }
@@ -115,9 +125,17 @@ fn app(fixture: &Shared) -> Application {
     }))
 }
 
-async fn installation(headers: HeaderMap) -> Json<Value> {
+async fn installation(
+    State(fixture): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
     assert_app_jwt(&headers);
-    Json(json!({"id": 5, "permissions": {"administration": "write"}}))
+    if fixture.lock().unwrap().gone {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(
+        json!({"id": 5, "permissions": {"administration": "write"}}),
+    ))
 }
 
 async fn installation_token(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
@@ -164,16 +182,21 @@ async fn runners(
     State(fixture): State<Shared>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> Result<Json<Value>, StatusCode> {
     assert_installation_token(&headers);
     let fixture = fixture.lock().unwrap();
+    if fixture.gone {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let runners: Vec<_> = fixture
         .registered
         .iter()
         .filter(|name| **name == query["name"])
         .map(|name| json!({"id": 45, "name": name, "busy": fixture.busy}))
         .collect();
-    Json(json!({"total_count": runners.len(), "runners": runners}))
+    Ok(Json(
+        json!({"total_count": runners.len(), "runners": runners}),
+    ))
 }
 
 async fn remove(
@@ -353,6 +376,85 @@ async fn factory_runners_register_reconcile_share_places_and_teardown() {
         let activities = serde_json::to_string(&activities).unwrap();
         assert!(!activities.contains(APP_TOKEN));
         assert!(!activities.contains(REGISTRATION));
+    })
+    .await;
+}
+
+async fn runner_fixture(s: &TestState, app: &Application) -> (Arc<dyn Host>, i64) {
+    let project = create_project(s).await;
+    record_serving().await;
+    store_app(TEST_KEY).await;
+    enable_factory(s).await;
+    let now = Utc::now();
+    db::insert_node(NODE, "10.44.0.42", &[], now).await.unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key(NODE, &agent.seal_key(NODE))
+        .await
+        .unwrap();
+    assert!(
+        crate::presence::test_seen(NODE, "0.1.0", now)
+            .await
+            .unwrap()
+    );
+    let host = app.resolve::<dyn Host>().await;
+    let result = configure(s, &*host, json!([project])).await;
+    assert_eq!(result.status, OperationStatus::Succeeded, "{result:?}");
+    (host.into(), project)
+}
+
+#[tokio::test]
+async fn factory_runner_release_frees_the_place_when_the_restart_fails() {
+    let fixture = Shared::default();
+    let app = app(&fixture);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (host, _) = runner_fixture(&s, &app).await;
+        let pool = app.resolve::<dyn CiPlaces>().await;
+        let copy = Uuid::new_v4();
+        assert_eq!(pool.claim(&*host, NODE, copy).await.unwrap(), Some(1));
+        assert_eq!(listing(&s).await["data"][0]["proof_copy"], copy.to_string());
+
+        fixture.lock().unwrap().start_fails = true;
+        pool.release(&*host, NODE, copy).await.unwrap();
+        let current = listing(&s).await;
+        assert!(current["data"][0]["proof_copy"].is_null(), "{current}");
+        assert_eq!(current["data"][0]["runner"]["runtime_status"], "exited");
+
+        // The freed place takes a new claim and no longer blocks a configuration change.
+        let next = Uuid::new_v4();
+        assert_eq!(pool.claim(&*host, NODE, next).await.unwrap(), Some(1));
+        pool.release(&*host, NODE, next).await.unwrap();
+        assert_eq!(
+            configure(&s, &*host, json!([])).await.status,
+            OperationStatus::Succeeded
+        );
+        assert_eq!(listing(&s).await, json!({"data": []}));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn factory_runner_teardown_proceeds_when_the_repository_is_gone() {
+    let fixture = Shared::default();
+    let app = app(&fixture);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (host, _) = runner_fixture(&s, &app).await;
+        fixture.lock().unwrap().gone = true;
+
+        assert_eq!(
+            configure(&s, &*host, json!([])).await.status,
+            OperationStatus::Succeeded
+        );
+        // No row is left, so `ci.project_has_runners` no longer blocks deleting the Project.
+        assert_eq!(listing(&s).await, json!({"data": []}));
+        assert!(fixture.lock().unwrap().state.is_none());
+        assert!(
+            db::processes::list_all(Some(NODE), None, 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     })
     .await;
 }

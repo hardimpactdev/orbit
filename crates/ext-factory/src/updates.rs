@@ -52,6 +52,12 @@ struct Release {
     version: String,
 }
 
+/// npm's dist-tags document, such as `{"latest": "1.4.0", "next": "2.0.0-rc.1"}`.
+#[derive(Deserialize)]
+struct NpmDistTags {
+    latest: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ComposerReleases {
     packages: BTreeMap<String, Vec<Release>>,
@@ -152,10 +158,7 @@ impl Catalog {
                 {
                     return Ok(None);
                 }
-                (
-                    &self.registries.npm,
-                    vec![name.clone(), "latest".to_owned()],
-                )
+                (&self.registries.npm, npm_dist_tags(name))
             }
             Ecosystem::Cargo => {
                 let Some(segments) = cargo_path(name) else {
@@ -169,7 +172,7 @@ impl Catalog {
             .map_err(|()| unavailable())?
             .pop_if_empty()
             .extend(&segments);
-        let Some(bytes) = self.read(url).await? else {
+        let Some(bytes) = self.read(*ecosystem, url).await? else {
             return Ok(None);
         };
         match ecosystem {
@@ -182,8 +185,8 @@ impl Catalog {
                     .max())
             }
             Ecosystem::Npm => {
-                let reply: Release = decode(&bytes)?;
-                Ok(stable(&reply.version))
+                let tags: NpmDistTags = decode(&bytes)?;
+                Ok(tags.latest.as_deref().and_then(stable))
             }
             Ecosystem::Cargo => {
                 let index = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
@@ -199,7 +202,7 @@ impl Catalog {
         }
     }
 
-    async fn read(&self, url: Url) -> HostResult<Option<Vec<u8>>> {
+    async fn read(&self, ecosystem: Ecosystem, url: Url) -> HostResult<Option<Vec<u8>>> {
         let reply = self
             .client
             .get(url)
@@ -207,7 +210,7 @@ impl Catalog {
             .await
             .map_err(|_| unavailable())?;
         match reply.status() {
-            StatusCode::NOT_FOUND => return Ok(None),
+            status if unpublished(ecosystem, status) => return Ok(None),
             StatusCode::OK => {}
             _ => return Err(unavailable()),
         }
@@ -216,6 +219,29 @@ impl Catalog {
             .map(Some)
             .map_err(|_| unavailable())
     }
+}
+
+/// The dist-tags path for an npm package.
+///
+/// The registry's `/<name>/latest` route is not part of its documented API for scoped packages, and a full package
+/// document can exceed [`MAX_REPLY_BYTES`]. The dist-tags document stays small for every package. The URL encodes
+/// the scope's `/` as `%2F`.
+fn npm_dist_tags(name: &str) -> Vec<String> {
+    vec![
+        "-".to_owned(),
+        "package".to_owned(),
+        name.to_owned(),
+        "dist-tags".to_owned(),
+    ]
+}
+
+/// Whether a reply means the registry has no public release of the package.
+///
+/// npm answers 401 for the dist-tags of a private or missing scoped package and 404 otherwise.
+fn unpublished(ecosystem: Ecosystem, status: StatusCode) -> bool {
+    status == StatusCode::NOT_FOUND
+        || (ecosystem == Ecosystem::Npm
+            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> HostResult<T> {
@@ -258,4 +284,61 @@ fn cargo_path(name: &str) -> Option<Vec<String>> {
     };
     segments.push(name);
     Some(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn npm_url(base: &str, name: &str) -> String {
+        let mut url = Url::parse(base).unwrap();
+        url.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .extend(npm_dist_tags(name));
+        url.into()
+    }
+
+    #[test]
+    fn npm_reads_dist_tags_for_scoped_and_unscoped_packages() {
+        assert_eq!(
+            npm_url("https://registry.npmjs.org", "@types/node"),
+            "https://registry.npmjs.org/-/package/@types%2Fnode/dist-tags"
+        );
+        assert_eq!(
+            npm_url("https://registry.npmjs.org/", "left-pad"),
+            "https://registry.npmjs.org/-/package/left-pad/dist-tags"
+        );
+        assert_eq!(
+            npm_url("https://mirror.example/npm/", "@acme/tool"),
+            "https://mirror.example/npm/-/package/@acme%2Ftool/dist-tags"
+        );
+
+        let tags: NpmDistTags =
+            decode(br#"{"latest":"8.75.0","canary":"8.75.1-alpha.12","rc-v8":"8.0.0-alpha.62"}"#)
+                .unwrap();
+        assert_eq!(
+            tags.latest.as_deref().and_then(stable),
+            normalize_semver("8.75.0")
+        );
+        let untagged: NpmDistTags = decode(br#"{"next":"2.0.0"}"#).unwrap();
+        assert!(untagged.latest.is_none());
+        let prerelease: NpmDistTags = decode(br#"{"latest":"2.0.0-rc.1"}"#).unwrap();
+        assert!(prerelease.latest.as_deref().and_then(stable).is_none());
+    }
+
+    #[test]
+    fn private_npm_packages_read_as_unpublished_without_failing_the_tick() {
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            assert!(unpublished(Ecosystem::Npm, status), "{status}");
+        }
+        assert!(unpublished(Ecosystem::Cargo, StatusCode::NOT_FOUND));
+        assert!(!unpublished(Ecosystem::Composer, StatusCode::UNAUTHORIZED));
+        assert!(!unpublished(Ecosystem::Npm, StatusCode::METHOD_NOT_ALLOWED));
+        assert!(!unpublished(Ecosystem::Npm, StatusCode::OK));
+    }
 }

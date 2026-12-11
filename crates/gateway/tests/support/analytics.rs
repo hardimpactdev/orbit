@@ -234,6 +234,7 @@ async fn analytics_operations_publish_update_and_remove_the_docker_stack(app: Ap
     assert_eq!(app_params["startup"]["host_network"], true);
     assert_eq!(environment["BASE_URL"], "https://analytics.orbit");
     assert_eq!(environment["LISTEN_IP"], "127.0.0.1");
+    assert_eq!(environment["DISABLE_REGISTRATION"], "invite_only");
     assert!(
         app_params["startup"]["command"][2]
             .as_str()

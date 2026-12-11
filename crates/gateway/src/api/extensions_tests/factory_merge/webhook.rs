@@ -265,6 +265,80 @@ async fn factory_webhook_advances_dependency_group_on_confirmed_merges() {
     .await;
 }
 
+#[tokio::test]
+async fn factory_webhook_starts_a_merge_round_for_a_conflicted_pr_with_red_ci() {
+    let github = MockGitHub::default();
+    let app = factory_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let group = group(&s, &github, Some(SECRET)).await;
+        let (task, instance) = group[0];
+        let now = Utc::now();
+        let node = s.bus.agent().unwrap();
+        db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
+            .await
+            .unwrap();
+        assert!(
+            crate::presence::test_seen(BUILD_NODE, "0.1.0", now)
+                .await
+                .unwrap()
+        );
+        db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
+            .await
+            .unwrap();
+        db::conn::set_environment_id(instance, "factory-task", now)
+            .await
+            .unwrap();
+        instances::set_container(
+            instance,
+            "instance-fixture",
+            "10.44.0.42",
+            &format!("{BRANCH}-61"),
+            PENDING,
+            now,
+        )
+        .await
+        .unwrap();
+        db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+            .unwrap()
+            .bind(task)
+            .bind(json!({
+                "work": task,
+                "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+                "checked_mode": "pr_when_done",
+                "step": {"Approved": HEAD}
+            }).to_string())
+            .statement()
+            .await
+            .unwrap();
+        {
+            // CI stays red until the branch merges the default branch.
+            let mut github = github.lock().unwrap();
+            github.failing_ci = true;
+            github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        }
+
+        let leader = completed_check("check_suite", 61, HEAD);
+        accepted(&s, "check_suite", &leader, "scheduled").await;
+        let op = operations("tasks.pr_merge").await.remove(0);
+        assert_eq!(
+            settled(&app, op.id, task).await.status,
+            db::Status::Succeeded
+        );
+        // The conflict goes straight to a merge round without waiting for green CI.
+        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(
+            node.runs()
+                .iter()
+                .map(|run| run.kind.as_str())
+                .collect::<Vec<_>>(),
+            [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
+        );
+    })
+    .await;
+}
+
 const TRUSTED: &str = "Acme/Probe-Project:91;other/project:92";
 const REQUEST: &str = "Keep the checkout working when the path contains spaces.";
 

@@ -16,6 +16,8 @@ const CLICKHOUSE_PORT: u16 = 18123;
 const PLAUSIBLE_PORT: u16 = 18000;
 const DB: &str = "plausible";
 pub(super) const UPSTREAM: &str = "http://127.0.0.1:18000";
+/// Plausible CE's `DISABLE_REGISTRATION`, pinned so a changed upstream default cannot reopen sign-up.
+const REGISTRATION: &str = "invite_only";
 
 #[derive(Clone, Copy)]
 pub(super) enum Workload {
@@ -92,6 +94,10 @@ impl Workload {
                     ("LISTEN_IP".into(), Secret::new("127.0.0.1")),
                     ("HTTP_PORT".into(), Secret::new(PLAUSIBLE_PORT.to_string())),
                     ("TMPDIR".into(), Secret::new("/var/lib/plausible/tmp")),
+                    // Every WireGuard peer reaches the private Route. After the owner registers, only invited
+                    // accounts may sign up. Plausible still opens `/register` while it has no user at all, so
+                    // the operator claims the owner account right after `analytics:enable`.
+                    ("DISABLE_REGISTRATION".into(), Secret::new(REGISTRATION)),
                     ("SECRET_KEY_BASE".into(), runtime.secret_key_base.clone()),
                     ("DATABASE_URL".into(), Secret::new(format!(
                         "postgres://{DB}:{}@127.0.0.1:{POSTGRES_PORT}/{DB}",
@@ -186,6 +192,7 @@ mod tests {
         let env = app.environment;
         assert_eq!(env["BASE_URL"].expose(), "https://analytics.orbit");
         assert_eq!(env["LISTEN_IP"].expose(), "127.0.0.1");
+        assert_eq!(env["DISABLE_REGISTRATION"].expose(), "invite_only");
         assert!(
             env["DATABASE_URL"]
                 .expose()

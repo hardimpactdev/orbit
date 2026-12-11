@@ -53,6 +53,8 @@ struct Fixture {
     items: BTreeMap<Uuid, (Item, String)>,
     trash: BTreeMap<Uuid, Item>,
     fail_delete: Option<Uuid>,
+    /// The collection was deleted, or the account lost access to it.
+    collection_gone: bool,
     sessions: usize,
     mutations: Vec<Mutation>,
 }
@@ -153,6 +155,9 @@ impl Vaultwarden for Fixture {
     }
 
     fn list_collections(&mut self) -> Result<Vec<Collection>, Error> {
+        if self.collection_gone {
+            return Ok(Vec::new());
+        }
         Ok(vec![COLLECTION])
     }
 
@@ -477,6 +482,78 @@ async fn vault_http_and_mcp_reconcile_and_teardown_with_redacted_activity(app: A
         assert!(!configured.to_string().contains(secret));
         assert!(!setup.to_string().contains(secret));
     }
+}
+
+#[laravel::test(app = testing)]
+async fn vault_destroy_force_clears_gateway_state_when_the_collection_is_gone(app: Application) {
+    let state = state(&app).await;
+    assert_eq!(
+        app.post("/api/v1/extensions/vault/enable").await.status(),
+        StatusCode::OK
+    );
+    let setup = tool(&app, "vault-setup", setup_body()).await;
+    settled(
+        &app,
+        &setup["operation"],
+        "vault.setup",
+        OperationStatus::Succeeded,
+    )
+    .await;
+    seed_database().await;
+    let synced = tool(&app, "vault-sync", json!({})).await;
+    settled(
+        &app,
+        &synced["operation"],
+        "vault.sync",
+        OperationStatus::Succeeded,
+    )
+    .await;
+    let fake = app.resolve::<FakeBw>().await;
+    fake.fixture.lock().unwrap().collection_gone = true;
+
+    let (status, invalid) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/vault",
+        Some(json!({"force": "yes"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "validation.failed");
+
+    // Without force the setup stays so a passing outage can be retried.
+    let (status, started) = call(&state, Method::DELETE, "/api/v1/vault", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    settled(
+        &app,
+        &started["data"],
+        "vault.teardown",
+        OperationStatus::Failed,
+    )
+    .await;
+    assert_eq!(
+        tool(&app, "vault-status", json!({})).await["data"]["configured"],
+        true
+    );
+
+    let started = tool(&app, "vault-destroy", json!({"force": true})).await;
+    settled(
+        &app,
+        &started["operation"],
+        "vault.teardown",
+        OperationStatus::Succeeded,
+    )
+    .await;
+    let (_, cleared) = call(&state, Method::GET, "/api/v1/vault", None).await;
+    assert_eq!(
+        cleared["data"],
+        json!({
+            "configured": false, "items": 0, "last_synced_at": null, "last_error": null,
+        })
+    );
+    // The unreachable items stay in Vaultwarden.
+    assert_eq!(fake.fixture.lock().unwrap().items.len(), 2);
+    assert_operations_hold_none_of(FIXTURE_SECRETS).await;
 }
 
 async fn lifecycle_setup(app: &Application) -> TestState {

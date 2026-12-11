@@ -502,22 +502,35 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
         }
         Some(mut workflow) => {
             let group = tasks::find(task).await?;
-            if group
+            // A terminal turn ended in Conn: it failed, or it ended twice without a receipt.
+            let retry = group
                 .attention
                 .as_ref()
-                .is_some_and(|attention| attention.reason == AttentionReason::TurnFailed)
+                .map(|attention| attention.reason)
+                .filter(|reason| {
+                    matches!(
+                        reason,
+                        AttentionReason::TurnFailed | AttentionReason::MissingReceipt
+                    )
+                });
+            if let Some(reason) = retry
                 && let Step::Agent(active) = &mut workflow.step
                 && matches!(active.turn, Turn::Accepted { terminal: true, .. })
             {
                 let work = tasks::find(workflow.work).await?;
                 let project = tasks_store::project(group.project_id).await?;
+                let previous = match reason {
+                    AttentionReason::MissingReceipt => {
+                        "Retry the previous turn, which ended without a valid receipt,"
+                    }
+                    _ => "Retry the previous failed turn",
+                };
                 let instruction = match &active.candidate {
                     Some(commit) => format!(
-                        "Retry the previous failed turn and independently review checked commit {}.",
+                        "{previous} and independently review checked commit {}.",
                         commit.as_str(),
                     ),
-                    None => "Retry the previous failed turn and implement the requested work."
-                        .to_owned(),
+                    None => format!("{previous} and implement the requested work."),
                 };
                 active.nudged = false;
                 active.turn = Turn::Pending {
@@ -1114,6 +1127,62 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
     store::save(task, &workflow).await
 }
 
+/// What [`reconcile`] does for one active workflow.
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    /// Nothing is stuck.
+    None,
+    /// A prompt was saved but Conn never acknowledged it. Its request ID makes a resend idempotent.
+    Dispatch,
+    /// Work stopped without a result. Flag it unless the Operation still runs.
+    Flag {
+        operation: Option<Uuid>,
+        reason: AttentionReason,
+        message: &'static str,
+    },
+}
+
+async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Recovery> {
+    let attention = group.attention.as_ref().map(|attention| attention.reason);
+    let (operation, reason, message) = match &workflow.step {
+        // A crash between the saved prompt and the Conn request leaves the turn pending forever.
+        // A failed request already flags `TurnFailed` and waits for `task:start`.
+        Step::Agent(ActiveAgent {
+            turn: Turn::Pending { .. },
+            ..
+        }) if attention != Some(AttentionReason::TurnFailed) => return Ok(Recovery::Dispatch),
+        Step::Checking { operation, .. } => (
+            *operation,
+            AttentionReason::CheckFailed,
+            "The Project check did not finish. Use task:start to retry it.",
+        ),
+        Step::Approved(commit)
+            if (workflow.publish_operation.is_some()
+                || workflow.merge_round.is_some()
+                || workflow.feedback_base.is_some()
+                || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+                    && publish::mode(group).await? == publish::Mode::PrWhenDone))
+                && !publish::already_published(task, commit).await? =>
+        {
+            (
+                workflow.publish_operation,
+                AttentionReason::PublishFailed,
+                "Task publication did not finish. Use task:complete to retry it.",
+            )
+        }
+        _ => return Ok(Recovery::None),
+    };
+    Ok(if attention == Some(reason) {
+        Recovery::None
+    } else {
+        Recovery::Flag {
+            operation,
+            reason,
+            message,
+        }
+    })
+}
+
 pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<()> {
     for task in store::active_workflows().await? {
         let _lock = match host.try_lock(SLUG, &task.to_string()) {
@@ -1125,44 +1194,28 @@ pub(crate) async fn reconcile(host: &dyn Host) -> HostResult<()> {
             continue;
         };
         let group = tasks::find(task).await?;
-        let (operation, reason, message) = match workflow.step {
-            Step::Checking { operation, .. } => (
-                operation,
-                AttentionReason::CheckFailed,
-                "The Project check did not finish. Use task:start to retry it.",
-            ),
-            Step::Approved(commit)
-                if (workflow.publish_operation.is_some()
-                    || workflow.feedback_base.is_some()
-                    || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
-                        && publish::mode(&group).await? == publish::Mode::PrWhenDone))
-                    && !publish::pull_request(task)
-                        .await?
-                        .is_some_and(|pr| pr.commit == commit) =>
-            {
-                (
-                    workflow.publish_operation,
-                    AttentionReason::PublishFailed,
-                    "Task publication did not finish. Use task:complete to retry it.",
-                )
+        match recovery(task, &workflow, &group).await? {
+            Recovery::None => {}
+            Recovery::Dispatch => {
+                tracing::info!(task, "Resending an unacknowledged task agent prompt");
+                dispatch(host, task).await?;
             }
-            _ => continue,
-        };
-        if group
-            .attention
-            .is_some_and(|attention| attention.reason == reason)
-        {
-            continue;
+            Recovery::Flag {
+                operation,
+                reason,
+                message,
+            } => {
+                if let Some(id) = operation
+                    && host
+                        .operation(id)
+                        .await?
+                        .is_some_and(|op| op.status == OperationStatus::Running)
+                {
+                    continue;
+                }
+                crate::flag_attention(task, reason, Some(message)).await?;
+            }
         }
-        if let Some(id) = operation
-            && host
-                .operation(id)
-                .await?
-                .is_some_and(|op| op.status == OperationStatus::Running)
-        {
-            continue;
-        }
-        crate::flag_attention(task, reason, Some(message)).await?;
     }
     Ok(())
 }

@@ -140,3 +140,31 @@ impl Extension for Factory {
 pub fn register(registry: &mut Registry) {
     registry.register(Factory);
 }
+
+#[cfg(test)]
+mod tests {
+    use laravel::Application;
+    use laravel::config::{Env, database::ConnectionConfig};
+
+    use super::*;
+
+    laravel::db::migrations!(fn test_migrations = "database/test_migrations");
+
+    /// An in-memory database with the extension's tables and the core keys they reference.
+    pub(crate) fn app() -> Application {
+        let mut migrations = test_migrations();
+        migrations.add(Factory.migrations());
+        Application::configure()
+            .replace_env(Env::from_iter([("APP_ENV", "testing".to_owned())]))
+            .with_config(|config, _| {
+                config
+                    .database
+                    .add_connection("factory", ConnectionConfig::new("sqlite::memory:"));
+                config.database.default = "factory".into();
+            })
+            .with_migrations(migrations)
+            .with_services(orbit_extension::testing::register)
+            .refresh_database()
+            .create()
+    }
+}

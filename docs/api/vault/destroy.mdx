@@ -11,11 +11,28 @@ Remove Orbit-managed database items from the Vaultwarden collection and delete t
 curl -s -X DELETE "$GATEWAY/api/v1/vault"
 ```
 
+When the Vaultwarden server or collection is gone for good, pass `force` to remove the Gateway state anyway:
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/vault" \
+  -H 'Content-Type: application/json' \
+  -d '{"force": true}'
+```
+
+## Request body
+
+The body is optional.
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `force` | boolean | `false` | Remove the stored setup and item mappings even when Vaultwarden or the collection cannot be reached. Items Orbit could not remove stay in Vaultwarden. |
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `vault` extension to be enabled (`409 extension.disabled` when off).
 - **Operation (`vault.teardown`)**: Returns HTTP `202 Accepted` with a running `vault.teardown` Operation serialized under the Gateway Lock map. Poll [`operation:show`](/api/operation/show) until `succeeded` or `failed`.
+- **Failures**: Without `force`, a Vaultwarden failure fails the Operation and keeps the stored setup, so you can retry. With `force: true`, the Operation logs the failure and still deletes the Gateway state.
 - **Teardown vs. disable**: Unlike [`extension:disable`](/api/extension/disable) (which preserves stored credentials and item mappings), `vault:destroy` removes managed Vaultwarden items and deletes the stored configuration.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `vault-destroy` when `vault` is enabled.
 
@@ -25,3 +42,4 @@ curl -s -X DELETE "$GATEWAY/api/v1/vault"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `409` | `extension.disabled` or `operation.target_busy` | The `vault` extension switch is off, or another Vault Operation is already running. |
+| `422` | `validation.failed` | The body is not empty or a JSON object whose only field is the boolean `force`. |

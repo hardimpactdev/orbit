@@ -24,7 +24,7 @@ pub(super) async fn group_for_instance(instance: i64) -> HostResult<Option<i64>>
 pub(super) async fn active_workflows() -> HostResult<Vec<i64>> {
     sql(
         "SELECT w.task_id FROM task_workflows w JOIN tasks t ON t.id = w.task_id
-         WHERE t.status IN ('running', 'waiting_for_review')",
+         WHERE t.status IN ('running', 'reviewing', 'waiting_for_review')",
     )?
     .select()
     .await

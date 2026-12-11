@@ -407,8 +407,24 @@ fn redact_path(value: &mut serde_json::Value, path: &[&str]) {
     }
 }
 
+/// Marks the end of each terminal escape sequence while the patterns run. The byte never occurs in UTF-8 text, so
+/// removing every copy afterwards restores the input exactly wherever nothing was redacted.
+const ESCAPE_END: u8 = 0xFF;
+
 fn redact_after_pem(text: &[u8]) -> Vec<u8> {
     let p = patterns();
+    if !text.contains(&0x1b) {
+        return redact_marked(p, text);
+    }
+    // A colour code such as `\x1b[31m` ends in a letter, which would glue to a following token and hide it from
+    // every `\b` and `[^A-Za-z0-9]` boundary. The marker after each code is such a boundary; the code itself stays.
+    let marked = p.escape.replace_all(text, b"${0}\xff".as_slice());
+    let mut out = redact_marked(p, &marked);
+    out.retain(|&byte| byte != ESCAPE_END);
+    out
+}
+
+fn redact_marked(p: &Patterns, text: &[u8]) -> Vec<u8> {
     let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
     let text = replace_authorization(p, &text);
     let text = p.bearer.replace_all(&text, b"Bearer [REDACTED]".as_slice());
@@ -788,6 +804,83 @@ mod tests {
                     .collect(),
             }
         }
+    }
+
+    /// Each colored input with what both [`redact_text`] and the [`Redactor`] must make of it.
+    const COLORED: &[(&str, &str)] = &[
+        (
+            "\x1b[31mghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m failed",
+            "\x1b[31m[REDACTED]\x1b[0m failed",
+        ),
+        (
+            "token: \x1b[0;32mghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m",
+            "token: [REDACTED]",
+        ),
+        (
+            "push \x1b[0;32mghs_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m ok",
+            "push \x1b[0;32m[REDACTED]\x1b[0m ok",
+        ),
+        (
+            "\x1b[1;33mgithub_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ\x1b[0m",
+            "\x1b[1;33m[REDACTED]\x1b[0m",
+        ),
+        (
+            "jwt \x1b[36meyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkw.c2lnbmF0dXJl\x1b[0m end",
+            "jwt \x1b[36m[REDACTED]\x1b[0m end",
+        ),
+        (
+            "\x1b[1mBearer supersecrettoken1234\x1b[0m",
+            "\x1b[1mBearer [REDACTED]\x1b[0m",
+        ),
+        (
+            "\x1b[33mGITHUB_TOKEN=hunter2hunter2\x1b[0m",
+            "\x1b[33mGITHUB_TOKEN=[REDACTED]",
+        ),
+        (
+            "\x1b[2mhttps://x-access-token:s3cr3t@github.com/o/r.git\x1b[0m",
+            "\x1b[2mhttps://[REDACTED]@github.com/o/r.git\x1b[0m",
+        ),
+        (
+            "\x1b[32mPASS\x1b[0m tests/Unit \x1b[1mghp_short\x1b[0m",
+            "\x1b[32mPASS\x1b[0m tests/Unit \x1b[1mghp_short\x1b[0m",
+        ),
+    ];
+
+    #[test]
+    fn colored_tokens_are_redacted_and_escape_codes_kept() {
+        for &(input, expected) in COLORED {
+            assert_eq!(redact_text(input), expected, "{input:?}");
+            assert_eq!(
+                Redactor::default().line(input).as_deref(),
+                Some(expected),
+                "{input:?} through the line redactor"
+            );
+        }
+        // Text without an escape code comes back byte for byte, even outside ASCII.
+        let plain = "naïve ✓ output\twith tabs";
+        assert_eq!(redact_text(plain), plain);
+        assert_eq!(
+            redact_text("\x1b[31mnaïve ✓\x1b[0m"),
+            "\x1b[31mnaïve ✓\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn a_colored_token_after_a_pem_block_in_a_stream_is_redacted() {
+        let mut redactor = Redactor::default();
+        assert_eq!(
+            redactor.line("-----BEGIN PRIVATE KEY-----").as_deref(),
+            Some("[REDACTED]")
+        );
+        assert_eq!(redactor.line("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"), None);
+        assert_eq!(
+            redactor
+                .line(
+                    "-----END PRIVATE KEY----- \x1b[31mghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m"
+                )
+                .as_deref(),
+            Some(" \x1b[31m[REDACTED]\x1b[0m")
+        );
     }
 
     #[test]

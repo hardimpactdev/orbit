@@ -458,3 +458,203 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     assert!(prompt.contains(HEAD), "{prompt}");
     assert_eq!(store::agent(active.id).await.unwrap().state, "working");
 }
+
+async fn project() {
+    tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
+async fn recovery_of(task: i64) -> Recovery {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let group = tasks::find(task).await.unwrap();
+    recovery(task, &workflow, &group).await.unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let (_, thread) = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("expected an active agent")
+    };
+    active.nudged = true;
+    store::save(group.id, &workflow).await.unwrap();
+
+    let ended = Observation {
+        instance_id: 1,
+        event_id: "finished-delivery-1".into(),
+        thread_id: thread,
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: finished("delivery-1", ReceiptFile::Missing),
+    };
+    let turn = prepare(group.id, &ended).await.unwrap().unwrap();
+    tasks::transaction(async { advance(group.id, &ended, turn).await })
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks::find(group.id)
+            .await
+            .unwrap()
+            .attention
+            .unwrap()
+            .reason,
+        AttentionReason::MissingReceipt
+    );
+    // The wedged turn is terminal, so reconcile leaves it to task:start.
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+
+    assert!(
+        tasks::transaction(async { prepare_start(group.id).await })
+            .await
+            .unwrap()
+    );
+    let requeued = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(active) = requeued.step else {
+        panic!("expected active implementer agent");
+    };
+    assert!(!active.nudged);
+    let Turn::Pending { prompt, .. } = active.turn else {
+        panic!("expected Turn::Pending after MissingReceipt retry");
+    };
+    assert!(prompt.contains("without a valid receipt"), "{prompt}");
+    assert_eq!(store::agent(active.id).await.unwrap().state, "working");
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_resends_unacknowledged_pending_turns(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    // A crash after this commit and before the Conn request leaves only the pending turn.
+    let queued = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(Commit::parse(HEAD).unwrap()),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &queued).await.unwrap();
+    assert_eq!(tasks::find(group.id).await.unwrap().status, "reviewing");
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+
+    // A refused request flags TurnFailed and waits for task:start instead of retrying each pass.
+    tasks_store::flag(
+        group.id,
+        AttentionReason::TurnFailed,
+        Some("Conn did not acknowledge the agent prompt."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+
+    // Once accepted, nothing is left to resend.
+    tasks_store::clear(group.id, Utc::now()).await.unwrap();
+    accept(group.id, "review-1", Role::Reviewer, "Review.").await;
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+}
+
+#[laravel::test(app = app)]
+async fn active_workflows_include_reviewing_tasks(_app: Application) {
+    project().await;
+    let running = insert_task(None).await;
+    let reviewing = insert_task(None).await;
+    let waiting = insert_task(None).await;
+    let done = insert_task(None).await;
+    for (task, role, candidate) in [
+        (&running, Role::Implementer, None),
+        (&reviewing, Role::Reviewer, Commit::parse(HEAD)),
+        (&waiting, Role::Implementer, None),
+        (&done, Role::Implementer, None),
+    ] {
+        let workflow = queue(
+            task,
+            task,
+            TaskOrchestration::default(),
+            role,
+            candidate,
+            "Go.",
+        )
+        .await
+        .unwrap();
+        store::save(task.id, &workflow).await.unwrap();
+    }
+    store::progress(waiting.id, waiting.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    store::progress(done.id, done.id, TaskStatus::Completed)
+        .await
+        .unwrap();
+
+    let mut active = store::active_workflows().await.unwrap();
+    active.sort_unstable();
+    assert_eq!(active, vec![running.id, reviewing.id, waiting.id]);
+}
+
+#[laravel::test(app = app)]
+async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let commit = Commit::parse(HEAD).unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Approved(commit.clone());
+    store::save(group.id, &workflow).await.unwrap();
+    // Without a publication reason the approved commit waits for task:complete.
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+
+    workflow.merge_round = Some(MergeRound {
+        head: Commit::parse(OTHER).unwrap(),
+        base: Commit::parse(OTHER).unwrap(),
+        base_branch: "main".into(),
+    });
+    store::save(group.id, &workflow).await.unwrap();
+    assert_eq!(
+        recovery_of(group.id).await,
+        Recovery::Flag {
+            operation: None,
+            reason: AttentionReason::PublishFailed,
+            message: "Task publication did not finish. Use task:complete to retry it.",
+        }
+    );
+
+    tasks_store::flag(group.id, AttentionReason::PublishFailed, None, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+}

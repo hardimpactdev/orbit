@@ -10,7 +10,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, Uri, header},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -160,10 +160,13 @@ async fn mock_sources(fixtures: Arc<Sources>) -> (String, tokio::task::JoinHandl
             Json(json!({"packages":{"psr/log":[{"version":"6.0.0-beta.1"},{"version":version},{"version":"3.0.2"}]}}))
         }))
         .route("/p2/psr/container.json", get(|| async { StatusCode::NOT_FOUND }))
-        .route("/{package}/latest", get(|headers: HeaderMap, Path(package): Path<String>| async move {
+        .route("/-/package/{package}/dist-tags", get(|headers: HeaderMap, uri: Uri, Path(package): Path<String>| async move {
             assert!(!headers.contains_key(header::AUTHORIZATION));
             assert!(package == "@acme/tool" || package.starts_with("maintenance-fixture-"));
-            Json(json!({"version":"1.4.0"}))
+            if package == "@acme/tool" {
+                assert_eq!(uri.path(), "/-/package/@acme%2Ftool/dist-tags");
+            }
+            Json(json!({"latest":"1.4.0","next":"2.0.0-beta.1"}))
         }))
         .route("/it/oa/itoa", get(|| async {
             concat!(r#"{"vers":"1.0.16","yanked":false}"#, "\n", r#"{"vers":"1.0.17","yanked":true}"#)

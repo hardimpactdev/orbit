@@ -62,6 +62,10 @@ pub async fn find(api: &str, repository: &Repository, name: &str) -> Result<Opti
         repository.path()
     );
     let response = send(request(Method::GET, api, &path).token(&access.token)).await?;
+    // A deleted repository, or one the App lost access to, answers 404 even with a cached token.
+    if response.status().as_u16() == 404 {
+        return Err(GitHubError::NotInstalled);
+    }
     if !response.successful() {
         return Err(GitHubError::Unavailable);
     }
