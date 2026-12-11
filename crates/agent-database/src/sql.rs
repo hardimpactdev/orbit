@@ -376,7 +376,8 @@ fn classify(driver: Driver, sql: &str) -> (bool, bool) {
 
 /// Orbit's read allowlist: a read starts with a read verb, names no write word outside quotes,
 /// calls only listed functions (or `pg_catalog.` ones on PostgreSQL), holds no comment, backslash,
-/// NUL or `$` and ends at its only semicolon.
+/// NUL, `$` or PostgreSQL Unicode escape and ends at its only semicolon. Any token right before `(`
+/// that is not punctuation counts as a call, quoted names and literals included.
 fn readable(driver: Driver, sql: &str) -> bool {
     if sql.contains(['\\', '\0']) {
         return false;
@@ -398,12 +399,17 @@ fn readable(driver: Driver, sql: &str) -> bool {
                 "<literal>".to_owned()
             } else if token.starts_with(['"', '`']) {
                 let end = token.len().saturating_sub(1).max(1);
-                token
+                let name = token
                     .get(1..end)
                     .unwrap_or_default()
                     .replace("\"\"", "\"")
-                    .replace("``", "`")
-                    .to_ascii_lowercase()
+                    .replace("``", "`");
+                // A quoted PostgreSQL name keeps its case: `"COUNT"` is not `count`.
+                if driver == Driver::Pgsql && token.starts_with('"') {
+                    name
+                } else {
+                    name.to_ascii_lowercase()
+                }
             } else {
                 token.to_ascii_lowercase()
             }
@@ -424,10 +430,16 @@ fn readable(driver: Driver, sql: &str) -> bool {
             return false;
         }
         let at = |i| tokens.get(i).map(String::as_str);
-        if !word.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-            || at(index + 1) != Some("(")
-        {
+        if driver == Driver::Pgsql && pg_unicode_escape(&raw, index) {
+            return false;
+        }
+        if at(index + 1) != Some("(") || punctuation(raw[index]) {
             return true;
+        }
+        // Whatever stands right before `(` is a call unless it is punctuation: a quoted name, a
+        // literal (`U&"f" UESCAPE '!' (`) or a word must all name an allowed function or keyword.
+        if raw[index].starts_with('\'') {
+            return false;
         }
         let allowed = FUNCTIONS.split_ascii_whitespace().any(|v| v == word)
             || ["as", "in", "exists", "over", "filter", "select", "values"].contains(&word);
@@ -436,6 +448,25 @@ fn readable(driver: Driver, sql: &str) -> bool {
                 || at(index - 1) != Some(".")
                 || (driver == Driver::Pgsql && index >= 2 && at(index - 2) == Some("pg_catalog")))
     })
+}
+
+/// A single ASCII punctuation token, such as `(`, `,` or `=`: never a function name.
+fn punctuation(token: &str) -> bool {
+    token.len() == 1
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_punctuation() && !matches!(b, b'_' | b'$' | b'"' | b'\'' | b'`'))
+}
+
+/// PostgreSQL's Unicode escapes (`U&"…"`, `U&'…'` and `UESCAPE`) spell a name the allowlist cannot
+/// read, so a read refuses them.
+fn pg_unicode_escape(raw: &[&str], index: usize) -> bool {
+    raw[index].eq_ignore_ascii_case("uescape")
+        || (raw[index].eq_ignore_ascii_case("u")
+            && raw.get(index + 1) == Some(&"&")
+            && raw
+                .get(index + 2)
+                .is_some_and(|next| next.starts_with(['"', '\''])))
 }
 
 #[cfg(test)]
@@ -536,6 +567,71 @@ mod tests {
         assert!(!readable(
             Driver::Pgsql,
             "SELECT set_config('a', 'b', false)"
+        ));
+    }
+
+    #[test]
+    fn quoted_and_escaped_function_names_cannot_skip_the_allowlist() {
+        for refused in [
+            r#"SELECT U&"set_config" UESCAPE '!' ('statement_timeout', '0', false)"#,
+            r#"SELECT U&"pg_terminate_backend" UESCAPE '!' (1)"#,
+            r#"SELECT U&"!0073et_config" UESCAPE '!' ('a', 'b', false)"#,
+            r#"SELECT u&"set_config"('a', 'b', false)"#,
+            r#"SELECT U&"pg_catalog".U&"set_config" UESCAPE '!' ('a', 'b', false)"#,
+            r#"SELECT pg_catalog.U&"set_config" UESCAPE '!' ('a', 'b', false)"#,
+            r#"SELECT "pg_catalog"."set_config"('a', 'b', false)"#,
+            r#"SELECT "pg_catalog"."pg_terminate_backend"(1)"#,
+            r#"SELECT "Set_Config"('a', 'b', false)"#,
+            r#"SELECT "COUNT"(*) FROM items"#,
+            r#"SELECT "1custom"(1)"#,
+            r#"SELECT "custom fn"(1)"#,
+            r#"SELECT "pg_sleep" (1)"#,
+            "SELECT 'x' (1)",
+            "SELECT U&'d!0061ta' UESCAPE '!'",
+            "SELECT ñ(1)",
+            "SELECT 1 FROM pg_catalog.pg_class WHERE relname = U&'x'",
+        ] {
+            assert!(
+                !readable(Driver::Pgsql, refused),
+                "pgsql read passed: {refused}"
+            );
+            assert_eq!(
+                validate(Driver::Pgsql, refused, false).unwrap_err().code,
+                "database.query_refused",
+                "{refused}"
+            );
+        }
+        for refused in [
+            "SELECT `sleep`(1)",
+            "SELECT `1custom`(1)",
+            "SELECT \"sleep\"(1)",
+            "SELECT 'x' (1)",
+        ] {
+            assert!(
+                !readable(Driver::Mysql, refused),
+                "mysql read passed: {refused}"
+            );
+        }
+        for allowed in [
+            "SELECT count(*) FROM \"sample\" WHERE id IN (1, 2)",
+            "SELECT pg_catalog.pg_typeof(1), lower(name) FROM \"tenant-42\".items",
+            "SELECT \"count\"(*) FROM items",
+            "SELECT u.id FROM users u WHERE u.id = 1",
+            "SELECT u & 1 FROM t",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT EXISTS (SELECT 1)",
+            "SELECT (1 + 2) * 3",
+        ] {
+            assert!(
+                readable(Driver::Pgsql, allowed),
+                "pgsql read refused: {allowed}"
+            );
+            assert_eq!(validate(Driver::Pgsql, allowed, false), Ok(allowed));
+        }
+        assert!(readable(Driver::Mysql, "SELECT `count`(*) FROM `items`"));
+        assert!(readable(
+            Driver::Mysql,
+            "SELECT lower(`name`), (1 + 2) FROM `items` WHERE id IN (1, 2)"
         ));
     }
 

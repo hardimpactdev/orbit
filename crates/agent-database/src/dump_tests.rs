@@ -527,3 +527,174 @@ fn a_copy_row_longer_than_the_statement_cap_is_kept() {
     }
     assert!(data.windows(row.len()).any(|window| window == row));
 }
+
+#[test]
+fn standard_conforming_strings_follows_every_spelling_postgres_reads() {
+    // After each SET, `'a\';b'` is one literal with backslash escapes and two statements without.
+    let escapes = |set: &str| {
+        let dump = format!("{set};\nSELECT 'a\\';b';\n");
+        match split(dump.as_bytes(), Dialect::Pg) {
+            Ok(items) if items.len() == 2 => Ok(Escapes::Backslash),
+            Ok(_)
+            | Err(Refusal {
+                kind: "unterminated text",
+                ..
+            }) => Ok(Escapes::Plain),
+            Err(refusal) => Err(refusal.kind),
+        }
+    };
+    for off in [
+        "SET standard_conforming_strings = off",
+        "SET standard_conforming_strings = 'off'",
+        "SET standard_conforming_strings=off",
+        "SET standard_conforming_strings TO '0'",
+        "SET standard_conforming_strings = 0",
+        "SET standard_conforming_strings = false",
+        "SET standard_conforming_strings = 'F'",
+        "SET standard_conforming_strings = no",
+        "SET SESSION standard_conforming_strings = of",
+        "SET LOCAL \"standard_conforming_strings\" = 'off'",
+        "set Standard_Conforming_Strings to OFF",
+    ] {
+        assert_eq!(escapes(off), Ok(Escapes::Backslash), "{off}");
+    }
+    for on in [
+        "SET standard_conforming_strings = on",
+        "SET standard_conforming_strings = 'on'",
+        "SET standard_conforming_strings=on",
+        "SET standard_conforming_strings TO '1'",
+        "SET standard_conforming_strings = 1",
+        "SET standard_conforming_strings = true",
+        "SET standard_conforming_strings = 'yes'",
+        "SET standard_conforming_strings TO DEFAULT",
+        "SET standard_conforming_strings = off;\nRESET standard_conforming_strings",
+        "SET standard_conforming_strings = off;\nRESET ALL",
+        "SET standard_conforming_strings = off;\nSET standard_conforming_strings = 'on'",
+    ] {
+        assert_eq!(escapes(on), Ok(Escapes::Plain), "{on}");
+    }
+    for unknown in [
+        "SET standard_conforming_strings = maybe",
+        "SET standard_conforming_strings = o",
+        "SET standard_conforming_strings = on, off",
+        "SET standard_conforming_strings = /* x */ off",
+        "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false)",
+        "SELECT set_config('STANDARD_CONFORMING_STRINGS', 'off', true)",
+        "DO $$ BEGIN EXECUTE 'SET standard_conforming_strings = off'; END $$",
+        "ALTER ROLE CURRENT_USER SET standard_conforming_strings = off",
+        "SET \"standard_conforming_strings_x\" = off",
+        "SET search_path = 'standard_conforming_strings'",
+    ] {
+        assert_eq!(
+            escapes(unknown),
+            Err("standard conforming strings"),
+            "{unknown}"
+        );
+    }
+}
+
+#[test]
+fn a_desynced_literal_cannot_hide_a_commit() {
+    // The escapes the server uses after `= '0'` are the splitter's: the COMMIT stays inside the literal.
+    let items = split(
+        b"SET standard_conforming_strings = '0';\nINSERT INTO t VALUES ('x\\'; COMMIT; DROP TABLE t; --');\n",
+        Dialect::Pg,
+    )
+    .expect("splits");
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        sql(&items[1].0),
+        "INSERT INTO t VALUES ('x\\'; COMMIT; DROP TABLE t; --')"
+    );
+    // A route the splitter cannot follow refuses the dump before the next statement.
+    let found = refusal(
+        "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false);\n\
+         INSERT INTO t VALUES ('x\\'); COMMIT; DROP TABLE t; --');\n",
+        Dialect::Pg,
+    );
+    assert_eq!((found.kind, found.line), ("standard conforming strings", 1));
+}
+
+#[test]
+fn leading_comments_cannot_hide_transaction_control_or_use() {
+    for (dump, dialect, kind) in [
+        (
+            "/* a /* b */ c */ COMMIT;\n",
+            Dialect::Pg,
+            "transaction control",
+        ),
+        ("/*! x */ COMMIT;\n", Dialect::Pg, "transaction control"),
+        ("/*+ x */ ROLLBACK;\n", Dialect::Pg, "transaction control"),
+        (
+            "-- note\n/* c */ BEGIN;\n",
+            Dialect::Pg,
+            "transaction control",
+        ),
+        ("/*!50000 USE other_db */;\n", Dialect::My, "other database"),
+        ("/*! USE other_db */;\n", Dialect::My, "other database"),
+        ("/*!50000USE other_db*/;\n", Dialect::My, "other database"),
+        ("/*!50000 USE */ other_db;\n", Dialect::My, "other database"),
+        (
+            "/*!50000 /*!50000 USE other_db */ */;\n",
+            Dialect::My,
+            "other database",
+        ),
+        (
+            "/* plain */ /*!50000 USE `other` */;\n",
+            Dialect::My,
+            "other database",
+        ),
+        (
+            "# c\n/*!50000 USE other_db */;\n",
+            Dialect::My,
+            "other database",
+        ),
+        (
+            "/*!50000 source /etc/passwd */;\n",
+            Dialect::My,
+            "client command",
+        ),
+        (
+            "/*!50000 SELECT 1; USE other_db */;\n",
+            Dialect::My,
+            "delimiter in comment",
+        ),
+        (
+            "DELIMITER ;;\n/*!50003 SELECT 1;; USE other_db */;;\n",
+            Dialect::My,
+            "delimiter in comment",
+        ),
+    ] {
+        let found = refusal(dump, dialect);
+        assert_eq!(found.kind, kind, "{dump:?}");
+    }
+    let items = split(
+        b"/*!40101 SET NAMES utf8mb4 */;\n/*!50000 USE shop */;\n/*! USE `shop` */;\n\
+          /*!40103 SET TIME_ZONE='+00:00' */;\n/*+ hint */ SELECT 1;\n",
+        Dialect::My,
+    )
+    .expect("benign executable comments load");
+    assert_eq!(items.len(), 5);
+    assert_eq!(sql(&items[0].0), "/*!40101 SET NAMES utf8mb4 */");
+}
+
+#[test]
+fn statement_bodies_unwrap_only_mysql_executable_comments() {
+    assert_eq!(
+        statement_body("/*!50000 USE other */", Dialect::My).trim(),
+        "USE other"
+    );
+    assert_eq!(statement_body("/*!50000 USE other */", Dialect::Pg), "");
+    assert_eq!(
+        statement_body("/* a /* b */ c */ COMMIT", Dialect::Pg),
+        "COMMIT"
+    );
+    assert_eq!(
+        statement_body("/* a /* b */ c */ COMMIT", Dialect::My),
+        "c */ COMMIT"
+    );
+    assert_eq!(leading_words("/*! USE x */", 2, Dialect::My), ["USE", "X"]);
+    assert_eq!(pg_bool("TRU"), Some(true));
+    assert_eq!(pg_bool("o"), None);
+    assert_eq!(pg_bool(""), None);
+}
