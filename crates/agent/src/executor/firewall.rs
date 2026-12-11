@@ -236,45 +236,24 @@ struct LegacyPorts {
     wireguard: Option<NonZeroU16>,
 }
 
-/// Abstraction over the external UFW coexistence shim so tests can verify scoped LAN peer updates.
-trait UfwShim: Copy {
-    fn ensure_lan_peer(&self, prefix: &str, key: &str, peer: LanPeerPort) -> Result<bool, String>;
-    fn remove_lan_peer(&self, prefix: &str, key: &str, peer: LanPeerPort) -> Result<bool, String>;
-}
-
-#[derive(Clone, Copy)]
-struct SystemUfw;
-
-impl UfwShim for SystemUfw {
-    fn ensure_lan_peer(&self, prefix: &str, key: &str, peer: LanPeerPort) -> Result<bool, String> {
-        orbit_firewall::ufw_shim::ensure_lan_peer(prefix, key, peer)
-    }
-
-    fn remove_lan_peer(&self, prefix: &str, key: &str, peer: LanPeerPort) -> Result<bool, String> {
-        orbit_firewall::ufw_shim::remove_lan_peer(prefix, key, peer)
-    }
-}
-
 /// Joins the node's persisted configuration with its rules and netlink table.
-struct HostFirewall<'a, N, U = SystemUfw> {
+struct HostFirewall<'a, N> {
     roles: &'a roles::Settings,
     netfilter: N,
-    ufw: U,
     wg_config: PathBuf,
 }
 
-impl<'a> HostFirewall<'a, NodeNetfilter, SystemUfw> {
+impl<'a> HostFirewall<'a, NodeNetfilter> {
     fn system(roles: &'a roles::Settings) -> Self {
         Self {
             roles,
             netfilter: NodeNetfilter,
-            ufw: SystemUfw,
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface()).config(),
         }
     }
 }
 
-impl<N: Netfilter + Copy, U: UfwShim> HostFirewall<'_, N, U> {
+impl<N: Netfilter + Copy> HostFirewall<'_, N> {
     fn config_path(&self) -> PathBuf {
         Path::new(&self.roles.state).join("firewall.json")
     }
@@ -458,11 +437,6 @@ impl<N: Netfilter + Copy, U: UfwShim> HostFirewall<'_, N, U> {
             .firewall(mode, transport_ports)
             .sync()
             .map_err(|err| err.to_string())?;
-        if mode == PolicyMode::Coexist {
-            for (key, peer) in self.lan_peers()? {
-                self.ufw.ensure_lan_peer(&self.roles.prefix, &key, peer)?;
-            }
-        }
         if Some(next) != current {
             self.save(next)?;
         }
@@ -551,23 +525,22 @@ impl<N: Netfilter + Copy, U: UfwShim> HostFirewall<'_, N, U> {
             return Ok(None);
         }
         let config = self.load()?;
-        if peer.is_some() && config.is_none() {
+        if peer.is_some() && config.is_none_or(|config| config.mode != PolicyMode::Enforce) {
             return Ok(None);
         }
         let config = config.ok_or("firewall.store_failed: firewall was not restored")?;
-        if config.mode == PolicyMode::Coexist {
-            return self.set_lan_peer_coexist(&mut records, key, peer);
-        }
         match peer {
             Some(peer) => records.insert(key.to_owned(), peer),
             None => records.remove(key),
         };
         let mut firewall = self.firewall(config.mode, config.transport_ports);
         let previous = std::mem::take(&mut firewall.policy.lan_peers);
-        firewall
-            .policy
-            .lan_peers
-            .extend(records.values().copied().collect::<BTreeSet<_>>());
+        if config.mode == PolicyMode::Enforce {
+            firewall
+                .policy
+                .lan_peers
+                .extend(records.values().copied().collect::<BTreeSet<_>>());
+        }
         firewall.sync().map_err(|error| error.to_string())?;
         let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
         let saved = orbit_host::file_publish(
@@ -588,125 +561,25 @@ impl<N: Netfilter + Copy, U: UfwShim> HostFirewall<'_, N, U> {
         Ok(peer)
     }
 
-    fn set_lan_peer_coexist(
-        &self,
-        records: &mut std::collections::BTreeMap<String, LanPeerPort>,
-        key: &str,
-        peer: Option<LanPeerPort>,
-    ) -> Result<Option<LanPeerPort>, String> {
-        let previous = records.get(key).copied();
-        match peer {
-            Some(new_peer) => {
-                let replaced_old = previous.filter(|&old| old != new_peer);
-                if let Some(old_peer) = replaced_old {
-                    self.ufw
-                        .remove_lan_peer(&self.roles.prefix, key, old_peer)?;
-                }
-                if let Err(error) = self.ufw.ensure_lan_peer(&self.roles.prefix, key, new_peer) {
-                    if let Some(old_peer) = replaced_old {
-                        let _ = self.ufw.ensure_lan_peer(&self.roles.prefix, key, old_peer);
-                    }
-                    return Err(error);
-                }
-                records.insert(key.to_owned(), new_peer);
-                let data = serde_json::to_vec(records).map_err(|error| error.to_string())?;
-                if let Err(error) = orbit_host::file_publish(
-                    &self.lan_peers_path(),
-                    &data,
-                    orbit_host::FileMode {
-                        owner: None,
-                        mode: 0o600,
-                    },
-                ) {
-                    let rollback = self.ufw.remove_lan_peer(&self.roles.prefix, key, new_peer);
-                    if let Some(old_peer) = previous {
-                        let _ = self.ufw.ensure_lan_peer(&self.roles.prefix, key, old_peer);
-                    }
-                    if let Err(rb_err) = rollback {
-                        return Err(format!("save LAN peer policy: {error}; restore: {rb_err}"));
-                    }
-                    return Err(format!("save LAN peer policy: {error}"));
-                }
-                Ok(Some(new_peer))
-            }
-            None => {
-                let Some(old_peer) = records.remove(key) else {
-                    return Ok(None);
-                };
-                self.ufw
-                    .remove_lan_peer(&self.roles.prefix, key, old_peer)?;
-                let data = serde_json::to_vec(records).map_err(|error| error.to_string())?;
-                if let Err(error) = orbit_host::file_publish(
-                    &self.lan_peers_path(),
-                    &data,
-                    orbit_host::FileMode {
-                        owner: None,
-                        mode: 0o600,
-                    },
-                ) {
-                    if let Err(rb_err) = self.ufw.ensure_lan_peer(&self.roles.prefix, key, old_peer)
-                    {
-                        return Err(format!("save LAN peer policy: {error}; restore: {rb_err}"));
-                    }
-                    return Err(format!("save LAN peer policy: {error}"));
-                }
-                Ok(None)
-            }
-        }
-    }
-
     fn remove_lan_peers_with_prefix(&self, prefix: &str) -> Result<usize, String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
         let mut records = self.lan_peers()?;
-        let removed_entries: Vec<(String, LanPeerPort)> = records
-            .iter()
-            .filter(|(key, _)| key.starts_with(prefix))
-            .map(|(key, &peer)| (key.clone(), peer))
-            .collect();
-        let removed = removed_entries.len();
+        let before = records.len();
+        records.retain(|key, _| !key.starts_with(prefix));
+        let removed = before - records.len();
         if removed == 0 {
             return Ok(0);
         }
-        for (key, _) in &removed_entries {
-            records.remove(key);
-        }
         let config = self.load()?;
         if let Some(config) = config {
-            if config.mode == PolicyMode::Coexist {
-                let mut done = Vec::with_capacity(removed_entries.len());
-                for (key, peer) in &removed_entries {
-                    if let Err(error) = self.ufw.remove_lan_peer(&self.roles.prefix, key, *peer) {
-                        for (rb_key, rb_peer) in done {
-                            let _ = self
-                                .ufw
-                                .ensure_lan_peer(&self.roles.prefix, rb_key, rb_peer);
-                        }
-                        return Err(error);
-                    }
-                    done.push((key.as_str(), *peer));
-                }
-                let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
-                if let Err(error) = orbit_host::file_publish(
-                    &self.lan_peers_path(),
-                    &data,
-                    orbit_host::FileMode {
-                        owner: None,
-                        mode: 0o600,
-                    },
-                ) {
-                    for (key, peer) in &removed_entries {
-                        let _ = self.ufw.ensure_lan_peer(&self.roles.prefix, key, *peer);
-                    }
-                    return Err(format!("save LAN peer policy: {error}"));
-                }
-                return Ok(removed);
-            }
             let mut firewall = self.firewall(config.mode, config.transport_ports);
             let previous = std::mem::take(&mut firewall.policy.lan_peers);
-            firewall
-                .policy
-                .lan_peers
-                .extend(records.values().copied().collect::<BTreeSet<_>>());
+            if config.mode == PolicyMode::Enforce {
+                firewall
+                    .policy
+                    .lan_peers
+                    .extend(records.values().copied().collect::<BTreeSet<_>>());
+            }
             firewall.sync().map_err(|error| error.to_string())?;
             let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
             let saved = orbit_host::file_publish(
@@ -889,45 +762,7 @@ pub(crate) mod tests {
     pub(crate) struct TestKernel {
         table: RefCell<Option<Ruleset>>,
         fail_replace: Cell<bool>,
-        ufw_lan_peers: RefCell<std::collections::BTreeMap<String, LanPeerPort>>,
-        fail_ufw: Cell<bool>,
         wg_config: Option<PathBuf>,
-    }
-
-    impl UfwShim for &TestKernel {
-        fn ensure_lan_peer(
-            &self,
-            prefix: &str,
-            key: &str,
-            peer: LanPeerPort,
-        ) -> Result<bool, String> {
-            if self.fail_ufw.get() {
-                return Err("ufw exited with exit status: 1".into());
-            }
-            let full = format!("{prefix}-lan-peer:{key}");
-            let mut map = self.ufw_lan_peers.borrow_mut();
-            let changed = map.get(&full).copied() != Some(peer);
-            map.insert(full, peer);
-            Ok(changed)
-        }
-
-        fn remove_lan_peer(
-            &self,
-            prefix: &str,
-            key: &str,
-            peer: LanPeerPort,
-        ) -> Result<bool, String> {
-            if self.fail_ufw.get() {
-                return Err("ufw exited with exit status: 1".into());
-            }
-            let full = format!("{prefix}-lan-peer:{key}");
-            let mut map = self.ufw_lan_peers.borrow_mut();
-            if map.get(&full).copied() == Some(peer) {
-                map.remove(&full);
-                return Ok(true);
-            }
-            Ok(false)
-        }
     }
 
     impl Netfilter for &TestKernel {
@@ -967,11 +802,10 @@ pub(crate) mod tests {
             }
         }
 
-        fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self, &'a Self> {
+        fn host<'a>(&'a self, roles: &'a roles::Settings) -> HostFirewall<'a, &'a Self> {
             HostFirewall {
                 roles,
                 netfilter: self,
-                ufw: self,
                 wg_config: self
                     .wg_config
                     .clone()
@@ -1116,35 +950,24 @@ pub(crate) mod tests {
             })
         };
 
-        // Coexist mode leaves the nftables table unchanged, installs via UFW shim, and persists lan_peers.json.
+        // Coexist mode leaves the table unchanged and does not fail.
         host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
         assert_eq!(
             host.set_lan_peer("incus-peer:worker-1", Some(peer))
                 .unwrap(),
-            Some(peer)
+            None
         );
         assert!(!has_peer_rule());
-        assert_eq!(
-            kernel
-                .ufw_lan_peers
-                .borrow()
-                .get("orbit-lan-peer:incus-peer:worker-1")
-                .copied(),
-            Some(peer)
-        );
 
-        // Switching to Enforce mode loads persisted lan_peers.json into the nftables table.
+        // Enforce mode installs the input rule and persists lan_peers.json.
         host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
-        assert!(has_peer_rule());
-        assert!(host.lan_peers_path().exists());
-
-        // Enforce mode installs new input rules and persists lan_peers.json.
         assert_eq!(
             host.set_lan_peer("incus-peer:worker-1", Some(peer))
                 .unwrap(),
             Some(peer)
         );
         assert!(has_peer_rule());
+        assert!(host.lan_peers_path().exists());
 
         // A later firewall converge reloads lan_peers.json and retains the rule.
         host.configure(None, || None).unwrap();
@@ -1172,73 +995,6 @@ pub(crate) mod tests {
         host.set_lan_peer("incus-peer:worker-1", None).unwrap();
         assert!(!has_peer_rule());
         assert!(host.lan_peers().unwrap().is_empty());
-    }
-
-    #[test]
-    fn lan_peer_rules_use_ufw_shim_in_coexist_mode_and_remove_by_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = settings(&dir);
-        let kernel = TestKernel::default();
-        let host = kernel.host(&settings);
-        host.restore(|| Ok(PolicyMode::Coexist)).unwrap();
-
-        let peer = |port| LanPeerPort {
-            source: "10.0.0.10".parse().unwrap(),
-            port: NonZeroU16::new(port).unwrap(),
-        };
-        host.set_lan_peer("incus-peer:worker-1", Some(peer(8444)))
-            .unwrap();
-        host.set_lan_peer("split-svc:90:ssr:20180", Some(peer(20_180)))
-            .unwrap();
-        host.set_lan_peer("split-svc:90:nightwatch:24180", Some(peer(24_180)))
-            .unwrap();
-        host.set_lan_peer("split-svc:91:ssr:20182", Some(peer(20_182)))
-            .unwrap();
-
-        assert_eq!(kernel.ufw_lan_peers.borrow().len(), 4);
-
-        // A failing UFW ensure must not write to lan_peers.json.
-        kernel.fail_ufw.set(true);
-        assert!(
-            host.set_lan_peer("split-svc:92:ssr:20184", Some(peer(20_184)))
-                .is_err()
-        );
-        kernel.fail_ufw.set(false);
-        assert!(
-            !host
-                .lan_peers()
-                .unwrap()
-                .contains_key("split-svc:92:ssr:20184")
-        );
-
-        // Prefix removal withdraws only matching UFW rules and clears them from lan_peers.json.
-        assert_eq!(
-            host.remove_lan_peers_with_prefix("split-svc:90:").unwrap(),
-            2
-        );
-        assert_eq!(
-            host.remove_lan_peers_with_prefix("split-svc:90:").unwrap(),
-            0
-        );
-        let ufw_keys: Vec<String> = kernel.ufw_lan_peers.borrow().keys().cloned().collect();
-        assert_eq!(
-            ufw_keys,
-            vec![
-                "orbit-lan-peer:incus-peer:worker-1",
-                "orbit-lan-peer:split-svc:91:ssr:20182",
-            ]
-        );
-        assert_eq!(host.lan_peers().unwrap().len(), 2);
-
-        // Single removal withdraws that UFW rule too.
-        host.set_lan_peer("split-svc:91:ssr:20182", None).unwrap();
-        assert!(
-            !kernel
-                .ufw_lan_peers
-                .borrow()
-                .contains_key("orbit-lan-peer:split-svc:91:ssr:20182")
-        );
-        assert_eq!(host.lan_peers().unwrap().len(), 1);
     }
 
     #[test]
