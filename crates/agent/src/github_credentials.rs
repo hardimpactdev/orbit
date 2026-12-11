@@ -31,7 +31,7 @@ const LIMITS: Limits = Limits::new(32, Duration::from_secs(5))
 const MAX_REPOSITORY_PATH: usize = 205;
 
 pub fn bind(prefix: &str) -> io::Result<UnixListener> {
-    crate::wake::bind(&format!(
+    crate::wake::bind_container_socket(&format!(
         "{}/{}",
         instance::github::host_directory(prefix),
         instance::github::SOCKET_NAME

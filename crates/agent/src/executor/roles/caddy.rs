@@ -137,6 +137,9 @@ pub enum Change {
     RemoveWebsocket(Target),
     /// Forgets every site once Caddy is removed.
     Forget(Target),
+    /// Tightens `wake.sock` ownership and mode (`root:<prefix>-caddy` `0660` when `<prefix>-caddy` exists, `0600`
+    /// otherwise) so Caddy can connect even when `orbit-agent` started before the Caddy role created `<prefix>-caddy`.
+    TightenWakeSocket { socket: String, group: String },
 }
 
 impl Change {
@@ -146,42 +149,48 @@ impl Change {
             Self::Load { target: t, .. } => format!("caddy load {}", t.admin_socket),
             Self::RemoveWebsocket(t) => format!("caddy drop websocket listener {}", t.admin_socket),
             Self::Forget(t) => format!("caddy forget {}", t.state),
+            Self::TightenWakeSocket { socket, .. } => format!("tighten wake socket {socket}"),
         }
     }
 
     /// The paths this step names, for the prefix check.
     #[cfg(test)]
     pub(super) fn names(&self) -> Vec<String> {
-        let t = match self {
-            Self::Load { target: t, .. } | Self::RemoveWebsocket(t) | Self::Forget(t) => t,
-        };
-        vec![t.admin_socket.clone(), t.state.clone()]
+        match self {
+            Self::Load { target: t, .. } | Self::RemoveWebsocket(t) | Self::Forget(t) => {
+                vec![t.admin_socket.clone(), t.state.clone()]
+            }
+            Self::TightenWakeSocket { socket, group } => vec![socket.clone(), group.clone()],
+        }
     }
 
     /// Carries the change out; `changed` are the paths this run changed.
     pub(super) fn apply(&self, changed: &HashSet<String>) -> Result<bool, String> {
-        caddy::block_on(async {
-            match self {
-                Self::Load {
-                    target,
-                    reread_when,
-                } => {
-                    let reread = reread_when.iter().any(|p| changed.contains(p));
-                    target.node().bootstrap(reread).await.map(|_| true)
-                }
-                Self::RemoveWebsocket(t) => t
-                    .node()
+        match self {
+            Self::TightenWakeSocket { socket, group } => {
+                crate::wake::tighten_permissions(Path::new(socket), group)
+                    .map_err(|error| format!("tighten wake socket {socket}: {error}"))
+            }
+            Self::Load {
+                target,
+                reread_when,
+            } => caddy::block_on(async {
+                let reread = reread_when.iter().any(|p| changed.contains(p));
+                target.node().bootstrap(reread).await.map(|_| true)
+            })?,
+            Self::RemoveWebsocket(t) => caddy::block_on(async {
+                t.node()
                     .set_listener(None)
                     .await
-                    .map(|a| a != caddy::Applied::Unchanged),
-                Self::Forget(t) => {
-                    let mut held = t.node().hold().await?;
-                    let changed = *held.state() != State::default();
-                    held.forget()?;
-                    Ok(changed)
-                }
-            }
-        })?
+                    .map(|a| a != caddy::Applied::Unchanged)
+            })?,
+            Self::Forget(t) => caddy::block_on(async {
+                let mut held = t.node().hold().await?;
+                let changed = *held.state() != State::default();
+                held.forget()?;
+                Ok(changed)
+            })?,
+        }
     }
 }
 
@@ -265,6 +274,10 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
             name: user.clone(),
             home: server.home.clone(),
         },
+        Step::Caddy(Change::TightenWakeSocket {
+            socket: crate::executor::instance::wake_socket(s),
+            group: user.clone(),
+        }),
         Step::Dir(Owned::root(s.etc(), 0o755)),
         Step::Dir(Owned::root(conf, 0o755)),
         Step::Dir(Owned::root(s.lib(), 0o755)),
@@ -385,6 +398,10 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
             path: format!("{}/caddy", s.cache()),
         },
         Step::RemoveUser { name: user(s) },
+        Step::Caddy(Change::TightenWakeSocket {
+            socket: crate::executor::instance::wake_socket(s),
+            group: user(s),
+        }),
     ]
 }
 
@@ -570,7 +587,7 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(&base_config_content(&s)).unwrap();
         assert_eq!(
             config["admin"]["listen"],
-            "unix//run/orbit-omega-caddy/admin.sock"
+            "unix//run/orbit-omega-caddy/admin.sock|0600"
         );
         assert_eq!(config["storage"]["root"], "/var/lib/orbit-omega/caddy");
         assert_eq!(config["apps"]["http"]["http_port"], 8081);
@@ -686,6 +703,51 @@ mod tests {
         assert!(!unit.contains("EnvironmentFile"));
         // Every node's Caddy comes back after a crash or an out-of-memory kill.
         assert!(unit.contains("Restart=on-failure\nRestartSec=2\n"));
+        // Systemd hardening: drop CAP_NET_ADMIN, bound capabilities to CAP_NET_BIND_SERVICE, and keep admin.sock private.
+        assert!(!unit.contains("CAP_NET_ADMIN"));
+        assert!(unit.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE\n"));
+        assert!(unit.contains("CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"));
+        assert!(unit.contains("NoNewPrivileges=true\n"));
+        assert!(unit.contains("ProtectHome=true\n"));
+        assert!(unit.contains("RuntimeDirectoryMode=0700\n"));
+        assert!(unit.contains("UMask=0077\n"));
+        let user_step = steps
+            .iter()
+            .position(|st| matches!(st, Step::User { name, .. } if name == "orbit-caddy"))
+            .expect("user step");
+        let wake_step = steps
+            .iter()
+            .position(|st| {
+                matches!(
+                    st,
+                    Step::Caddy(Change::TightenWakeSocket { socket, group })
+                        if socket == "/run/orbit/wake.sock" && group == "orbit-caddy"
+                )
+            })
+            .expect("wake socket tighten step");
+        let service_step = steps
+            .iter()
+            .position(
+                |st| matches!(st, Step::Service { unit, .. } if unit == "orbit-caddy.service"),
+            )
+            .expect("service step");
+        assert!(user_step < wake_step && wake_step < service_step);
+        let uninstall_steps = uninstall(&s);
+        let remove_user_step = uninstall_steps
+            .iter()
+            .position(|st| matches!(st, Step::RemoveUser { name } if name == "orbit-caddy"))
+            .expect("remove user step");
+        let uninstall_wake_step = uninstall_steps
+            .iter()
+            .position(|st| {
+                matches!(
+                    st,
+                    Step::Caddy(Change::TightenWakeSocket { socket, group })
+                        if socket == "/run/orbit/wake.sock" && group == "orbit-caddy"
+                )
+            })
+            .expect("uninstall wake socket tighten step");
+        assert!(remove_user_step < uninstall_wake_step);
         assert!(steps.contains(&Step::Service {
             unit: "orbit-caddy.service".into(),
             restart_when: vec![binary, "/etc/systemd/system/orbit-caddy.service".into()],

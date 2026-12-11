@@ -4,7 +4,7 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
-mod accounts;
+pub(crate) mod accounts;
 pub mod bus;
 pub mod calls;
 mod cancellation;
