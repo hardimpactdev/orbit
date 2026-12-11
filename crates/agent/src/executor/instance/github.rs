@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use orbit_git::HardenedGit;
 use orbit_incus::{DeviceRequest, FileOwner, FilePath, Inner, Local, Session, State};
 
 use super::{AGENT_UID, WORKSPACE, incus::incus_error};
@@ -296,21 +297,16 @@ impl<'a> Guest<'a> {
             cwd: Some(WORKSPACE),
             uid: Some(AGENT_UID),
             gid: Some(AGENT_UID),
-            ..Session::default()
+            environment: &HardenedGit::ENV,
         };
         for (key, value) in [
             ("remote.origin.url", url),
             ("remote.origin.pushurl", url),
             ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
         ] {
-            let command = [
-                "/usr/bin/git",
-                "config",
-                "--local",
-                "--replace-all",
-                key,
-                value,
-            ];
+            let command =
+                HardenedGit::argv(&[], &["config", "--local", "--replace-all", key, value]);
+            let command: Vec<&str> = command.iter().map(String::as_str).collect();
             if self.run(&workspace, &command, WAIT)?.code != 0 {
                 return Err(format!("github.credentials: cannot configure {key}"));
             }

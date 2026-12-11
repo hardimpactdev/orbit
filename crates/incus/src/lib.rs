@@ -89,7 +89,7 @@ pub use create::{Input as CreateRequest, Root as RootDisk};
 pub use device::device_ensure;
 pub use device::Input as DeviceRequest;
 pub use exec::{plain_path, Executed, Inner, Session};
-pub use files::{FileInfo, FileKind, FileOwner, FilePath};
+pub use files::{FileInfo, FileKind, FileOwner, FilePath, FILE_NOT_REGULAR};
 pub use instance::instance_ensure;
 pub use instance::{
     Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,

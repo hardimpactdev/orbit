@@ -26,6 +26,7 @@ macro_rules! git_fixture {
 mod bundle;
 mod checkout;
 mod fetch;
+mod hardened;
 mod history;
 mod read;
 mod source;
@@ -45,11 +46,12 @@ use serde::{Deserialize, Serialize};
 pub use bundle::{bundle_ensure, verify_checkout, BundleInput};
 pub use checkout::{checkout, head_commit, init_worktree, CheckedOut, CheckoutInput};
 pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
+pub use hardened::HardenedGit;
 pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQuery};
 pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};
 pub use source::{head_objects, is_tree_path, source_files, SourceEntry};
 
-const GIT: &str = "/usr/bin/git";
+const GIT: &str = HardenedGit::BINARY;
 const TIMEOUT: &str = "/usr/bin/timeout";
 #[cfg(test)]
 const INCUS: &str = "/usr/bin/incus";
@@ -357,22 +359,8 @@ impl At {
     }
 }
 
-/// Settings every call takes: no hook, no filesystem monitor, no program Git could start for a credential, diff, pager or
-/// SSH, no untracked cache to write, and no remote protocol unless a fetch allows one.
-const FIXED: [&str; 12] = [
-    "core.hooksPath=/dev/null",
-    "core.fsmonitor=false",
-    "core.untrackedCache=false",
-    "core.pager=cat",
-    "core.sshCommand=/bin/false",
-    "core.askPass=/bin/false",
-    "diff.external=",
-    "credential.helper=",
-    "protocol.allow=never",
-    "http.followRedirects=false",
-    "submodule.recurse=false",
-    "fetch.recurseSubmodules=false",
-];
+/// Settings every call takes, from [`HardenedGit::FIXED_CONFIG`]; a fetch adds the one protocol its order names.
+const FIXED: [&str; 12] = HardenedGit::FIXED_CONFIG;
 
 /// What a path holds, without following a final link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,7 +649,8 @@ impl NodeSystem {
         if self.deadline.is_some() {
             git.push(KILL.to_owned());
         }
-        git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
+        git.extend([bound, GIT.to_owned()]);
+        git.extend(HardenedGit::GLOBAL_OPTIONS.map(str::to_owned));
         // Inside an instance, or as an account the order names, that account need not own the repository, and no system
         // or global configuration is read: the one folder the call runs in, the order's own path, is trusted on the
         // command line, never `*`.
@@ -682,16 +671,10 @@ impl NodeSystem {
         git.push("-C".to_owned());
         git.push(directory);
         git.extend(args.iter().map(|arg| (*arg).to_owned()));
-        let env = [
-            ("PATH", "/usr/bin:/bin"),
-            ("HOME", "/nonexistent"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("LC_ALL", "C"),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-            ("GIT_ASKPASS", "/bin/false"),
-            ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
-        ];
+        let env: Vec<(&str, &str)> = HardenedGit::ENV
+            .into_iter()
+            .chain([("GIT_CEILING_DIRECTORIES", ceiling.as_str())])
+            .collect();
         let Some(guest) = &self.guest else {
             // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
             let mut env: Vec<(String, String)> = env

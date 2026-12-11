@@ -77,7 +77,8 @@ pub trait Guest {
         let group = self
             .group_id(&input.context.group)
             .ok_or_else(|| failed("schedule-group"))?;
-        let calendar_valid = self.analyze(&["calendar", &input.calendar]);
+        // `--` ends the options: a calendar such as `--help` must be checked as an expression, never run as an option.
+        let calendar_valid = self.analyze(&["calendar", "--", &input.calendar]);
         let installed = self.unit_state("is-enabled", unit);
         let running = self.unit_state("is-active", unit);
         Ok(Prepare {
@@ -191,6 +192,20 @@ pub trait Guest {
 }
 
 /// An Instance container.
+/// One exec for [`Guest::prepare`] in a container: the user and folder (`$1`, `$2`), the group's id (`$3`), the calendar
+/// (`$4`, after `--` so it is never read as an option) and the timer's states (`$5`).
+const PREPARE_SCRIPT: &str = r#"
+runuser -u "$1" -- test -d "$2" || exit 10
+entry=$(getent group -- "$3") || exit 11
+IFS=: read -r name pass gid members <<EOF
+$entry
+EOF
+if systemd-analyze calendar -- "$4" >/dev/null; then calendar=valid; else calendar=invalid; fi
+enabled=$(systemctl is-enabled -- "$5" 2>/dev/null)
+active=$(systemctl is-active -- "$5" 2>/dev/null)
+printf '%s\n%s\n%s\n%s\n' "$gid" "$enabled" "$active" "$calendar"
+"#;
+
 pub struct Container {
     pub project: String,
     pub name: String,
@@ -295,7 +310,7 @@ impl Guest for Container {
         mode: u32,
     ) -> io::Result<()> {
         Local::default()
-            .file_ensure(
+            .publish_file(
                 self.file(path)?,
                 FileOwner { uid, gid, mode },
                 content.as_bytes(),
@@ -410,22 +425,11 @@ impl Guest for Container {
     }
 
     fn prepare(&mut self, input: &Intent, unit: &str) -> Result<Prepare, ScheduleError> {
-        let script = r#"
-runuser -u "$1" -- test -d "$2" || exit 10
-entry=$(getent group -- "$3") || exit 11
-IFS=: read -r name pass gid members <<EOF
-$entry
-EOF
-if systemd-analyze calendar "$4" >/dev/null; then calendar=valid; else calendar=invalid; fi
-enabled=$(systemctl is-enabled -- "$5" 2>/dev/null)
-active=$(systemctl is-active -- "$5" 2>/dev/null)
-printf '%s\n%s\n%s\n%s\n' "$gid" "$enabled" "$active" "$calendar"
-"#;
         let result = self
             .run(&[
                 "sh",
                 "-c",
-                script,
+                PREPARE_SCRIPT,
                 "sh",
                 &input.context.user,
                 &input.context.working_directory,
@@ -630,6 +634,65 @@ exit "$status"
                 "journalctl exited with {}",
                 output.code
             )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PREPARE_SCRIPT;
+
+    /// Shell functions standing in for the guest's programs; `systemd-analyze` parses options as getopt does, so an
+    /// argument before `--` that starts with `-` is an option, and `--help` answers success.
+    const STUBS: &str = r#"
+runuser() { return 0; }
+getent() { echo 'www-data:x:33:'; }
+systemctl() { echo enabled; }
+systemd-analyze() {
+  [ "$1" = calendar ] || return 1
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --) shift; break ;;
+      --help|-h) echo usage; return 0 ;;
+      -*) return 1 ;;
+      *) break ;;
+    esac
+  done
+  [ $# -eq 1 ] || return 1
+  case "$1" in -*|invalid) return 1 ;; esac
+}
+"#;
+
+    fn calendar(expression: &str) -> String {
+        let out = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                &format!("{STUBS}{PREPARE_SCRIPT}"),
+                "sh",
+                "agent",
+                "/srv/workspace",
+                "www-data",
+                expression,
+                "orbit-schedule.timer",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_calendar_that_reads_as_an_option_is_checked_as_an_expression() {
+        assert_eq!(calendar("daily"), "valid");
+        assert_eq!(calendar("invalid"), "invalid");
+        for injected in ["--help", "-h", "--iterations=5"] {
+            assert_eq!(calendar(injected), "invalid", "{injected}");
         }
     }
 }

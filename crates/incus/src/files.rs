@@ -12,6 +12,8 @@ use crate::{Failure, Local, LocalCommand};
 const MAX_SYMLINK_TARGET: u64 = 4096;
 const MAX_HEADERS: u64 = 16 * 1024;
 const MAX_DIRECTORY_BODY: u64 = 4 * 1024 * 1024;
+/// [`Local::publish_file`]'s code for a destination that is a directory or a link.
+pub const FILE_NOT_REGULAR: &str = "incus.file_not_regular";
 
 /// The validated location of a file or directory in a local instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,13 +228,24 @@ impl Local {
         })
     }
 
-    /// Replaces a file atomically through a private guest staging directory. The content never
-    /// goes through exec arguments or an Incus output log.
+    /// Publishes `content` as the regular file `path`, owned and moded as `owner`, so no process in the guest ever reads a
+    /// partial file or one with other metadata. The content never goes through exec arguments or an Incus output log.
+    ///
+    /// - A destination that exists and is not a regular file (a directory or a link) is refused.
+    /// - In a running instance the file is written into a fresh `0700` root-owned folder beside `path` (Incus applies a
+    ///   new file's mode only after it has transferred the contents), its kind, owner and mode are read back, and `mv -f -T`
+    ///   renames it over `path` in one step. The folder is removed whatever happens.
+    /// - In an instance that does not run, nothing can read the file while it is written and `mv` cannot run: an existing
+    ///   file is removed, `path` is written directly, and its kind, owner and mode are read back.
+    ///
+    /// The parent folder must exist.
     ///
     /// # Errors
     ///
-    /// Returns an error when staging or publication fails or the deadline expires.
-    pub fn file_ensure(
+    /// `incus.file_not_regular` for a destination that is not a regular file, `incus.readback_mismatch` for a written file
+    /// whose kind, owner or mode differ, `incus.instance_missing` when the instance is gone, and the errors of the file and
+    /// exec requests, such as `incus.api_failed` for a refused rename or `incus.operation_timeout` past the deadline.
+    pub fn publish_file(
         &self,
         path: FilePath<'_>,
         owner: FileOwner,
@@ -241,6 +254,26 @@ impl Local {
     ) -> Result<(), Failure> {
         let length = u64::try_from(content.len())
             .map_err(|_| Failure::new("incus.input_invalid", "instance file length"))?;
+        let existing = self.stat_file(path, deadline)?;
+        if existing.is_some_and(|info| info.kind != FileKind::File) {
+            return Err(Failure::new(
+                FILE_NOT_REGULAR,
+                format!("{} is not a regular file", path.path),
+            ));
+        }
+        let wanted = FileInfo {
+            kind: FileKind::File,
+            owner,
+        };
+        if !self.running(path, deadline)? {
+            if existing.is_some() {
+                // Incus applies ownership and permission headers only when it creates a file.
+                self.delete_file(path, deadline)?;
+            }
+            self.put_file(path, owner, length, content, deadline)?;
+            return self.expect_info(path, wanted, deadline);
+        }
+
         let directory = format!("{}.orbit-new-{}", path.path, uuid::Uuid::new_v4());
         let scratch = FilePath {
             path: &directory,
@@ -251,7 +284,6 @@ impl Local {
             path: &staged,
             ..path
         };
-        // Incus may transfer bytes before applying their final permissions.
         self.make_dir(
             scratch,
             FileOwner {
@@ -263,6 +295,7 @@ impl Local {
         )?;
         let result = self
             .put_file(candidate, owner, length, content, deadline)
+            .and_then(|()| self.expect_info(candidate, wanted, deadline))
             .and_then(|()| {
                 let argv = ["mv", "-f", "-T", "--", &staged, path.path].map(str::to_owned);
                 let result = self.exec(
@@ -292,6 +325,35 @@ impl Local {
         }
         let _ = self.delete_file(scratch, deadline);
         result
+    }
+
+    /// Whether the instance of `path` runs, so a command can rename a file in it.
+    fn running(&self, path: FilePath<'_>, deadline: Instant) -> Result<bool, Failure> {
+        let server = self.server.until(deadline);
+        let (state, _) = server
+            .get(&format!(
+                "/1.0/instances/{}?project={}",
+                path.instance,
+                encoded(path.project)
+            ))?
+            .ok_or_else(|| Failure::new("incus.instance_missing", path.instance.to_owned()))?;
+        Ok(state["status"].as_str() == Some("Running"))
+    }
+
+    /// Fails unless `path` is exactly `wanted`.
+    fn expect_info(
+        &self,
+        path: FilePath<'_>,
+        wanted: FileInfo,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        match self.stat_file(path, deadline)? {
+            Some(info) if info == wanted => Ok(()),
+            held => Err(Failure::new(
+                "incus.readback_mismatch",
+                format!("{}: {held:?}, not {wanted:?}", path.path),
+            )),
+        }
     }
 
     /// Streams `length` bytes from `source` into a guest file in one request.

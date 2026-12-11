@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use orbit_incus::{
-    DeviceRequest, FileInfo, FileKind, FileOwner, FilePath, Inner, InstanceQuery, InstanceRead,
+    DeviceRequest, FileKind, FileOwner, FilePath, Inner, InstanceQuery, InstanceRead,
     InstanceRequest, InstanceState, Local, LocalCommand, Session, Socket,
 };
 use sha2::{Digest as _, Sha256};
@@ -259,7 +259,7 @@ pub fn bridge_address(bridge: &str) -> Result<Option<String>, String> {
         .and_then(|cidr| cidr.split('/').next().map(str::to_owned)))
 }
 
-/// Stages a release's `.env` inside the container and replaces it atomically, with no host copy.
+/// Publishes a release's `.env` inside the container with [`Local::publish_file`], with no host copy.
 pub(super) fn publish_release_env(
     client: &Local,
     project: &str,
@@ -269,63 +269,14 @@ pub(super) fn publish_release_env(
 ) -> Result<(), String> {
     let failed = |reason| format!("env.write_failed: cannot publish the release .env ({reason})");
     let target = FilePath::new(project, name, file).map_err(|error| failed(error.code))?;
-    let existing = client
-        .stat_file(target, after(30))
-        .map_err(|error| failed(error.code))?;
-    if existing.is_some_and(|info| info.kind != FileKind::File) {
-        return Err(failed("destination is not a regular file"));
-    }
-
-    // Incus applies the file's mode after transferring the contents. Keep the staging directory private.
-    let directory = format!("{file}.orbit-new-{}", uuid::Uuid::new_v4());
-    let staged = format!("{directory}/content");
-    let directory_path =
-        FilePath::new(project, name, &directory).map_err(|error| failed(error.code))?;
-    let staged_path = FilePath::new(project, name, &staged).map_err(|error| failed(error.code))?;
-    let private = FileOwner {
-        uid: 0,
-        gid: 0,
-        mode: 0o700,
-    };
     let owner = FileOwner {
         uid: super::AGENT_UID,
         gid: super::APP_GID,
         mode: 0o640,
     };
     client
-        .make_dir(directory_path, private, after(30))
-        .map_err(|error| failed(error.code))?;
-    let result = (|| {
-        client
-            .put_file(staged_path, owner, content.len() as u64, content, after(30))
-            .map_err(|error| failed(error.code))?;
-        let info = client
-            .stat_file(staged_path, after(30))
-            .map_err(|error| failed(error.code))?;
-        if info
-            != Some(FileInfo {
-                kind: FileKind::File,
-                owner,
-            })
-        {
-            return Err(failed("staged file has unexpected ownership or mode"));
-        }
-        exec_private(
-            client,
-            project,
-            name,
-            "/",
-            30,
-            &["mv", "-f", "-T", "--", &staged, file],
-        )
-        .map(drop)
-        .map_err(|error| format!("env.write_failed: {error}"))
-    })();
-    if result.is_err() {
-        let _ = client.delete_file(staged_path, after(30));
-    }
-    let _ = client.delete_file(directory_path, after(30));
-    result
+        .publish_file(target, owner, content, after(30))
+        .map_err(|error| failed(error.code))
 }
 
 /// Writes `content` to `path` in the container with that numeric owner and mode, making missing parent folders (root,
@@ -439,10 +390,7 @@ fn ensure_file(
                 return Ok(false);
             }
         }
-        Some(_) => {
-            // The daemon applies permission and ownership headers only when creating a file.
-            client.delete_file(path, deadline).map_err(incus_error)?;
-        }
+        Some(_) => {}
         None => {
             if let Some(parent) = path.parent() {
                 let info = client.stat_file(parent, deadline).map_err(incus_error)?;
@@ -452,8 +400,9 @@ fn ensure_file(
             }
         }
     }
+    // The file may hold a secret: a running guest only ever sees the old file or the whole new one with its metadata.
     client
-        .put_file(path, owner, content.len() as u64, content, deadline)
+        .publish_file(path, owner, content, deadline)
         .map_err(incus_error)?;
     if !matches()? {
         return Err("file.ensure_failed: file read-back".into());
@@ -633,69 +582,81 @@ mod tests {
         let dir = tempfile::tempdir().expect("scratch socket directory");
         let socket = dir.path().join("incus.sock");
         let listener = UnixListener::bind(&socket).expect("Incus socket");
-        let server =
-            std::thread::spawn(move || {
-                let (stream, head, body) = file_request(&listener);
-                assert!(head.starts_with(&format!("HEAD {FILE_API}{ENCODED_FILE} ")));
-                assert!(body.is_empty());
-                file_response(stream, "200 OK", FILE_META, "");
+        let server = std::thread::spawn(move || {
+            let (stream, head, body) = file_request(&listener);
+            assert!(head.starts_with(&format!("HEAD {FILE_API}{ENCODED_FILE} ")));
+            assert!(body.is_empty());
+            file_response(stream, "200 OK", FILE_META, "");
 
-                let (stream, head, body) = file_request(&listener);
-                assert!(head.starts_with(&format!("POST {FILE_API}{ENCODED_FILE}.orbit-new-")));
-                let staged_dir = head
-                    .split_once("&path=")
-                    .unwrap()
-                    .1
-                    .split_whitespace()
-                    .next()
-                    .unwrap();
-                assert!(head.contains("X-Incus-type: directory\r\n"));
-                assert!(head.contains("X-Incus-mode: 0700\r\n"));
-                assert!(body.is_empty());
-                file_response(stream, "200 OK", "", "");
+            let (stream, head, _) = file_request(&listener);
+            assert!(
+                head.starts_with("GET /1.0/instances/instance-7-abcdefabcdef?project=releases ")
+            );
+            file_response(
+                stream,
+                "200 OK",
+                "",
+                r#"{"type":"sync","metadata":{"status":"Running"}}"#,
+            );
 
-                let encoded_staged = format!("{staged_dir}%2Fcontent");
-                let (stream, head, body) = file_request(&listener);
-                assert!(head.starts_with(&format!("POST {FILE_API}{encoded_staged} ")));
-                assert!(head.contains(FILE_META));
-                assert_eq!(body, CONTENT.as_bytes());
-                file_response(stream, "200 OK", "", "");
+            let (stream, head, body) = file_request(&listener);
+            assert!(head.starts_with(&format!("POST {FILE_API}{ENCODED_FILE}.orbit-new-")));
+            let staged_dir = head
+                .split_once("&path=")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(head.contains("X-Incus-type: directory\r\n"));
+            assert!(head.contains("X-Incus-mode: 0700\r\n"));
+            assert!(body.is_empty());
+            file_response(stream, "200 OK", "", "");
 
-                let (stream, head, body) = file_request(&listener);
-                assert!(head.starts_with(&format!("HEAD {FILE_API}{encoded_staged} ")));
-                assert!(body.is_empty());
-                file_response(stream, "200 OK", FILE_META, "");
+            let encoded_staged = format!("{staged_dir}%2Fcontent");
+            let (stream, head, body) = file_request(&listener);
+            assert!(head.starts_with(&format!("POST {FILE_API}{encoded_staged} ")));
+            assert!(head.contains(FILE_META));
+            assert_eq!(body, CONTENT.as_bytes());
+            file_response(stream, "200 OK", "", "");
 
-                let staged = format!(
-                    "{FILE}.orbit-new-{}/content",
-                    staged_dir.split_once(".orbit-new-").unwrap().1
-                );
-                let (stream, head, body) = file_request(&listener);
-                assert!(head.starts_with(
+            let (stream, head, body) = file_request(&listener);
+            assert!(head.starts_with(&format!("HEAD {FILE_API}{encoded_staged} ")));
+            assert!(body.is_empty());
+            file_response(stream, "200 OK", FILE_META, "");
+
+            let staged = format!(
+                "{FILE}.orbit-new-{}/content",
+                staged_dir.split_once(".orbit-new-").unwrap().1
+            );
+            let (stream, head, body) = file_request(&listener);
+            assert!(
+                head.starts_with(
                     "POST /1.0/instances/instance-7-abcdefabcdef/exec?project=releases "
-                ));
-                let exec: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(
-                    exec["command"],
-                    json!(["mv", "-f", "-T", "--", staged, FILE])
-                );
-                assert_eq!(exec["record-output"], false);
-                assert!(exec["environment"].as_object().unwrap().is_empty());
-                // Refusing the rename leaves the original alone and lets us verify cleanup.
-                file_response(
-                    stream,
-                    "500 Error",
-                    "",
-                    &json!({"type": "error", "error": CONTENT}).to_string(),
-                );
+                )
+            );
+            let exec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                exec["command"],
+                json!(["mv", "-f", "-T", "--", staged, FILE])
+            );
+            assert_eq!(exec["record-output"], false);
+            assert!(exec["environment"].as_object().unwrap().is_empty());
+            // Refusing the rename leaves the original alone and lets us verify cleanup.
+            file_response(
+                stream,
+                "500 Error",
+                "",
+                &json!({"type": "error", "error": CONTENT}).to_string(),
+            );
 
-                for path in [&encoded_staged, staged_dir] {
-                    let (stream, head, body) = file_request(&listener);
-                    assert!(head.starts_with(&format!("DELETE {FILE_API}{path} ")));
-                    assert!(body.is_empty());
-                    file_response(stream, "200 OK", "", "");
-                }
-            });
+            for path in [&encoded_staged, staged_dir] {
+                let (stream, head, body) = file_request(&listener);
+                assert!(head.starts_with(&format!("DELETE {FILE_API}{path} ")));
+                assert!(body.is_empty());
+                file_response(stream, "200 OK", "", "");
+            }
+        });
         let client = Local::at(socket.to_str().unwrap());
         let result = publish_release_env(
             &client,
@@ -705,7 +666,10 @@ mod tests {
             CONTENT.as_bytes(),
         );
         let error = result.expect_err("the Incus fixture refused the rename");
-        assert_eq!(error, "env.write_failed: mv: incus.api_failed");
+        assert_eq!(
+            error,
+            "env.write_failed: cannot publish the release .env (incus.api_failed)"
+        );
         server
             .join()
             .expect("publication only used the typed file and exec endpoints");
@@ -818,6 +782,105 @@ mod tests {
     }
 
     #[test]
+    fn a_running_guest_never_gets_a_staged_secret_with_other_metadata() {
+        const FILE_API: &str = "/1.0/instances/demo/files?project=orbit-dev&path=";
+        const STAGED_META: &str =
+            "X-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 1000\r\nX-Incus-mode: 0644\r\n";
+        let dir = tempfile::tempdir().expect("scratch socket directory");
+        let socket = dir.path().join("incus.sock");
+        let listener = UnixListener::bind(&socket).expect("Incus socket");
+        let server = std::thread::spawn(move || {
+            let next = |method: &str, path: &str, status: &str, headers: &str, body: &str| {
+                let (stream, head, _) = file_request(&listener);
+                assert!(head.starts_with(&format!("{method} {path}")), "{head}");
+                file_response(stream, status, headers, body);
+                head
+            };
+            next(
+                "HEAD",
+                &format!("{FILE_API}%2Fetc%2Fsecret "),
+                "404 Not Found",
+                "",
+                "",
+            );
+            next(
+                "HEAD",
+                &format!("{FILE_API}%2Fetc "),
+                "200 OK",
+                "X-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\n",
+                "",
+            );
+            next(
+                "HEAD",
+                &format!("{FILE_API}%2Fetc%2Fsecret "),
+                "404 Not Found",
+                "",
+                "",
+            );
+            next(
+                "GET",
+                "/1.0/instances/demo?project=orbit-dev ",
+                "200 OK",
+                "",
+                r#"{"type":"sync","metadata":{"status":"Running"}}"#,
+            );
+            let head = next(
+                "POST",
+                &format!("{FILE_API}%2Fetc%2Fsecret.orbit-new-"),
+                "200 OK",
+                "",
+                "",
+            );
+            assert!(head.contains("X-Incus-mode: 0700\r\n"));
+            let staged = head
+                .split_once("&path=")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned();
+            next(
+                "POST",
+                &format!("{FILE_API}{staged}%2Fcontent "),
+                "200 OK",
+                "",
+                "",
+            );
+            // Incus answers other permissions than asked: the copy is removed, never renamed into place.
+            next(
+                "HEAD",
+                &format!("{FILE_API}{staged}%2Fcontent "),
+                "200 OK",
+                STAGED_META,
+                "",
+            );
+            next(
+                "DELETE",
+                &format!("{FILE_API}{staged}%2Fcontent "),
+                "200 OK",
+                "",
+                "",
+            );
+            next("DELETE", &format!("{FILE_API}{staged} "), "200 OK", "", "");
+        });
+        let path = FilePath::new("orbit-dev", "demo", "/etc/secret").expect("path");
+        let owner = FileOwner {
+            uid: 0,
+            gid: 1000,
+            mode: 0o640,
+        };
+        let client = Local::at(socket.to_str().unwrap());
+        let error = ensure_file(&client, path, owner, b"TOKEN=fixture\n", after(5))
+            .expect_err("a staged copy with other metadata is refused");
+        assert!(error.starts_with("incus.readback_mismatch: "), "{error}");
+        assert!(!error.contains("TOKEN"), "{error}");
+        server
+            .join()
+            .expect("no exec ran after the refused read-back");
+    }
+
+    #[test]
     fn file_convergence_recreates_wrong_metadata_and_verifies_content() {
         let fake = orbit_incus::fake::Fake::new();
         let local = Local::at(&fake.socket());
@@ -833,6 +896,12 @@ mod tests {
             mode: 0o600,
         };
         let read_back = response("file", "0600", content);
+        // A stopped guest: nothing reads the file while it is written, and no `mv` can run.
+        fake.insert(
+            "/1.0/instances/demo?project=orbit-dev",
+            json!({"status": "Stopped"}),
+        );
+        exchange("HEAD", &[], b"", &response("file", "0644", b""));
         exchange("HEAD", &[], b"", &response("file", "0644", b""));
         exchange("DELETE", &[], b"", OK);
         exchange(
@@ -841,6 +910,7 @@ mod tests {
             content,
             OK,
         );
+        exchange("HEAD", &[], b"", &response("file", "0600", b""));
         exchange("GET", &[], b"", &read_back);
         exchange("HEAD", &[], b"", &response("file", "0600", b""));
         exchange("GET", &[], b"", &read_back);

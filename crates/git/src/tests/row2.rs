@@ -259,15 +259,12 @@ fn without_the_options_a_checkout_runs_mains_calls_byte_for_byte() {
     ] {
         git_fixture!(checkout, &node, &order).expect("ran");
     }
-    // Main's argv: `timeout 60 git --no-optional-locks`, then exactly the fixed settings, then `-C <path>`.
-    let mut head: Vec<String> = [
-        "/usr/bin/timeout",
-        "60",
-        "/usr/bin/git",
-        "--no-optional-locks",
-    ]
-    .map(str::to_owned)
-    .to_vec();
+    // Main's argv: `timeout 60 git` and the hardened global options, then exactly the fixed settings, then `-C <path>`.
+    let mut head: Vec<String> = ["/usr/bin/timeout", "60", "/usr/bin/git"]
+        .into_iter()
+        .chain(crate::HardenedGit::GLOBAL_OPTIONS)
+        .map(str::to_owned)
+        .collect();
     for setting in FIXED {
         head.extend(["-c".to_owned(), setting.to_owned()]);
     }
