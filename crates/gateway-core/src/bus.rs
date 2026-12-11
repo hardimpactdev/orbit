@@ -14,8 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use async_nats::jetstream::{self, AckKind, consumer, stream as js_stream};
+use async_nats::jetstream::{self, consumer, stream as js_stream};
 use futures::StreamExt as _;
+use orbit_proto::jetstream::{Acknowledge, ConsumerPullStream, Verdict, settle as settle_delivery};
 use orbit_proto::{ActionResult, Order, Receipt, rpc, stream, subject};
 use tokio::sync::oneshot;
 
@@ -63,14 +64,14 @@ impl ReceiptFate {
 
 /// What the router answers a receipt with.
 /// `fate` is asked only of a receipt nobody waits for; one missing there is treated as unreadable.
-fn verdict(delivery: Delivery, fate: Option<ReceiptFate>, delivered: i64) -> AckKind {
+fn verdict(delivery: Delivery, fate: Option<ReceiptFate>, delivered: i64) -> Verdict {
     match delivery {
-        Delivery::Taken => AckKind::Ack,
-        Delivery::WrongNode => AckKind::Term,
+        Delivery::Taken => Verdict::Ack,
+        Delivery::WrongNode => Verdict::Term,
         Delivery::Unclaimed => match fate {
-            Some(ReceiptFate::Keep) => AckKind::Nak(Some(UNCLAIMED_RETRY)),
-            Some(ReceiptFate::Drop) => AckKind::Ack,
-            Some(ReceiptFate::Retry) | None => AckKind::Nak(Some(transient_retry(delivered))),
+            Some(ReceiptFate::Keep) => Verdict::Nak(UNCLAIMED_RETRY),
+            Some(ReceiptFate::Drop) => Verdict::Ack,
+            Some(ReceiptFate::Retry) | None => Verdict::Nak(transient_retry(delivered)),
         },
     }
 }
@@ -383,10 +384,11 @@ impl Bus {
         }
     }
 
-    /// Reads receipts until the consumer ends. `fate` answers, from the Operation an order id
-    /// names, what becomes of a receipt nobody waits for yet ([`ReceiptFate`]): one for a queued or
-    /// running Operation is kept for the job that resumes it, and one whose Operation could not be
-    /// read comes back later.
+    /// Reads receipts until the consumer ends fatally. Transient JetStream pull stream errors log,
+    /// back off and recreate the stream instead of ending the router. `fate` answers, from the
+    /// Operation an order id names, what becomes of a receipt nobody waits for yet
+    /// ([`ReceiptFate`]): one for a queued or running Operation is kept for the job that resumes
+    /// it, and one whose Operation could not be read comes back later.
     pub async fn route_receipts<F, Fut>(
         &self,
         consumer: jetstream::consumer::PullConsumer,
@@ -396,23 +398,36 @@ impl Bus {
         F: Fn(String) -> Fut,
         Fut: Future<Output = ReceiptFate>,
     {
-        let mut messages = consumer
-            .messages()
-            .await
-            .map_err(|e| anyhow::anyhow!("receipts: {e}"))?;
+        let messages = ConsumerPullStream::from_consumer(consumer);
+        self.route_receipt_stream(messages, fate).await
+    }
+
+    /// Routes receipt deliveries from `messages`, settling each through [`settle_delivery`].
+    async fn route_receipt_stream<S, M, E, F, Fut>(
+        &self,
+        mut messages: S,
+        fate: F,
+    ) -> anyhow::Result<()>
+    where
+        S: futures::Stream<Item = Result<M, E>> + Unpin,
+        M: ReceiptDelivery,
+        E: std::fmt::Display,
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = ReceiptFate>,
+    {
         while let Some(message) = messages.next().await {
             let message = message.map_err(|e| anyhow::anyhow!("receipts: {e}"))?;
             let Some(node) =
-                subject::receipt_node(&self.prefix, &message.subject).map(str::to_owned)
+                subject::receipt_node(&self.prefix, message.subject()).map(str::to_owned)
             else {
-                let _ = message.ack_with(AckKind::Term).await;
+                settle_receipt(&message, Verdict::Term, "").await;
                 continue;
             };
-            let receipt: Receipt = match serde_json::from_slice(&message.payload) {
+            let receipt: Receipt = match serde_json::from_slice(message.payload()) {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::warn!(%err, %node, "unreadable receipt dropped");
-                    let _ = message.ack_with(AckKind::Term).await;
+                    settle_receipt(&message, Verdict::Term, "").await;
                     continue;
                 }
             };
@@ -422,13 +437,40 @@ impl Bus {
                 tracing::warn!(%node, %order, "receipt from a node the order was not for");
             }
             let fate = match delivery {
-                Delivery::Unclaimed => Some(fate(order).await),
+                Delivery::Unclaimed => Some(fate(order.clone()).await),
                 Delivery::Taken | Delivery::WrongNode => None,
             };
-            let delivered = message.info().map_or(1, |info| info.delivered);
-            let _ = message.ack_with(verdict(delivery, fate, delivered)).await;
+            let delivered = message.delivered();
+            settle_receipt(&message, verdict(delivery, fate, delivered), &order).await;
         }
         anyhow::bail!("receipt consumer ended")
+    }
+}
+
+/// What the receipt router reads from one JetStream delivery.
+trait ReceiptDelivery: Acknowledge {
+    fn subject(&self) -> &str;
+    fn payload(&self) -> &[u8];
+    fn delivered(&self) -> i64;
+}
+
+impl ReceiptDelivery for jetstream::Message {
+    fn subject(&self) -> &str {
+        self.subject.as_str()
+    }
+
+    fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    fn delivered(&self) -> i64 {
+        self.info().map_or(1, |info| info.delivered)
+    }
+}
+
+async fn settle_receipt(message: &impl Acknowledge, verdict: Verdict, order: &str) {
+    if let Err(err) = settle_delivery(message, verdict).await {
+        tracing::warn!(%err, ?verdict, %order, "receipt acknowledgement failed");
     }
 }
 
@@ -881,9 +923,9 @@ mod tests {
     use super::{test_nats::Nats, *};
     use serde_json::json;
 
-    fn nak(kind: &AckKind) -> Option<Duration> {
-        match kind {
-            AckKind::Nak(delay) => *delay,
+    fn nak(verdict: &Verdict) -> Option<Duration> {
+        match verdict {
+            Verdict::Nak(delay) => Some(*delay),
             _ => None,
         }
     }
@@ -911,19 +953,16 @@ mod tests {
         assert_eq!(nak(&keep), Some(UNCLAIMED_RETRY));
         let retry = verdict(Delivery::Unclaimed, Some(ReceiptFate::Retry), 1);
         assert_eq!(nak(&retry), Some(UNCLAIMED_RETRY));
-        assert!(matches!(
+        assert_eq!(
             verdict(Delivery::Unclaimed, Some(ReceiptFate::Drop), 1),
-            AckKind::Ack
-        ));
+            Verdict::Ack
+        );
         assert!(matches!(
             verdict(Delivery::Unclaimed, None, 1),
-            AckKind::Nak(Some(_))
+            Verdict::Nak(_)
         ));
-        assert!(matches!(verdict(Delivery::Taken, None, 1), AckKind::Ack));
-        assert!(matches!(
-            verdict(Delivery::WrongNode, None, 1),
-            AckKind::Term
-        ));
+        assert_eq!(verdict(Delivery::Taken, None, 1), Verdict::Ack);
+        assert_eq!(verdict(Delivery::WrongNode, None, 1), Verdict::Term);
     }
 
     /// A receipt whose Operation stays unreadable comes back less and less often, at most every
@@ -1084,5 +1123,137 @@ mod tests {
             ["op-1.0"],
             "the journal answered the resend"
         );
+    }
+
+    struct FakeReceipt {
+        subject: String,
+        payload: Vec<u8>,
+        delivered: i64,
+        acks: orbit_proto::jetstream::testing::Recorder,
+    }
+
+    impl Acknowledge for FakeReceipt {
+        async fn acknowledge(
+            &self,
+            kind: async_nats::jetstream::AckKind,
+        ) -> Result<(), async_nats::Error> {
+            self.acks.acknowledge(kind).await
+        }
+
+        async fn acknowledge_confirmed(&self) -> Result<(), async_nats::Error> {
+            self.acks.acknowledge_confirmed().await
+        }
+    }
+
+    impl ReceiptDelivery for FakeReceipt {
+        fn subject(&self) -> &str {
+            &self.subject
+        }
+
+        fn payload(&self) -> &[u8] {
+            &self.payload
+        }
+
+        fn delivered(&self) -> i64 {
+            self.delivered
+        }
+    }
+
+    type FakeReceiptStream =
+        futures::stream::Iter<std::vec::IntoIter<Result<FakeReceipt, &'static str>>>;
+
+    struct ScriptedReceiptOpener {
+        streams: std::collections::VecDeque<Result<FakeReceiptStream, &'static str>>,
+    }
+
+    impl orbit_proto::jetstream::StreamOpener for ScriptedReceiptOpener {
+        type Message = FakeReceipt;
+        type Error = &'static str;
+        type Stream = FakeReceiptStream;
+
+        fn open(&mut self) -> orbit_proto::jetstream::OpenFuture<Self::Stream, Self::Error> {
+            let next = self.streams.pop_front().unwrap_or(Err("consumer deleted"));
+            Box::pin(async move { next })
+        }
+
+        fn classify(&self, error: &Self::Error) -> orbit_proto::jetstream::PullFailure {
+            orbit_proto::jetstream::classify_status_text(error)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn route_receipts_recovers_from_transient_pull_errors_and_settles_each_verdict() {
+        use orbit_proto::jetstream::testing::{Recorder, Sent};
+        use orbit_proto::jetstream::{PullBackoff, ResilientPullStream};
+
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let bus = Bus::new(client, "orbit");
+        let waiter = bus.wait_for("a", "op.taken");
+        let _wrong_waiter = bus.wait_for("a", "op.wrong");
+
+        let make = |subject: &str, payload: Vec<u8>| {
+            let acks = Recorder::default();
+            let delivery = FakeReceipt {
+                subject: subject.into(),
+                payload,
+                delivered: 1,
+                acks: acks.clone(),
+            };
+            (delivery, acks)
+        };
+        let receipt_bytes = |order: &str| {
+            serde_json::to_vec(&Receipt {
+                order: order.into(),
+                result: ActionResult::success(uuid::Uuid::nil(), json!({"ok": true})),
+            })
+            .unwrap()
+        };
+
+        let (bad_subject, bad_subject_acks) = make("unrelated.subject", b"{}".to_vec());
+        let (bad_json, bad_json_acks) = make("orbit.agent.a.receipts", b"{bad".to_vec());
+        let (wrong_node, wrong_node_acks) =
+            make("orbit.agent.b.receipts", receipt_bytes("op.wrong"));
+        let (unclaimed, unclaimed_acks) =
+            make("orbit.agent.a.receipts", receipt_bytes("op.unclaimed"));
+        let (taken, taken_acks) = make("orbit.agent.a.receipts", receipt_bytes("op.taken"));
+
+        let opener = ScriptedReceiptOpener {
+            streams: std::collections::VecDeque::from([
+                Err("request timed out"),
+                Ok(futures::stream::iter(vec![
+                    Ok(bad_subject),
+                    Ok(bad_json),
+                    Err("missed idle heartbeat"),
+                ])),
+                Ok(futures::stream::iter(vec![
+                    Ok(wrong_node),
+                    Ok(unclaimed),
+                    Err("no responders"),
+                ])),
+                Ok(futures::stream::iter(vec![
+                    Ok(taken),
+                    Err("consumer deleted"),
+                ])),
+            ]),
+        };
+        let stream = ResilientPullStream::new(
+            opener,
+            PullBackoff::new(Duration::from_millis(50), Duration::from_millis(200)),
+        );
+        let err = bus
+            .route_receipt_stream(stream, |_| async { ReceiptFate::Keep })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("consumer deleted"), "{err:#}");
+        assert_eq!(bad_subject_acks.sent(), [Sent::Term]);
+        assert_eq!(bad_json_acks.sent(), [Sent::Term]);
+        assert_eq!(wrong_node_acks.sent(), [Sent::Term]);
+        assert_eq!(unclaimed_acks.sent(), [Sent::Nak(Some(UNCLAIMED_RETRY))]);
+        assert_eq!(taken_acks.sent(), [Sent::Ack]);
+        assert_eq!(waiter.await.unwrap().output, json!({"ok": true}));
     }
 }

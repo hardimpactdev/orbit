@@ -27,6 +27,8 @@ mod journal;
 mod macos;
 #[cfg(target_os = "linux")]
 mod observer;
+#[cfg(unix)]
+mod orders;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]

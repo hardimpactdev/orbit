@@ -288,6 +288,11 @@ pub fn serve(
             let callout = crate::nats_auth::subscribe(&state.nats)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            state
+                .nats
+                .flush()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
             laravel::task::spawn(ready::supervise(
                 "NATS auth callout",
                 crate::nats_auth::serve((*state).clone(), callout),

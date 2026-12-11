@@ -8,12 +8,11 @@ use std::time::Duration;
 
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
-use futures::StreamExt as _;
-use orbit_proto::jetstream::{Verdict, publish_stored, receipt_headers, settle, with_progress_ack};
+use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
 use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
-use orbit_proto::{ActionError, ActionResult, Order, Receipt, action, stream, subject, tool_pins};
+use orbit_proto::{ActionError, ActionResult, Order, action, tool_pins};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -22,10 +21,12 @@ use uuid::Uuid;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics};
 use crate::credentials;
-use crate::journal::{Answered, Journal, answer};
+use crate::journal::Journal;
+use crate::orders::{
+    ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
+};
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
-const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 
 pub struct MacContext {
     pub node: String,
@@ -524,11 +525,6 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
     }
 }
 
-/// Orders running at once. A slow tool write holds one slot; `ping` and `node.remove` still run.
-const ORDER_SLOTS: usize = stream::ORDER_SLOTS;
-/// When JetStream sends an order again whose receipt or journal entry could not be stored.
-const RETRY_AFTER: Duration = Duration::from_secs(5);
-
 /// The orders this agent runs now, by id. It outlives one consumer pull, so a redelivery after a pull restart never
 /// runs an order a second time while the first run goes on.
 #[derive(Clone, Default)]
@@ -562,24 +558,66 @@ fn journal_dir(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("journal")
 }
 
-/// Everything a running order needs.
-struct Orders {
+/// Platform hooks for macOS orders on the shared [`OrderConsumer`].
+struct MacOrderHandler {
     client: async_nats::Client,
-    js: jetstream::Context,
-    prefix: String,
-    seal: Arc<SealKey>,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
     shutdown: Arc<Notify>,
-    journal: Journal,
     in_flight: InFlight,
-    ack_wait: Duration,
 }
 
-/// Pulls orders for this macOS node from JetStream and replies with durable receipts. Each order runs on its own task,
-/// at most [`ORDER_SLOTS`] at once, keeps its delivery alive with progress acknowledgements, and journals its result
-/// before the receipt goes out: a receipt that is not stored is sent again from the journal and the action never runs
-/// twice.
+impl OrderHandler for MacOrderHandler {
+    type Claim = Claim;
+    type After = ();
+
+    fn claim(&self, order_id: &str) -> Result<Self::Claim, ClaimBusy> {
+        self.in_flight.claim(order_id).ok_or(ClaimBusy::Running)
+    }
+
+    async fn execute<D: OrderDelivery>(
+        &self,
+        delivery: &D,
+        _claim: &Self::Claim,
+        _resuming: bool,
+        request: orbit_proto::ActionRequest,
+        ack_wait: Duration,
+    ) -> (ActionResult, Option<Self::After>) {
+        let ctx = Arc::clone(&self.ctx);
+        with_progress_ack(delivery, ack_wait, async move {
+            let kind = request.kind;
+            let params = request.params;
+            let result = tokio::task::spawn_blocking(move || dispatch_order(&ctx, &kind, &params))
+                .await
+                .unwrap_or_else(|_| ActionResult::failure(Uuid::nil(), "order task panicked"));
+            (result, None)
+        })
+        .await
+    }
+
+    async fn on_settled(
+        &self,
+        order: &Order,
+        result: &ActionResult,
+        fresh: bool,
+        _acked: bool,
+        _after: Option<Self::After>,
+    ) {
+        if fresh {
+            self.changed.notify_one();
+        }
+        // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
+        if should_stop_self(&order.kind, result) {
+            let _ = self.client.flush().await;
+            cleanup_and_stop(&self.ctx.state_dir);
+            self.shutdown.notify_one();
+        }
+    }
+}
+
+/// Pulls orders for this macOS node from JetStream on demand and replies with durable receipts.
+/// Shares admission, journaling, receipt publishing, and settlement with the Linux agent via
+/// [`OrderConsumer`].
 pub async fn run_orders(
     client: async_nats::Client,
     prefix: String,
@@ -590,163 +628,26 @@ pub async fn run_orders(
     in_flight: InFlight,
 ) -> anyhow::Result<()> {
     let js = jetstream::new(client.clone());
-    let consumer_name = stream::node_consumer(&ctx.node);
-    let orders_stream = stream::orders(&prefix);
-    let mut waited = false;
-    let mut consumer: jetstream::consumer::PullConsumer = loop {
-        match js
-            .get_consumer_from_stream(&consumer_name, &orders_stream)
-            .await
-        {
-            Ok(c) => break c,
-            Err(err) => {
-                if !waited {
-                    tracing::info!(%err, consumer = %consumer_name, "waiting for Gateway order consumer");
-                    waited = true;
-                }
-                tokio::time::sleep(CONSUMER_WAIT).await;
-            }
-        }
-    };
-    let ack_wait = consumer.info().await?.config.ack_wait;
     let journal = Journal::open(&journal_dir(&ctx.state_dir))?;
     match journal.prune() {
         Ok(0) => {}
         Ok(n) => tracing::info!(results = n, "pruned old journal results"),
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
-    let orders = Arc::new(Orders {
-        client,
-        js,
-        prefix,
-        seal,
-        ctx,
-        changed,
-        shutdown,
+    let consumer = Arc::new(OrderConsumer {
+        node: ctx.node.clone(),
         journal,
-        in_flight,
-        ack_wait,
+        seal,
+        receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.node.clone()),
+        handler: MacOrderHandler {
+            client,
+            ctx,
+            changed,
+            shutdown,
+            in_flight,
+        },
     });
-    let slots = Arc::new(tokio::sync::Semaphore::new(ORDER_SLOTS));
-    // One message per pull: an order is taken only when a slot can run it.
-    let mut messages = consumer
-        .stream()
-        .max_messages_per_batch(1)
-        .messages()
-        .await?;
-    loop {
-        let permit = Arc::clone(&slots).acquire_owned().await?;
-        let Some(next) = messages.next().await else {
-            break;
-        };
-        let message = next.map_err(|e| anyhow::anyhow!("pull macos orders: {e}"))?;
-        let orders = Arc::clone(&orders);
-        tokio::spawn(async move {
-            orders.handle(message).await;
-            drop(permit);
-        });
-    }
-    anyhow::bail!("macOS order stream ended")
-}
-
-impl Orders {
-    async fn handle(&self, message: jetstream::Message) {
-        let order: Order = match serde_json::from_slice(&message.payload) {
-            Ok(order) => order,
-            Err(err) => {
-                // Without an id no receipt can name the order; it would only come back.
-                tracing::warn!(%err, "unreadable order terminated");
-                settle_logged(&message, Verdict::Term, "").await;
-                return;
-            }
-        };
-        if !orbit_proto::is_order_id(&order.id) {
-            tracing::warn!(id = %order.id, "order with an invalid id terminated");
-            settle_logged(&message, Verdict::Term, &order.id).await;
-            return;
-        }
-        let Some(claim) = self.in_flight.claim(&order.id) else {
-            // The run in progress sends the receipt. This copy can come back to the journal.
-            tracing::info!(id = %order.id, kind = %order.kind, "order already running");
-            return;
-        };
-        let recall = match self.journal.recall(&order.id, &order.kind) {
-            Ok(recall) => recall,
-            Err(err) => {
-                tracing::error!(%err, id = %order.id, "journal recall failed");
-                settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
-                return;
-            }
-        };
-        let ctx = Arc::clone(&self.ctx);
-        let answered = answer(
-            &self.journal,
-            &self.ctx.node,
-            &self.seal,
-            &order,
-            recall,
-            |request| {
-                with_progress_ack(&message, self.ack_wait, async move {
-                    let kind = request.kind;
-                    let params = request.params;
-                    let result =
-                        tokio::task::spawn_blocking(move || dispatch_order(&ctx, &kind, &params))
-                            .await
-                            .unwrap_or_else(|_| {
-                                ActionResult::failure(Uuid::nil(), "order task panicked")
-                            });
-                    (result, None::<()>)
-                })
-            },
-        )
-        .await;
-        drop(claim);
-        let Some(Answered { result, fresh, .. }) = answered else {
-            settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
-            return;
-        };
-        let receipt = Receipt {
-            order: order.id.clone(),
-            result,
-        };
-        if !self.publish_receipt(&receipt, fresh).await {
-            tracing::warn!(id = %order.id, "receipt not stored; the order comes back and the journal answers it");
-            settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
-            return;
-        }
-        settle_logged(&message, Verdict::DoubleAck, &order.id).await;
-        if fresh {
-            self.changed.notify_one();
-        }
-        // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
-        if order.kind == action::NODE_REMOVE && receipt.result.ok {
-            let _ = self.client.flush().await;
-            cleanup_and_stop(&self.ctx.state_dir);
-            self.shutdown.notify_one();
-        }
-    }
-
-    /// Publishes the receipt and waits until JetStream stored it. Only the first answer to an order carries the order id
-    /// as its message id ([`receipt_headers`]).
-    async fn publish_receipt(&self, receipt: &Receipt, fresh: bool) -> bool {
-        let Ok(body) = serde_json::to_vec(receipt) else {
-            return false;
-        };
-        let subject = subject::receipts(&self.prefix, &self.ctx.node);
-        publish_stored(
-            &self.js,
-            subject,
-            receipt_headers(&receipt.order, fresh),
-            body,
-        )
-        .await
-    }
-}
-
-async fn settle_logged(message: &jetstream::Message, verdict: Verdict, order: &str) {
-    if let Err(err) = settle(message, verdict).await {
-        tracing::warn!(%err, ?verdict, id = %order, "order acknowledgement failed");
-    }
+    consumer.run(&js, &prefix).await
 }
 
 /// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
@@ -771,6 +672,10 @@ fn cleanup_and_stop(state_dir: &str) {
 
 #[cfg(test)]
 mod tests {
+    use orbit_proto::jetstream::receipt_headers;
+
+    use crate::journal::answer;
+
     use super::*;
 
     fn ctx() -> MacContext {

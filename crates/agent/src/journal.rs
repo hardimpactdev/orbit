@@ -58,13 +58,6 @@ pub struct Answered<T> {
     /// The action ran for this delivery: the receipt is its first answer and may carry the order id as its message id.
     pub fresh: bool,
     /// Work the action left for after its receipt, such as the agent Tool's swap on Linux.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "only the Linux agent leaves work for after the receipt"
-        )
-    )]
     pub after: Option<T>,
 }
 

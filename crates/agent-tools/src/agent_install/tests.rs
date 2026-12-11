@@ -422,3 +422,20 @@ fn the_sweep_removes_only_orphaned_plans() {
     assert!(plan_path(&b.node.state, fresh.id).exists());
     assert!(record.exists(), "the sweep touched the install record");
 }
+
+#[test]
+fn active_swap_guard_blocks_concurrent_swap_until_released_or_abandoned() {
+    let _busy = BUSY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let b = Box_::new();
+    let first = plan_for(&b, "v2");
+    let other_id = Uuid::new_v4();
+    *active_swap() = Some(first.id);
+    // Releasing a different id does not clear the active swap.
+    release_swap(other_id);
+    assert_eq!(*active_swap(), Some(first.id));
+    // Abandoning the active swap clears it.
+    abandon(&b.node, &first, "tool.agent_swap_start_failed", "failed");
+    assert_eq!(*active_swap(), None);
+}

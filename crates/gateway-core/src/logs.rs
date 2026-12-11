@@ -123,7 +123,7 @@ pub async fn follow(
 ) -> Result<Response, ApiError> {
     let id = stream_id();
     let subject = orbit_proto::subject::log_stream(&state.subject_prefix, node, &id);
-    // Subscribed before the agent hears of the stream, so its first lines are not missed.
+    // Subscribed and flushed before the agent hears of the stream, so its first lines are not missed.
     let mut frames = state.nats.subscribe(subject).await.map_err(|e| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -131,6 +131,25 @@ pub async fn follow(
             format!("NATS: {e}"),
         )
     })?;
+    let flush_nats = {
+        #[cfg(any(test, feature = "test-fixtures"))]
+        {
+            state.bus.agent().is_none()
+        }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            true
+        }
+    };
+    if flush_nats {
+        state.nats.flush().await.map_err(|e| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "node.unavailable",
+                format!("NATS: {e}"),
+            )
+        })?;
+    }
     state.log_streams.add(
         node,
         &id,
