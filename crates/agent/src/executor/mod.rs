@@ -13,7 +13,7 @@ mod database;
 pub mod firewall;
 pub(crate) mod instance;
 mod instance_lock;
-pub mod journal;
+pub(crate) use crate::journal;
 pub mod logs;
 mod metrics;
 pub mod node_remove;

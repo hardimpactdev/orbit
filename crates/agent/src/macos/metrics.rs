@@ -97,6 +97,12 @@ pub(super) fn remove(params: &Value) -> Result<Value, ActionError> {
     Ok(json!({}))
 }
 
+/// Stops and removes the Orbit-managed exporter job, if any. `node.remove` runs it before the agent stops.
+pub(super) fn teardown() -> Result<(), ActionError> {
+    let _guard = EXPORTER.lock().expect("metrics exporter lock poisoned");
+    Service::local()?.remove()
+}
+
 fn invalid(error: impl std::fmt::Display) -> ActionError {
     ActionError::coded("validation.failed", error)
 }

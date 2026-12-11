@@ -1727,6 +1727,41 @@ pub fn install_tool(
     }
 }
 
+/// Installs `package` at exactly `version` with a manager that pins versions
+/// ([`orbit_proto::tool_pins::macos_pins_exact_version`]), moving an installed copy to that version.
+pub fn install_tool_version(
+    primary_user: Option<&str>,
+    manager: &str,
+    package: &str,
+    version: &str,
+) -> Result<String, String> {
+    if !orbit_proto::tool_pins::valid_exact_version(version) {
+        return Err(format!("invalid exact version: {version}"));
+    }
+    let args = pinned_install_args(manager, package, version)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_output(user_command(primary_user, manager, &args)?)
+}
+
+/// The arguments that install `package@version` globally with `manager`.
+fn pinned_install_args(manager: &str, package: &str, version: &str) -> Result<Vec<String>, String> {
+    let valid = match manager {
+        "bun" => valid_bun_package(package),
+        "vp" | "pnpm" | "npm" => valid_npm_package(package),
+        other => {
+            return Err(format!(
+                "{other} does not install an exact version on macOS"
+            ));
+        }
+    };
+    if !valid {
+        return Err(format!("invalid {manager} package: {package}"));
+    }
+    let spec = format!("{package}@{version}");
+    let verb = if manager == "npm" { "install" } else { "add" };
+    Ok(vec![verb.into(), "-g".into(), spec])
+}
+
 pub fn remove_tool(
     primary_user: Option<&str>,
     manager: &str,
@@ -1892,6 +1927,23 @@ pub fn local_hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_installs_name_the_exact_version() {
+        assert_eq!(
+            pinned_install_args("npm", "@scope/tool", "1.2.3").unwrap(),
+            ["install", "-g", "@scope/tool@1.2.3"]
+        );
+        for manager in ["pnpm", "bun", "vp"] {
+            assert_eq!(
+                pinned_install_args(manager, "tool", "2.0.0-beta.1").unwrap(),
+                ["add", "-g", "tool@2.0.0-beta.1"]
+            );
+        }
+        assert!(pinned_install_args("brew", "jq", "1.7").is_err());
+        assert!(pinned_install_args("npm", "../evil", "1.0.0").is_err());
+        assert!(install_tool_version(None, "npm", "tool", "^1").is_err());
+    }
 
     #[test]
     fn privileged_commands_require_an_unprivileged_account() {

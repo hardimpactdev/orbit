@@ -2,8 +2,9 @@
 //! pulls this node's orders from its durable consumer, runs each whole action, publishes the
 //! receipt and acknowledges the order only after JetStream stored the receipt. An order that is
 //! never acknowledged comes back after the consumer's acknowledgement wait, and the journal answers
-//! it. While an action runs the agent sends progress acknowledgements, so a long step is never
-//! sent again while it still runs. An order that arrives again while the agent still runs it (the
+//! it. A `database.write` the journal saw start but not end is never run again: it fails as
+//! `database.write_outcome_unknown` ([`crate::journal::at_most_once`]). While an action runs the
+//! agent sends progress acknowledgements, so a long step is never sent again while it still runs. An order that arrives again while the agent still runs it (the
 //! Gateway resent it after a restart) is left for the run in progress, which sends the receipt. An
 //! order to a node that is down waits in the stream until its agent pulls it, unless it expired
 //! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
@@ -21,10 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
-use chrono::Utc;
 use futures::StreamExt as _;
 use orbit_agent_tools::agent_install;
 use orbit_incus::OutputCancel;
+use orbit_proto::jetstream::{publish_stored, receipt_headers, with_progress_ack};
 use orbit_proto::seal::SealKey;
 use orbit_proto::{
     ActionRequest, ActionResult, Order, Progress, Receipt, action, rpc, stream, subject,
@@ -33,13 +34,10 @@ use uuid::Uuid;
 
 use super::{
     Context, cancellation, dispatch,
-    journal::{Entry, Journal},
+    journal::{Answered, Journal, Recall, answer},
     node_remove, progress,
 };
 
-/// How often a running action tells JetStream it still works on the order, at most: a third of the consumer's
-/// acknowledgement wait when that is shorter ([`progress_every`]).
-const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// How long the agent waits before it looks for its consumer again; the Gateway makes it.
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
 /// Orders running at once.
@@ -53,15 +51,6 @@ const SWAP_RESTART_WAIT: Duration = Duration::from_secs(60);
 
 /// Runs one opened order: [`dispatch`] in the agent, a stand-in in tests.
 pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
-
-/// The progress acknowledgement interval for a consumer whose acknowledgement wait is `ack_wait`: [`PROGRESS_EVERY`],
-/// or a third of `ack_wait` when that is shorter, so two acknowledgements may be lost before JetStream sends the
-/// order again.
-fn progress_every(ack_wait: Duration) -> Duration {
-    (ack_wait / 3)
-        .min(PROGRESS_EVERY)
-        .max(Duration::from_millis(100))
-}
 
 /// Where this node reads orders and writes receipts.
 #[derive(Clone)]
@@ -222,8 +211,8 @@ pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Re
         }
     };
     let mut consumer = consumer;
-    let alive = progress_every(consumer.info().await?.config.ack_wait);
-    tracing::info!(consumer = %consumer_name, ?alive, "pulling orders");
+    let ack_wait = consumer.info().await?.config.ack_wait;
+    tracing::info!(consumer = %consumer_name, ?ack_wait, "pulling orders");
     let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
     // One message per pull: an order is taken only when a slot can run it.
     let mut messages = consumer
@@ -239,7 +228,7 @@ pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Re
         let message = message.map_err(|e| anyhow::anyhow!("pull orders: {e}"))?;
         let (bus, js, ctx) = (bus.clone(), js.clone(), Arc::clone(&ctx));
         tokio::spawn(async move {
-            handle(&bus, &js, &ctx, message, runner, alive).await;
+            handle(&bus, &js, &ctx, message, runner, ack_wait).await;
             drop(permit);
         });
     }
@@ -252,7 +241,7 @@ async fn handle(
     ctx: &Arc<Context>,
     message: jetstream::Message,
     runner: Runner,
-    alive: Duration,
+    ack_wait: Duration,
 ) {
     let order: Order = match serde_json::from_slice(&message.payload) {
         Ok(order) => order,
@@ -282,51 +271,31 @@ async fn handle(
             return;
         }
     };
-    let stored = bus.journal.get(&order.id);
-    active.resuming = stored.is_some();
-    let (result, fresh, swap) = if let Some(result) =
-        stored.and_then(|entry| journal_answer(&order, entry))
-    {
-        (result, false, None)
-    } else if Utc::now() > order.expires_at {
-        tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
-        let refused = ActionResult::failure(Uuid::nil(), "order expired before the node ran it");
-        (refused, false, None)
-    } else {
-        match order.open(&bus.node, &bus.seal) {
-            Err(err) => {
-                // Sealed to another key, or lifted from another order: nothing runs.
-                tracing::warn!(id = %order.id, kind = %order.kind, %err, "order refused: its params do not open");
-                let refused = ActionResult::failure(
-                    Uuid::nil(),
-                    format!("{err}: the order's params do not open with this node's seal key"),
-                );
-                (refused, false, None)
-            }
-            Ok(params) => {
-                if !active.resuming
-                    && let Err(err) = bus.journal.start(&order.id, &order.kind)
-                {
-                    tracing::error!(%err, id = %order.id, "could not journal order start");
-                    return;
-                }
-                tracing::info!(id = %order.id, kind = %order.kind, "order");
-                let request = ActionRequest {
-                    id: Uuid::new_v4(),
-                    kind: order.kind.clone(),
-                    params,
-                };
-                let (result, swap) =
-                    execute(bus, ctx, &message, request, runner, alive, &active).await;
-                let stored = bus.journal.put(&order.id, &order.kind, &result);
-                if let Err(err) = stored {
-                    // Without the journal a resend would run the action again; leave the order unacknowledged.
-                    tracing::error!(%err, id = %order.id, "journal write failed");
-                    return;
-                }
-                (result, true, swap)
-            }
+    let recall = match bus.journal.recall(&order.id, &order.kind) {
+        Ok(recall) => recall,
+        Err(err) => {
+            // Without the journal an interrupted write could run twice; leave the order unacknowledged.
+            tracing::error!(%err, id = %order.id, "journal write failed");
+            return;
         }
+    };
+    active.resuming = recall == Recall::Resume;
+    let answered = answer(
+        &bus.journal,
+        &bus.node,
+        &bus.seal,
+        &order,
+        recall,
+        |request| execute(bus, ctx, &message, request, runner, ack_wait, &active),
+    )
+    .await;
+    let Some(Answered {
+        result,
+        fresh,
+        after: swap,
+    }) = answered
+    else {
+        return;
     };
     drop(active);
     let receipt = Receipt {
@@ -357,25 +326,6 @@ async fn handle(
 
 fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
     kind == action::NODE_REMOVE && result.ok
-}
-
-/// The answer to an order the journal holds a result for: that result when the journal ran the same kind under the id;
-/// otherwise a refusal, so an id reused for another action never gets that action's result and nothing runs.
-fn journal_answer(order: &Order, stored: Entry) -> Option<ActionResult> {
-    if stored.kind == order.kind {
-        if stored.result.is_some() {
-            tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
-        }
-        return stored.result;
-    }
-    tracing::warn!(id = %order.id, kind = %order.kind, ran = %stored.kind, "order refused: its id ran as another kind");
-    Some(ActionResult::failure(
-        Uuid::nil(),
-        format!(
-            "order {} already ran as {}; refused as {}",
-            order.id, stored.kind, order.kind
-        ),
-    ))
 }
 
 /// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
@@ -413,7 +363,7 @@ async fn execute(
     message: &jetstream::Message,
     req: ActionRequest,
     runner: Runner,
-    every: Duration,
+    ack_wait: Duration,
     active: &RunningOrder<'_>,
 ) -> (ActionResult, Option<agent_install::swap::Plan>) {
     let ctx = Arc::clone(ctx);
@@ -435,33 +385,29 @@ async fn execute(
         (runner(&ctx, &req), agent_install::take_pending())
     });
     let subject = subject::progress(&bus.prefix, &bus.node);
-    let mut alive = tokio::time::interval(every);
-    alive.tick().await;
-    loop {
-        tokio::select! {
-            done = &mut work => {
-                // Phases reported just before the end still go out, in order.
-                while let Ok(p) = phases.try_recv() {
-                    publish_progress(bus, &subject, &p).await;
+    let forward = async {
+        loop {
+            tokio::select! {
+                done = &mut work => {
+                    // Phases reported just before the end still go out, in order.
+                    while let Ok(p) = phases.try_recv() {
+                        publish_progress(bus, &subject, &p).await;
+                    }
+                    return done.unwrap_or_else(|err| {
+                        (
+                            ActionResult::failure(
+                                Uuid::nil(),
+                                orbit_redact::redact_credentials(&format!("action panicked: {err}")),
+                            ),
+                            None,
+                        )
+                    });
                 }
-                return done.unwrap_or_else(|err| {
-                    (
-                        ActionResult::failure(
-                            Uuid::nil(),
-                            orbit_redact::redact_credentials(&format!("action panicked: {err}")),
-                        ),
-                        None,
-                    )
-                });
-            }
-            Some(p) = phases.recv() => publish_progress(bus, &subject, &p).await,
-            _ = alive.tick() => {
-                if let Err(err) = message.ack_with(AckKind::Progress).await {
-                    tracing::warn!(%err, id = %active.order, "progress ack failed");
-                }
+                Some(p) = phases.recv() => publish_progress(bus, &subject, &p).await,
             }
         }
-    }
+    };
+    with_progress_ack(message, ack_wait, forward).await
 }
 
 /// Sends one phase report. Plain NATS: a lost report changes nothing, the receipt names every phase.
@@ -487,31 +433,14 @@ async fn publish_receipt(
         return false;
     };
     let subject = subject::receipts(&bus.prefix, &bus.node);
-    let published = if fresh {
-        let mut headers = async_nats::HeaderMap::new();
-        headers.insert("Nats-Msg-Id", receipt.order.as_str());
-        js.publish_with_headers(subject, headers, body.into()).await
-    } else {
-        js.publish(subject, body.into()).await
-    };
-    match published {
-        Ok(ack) => ack.await.is_ok(),
-        Err(_) => false,
-    }
+    publish_stored(js, subject, receipt_headers(&receipt.order, fresh), body).await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use chrono::Utc;
 
-    #[test]
-    fn progress_beats_well_inside_the_acknowledgement_wait() {
-        assert_eq!(progress_every(Duration::from_secs(30)), PROGRESS_EVERY);
-        assert_eq!(
-            progress_every(Duration::from_millis(1500)),
-            Duration::from_millis(500)
-        );
-    }
+    use super::*;
 
     /// A `nats-server -js` from `ORBIT_TEST_NATS_SERVER` on a port of its own choosing, stopped when dropped.
     struct Nats {
@@ -766,39 +695,6 @@ mod tests {
             rpc::CancelOrderReply::Finished
         );
         assert_eq!(journal.get("op.1").unwrap().result, Some(result));
-    }
-
-    #[test]
-    fn a_journal_hit_answers_only_an_order_of_the_same_kind() {
-        let key = SealKey::generate();
-        let order = |kind: &str| {
-            Order::sealed(
-                "op.instance.destroy.0".into(),
-                kind.into(),
-                "n",
-                &serde_json::json!({}),
-                Utc::now() + chrono::TimeDelta::minutes(1),
-                &key.public(),
-            )
-            .unwrap()
-        };
-        let ran = ActionResult::success(Uuid::nil(), serde_json::json!({"destroyed": true}));
-        let stored = Entry {
-            kind: action::INSTANCE_DESTROY.into(),
-            result: Some(ran.clone()),
-        };
-        assert_eq!(
-            journal_answer(&order(action::INSTANCE_DESTROY), stored.clone()),
-            Some(ran)
-        );
-        let refused = journal_answer(&order(action::ROUTE_CADDY_CONVERGE), stored).unwrap();
-        assert!(!refused.ok);
-        assert_eq!(
-            refused.error.as_deref(),
-            Some(
-                "order op.instance.destroy.0 already ran as instance.destroy; refused as route.caddy_converge"
-            )
-        );
     }
 
     #[test]

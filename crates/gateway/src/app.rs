@@ -9,6 +9,7 @@ use laravel::config::{
     database::{ConnectionConfig, SqliteOptions},
 };
 use laravel::foundation::{ApplicationBuilder, StartupError};
+use orbit_gateway_core::ready::{self, ReadySubscribers};
 use orbit_gateway_core::state::GitHubWebhookSignal;
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
@@ -195,60 +196,58 @@ pub fn serve(
             }
             let state = app.resolve::<AppState>().await?;
             let release = app.resolve::<crate::gateway_release::Service>().await?;
-            // Agents can request a snapshot as soon as the auth callout admits them.
+            // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
+            // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
+            let mut ready = ReadySubscribers::new(&state.nats);
+            // Served after Operation recovery; subscribed now so their subjects already have responders.
+            let mut recovered = ReadySubscribers::new(&state.nats);
             let requests = crate::websocket_apps::start(&state)
                 .await
                 .map_err(|err| laravel::Error::msg(format!("websocket registry: {err:#}")))?;
             crate::websocket_apps::sync(&state).await.map_err(|err| {
                 laravel::Error::msg(format!("publish websocket registry: {err:#}"))
             })?;
-            let websocket = (*state).clone();
-            laravel::task::spawn(async move {
-                crate::websocket_apps::serve(websocket, requests).await;
-                tracing::error!("websocket snapshot subscription ended");
-                std::process::exit(1);
-            });
+            ready.listen(
+                "websocket snapshots",
+                crate::websocket_apps::serve((*state).clone(), requests),
+            );
             let requests = crate::conn_relay::start(&state)
                 .await
                 .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
-            laravel::task::spawn(crate::conn_relay::serve(requests));
+            ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
             let managed_requests = crate::managed::start(&state)
                 .await
                 .map_err(|error| laravel::Error::msg(format!("managed inventory: {error:#}")))?;
-            laravel::task::spawn(crate::managed::serve(managed_requests));
-            let callout = (*state).clone();
-            laravel::task::spawn(async move {
-                // Without the callout no agent can connect; systemd restarts the Gateway.
-                if let Err(err) = crate::nats_auth::run(callout).await {
-                    tracing::error!(%err, "NATS auth callout ended");
-                }
-                std::process::exit(1);
-            });
-            let relay = (*state).clone();
-            laravel::task::spawn(async move {
-                // The relay serves node object reads and GitHub credentials. Systemd restarts the Gateway if it ends.
-                if let Err(err) =
-                    crate::objects::serve_node_requests(relay, |api, node, request| {
+            ready.listen("managed inventory", crate::managed::serve(managed_requests));
+            // The relay serves node object reads and GitHub credentials.
+            let node_requests = crate::objects::node_requests(&state.nats, &state.subject_prefix)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("node relay: {error:#}")))?;
+            ready.listen(
+                "node relay",
+                crate::objects::serve_node_requests(
+                    (*state).clone(),
+                    |api, node, request| {
                         Box::pin(crate::github::credentials::answer(api, node, request))
-                    })
-                    .await
-                {
-                    tracing::error!(%err, "node relay ended");
-                }
-                std::process::exit(1);
-            });
+                    },
+                    node_requests,
+                ),
+            );
             let pulls = crate::realtime::replay::start(&state)
                 .await
                 .map_err(|error| laravel::Error::msg(format!("NATS event replay: {error:#}")))?;
-            laravel::task::spawn(crate::realtime::replay::serve((*state).clone(), pulls));
+            ready.listen(
+                "event replay",
+                crate::realtime::replay::serve((*state).clone(), pulls),
+            );
             let receipts = state
                 .bus
                 .setup()
                 .await
                 .map_err(|err| laravel::Error::msg(format!("NATS JetStream: {err:#}")))?;
             let router = (*state).clone();
-            laravel::task::spawn(async move {
-                // Without receipts no Operation can finish; systemd restarts the Gateway.
+            // Without receipts no Operation can finish.
+            ready.listen("receipt consumer", async move {
                 let running = |order: String| async move {
                     let Some(op) = order.split('.').next().and_then(|id| id.parse().ok()) else {
                         return false;
@@ -258,11 +257,40 @@ pub fn serve(
                         Ok(Some(op)) if op.status == crate::db::Status::Running
                     )
                 };
-                if let Err(err) = router.bus.route_receipts(receipts, running).await {
-                    tracing::error!(%err, "receipt consumer ended");
-                }
-                std::process::exit(1);
+                router.bus.route_receipts(receipts, running).await
             });
+            // Without it no Schedule run is recorded.
+            let runs = crate::schedule_runs::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("Schedule run listener: {err:#}")))?;
+            recovered.listen("Schedule run listener", crate::schedule_runs::serve(runs));
+            let notices = crate::power_notices::subscribe(&state)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("power notice listener: {err:#}")))?;
+            recovered.listen(
+                "power notice listener",
+                crate::power_notices::serve((*state).clone(), notices),
+            );
+            // Made now; read once the extensions reconciled their interrupted Operations.
+            let observations = crate::conn_relay::start_observations(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Conn observations: {error:#}")))?;
+            recovered.listen(
+                "Conn observation consumer",
+                crate::conn_relay::serve_observations(observations),
+            );
+            ready
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
+            // Opened last: without the callout no agent can connect.
+            let callout = crate::nats_auth::subscribe(&state.nats)
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS auth callout: {err:#}")))?;
+            laravel::task::spawn(ready::supervise(
+                "NATS auth callout",
+                crate::nats_auth::serve((*state).clone(), callout),
+            ));
             // Presence and node state first: the view is seeded from the KV buckets before a resumed job or a request
             // reads it, so every node that is online counts as online from the start.
             presence::start(&state)
@@ -287,30 +315,12 @@ pub fn serve(
                 crate::extensions::reconcile_runtime(extension.slug()).await;
             }
             crate::extensions::schedule::start()?;
-            let conn = (*state).clone();
-            laravel::task::spawn(async move {
-                if let Err(error) = crate::conn_relay::observations(&conn).await {
-                    tracing::error!(%error, "Conn observation consumer ended");
-                }
-                std::process::exit(1);
-            });
+            recovered
+                .start()
+                .await
+                .map_err(|err| laravel::Error::msg(format!("NATS listeners: {err:#}")))?;
             // Node intermediates renew before they run out, converge or not; a lost timer loses only renewals.
             laravel::task::spawn(crate::pki::renewal::run((*state).clone()));
-            let runs = (*state).clone();
-            laravel::task::spawn(async move {
-                // Without it no Schedule run is recorded; systemd restarts the Gateway.
-                if let Err(err) = crate::schedule_runs::run(runs).await {
-                    tracing::error!(%err, "Schedule run listener ended");
-                }
-                std::process::exit(1);
-            });
-            let notices = (*state).clone();
-            laravel::task::spawn(async move {
-                if let Err(err) = crate::power_notices::run(notices).await {
-                    tracing::error!(%err, "power notice listener ended");
-                }
-                std::process::exit(1);
-            });
             let progress = (*state).clone();
             laravel::task::spawn(async move {
                 // Phase reports only add detail; a lost listener loses no Operation.

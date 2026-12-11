@@ -40,6 +40,7 @@ pub mod pki;
 pub mod power_notices;
 pub mod presence;
 pub mod presets;
+pub mod ready;
 pub mod realtime;
 pub mod redact;
 pub mod release_alerts;

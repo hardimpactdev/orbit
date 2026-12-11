@@ -14,12 +14,17 @@ use crate::{
 };
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let sub = subscribe(&state).await?;
-    receive(sub).await;
+    serve(subscribe(&state).await?).await
+}
+
+/// Answers Schedule run reports on a subscription [`subscribe`] made, until it ends.
+pub async fn serve(requests: NodeRequests) -> anyhow::Result<()> {
+    receive(requests).await;
     anyhow::bail!("Schedule run subscription ended")
 }
 
-async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
+/// Subscribes to every node's Schedule run reports and flushes the subscription.
+pub async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
     let sub = NodeRequests::subscribe(
         &state.nats,
         subject::schedule_runs_all(&state.subject_prefix),

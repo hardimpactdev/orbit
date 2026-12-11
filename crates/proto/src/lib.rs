@@ -32,6 +32,7 @@ pub mod health_check;
 pub mod instance;
 pub mod instance_check;
 pub mod instance_publish;
+pub mod jetstream;
 pub mod kv;
 pub mod maintenance;
 pub mod managed;
@@ -45,6 +46,7 @@ pub mod runtimes;
 pub mod seal;
 pub mod state;
 pub mod storage;
+pub mod tool_pins;
 pub mod version;
 pub mod websocket_apps;
 

@@ -281,11 +281,15 @@ async fn drop_object(store: &ObjectStore, name: &str) {
     }
 }
 
-/// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials.
-pub async fn serve_node_requests(state: AppState, credentials: Credentials) -> anyhow::Result<()> {
-    let requests = node_requests(&state.nats, &state.subject_prefix).await?;
+/// The node's publish-scoped Core NATS relay for object chunks and GitHub credentials, on the subscription
+/// [`node_requests`] made.
+pub async fn serve_node_requests(
+    state: AppState,
+    credentials: Credentials,
+    requests: NodeRequests,
+) -> anyhow::Result<()> {
     relay(
-        state.nats,
+        state.nats.clone(),
         &state.subject_prefix,
         Some((&state.github_api, credentials)),
         requests,

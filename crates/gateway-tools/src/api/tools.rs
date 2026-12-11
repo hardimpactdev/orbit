@@ -20,6 +20,7 @@ use laravel::container::Inject;
 use orbit_proto::{
     action,
     state::{NodeState, PROTECTED, ROLE_OWNED},
+    tool_pins,
     version::{Constraint, normalize_debian},
 };
 use serde::{Deserialize, Deserializer};
@@ -335,6 +336,24 @@ fn check_pin(
             }
             if desired_version.is_some_and(|v| !valid_apt_version(v)) {
                 return Err(invalid("tool.package_invalid", "desired_version"));
+            }
+            if manager != "apt"
+                && let Some(version) = desired_version
+            {
+                if !tool_pins::macos_pins_exact_version(manager) {
+                    return Err(invalid(
+                        "tool.package_invalid",
+                        format!(
+                            "desired_version: {manager} does not install an exact version on macOS; pin npm, pnpm, bun or vp packages only"
+                        ),
+                    ));
+                }
+                if !tool_pins::valid_exact_version(version) {
+                    return Err(invalid(
+                        "tool.package_invalid",
+                        "desired_version must be an exact version: 1 to 64 letters, digits, ., _, + or -, starting with a letter or digit",
+                    ));
+                }
             }
             Ok(())
         }

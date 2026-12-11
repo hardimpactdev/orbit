@@ -1,24 +1,28 @@
 //! macOS NATS RPC responder (`orbit_proto::rpc::serve`) and JetStream order consumer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_nats::jetstream::{self, AckKind};
+use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
+use orbit_proto::jetstream::{Verdict, publish_stored, receipt_headers, settle, with_progress_ack};
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
 use orbit_proto::seal::SealKey;
 use orbit_proto::state::NodeState;
-use orbit_proto::{ActionError, ActionResult, Order, Receipt, action, stream, subject};
+use orbit_proto::{ActionError, ActionResult, Order, Receipt, action, stream, subject, tool_pins};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::wireguard::WireGuardManager;
 use super::{config, host, metrics};
 use crate::credentials;
+use crate::journal::{Answered, Journal, answer};
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
 const CONSUMER_WAIT: Duration = Duration::from_secs(2);
@@ -232,12 +236,32 @@ struct ToolOrderParams {
     id: Option<i64>,
     manager: String,
     package: String,
+    /// An exact version to install, for a manager that pins ([`tool_pins::macos_pins_exact_version`]).
+    #[serde(default)]
+    desired_version: Option<String>,
+    /// Whether Orbit installed or adopted the package. An older Gateway leaves it out for the Tools it owns.
+    #[serde(default = "owned_when_unset")]
+    package_owned: bool,
+}
+
+fn owned_when_unset() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
 struct ConvergeParams {
     #[serde(default)]
     tools: Vec<ToolOrderParams>,
+}
+
+/// One package manager write at a time: Homebrew and the registry managers hold their own locks, and a concurrent write
+/// would fail on them. Other orders, such as `ping` and `node.remove`, run beside a long write.
+static TOOL_WRITES: Mutex<()> = Mutex::new(());
+
+fn tool_writes() -> std::sync::MutexGuard<'static, ()> {
+    TOOL_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn supported_macos_manager(manager: &str) -> bool {
@@ -247,30 +271,84 @@ fn supported_macos_manager(manager: &str) -> bool {
     )
 }
 
+fn unsupported_manager(manager: &str) -> ActionError {
+    ActionError::coded(
+        "node.unsupported_platform",
+        format!("unsupported macOS tool manager: {manager}"),
+    )
+}
+
+/// The pinned version of a write, checked before anything runs.
+fn checked_pin(p: &ToolOrderParams) -> Result<Option<&str>, ActionError> {
+    let Some(version) = p.desired_version.as_deref() else {
+        return Ok(None);
+    };
+    if !tool_pins::macos_pins_exact_version(&p.manager) {
+        return Err(ActionError::coded(
+            "validation.failed",
+            format!(
+                "{} does not install an exact version on macOS; desired_version {version} is refused",
+                p.manager
+            ),
+        ));
+    }
+    if !tool_pins::valid_exact_version(version) {
+        return Err(ActionError::coded(
+            "validation.failed",
+            format!("desired_version {version} is not an exact version"),
+        ));
+    }
+    Ok(Some(version))
+}
+
+/// The outcome of a write from the versions before and after it. A pinned write must leave exactly the pin.
+fn write_outcome(
+    package: &str,
+    pin: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<&'static str, ActionError> {
+    if let Some(pin) = pin
+        && after != Some(pin)
+    {
+        return Err(ActionError::coded(
+            "tool.installed_version_mismatch",
+            format!(
+                "{package} is {} after the write, not the pinned {pin}",
+                after.unwrap_or("not installed")
+            ),
+        ));
+    }
+    Ok(if before.is_some() && before == after {
+        "unchanged"
+    } else {
+        "applied"
+    })
+}
+
 fn apply_tool_write(
     primary_user: Option<&str>,
     p: &ToolOrderParams,
     update: bool,
 ) -> Result<Value, ActionError> {
     if !supported_macos_manager(&p.manager) {
-        return Err(ActionError::coded(
-            "node.unsupported_platform",
-            format!("unsupported macOS tool manager: {}", p.manager),
-        ));
+        return Err(unsupported_manager(&p.manager));
     }
+    let pin = checked_pin(p)?;
+    let _writes = tool_writes();
     let before = host::installed_tool_version(primary_user, &p.manager, &p.package);
-    let res = if update || before.is_some() {
-        host::upgrade_tool(primary_user, &p.manager, &p.package)
-    } else {
-        host::install_tool(primary_user, &p.manager, &p.package)
+    let res = match pin {
+        // Already at the pin: nothing to write.
+        Some(version) if before.as_deref() == Some(version) => Ok(String::new()),
+        Some(version) => host::install_tool_version(primary_user, &p.manager, &p.package, version),
+        None if update || before.is_some() => {
+            host::upgrade_tool(primary_user, &p.manager, &p.package)
+        }
+        None => host::install_tool(primary_user, &p.manager, &p.package),
     };
     res.map_err(|err| ActionError::coded("tool.manager_failed", err))?;
     let after = host::installed_tool_version(primary_user, &p.manager, &p.package);
-    let outcome = if before.is_some() && before == after {
-        "unchanged"
-    } else {
-        "applied"
-    };
+    let outcome = write_outcome(&p.package, pin, before.as_deref(), after.as_deref())?;
     let mut out = json!({
         "status": "installed",
         "outcome": outcome,
@@ -282,6 +360,31 @@ fn apply_tool_write(
         out["id"] = json!(id);
     }
     Ok(out)
+}
+
+/// Removes a Tool. A package Orbit does not own (`package_owned: false`) is only released: the user's software stays.
+fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value, ActionError> {
+    if !supported_macos_manager(&p.manager) {
+        return Err(unsupported_manager(&p.manager));
+    }
+    if !p.package_owned {
+        return Ok(json!({
+            "status": "removed",
+            "outcome": "record_only",
+            "package_removed": false,
+            "manager": p.manager,
+            "package": p.package,
+        }));
+    }
+    let _writes = tool_writes();
+    host::remove_tool(primary_user, &p.manager, &p.package)
+        .map_err(|err| ActionError::coded("tool.manager_failed", err))?;
+    Ok(json!({
+        "status": "removed",
+        "package_removed": true,
+        "manager": p.manager,
+        "package": p.package,
+    }))
 }
 
 pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
@@ -352,27 +455,10 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
             ),
         },
         action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => {
-                if !supported_macos_manager(&p.manager) {
-                    return ActionResult::failure(
-                        run_id,
-                        ActionError::coded(
-                            "node.unsupported_platform",
-                            format!("unsupported macOS tool manager: {}", p.manager),
-                        ),
-                    );
-                }
-                match host::remove_tool(ctx.primary_user.as_deref(), &p.manager, &p.package) {
-                    Ok(_) => ActionResult::success(
-                        run_id,
-                        json!({"status": "removed", "manager": p.manager, "package": p.package}),
-                    ),
-                    Err(err) => ActionResult::failure(
-                        run_id,
-                        ActionError::coded("tool.manager_failed", err),
-                    ),
-                }
-            }
+            Ok(p) => match remove_tool(ctx.primary_user.as_deref(), &p) {
+                Ok(out) => ActionResult::success(run_id, out),
+                Err(err) => ActionResult::failure(run_id, err),
+            },
             Err(err) => ActionResult::failure(
                 run_id,
                 ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
@@ -438,7 +524,62 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
     }
 }
 
-/// Pulls orders for this macOS node from JetStream and replies with durable receipts.
+/// Orders running at once. A slow tool write holds one slot; `ping` and `node.remove` still run.
+const ORDER_SLOTS: usize = stream::ORDER_SLOTS;
+/// When JetStream sends an order again whose receipt or journal entry could not be stored.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// The orders this agent runs now, by id. It outlives one consumer pull, so a redelivery after a pull restart never
+/// runs an order a second time while the first run goes on.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<Mutex<HashSet<String>>>);
+
+impl InFlight {
+    fn claim(&self, order: &str) -> Option<Claim> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(order.to_owned())
+            .then(|| Claim(self.clone(), order.to_owned()))
+    }
+}
+
+/// An order this agent runs. Dropping it releases the id.
+struct Claim(InFlight, String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        (self.0)
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
+/// The results journal folder in the agent's state folder.
+fn journal_dir(state_dir: &str) -> PathBuf {
+    Path::new(state_dir).join("journal")
+}
+
+/// Everything a running order needs.
+struct Orders {
+    client: async_nats::Client,
+    js: jetstream::Context,
+    prefix: String,
+    seal: Arc<SealKey>,
+    ctx: Arc<MacContext>,
+    changed: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    journal: Journal,
+    in_flight: InFlight,
+    ack_wait: Duration,
+}
+
+/// Pulls orders for this macOS node from JetStream and replies with durable receipts. Each order runs on its own task,
+/// at most [`ORDER_SLOTS`] at once, keeps its delivery alive with progress acknowledgements, and journals its result
+/// before the receipt goes out: a receipt that is not stored is sent again from the journal and the action never runs
+/// twice.
 pub async fn run_orders(
     client: async_nats::Client,
     prefix: String,
@@ -446,12 +587,13 @@ pub async fn run_orders(
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
     shutdown: Arc<Notify>,
+    in_flight: InFlight,
 ) -> anyhow::Result<()> {
     let js = jetstream::new(client.clone());
     let consumer_name = stream::node_consumer(&ctx.node);
     let orders_stream = stream::orders(&prefix);
     let mut waited = false;
-    let consumer: jetstream::consumer::PullConsumer = loop {
+    let mut consumer: jetstream::consumer::PullConsumer = loop {
         match js
             .get_consumer_from_stream(&consumer_name, &orders_stream)
             .await
@@ -466,90 +608,321 @@ pub async fn run_orders(
             }
         }
     };
+    let ack_wait = consumer.info().await?.config.ack_wait;
+    let journal = Journal::open(&journal_dir(&ctx.state_dir))?;
+    match journal.prune() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(results = n, "pruned old journal results"),
+        Err(err) => tracing::warn!(%err, "journal prune failed"),
+    }
+    let orders = Arc::new(Orders {
+        client,
+        js,
+        prefix,
+        seal,
+        ctx,
+        changed,
+        shutdown,
+        journal,
+        in_flight,
+        ack_wait,
+    });
+    let slots = Arc::new(tokio::sync::Semaphore::new(ORDER_SLOTS));
+    // One message per pull: an order is taken only when a slot can run it.
     let mut messages = consumer
         .stream()
         .max_messages_per_batch(1)
         .messages()
         .await?;
-    while let Some(next) = messages.next().await {
+    loop {
+        let permit = Arc::clone(&slots).acquire_owned().await?;
+        let Some(next) = messages.next().await else {
+            break;
+        };
         let message = next.map_err(|e| anyhow::anyhow!("pull macos orders: {e}"))?;
+        let orders = Arc::clone(&orders);
+        tokio::spawn(async move {
+            orders.handle(message).await;
+            drop(permit);
+        });
+    }
+    anyhow::bail!("macOS order stream ended")
+}
+
+impl Orders {
+    async fn handle(&self, message: jetstream::Message) {
         let order: Order = match serde_json::from_slice(&message.payload) {
             Ok(order) => order,
             Err(err) => {
-                tracing::warn!(%err, "unreadable order dropped");
-                let _ = message.ack_with(AckKind::Term).await;
-                continue;
+                // Without an id no receipt can name the order; it would only come back.
+                tracing::warn!(%err, "unreadable order terminated");
+                settle_logged(&message, Verdict::Term, "").await;
+                return;
             }
         };
         if !orbit_proto::is_order_id(&order.id) {
-            let _ = message.ack_with(AckKind::Term).await;
-            continue;
+            tracing::warn!(id = %order.id, "order with an invalid id terminated");
+            settle_logged(&message, Verdict::Term, &order.id).await;
+            return;
         }
-        let result = if Utc::now() > order.expires_at {
-            ActionResult::failure(Uuid::nil(), "order expired before the node ran it")
-        } else {
-            match order.open(&ctx.node, &seal) {
-                Ok(params) => {
-                    let ctx_run = Arc::clone(&ctx);
-                    let kind = order.kind.clone();
-                    tokio::task::spawn_blocking(move || dispatch_order(&ctx_run, &kind, &params))
-                        .await
-                        .unwrap_or_else(|_| {
-                            ActionResult::failure(Uuid::nil(), "order task panicked")
-                        })
-                }
-                Err(err) => ActionResult::failure(
-                    Uuid::nil(),
-                    format!("{err}: the order's params do not open with this node's seal key"),
-                ),
+        let Some(claim) = self.in_flight.claim(&order.id) else {
+            // The run in progress sends the receipt. This copy can come back to the journal.
+            tracing::info!(id = %order.id, kind = %order.kind, "order already running");
+            return;
+        };
+        let recall = match self.journal.recall(&order.id, &order.kind) {
+            Ok(recall) => recall,
+            Err(err) => {
+                tracing::error!(%err, id = %order.id, "journal write failed");
+                settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
+                return;
             }
         };
-        let is_remove = order.kind == action::NODE_REMOVE && result.ok;
+        let ctx = Arc::clone(&self.ctx);
+        let answered = answer(
+            &self.journal,
+            &self.ctx.node,
+            &self.seal,
+            &order,
+            recall,
+            |request| {
+                with_progress_ack(&message, self.ack_wait, async move {
+                    let kind = request.kind;
+                    let params = request.params;
+                    let result =
+                        tokio::task::spawn_blocking(move || dispatch_order(&ctx, &kind, &params))
+                            .await
+                            .unwrap_or_else(|_| {
+                                ActionResult::failure(Uuid::nil(), "order task panicked")
+                            });
+                    (result, None::<()>)
+                })
+            },
+        )
+        .await;
+        drop(claim);
+        let Some(Answered { result, fresh, .. }) = answered else {
+            settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
+            return;
+        };
         let receipt = Receipt {
             order: order.id.clone(),
             result,
         };
-        if !publish_receipt(&js, &prefix, &ctx.node, &receipt).await {
-            tracing::warn!(id = %order.id, "receipt publish failed; leaving order unacked");
-            continue;
+        if !self.publish_receipt(&receipt, fresh).await {
+            tracing::warn!(id = %order.id, "receipt not stored; the order comes back and the journal answers it");
+            settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
+            return;
         }
-        let _ = message.double_ack().await;
-        changed.notify_one();
-        if is_remove {
-            let _ = client.flush().await;
-            cleanup_and_stop(&ctx.state_dir);
-            shutdown.notify_one();
-            break;
+        settle_logged(&message, Verdict::DoubleAck, &order.id).await;
+        if fresh {
+            self.changed.notify_one();
+        }
+        // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
+        if order.kind == action::NODE_REMOVE && receipt.result.ok {
+            let _ = self.client.flush().await;
+            cleanup_and_stop(&self.ctx.state_dir);
+            self.shutdown.notify_one();
         }
     }
-    Ok(())
-}
 
-async fn publish_receipt(
-    js: &jetstream::Context,
-    prefix: &str,
-    node: &str,
-    receipt: &Receipt,
-) -> bool {
-    let Ok(body) = serde_json::to_vec(receipt) else {
-        return false;
-    };
-    let subject = subject::receipts(prefix, node);
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert("Nats-Msg-Id", receipt.order.as_str());
-    match js.publish_with_headers(subject, headers, body.into()).await {
-        Ok(ack) => ack.await.is_ok(),
-        Err(_) => false,
+    /// Publishes the receipt and waits until JetStream stored it. Only the first answer to an order carries the order id
+    /// as its message id ([`receipt_headers`]).
+    async fn publish_receipt(&self, receipt: &Receipt, fresh: bool) -> bool {
+        let Ok(body) = serde_json::to_vec(receipt) else {
+            return false;
+        };
+        let subject = subject::receipts(&self.prefix, &self.ctx.node);
+        publish_stored(
+            &self.js,
+            subject,
+            receipt_headers(&receipt.order, fresh),
+            body,
+        )
+        .await
     }
 }
 
+async fn settle_logged(message: &jetstream::Message, verdict: Verdict, order: &str) {
+    if let Err(err) = settle(message, verdict).await {
+        tracing::warn!(%err, ?verdict, id = %order, "order acknowledgement failed");
+    }
+}
+
+/// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
+/// tunnel, removes the agent's keys, config and journal, and boots out its LaunchDaemon.
 fn cleanup_and_stop(state_dir: &str) {
+    if let Err(err) = metrics::teardown() {
+        tracing::warn!(%err, "could not remove the node exporter job");
+    }
+    if let Err(err) = WireGuardManager::new(state_dir).disconnect() {
+        tracing::warn!(%err, "could not disconnect the active WireGuard tunnel");
+    }
     let _ = std::fs::remove_file(config::nats_key_path(state_dir));
     let _ = std::fs::remove_file(credentials::seal_key_path(state_dir));
-    let _ = std::fs::remove_file(std::path::Path::new(state_dir).join("config.json"));
+    let _ = std::fs::remove_file(Path::new(state_dir).join("config.json"));
+    let _ = std::fs::remove_dir_all(journal_dir(state_dir));
     if host::is_root() {
         let _ = Command::new("launchctl")
             .args(["bootout", &format!("system/{LAUNCHD_LABEL}")])
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> MacContext {
+        MacContext {
+            node: "mac".into(),
+            state_dir: std::env::temp_dir().display().to_string(),
+            primary_user: None,
+            started_at: Utc::now(),
+        }
+    }
+
+    fn params(value: Value) -> ToolOrderParams {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn package_ownership_defaults_to_owned_for_older_gateways() {
+        let p = params(json!({"manager": "brew", "package": "jq"}));
+        assert!(p.package_owned);
+        assert_eq!(p.desired_version, None);
+        let p = params(
+            json!({"manager": "npm", "package": "x", "package_owned": false,
+                              "desired_version": "1.2.3"}),
+        );
+        assert!(!p.package_owned);
+        assert_eq!(p.desired_version.as_deref(), Some("1.2.3"));
+    }
+
+    /// Relinquishing a package Orbit does not own only releases the Tool; the manager never runs.
+    #[test]
+    fn removing_an_unowned_tool_keeps_the_users_package() {
+        let result = dispatch_order(
+            &ctx(),
+            action::TOOL_REMOVE,
+            &json!({"manager": "brew-cask", "package": "orbit-test-user-app",
+                    "package_owned": false}),
+        );
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.output["outcome"], "record_only");
+        assert_eq!(result.output["package_removed"], false);
+        assert_eq!(result.output["package"], "orbit-test-user-app");
+
+        let unsupported = dispatch_order(
+            &ctx(),
+            action::TOOL_REMOVE,
+            &json!({"manager": "apt", "package": "jq", "package_owned": false}),
+        );
+        assert_eq!(
+            unsupported.error_code.as_deref(),
+            Some("node.unsupported_platform")
+        );
+    }
+
+    /// A pin is refused before anything runs unless the manager installs exact versions and the pin is exact.
+    #[test]
+    fn pins_are_checked_before_the_manager_runs() {
+        let refused = |value| {
+            apply_tool_write(None, &params(value), false)
+                .unwrap_err()
+                .code()
+                .to_owned()
+        };
+        assert_eq!(
+            refused(json!({"manager": "brew", "package": "jq", "desired_version": "1.7"})),
+            "validation.failed"
+        );
+        assert_eq!(
+            refused(json!({"manager": "npm", "package": "x", "desired_version": "^1.2"})),
+            "validation.failed"
+        );
+        let pinned = params(json!({"manager": "pnpm", "package": "x", "desired_version": "2.0.1"}));
+        assert_eq!(checked_pin(&pinned).unwrap(), Some("2.0.1"));
+        let unpinned = params(json!({"manager": "brew", "package": "jq"}));
+        assert_eq!(checked_pin(&unpinned).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pinned_write_must_leave_exactly_the_pin() {
+        assert_eq!(
+            write_outcome("x", Some("1.2.3"), None, Some("1.2.3")).unwrap(),
+            "applied"
+        );
+        assert_eq!(
+            write_outcome("x", Some("1.2.3"), Some("1.2.3"), Some("1.2.3")).unwrap(),
+            "unchanged"
+        );
+        let mismatch = write_outcome("x", Some("1.2.3"), Some("1.0.0"), Some("1.3.0")).unwrap_err();
+        assert_eq!(mismatch.code(), "tool.installed_version_mismatch");
+        assert_eq!(
+            write_outcome("x", Some("1.2.3"), None, None)
+                .unwrap_err()
+                .code(),
+            "tool.installed_version_mismatch"
+        );
+        assert_eq!(
+            write_outcome("x", None, Some("1"), Some("2")).unwrap(),
+            "applied"
+        );
+    }
+
+    /// The first answer to an order carries its id as `Nats-Msg-Id`. A resent order is answered from the journal
+    /// without one, so JetStream's duplicate window never drops it, and the action does not run again.
+    #[tokio::test]
+    async fn a_resent_order_is_answered_from_the_journal_without_a_message_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let key = SealKey::generate();
+        let order = Order::sealed(
+            "op-1.tool.remove.0".into(),
+            action::TOOL_REMOVE.into(),
+            "mac",
+            &json!({"manager": "brew-cask", "package": "orbit-test-user-app", "package_owned": false}),
+            Utc::now() + chrono::TimeDelta::minutes(1),
+            &key.public(),
+        )
+        .unwrap();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let context = ctx();
+        let run = |request: orbit_proto::ActionRequest| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = dispatch_order(&context, &request.kind, &request.params);
+            async move { (result, None::<()>) }
+        };
+
+        let recall = journal.recall(&order.id, &order.kind).unwrap();
+        let first = answer(&journal, "mac", &key, &order, recall, run)
+            .await
+            .unwrap();
+        assert!(first.fresh && first.result.ok);
+        let headers = receipt_headers(&order.id, first.fresh).unwrap();
+        assert_eq!(
+            headers.get("Nats-Msg-Id").map(|value| value.as_str()),
+            Some(order.id.as_str())
+        );
+
+        let recall = journal.recall(&order.id, &order.kind).unwrap();
+        let resent = answer(&journal, "mac", &key, &order, recall, run)
+            .await
+            .unwrap();
+        assert!(!resent.fresh);
+        assert_eq!(resent.result, first.result);
+        assert!(receipt_headers(&order.id, resent.fresh).is_none());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_order_is_claimed_once_until_it_ends() {
+        let in_flight = InFlight::default();
+        let claim = in_flight.claim("op.0").unwrap();
+        assert!(in_flight.claim("op.0").is_none());
+        assert!(in_flight.claim("op.1").is_some());
+        drop(claim);
+        assert!(in_flight.claim("op.0").is_some());
     }
 }
