@@ -543,8 +543,7 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
     if matches!(change, Change::Unset) && stuck(c) {
         return recover(state, plan, router).await;
     }
-    let withdrawn;
-    if matches!(change, Change::Deactivate) {
+    let withdrawn = if matches!(change, Change::Deactivate) {
         if plan.uses_dns() {
             vpn::cluster_dns_ready().await?;
         }
@@ -581,11 +580,11 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
             .await?;
         }
         let mut released = cancel::settling(release(state, plan, &[&router.name])).await?;
-        withdrawn = released.pop().unwrap_or(Value::Null);
+        released.pop().unwrap_or(Value::Null)
     } else {
         // A forced unset: the Router may be gone.
-        withdrawn = withdraw_router(state, c.id, &router.name, None).await;
-    }
+        withdraw_router(state, c.id, &router.name, None).await
+    };
     let remains = matches!(change, Change::Deactivate).then_some(router.name.as_str());
     let state_after = if remains.is_some() {
         State::Inactive
