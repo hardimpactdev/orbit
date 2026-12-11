@@ -34,6 +34,29 @@ pub const NIGHTWATCH_HOST_PORT_BASE: u16 = 24_000;
 /// Number of per-instance two-slot port buckets (`2000 * 2 = 4000` ports per service kind).
 const PORT_BUCKETS: u64 = 2_000;
 
+/// Default Incus peer HTTPS listener port on a split production web node (non-8443 so it never
+/// collides with coexistence Caddy on `:8443`).
+pub const DEFAULT_INCUS_PEER_PORT: u16 = 8_444;
+
+/// Selects the Incus peer HTTPS port for a split production web node, starting at
+/// [`DEFAULT_INCUS_PEER_PORT`] (`8444`) and bumping upward to avoid `8443` and the node's
+/// configured Caddy HTTP/HTTPS listener ports (for example, coexistence Caddy on `8444` selects
+/// `8445`).
+#[must_use]
+pub fn incus_peer_port(settings: &orbit_proto::RoleSettings) -> u16 {
+    let http = settings
+        .caddy_http_port
+        .unwrap_or(orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT);
+    let https = settings
+        .caddy_https_port
+        .unwrap_or(orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT);
+    let mut port = DEFAULT_INCUS_PEER_PORT;
+    while port == 8_443 || port == http || port == https {
+        port = port.saturating_add(1);
+    }
+    port
+}
+
 /// Two-slot alternation so an overlapping candidate worker release never binds the same host
 /// TCP port as the still-serving previous live worker release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +300,8 @@ pub struct SplitPeers {
     pub web_peer: PeerAddress,
     /// IPv4 address of web `instance.node` as seen by `worker_node`.
     pub web_peer_v4: Ipv4Addr,
+    /// Incus peer HTTPS port on web `instance.node` (normally `8444`, bumped to avoid Caddy ports).
+    pub web_incus_port: u16,
     /// Address web `instance.node` uses to reach `worker_node` (e.g. SSR / Nightwatch + Incus trust source).
     pub worker_peer: PeerAddress,
     /// IPv4 address of `worker_node` as seen by web `instance.node`.
@@ -368,6 +393,7 @@ pub async fn resolve_split_peers(
     Ok(SplitPeers {
         web_peer,
         web_peer_v4,
+        web_incus_port: incus_peer_port(&web_row.settings),
         worker_peer,
         worker_peer_v4,
     })
@@ -790,5 +816,28 @@ mod tests {
             json!([{"address": "10.44.0.10", "port": 24014}])
         );
         assert_eq!(merged["hosts"], json!([]));
+    }
+
+    #[test]
+    fn incus_peer_port_avoids_coexistence_caddy_ports() {
+        assert_eq!(
+            incus_peer_port(&orbit_proto::RoleSettings::default()),
+            DEFAULT_INCUS_PEER_PORT
+        );
+        assert_eq!(
+            incus_peer_port(&orbit_proto::RoleSettings {
+                caddy_https_port: Some(8444),
+                ..Default::default()
+            }),
+            8445
+        );
+        assert_eq!(
+            incus_peer_port(&orbit_proto::RoleSettings {
+                caddy_http_port: Some(8445),
+                caddy_https_port: Some(8444),
+                ..Default::default()
+            }),
+            8446
+        );
     }
 }

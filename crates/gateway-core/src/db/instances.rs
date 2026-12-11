@@ -825,6 +825,7 @@ pub async fn delete(id: i64) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         realtime::processes_deleted(&processes).await?;
         realtime::deleted(Record::Instance(id)).await?;
+        super::conn::release_ports(id).await?;
         sql("DELETE FROM instances WHERE id = ?1")?
             .bind(id)
             .update()

@@ -738,7 +738,7 @@ async fn release_split(
             .await?
             .map(|t| t.token);
 
-    // Converge Incus `:8444` peer trust between worker (client) and web (HTTPS server).
+    // Converge Incus peer trust between worker (client) and web (HTTPS server).
     let identity = send_step(
         state,
         worker_node,
@@ -759,7 +759,7 @@ async fn release_split(
         action::INCUS_PEER_TRUST_ENSURE,
         "peer-trust",
         json!({
-            "bind_address": format!("{}:8444", peers.web_peer_v4),
+            "bind_address": format!("{}:{}", peers.web_peer_v4, peers.web_incus_port),
             "peer_source_ip": peers.worker_peer_v4.to_string(),
             "client_name": format!("orbit-peer-{worker_node}"),
             "client_cert_pem": client_cert_pem,
@@ -780,7 +780,7 @@ async fn release_split(
     })?;
     let releases_name = format!("{}-releases", state.name_prefix);
     let push_target = SplitPushTarget {
-        target_base_url: format!("https://{}:8444", peers.web_peer_v4),
+        target_base_url: format!("https://{}:{}", peers.web_peer_v4, peers.web_incus_port),
         target_project: releases_name.clone(),
         target_pool: releases_name,
         server_cert_pem: server_cert_pem.to_owned(),

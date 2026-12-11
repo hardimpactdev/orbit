@@ -136,6 +136,13 @@ fn earlier_import(
     ))
 }
 
+/// Removes any transfer import claim or receipt files for `instance_id` when its container is destroyed.
+pub(super) fn forget_import_state(state: &str, instance_id: u64) {
+    let dir = Path::new(state).join("transfers");
+    let _ = fs::remove_file(dir.join(format!("instance-{instance_id}.import")));
+    let _ = fs::remove_file(dir.join(format!("instance-{instance_id}.imported")));
+}
+
 /// Removes the seed archives an agent that stopped mid-download left in `<state>/transfers`. Runs at startup, before the
 /// agent takes orders, so no download is in progress.
 pub fn sweep_seed_archives(state: &str) {

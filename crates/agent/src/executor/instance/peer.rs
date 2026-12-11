@@ -3,7 +3,7 @@
 //! - `incus.peer_client_identity`: idempotently generates or loads this node's ECDSA P-256 client
 //!   certificate and key under `<state>/incus-peer/{client.crt,client.key}` (`0700` dir, `0600`
 //!   key, `0644` cert) and returns only the public certificate PEM and SHA-256 fingerprint.
-//! - `incus.peer_trust_ensure`: binds the local Incus HTTPS listener on a non-8443 address,
+//! - `incus.peer_trust_ensure`: binds the local Incus HTTPS listener on a non-Caddy address,
 //!   registers a scoped `/32` private LAN firewall rule when the peer connects over RFC1918 LAN,
 //!   trusts the peer's client certificate restricted to the node's production release project, and
 //!   returns the server's HTTPS address, PEM certificate, and SHA-256 fingerprint.
@@ -182,7 +182,7 @@ struct PeerTrustEnsureParams {
     client_cert_pem: String,
 }
 
-/// `incus.peer_trust_ensure`: binds Incus HTTPS on a dedicated non-8443 port, opens the scoped
+/// `incus.peer_trust_ensure`: binds Incus HTTPS on a dedicated non-Caddy port, opens the scoped
 /// private LAN firewall rule when needed, and trusts the peer client certificate restricted to
 /// this node's production release project.
 pub fn peer_trust_ensure(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -223,10 +223,20 @@ fn peer_trust_ensure_with(
     let port = NonZeroU16::new(bind_addr.port()).ok_or_else(|| {
         ActionError::coded("incus.input_invalid", "bind_address port must be non-zero")
     })?;
+    let effective = settings.effective();
     if port.get() == 8443 {
         return Err(ActionError::coded(
             "incus.input_invalid",
             "bind_address port must not be 8443 (reserved for Caddy)",
+        ));
+    }
+    if port.get() == effective.https_port || port.get() == effective.http_port {
+        return Err(ActionError::coded(
+            "incus.input_invalid",
+            format!(
+                "bind_address port {} collides with Caddy listener port",
+                port.get()
+            ),
         ));
     }
     let bind_address = bind_addr.to_string();
@@ -441,6 +451,82 @@ mod tests {
             ["GET", "GET", "GET"],
             "repeat must perform read-only GETs"
         );
+
+        let _ = fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    #[test]
+    fn peer_trust_ensure_rejects_coexistence_caddy_ports_from_effective_settings() {
+        let ctx = ctx();
+        let worker_id = peer_client_identity(&ctx, &json!({})).unwrap();
+        let client_cert_pem = worker_id["certificate_pem"].as_str().unwrap().to_owned();
+
+        // Persist coexistence Caddy ports (HTTP 8080, HTTPS 8444) into role-settings.json.
+        ctx.roles
+            .save_role_settings(&orbit_proto::RoleSettings {
+                caddy_http_port: Some(8080),
+                caddy_https_port: Some(8444),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let server_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let server_cert = CertificateParams::new(vec!["web-coexist".into()])
+            .unwrap()
+            .self_signed(&server_key)
+            .unwrap();
+        let server_pem = server_cert.pem();
+        let server_fp = certificate_fingerprint_pem(&server_pem).unwrap();
+
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0",
+            json!({
+                "config": {},
+                "environment": {
+                    "certificate": server_pem,
+                    "certificate_fingerprint": server_fp,
+                }
+            }),
+        );
+        let local = Local::at(&fake.socket());
+        let kernel = TestKernel::default();
+        kernel
+            .restore(&ctx.roles, || Ok(PolicyMode::Enforce))
+            .unwrap();
+
+        // Port 8444 collides with coexistence Caddy HTTPS port and must be refused before Incus/firewall writes.
+        for colliding in ["192.168.6.10:8444", "192.168.6.10:8080"] {
+            let err = peer_trust_ensure_with(
+                &ctx.roles,
+                &local,
+                |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+                &json!({
+                    "bind_address": colliding,
+                    "peer_source_ip": "192.168.6.11",
+                    "client_name": "orbit-peer-worker-1",
+                    "client_cert_pem": client_cert_pem,
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "incus.input_invalid", "{colliding}");
+        }
+        assert!(fake.calls().is_empty());
+
+        // Bumping to 8445 succeeds cleanly.
+        let out = peer_trust_ensure_with(
+            &ctx.roles,
+            &local,
+            |key, peer| kernel.set_lan_peer(&ctx.roles, key, Some(peer)).map(drop),
+            &json!({
+                "bind_address": "192.168.6.10:8445",
+                "peer_source_ip": "192.168.6.11",
+                "client_name": "orbit-peer-worker-1",
+                "client_cert_pem": client_cert_pem,
+            }),
+        )
+        .unwrap();
+        assert_eq!(out["https_address"], "192.168.6.10:8445");
 
         let _ = fs::remove_dir_all(&ctx.roles.state);
     }

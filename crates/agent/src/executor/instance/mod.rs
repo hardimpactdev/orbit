@@ -1178,6 +1178,7 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     // record.
     power_forget(ctx, p.instance_id)?;
     mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
+    transfer::forget_import_state(&s.state, p.instance_id);
     Ok(json!({"container": name, "removed": existed, "teardown": torn_down}))
 }
 

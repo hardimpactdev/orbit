@@ -272,6 +272,7 @@ pub async fn delete(node: &str, offline: bool) -> Result<bool> {
         if let Some(route) = super::routes::mailpit_on(node).await? {
             super::routes::delete(route.id).await?;
         }
+        super::conn::release_node_ports(node).await?;
         // A rollback (a record the node still owns) drops the queued event with the delete.
         realtime::deleted(Record::Node(node)).await?;
         Ok(sql("DELETE FROM nodes WHERE name = ?1")?
@@ -340,5 +341,96 @@ mod tests {
             "node.has_firewall_rules"
         );
         assert!(!claimed("m").await.unwrap());
+    }
+
+    /// Removing a node or deleting an instance cleans up any `conn_port_reservations` rows
+    /// referencing it, and startup orphan cleanup drops reservations targeting vanished nodes.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn node_and_instance_delete_release_conn_port_reservations() {
+        let now = Utc::now();
+        for name in ["src", "dst", "other"] {
+            crate::db::insert_node(name, "10.0.0.1", &[], now)
+                .await
+                .unwrap();
+        }
+        let proj = crate::db::projects::insert_project(
+            &crate::db::projects::ProjectFields {
+                name: "App".into(),
+                slug: "app".into(),
+                code: "APP".into(),
+                kind: "laravel-app".into(),
+                repository_url: Some("https://github.com/a/app".into()),
+                repository_identity: None,
+                source_access: "public".into(),
+                default_branch: Some("main".into()),
+                root: None,
+                node: None,
+                instructions: None,
+                mail: orbit_proto::DevelopmentMail::default(),
+                php_version: None,
+                bun_version: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let inst = crate::db::instances::insert(
+            &crate::db::instances::NewInstance {
+                project_id: proj.id,
+                node: "dst".into(),
+                worker_node: None,
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Hold ports on `src` (the removed node) and `other` (kept node).
+        assert!(
+            crate::db::conn::hold_port(inst.id, "src", 3800, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::db::conn::hold_port(inst.id, "other", 3801, now)
+                .await
+                .unwrap()
+        );
+
+        // Removing `src` releases only `src`'s reservation.
+        assert!(delete("src", true).await.unwrap());
+        assert_eq!(
+            crate::db::conn::held_ports(inst.id).await.unwrap(),
+            vec![("other".to_owned(), 3801)]
+        );
+
+        // Orphaned reservation for a non-existent node is swept on startup recovery.
+        assert!(
+            crate::db::conn::hold_port(inst.id, "vanished", 3802, now)
+                .await
+                .unwrap()
+        );
+        crate::db::conn::release_orphaned_node_ports()
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::db::conn::held_ports(inst.id).await.unwrap(),
+            vec![("other".to_owned(), 3801)]
+        );
+
+        // Deleting the instance releases all remaining reservations.
+        crate::db::instances::delete(inst.id).await.unwrap();
+        assert!(
+            crate::db::conn::held_ports(inst.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

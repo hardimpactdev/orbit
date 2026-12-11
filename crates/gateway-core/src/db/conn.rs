@@ -157,6 +157,33 @@ pub async fn release_ports(instance_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Lets go of every port any transfer held on `node`.
+pub async fn release_node_ports(node: &str) -> Result<()> {
+    sql("DELETE FROM conn_port_reservations WHERE node = ?1")?
+        .bind(node)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Releases any transfer port reservations targeting a node that no longer exists.
+pub async fn release_orphaned_node_ports() -> Result<()> {
+    sql("DELETE FROM conn_port_reservations WHERE node NOT IN (SELECT name FROM nodes)")?
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Updates the node name on any held transfer port reservations when a node is renamed.
+pub async fn rename_node_ports(old: &str, new: &str) -> Result<()> {
+    sql("UPDATE conn_port_reservations SET node = ?2 WHERE node = ?1")?
+        .bind(old)
+        .bind(new)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// The ports the Instance's transfers hold, as `(node, port)`.
 pub async fn held_ports(instance_id: i64) -> Result<Vec<(String, u16)>> {
     sql("SELECT node, port FROM conn_port_reservations WHERE instance_id = ?1 ORDER BY node, port")?

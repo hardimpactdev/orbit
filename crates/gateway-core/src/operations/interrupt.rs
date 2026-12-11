@@ -113,6 +113,28 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 db::instances::set_status(id, db::instances::status::FAILED, now).await?;
             }
         }
+        kinds::INSTANCE_TRANSFER => {
+            if let Some(id) = int("instance_id") {
+                let cut_over = db::operation_step(op.id, "forward.cutover")
+                    .await?
+                    .is_some()
+                    || db::operation_step(op.id, "forward.move_instance")
+                        .await?
+                        .is_some();
+                if !cut_over {
+                    if let (Some(dest), Some(port)) = (
+                        text("destination"),
+                        op.input["conn_to"]
+                            .as_u64()
+                            .and_then(|p| u16::try_from(p).ok()),
+                    ) {
+                        cdb::release_port(id, dest, port).await?;
+                    } else {
+                        cdb::release_ports(id).await?;
+                    }
+                }
+            }
+        }
         kinds::INSTANCE_ROLLBACK => {
             db::deployments::finish(
                 &op.id.to_string(),
@@ -318,5 +340,98 @@ mod tests {
         rdb::set_status(id, "removing", now).await.unwrap();
         release_restored().await.unwrap();
         assert_eq!(rdb::get(id).await.unwrap().unwrap().status, "removing");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn release_cleans_pre_cutover_transfer_port_reservations_only() {
+        let now = Utc::now();
+        for name in ["src", "dst"] {
+            db::insert_node(name, "10.0.0.1", &[], now).await.unwrap();
+        }
+        let proj = db::projects::insert_project(
+            &db::projects::ProjectFields {
+                name: "App".into(),
+                slug: "app".into(),
+                code: "APP".into(),
+                kind: "laravel-app".into(),
+                repository_url: Some("https://github.com/a/app".into()),
+                repository_identity: None,
+                source_access: "public".into(),
+                default_branch: Some("main".into()),
+                root: None,
+                node: None,
+                instructions: None,
+                mail: orbit_proto::DevelopmentMail::default(),
+                php_version: None,
+                bun_version: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let inst = db::instances::insert(
+            &db::instances::NewInstance {
+                project_id: proj.id,
+                node: "src".into(),
+                worker_node: None,
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Pre-cutover interrupted transfer releases destination reservation.
+        assert!(cdb::hold_port(inst.id, "dst", 3802, now).await.unwrap());
+        let pre_op = crate::operations::record(
+            "src",
+            kinds::INSTANCE_TRANSFER,
+            json!({
+                "instance_id": inst.id,
+                "source": "src",
+                "destination": "dst",
+                "transfer": "t1",
+                "container": "instance-1",
+                "address": "10.253.0.10",
+                "conn_from": 3800,
+                "conn_to": 3802,
+            }),
+        )
+        .await
+        .unwrap();
+        release(&pre_op).await.unwrap();
+        assert!(cdb::held_ports(inst.id).await.unwrap().is_empty());
+
+        // Post-cutover interrupted transfer preserves source reservation while old container exists.
+        assert!(cdb::hold_port(inst.id, "src", 3800, now).await.unwrap());
+        let post_op = crate::operations::record(
+            "src",
+            kinds::INSTANCE_TRANSFER,
+            json!({
+                "instance_id": inst.id,
+                "source": "src",
+                "destination": "dst",
+                "transfer": "t2",
+                "container": "instance-1",
+                "address": "10.253.0.10",
+                "conn_from": 3800,
+                "conn_to": 3802,
+            }),
+        )
+        .await
+        .unwrap();
+        db::put_operation_step(post_op.id, "forward.cutover", &json!({}), now)
+            .await
+            .unwrap();
+        release(&post_op).await.unwrap();
+        assert_eq!(
+            cdb::held_ports(inst.id).await.unwrap(),
+            vec![("src".to_owned(), 3800)]
+        );
     }
 }

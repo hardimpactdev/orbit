@@ -51,6 +51,10 @@ pub use orbit_gateway_core::operations::kinds::INSTANCE_TRANSFER as TRANSFER;
 // Operation step keys recorded in `operation_steps`.
 const STEP_EXPORT: &str = "forward.export";
 const STEP_COPY: &str = "forward.copy";
+/// Recorded before sending `instance.transfer_import` to the destination so a timeout, lost reply,
+/// or failure before `STEP_IMPORT` is written always rolls back with an idempotent destination
+/// `instance.destroy` before waking the source.
+const STEP_IMPORT_STARTED: &str = "forward.import_started";
 const STEP_IMPORT: &str = "forward.import";
 const STEP_ENVIRONMENT: &str = "forward.environment";
 const STEP_WAKE: &str = "forward.wake";
@@ -209,7 +213,8 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
             Err(e) if !cut_over().await? => {
                 let rollback = Rollback {
                     error: e.map_message(|text| orbit_redact::redact_credentials(&text)),
-                    imported: load_step(STEP_IMPORT).await?.is_some(),
+                    imported: load_step(STEP_IMPORT).await?.is_some()
+                        || load_step(STEP_IMPORT_STARTED).await?.is_some(),
                     moved: false,
                 };
                 record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
@@ -359,6 +364,7 @@ async fn before_cutover<'a>(
             let selection = super::instances::runtime_selection(&i).await?;
             crate::operations::ensure_runtimes_for(state, &plan.destination, Some(&selection))
                 .await?;
+            record_step(STEP_IMPORT_STARTED, &json!({})).await?;
             let out = send_step(
                 state,
                 &plan.destination,
@@ -573,6 +579,12 @@ async fn finish_move(
     }))
 }
 
+async fn release_port(instance_id: i64, node: &str, port: u16) -> Result<(), String> {
+    db::transaction(async |_| cdb::release_port(instance_id, node, port).await)
+        .await
+        .map_err(db_err)
+}
+
 async fn release_ports(instance_id: i64) -> Result<(), String> {
     db::transaction(async |_| cdb::release_ports(instance_id).await)
         .await
@@ -715,6 +727,12 @@ async fn roll_back(
         )
         .await?;
         record_step(STEP_ROLLBACK_DESTROY, &json!({})).await?;
+    }
+    // Once cutover never happened and the destination container is absent (never imported or just
+    // destroyed), release the destination's held Conn port immediately so a later failure restoring
+    // or waking the source cannot leak it permanently.
+    if !moved && let Some(port) = plan.conn_to {
+        release_port(plan.instance_id, &plan.destination, port).await?;
     }
     if load_step(STEP_ROLLBACK_RESTORE).await?.is_none() {
         send_step(

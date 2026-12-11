@@ -107,6 +107,7 @@ pub async fn rename(old: &str, new: &str) -> Result<()> {
         .bind(new)
         .statement()
         .await?;
+    super::conn::rename_node_ports(old, new).await?;
     // Clients hear of the node under its new name and of each record that moved with it.
     realtime::updated(Record::Node(new)).await?;
     for (query, record) in [
