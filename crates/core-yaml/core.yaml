@@ -59,11 +59,11 @@ packages:
   # Each development Instance runs this Conn Server. The archive includes conn-server and sdk-host for Claude’s Agent SDK.
   conn-server:
     proofs: [agent-execution]
-    version: "0.7.3"
+    version: "0.7.5"
     artifacts:
       CONN_SERVER:
-        url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz
-        sha256: 9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08
+        url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.5/conn-server-0.7.5-linux-x64.tar.gz
+        sha256: 77e93ca5be23dd434cbbb49c405697f0fbfb334b0362f5640742d3f28164a14c
   # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
   # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
   incus:
