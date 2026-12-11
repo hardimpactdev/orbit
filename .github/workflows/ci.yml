@@ -175,6 +175,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
+      # The macOS daemon lives in the binary, not the library, so `--lib` would filter every test out.
+      - name: macOS security unit tests
+        run: cargo test --locked --package orbit-agent --bin orbit-agent macos::
 
   hud:
     name: HUD

@@ -4,7 +4,7 @@
   tools/static-php/build.py definition [--github-output FILE]  # each version's build id, release tag, asset and URL, as JSON
   tools/static-php/build.py verify-pins                         # exit 1 when a recorded build id is not the definition's
   tools/static-php/build.py build --version X.Y --output DIR    # one static-php-cli build of both binaries, the CLI-only extensions and php.ini-production, packed with SHA256SUMS
-  tools/static-php/build.py check --version X.Y --bin DIR       # exit 1 unless both binaries, and the CLI with modules/, load exactly the definition's extensions and have mb_split
+  tools/static-php/build.py check [--definition FILE] --version X.Y --bin DIR  # exit 1 unless both binaries, and the CLI with modules/, load exactly the definition's extensions and have mb_split
 
 tools/static-php/definition.json names the PHP release, FrankenPHP, the static-php-cli commit, each version's extensions (as
 `php -m` lists them), the extensions left out and the CLI-only extensions. The build id is a digest of those, craft.yml and this
@@ -39,6 +39,11 @@ PLATFORM = 'linux-x86_64'
 TARGET = 'x86_64-linux-gnu.2.17'
 
 
+VERSION = re.compile(r'[0-9]+\.[0-9]+')
+PHP_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+TAG = re.compile(r'static-php-[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}')
+
+
 class BuildError(Exception):
     pass
 
@@ -50,12 +55,19 @@ def definitions(section=None):
     script = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     builds = {}
     for version, pin in section['versions'].items():
+        # The release workflow passes these to shell commands and `gh release create`; only their strict forms are names.
+        if not isinstance(version, str) or not VERSION.fullmatch(version):
+            raise BuildError(f'versions has a key that is not X.Y: {version!r}')
+        if not isinstance(pin.get('php_version'), str) or not PHP_VERSION.fullmatch(pin['php_version']):
+            raise BuildError(f'versions.{version}.php_version is not X.Y.Z: {pin.get("php_version")!r}')
         cli_extensions = section['cli_extensions']
         extensions = [name for name in pin['extensions'] if name not in section['without'] + cli_extensions]
         inputs = {'php_version': pin['php_version'], 'frankenphp': section['frankenphp'], 'static_php_cli': section['static_php_cli'],
                   'extensions': extensions, 'cli_extensions': cli_extensions, 'craft_sha256': craft, 'script_sha256': script}
         build = hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         tag = f'static-php-{pin["php_version"]}-{build[:12]}'
+        if not TAG.fullmatch(tag):
+            raise BuildError(f'The release tag {tag!r} is malformed.')
         asset = f'{tag}-{PLATFORM}.tar.gz'
         builds[version] = {**inputs, 'version': version, 'build': build, 'tag': tag, 'asset': asset, 'url': f'{RELEASES}/{tag}/{asset}',
                            'recorded': {'build': pin['build'], 'url': pin['url']}}
@@ -152,8 +164,13 @@ def build(version, output):
     print(f'{item["asset"]} {digest}')
 
 
-def check(version, folder):
-    item = definitions()[version]
+def check(version, folder, definition=None):
+    """`definition` is another commit's definition.json, read only as data: the proof job checks a ref's build with main's script."""
+    section = json.loads(definition.read_text()) if definition else None
+    builds = definitions(section)
+    if version not in builds:
+        raise BuildError(f'The definition has no version {version!r}.')
+    item = builds[version]
     folder = folder.resolve()
     problems = CHECK['check'](str(folder / 'php'), str(folder / 'frankenphp'), item['php_version'], item['extensions'],
                               str(folder.parent / 'modules'), item['cli_extensions'])
@@ -173,6 +190,7 @@ def main():
     build_command.add_argument('--version', required=True)
     build_command.add_argument('--output', required=True, type=Path)
     check_command = commands.add_parser('check')
+    check_command.add_argument('--definition', type=Path)
     check_command.add_argument('--version', required=True)
     check_command.add_argument('--bin', required=True, type=Path)
     args = parser.parse_args()
@@ -188,7 +206,7 @@ def main():
         elif args.command == 'build':
             build(args.version, args.output)
         else:
-            check(args.version, args.bin)
+            check(args.version, args.bin, args.definition)
     except (BuildError, CHECK['StaticPhpError'], subprocess.CalledProcessError) as error:
         print(f'static-php-build: {error}', file=sys.stderr)
         return 1

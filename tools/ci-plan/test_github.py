@@ -8,31 +8,89 @@ import github
 
 
 class GitHubTests(unittest.TestCase):
-    def test_only_the_matching_pr_or_merge_group_required_check_proves_the_tree(self):
+    def fake_github(self, *, event="pull_request", head="example/orbit", path=github.WORKFLOW,
+                    conclusion="success", base_ref="main", pr_head=None, merge_tree=None,
+                    head_ci="ci-main", head_plan="plan-main", head_branch=None, pulls=True,
+                    head_is_tree=False):
+        """A repository whose main tree is `base_tree`, and one CI run with one tree proof artifact."""
         tree, base_tree = "1" * 40, "2" * 40
+        # A merge group's commit is the tree it tested; a pull request's head is not.
+        head_tree = tree if head_is_tree else "head-tree"
+        trees = {
+            # tree -> {name: object}
+            base_tree: {".github": "gh-base", "tools": "tools-base"},
+            "gh-base": {"workflows": "wf-base"}, "wf-base": {"ci.yml": "ci-main"},
+            "tools-base": {"ci-plan": "plan-main"},
+            head_tree: {".github": "gh-head", "tools": "tools-head"},
+            "gh-head": {"workflows": "wf-head"}, "wf-head": {"ci.yml": head_ci},
+            "tools-head": {"ci-plan": head_plan},
+        }
+        commits = {"head-sha": head_tree, "merge-sha": merge_tree or tree}
+        run = {"event": event, "path": path, "run_attempt": 2, "head_sha": "head-sha",
+               "head_branch": head_branch, "head_repository": {"full_name": head} if head else None,
+               "pull_requests": [{"number": 7}] if pulls else []}
+        pull = {"base": {"ref": base_ref, "repo": {"full_name": "example/orbit"}},
+                "head": {"sha": pr_head or "head-sha"}, "merge_commit_sha": "merge-sha"}
+
+        def api(route, *args):
+            if route == "actions/runs/42":
+                return run
+            if route == "pulls/7":
+                return pull
+            if route.startswith("git/commits/"):
+                return {"tree": {"sha": commits[route.removeprefix("git/commits/")]}}
+            if route.startswith("git/trees/"):
+                entries = trees[route.removeprefix("git/trees/")]
+                return {"tree": [{"path": name, "sha": sha} for name, sha in entries.items()]}
+            raise AssertionError(route)
+
         name = github.proof_name(tree, base_tree)
         artifact = {"expired": False, "name": name, "workflow_run": {"id": 42}}
-        repo = "example/orbit"
-        for event, head, path, conclusion, expected in [
-            ("pull_request", repo, github.WORKFLOW, "success", True),
-            ("pull_request", "fork/orbit", github.WORKFLOW, "success", False),
-            ("pull_request", None, github.WORKFLOW, "success", False),
-            ("merge_group", None, github.WORKFLOW, "success", True),
-            ("push", repo, github.WORKFLOW, "success", False),
-            ("pull_request", repo, ".github/workflows/other.yml", "success", False),
-            ("pull_request", repo, github.WORKFLOW, "cancelled", False),
+        jobs = {"jobs": [{"name": github.CHECK, "conclusion": conclusion}]}
+
+        def pages(route):
+            if route.startswith("actions/artifacts?"):
+                self.assertIn(f"name={name}", route)
+                return [{"artifacts": [artifact]}]
+            self.assertIn("/attempts/2/jobs", route)
+            return [jobs]
+
+        return tree, base_tree, api, pages
+
+    def proved(self, **github_state):
+        tree, base_tree, api, pages = self.fake_github(**github_state)
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=pages)):
+            return github.proved(tree, base_tree)
+
+    def test_a_main_pull_request_run_of_mains_ci_proves_the_tree(self):
+        self.assertTrue(self.proved())
+
+    def test_a_merge_group_into_main_proves_the_tree_its_commit_tested(self):
+        group = {"event": "merge_group", "head": None, "pulls": False, "head_is_tree": True,
+                 "head_branch": "gh-readonly-queue/main/pr-7-abc"}
+        self.assertTrue(self.proved(**group))
+        self.assertFalse(self.proved(**{**group, "head_is_tree": False}))
+        self.assertFalse(self.proved(**{**group, "head_branch": "gh-readonly-queue/release/pr-7-abc"}))
+        self.assertFalse(self.proved(**{**group, "head_ci": "ci-forged"}))
+
+    def test_a_forged_or_foreign_proof_does_not_prove_the_tree(self):
+        for label, state in [
+            ("fork pull request", {"head": "fork/orbit"}),
+            ("no head repository", {"head": None}),
+            ("push run", {"event": "push"}),
+            ("another workflow", {"path": ".github/workflows/other.yml"}),
+            ("failed Required checks", {"conclusion": "cancelled"}),
+            ("pull request into another branch", {"base_ref": "release"}),
+            ("run of an older head", {"pr_head": "newer-sha"}),
+            ("merge commit of another tree", {"merge_tree": "3" * 40}),
+            ("run without a pull request", {"pulls": False}),
+            ("pull request that changes ci.yml", {"head_ci": "ci-forged"}),
+            ("pull request that changes tools/ci-plan", {"head_plan": "plan-forged"}),
         ]:
-            with self.subTest(event=event, head=head, path=path, conclusion=conclusion):
-                run = {"event": event, "path": path, "run_attempt": 2,
-                       "head_repository": {"full_name": head} if head else None}
-                jobs = {"jobs": [{"name": github.CHECK, "conclusion": conclusion}]}
-                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": repo}),
-                      patch.object(github, "api", return_value=run),
-                      patch.object(github, "pages", side_effect=[[{"artifacts": [artifact]}], [jobs]]) as pages):
-                    self.assertEqual(github.proved(tree, base_tree), expected)
-                    self.assertIn(f"name={name}", pages.call_args_list[0].args[0])
-                    if pages.call_count == 2:
-                        self.assertIn("/attempts/2/jobs", pages.call_args_list[1].args[0])
+            with self.subTest(label):
+                self.assertFalse(self.proved(**state))
 
     def test_retention_keeps_each_binary_when_only_the_other_is_built(self):
         def pair(binary, commit, created_at):

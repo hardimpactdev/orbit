@@ -73,8 +73,8 @@
         "zip",
         "zlib"
       ],
-      "build": "92bbfbb4cb2b3f7cdf62e2d7d7869a72cd8cb27543bf07b566f371ae531d9fc3",
-      "url": "https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz"
+      "build": "5d9accac2561f2a5ac7a9f71d6f1aabf49774f3fd0259ab7a3ad392054532a27",
+      "url": "https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-5d9accac2561/static-php-8.5.13-5d9accac2561-linux-x86_64.tar.gz"
     }
   }
 }

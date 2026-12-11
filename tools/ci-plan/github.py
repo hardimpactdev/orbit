@@ -13,6 +13,9 @@ import sys
 TAG = "builds-main"
 CHECK = "Required checks"
 WORKFLOW = ".github/workflows/ci.yml"
+BRANCH = "main"
+# The files that compute a run's tree proof name and decide its Required checks.
+TRUSTED = (WORKFLOW, "tools/ci-plan")
 ASSET = re.compile(
     r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
     r"-linux-x86_64(?:\.tar\.gz)?(?:\.sha256)?"
@@ -36,19 +39,62 @@ def proof_name(tree, base_tree):
     return f"ci-tree-{tree}-{base_tree}"
 
 
+def object_at(tree, path):
+    """The Git object id of `path` in `tree`, or None."""
+    sha = tree
+    for part in path.split("/"):
+        entries = api(f"git/trees/{sha}")["tree"]
+        sha = next((entry["sha"] for entry in entries if entry["path"] == part), None)
+        if sha is None:
+            return None
+    return sha
+
+
+def commit_tree(sha):
+    return api(f"git/commits/{sha}")["tree"]["sha"]
+
+
+def runs_mains_ci(run, trusted):
+    """The run's commit carries main's CI definition, so its artifact name and Required checks are main's own."""
+    head_tree = commit_tree(run["head_sha"])
+    return all(object_at(head_tree, path) == sha for path, sha in trusted.items())
+
+
+def tested_for_main(run, tree, repo):
+    """Whether the run tested `tree` on its way into main."""
+    if run["event"] == "merge_group":
+        # GitHub names a merge group's branch gh-readonly-queue/<base>/...; its commit is the tree it tested.
+        return (run.get("head_branch") or "").startswith(f"gh-readonly-queue/{BRANCH}/") and commit_tree(run["head_sha"]) == tree
+    head_repository = (run.get("head_repository") or {}).get("full_name")
+    if run["event"] != "pull_request" or head_repository != repo:
+        return False
+    for listed in run.get("pull_requests") or []:
+        pull = api(f"pulls/{listed['number']}")
+        # The pull request's merge commit is the tree the run tested (refs/pull/N/merge), and after the merge main's commit.
+        merge = pull.get("merge_commit_sha")
+        if (pull["base"]["ref"] == BRANCH and pull["base"]["repo"]["full_name"] == repo
+                and pull["head"]["sha"] == run["head_sha"] and merge and commit_tree(merge) == tree):
+            return True
+    return False
+
+
 def proved(tree, base_tree):
+    """Whether a run that tested `tree` against `base_tree` passed Required checks with main's own CI definition."""
+    repo = os.environ["GITHUB_REPOSITORY"]
     name = proof_name(tree, base_tree)
+    trusted = None
     for page in pages(f"actions/artifacts?name={name}&per_page=100"):
         for artifact in page["artifacts"]:
             if artifact["expired"] or artifact["name"] != name:
                 continue
             run_id = artifact["workflow_run"]["id"]
             run = api(f"actions/runs/{run_id}")
-            head_repository = (run.get("head_repository") or {}).get("full_name")
-            trusted_event = run["event"] == "merge_group" or (
-                run["event"] == "pull_request" and head_repository == os.environ["GITHUB_REPOSITORY"]
-            )
-            if run["path"] != WORKFLOW or not trusted_event:
+            if run["path"] != WORKFLOW or not tested_for_main(run, tree, repo):
+                continue
+            # A run whose commit changes the CI definition could name and pass any proof it likes.
+            if trusted is None:
+                trusted = {path: object_at(base_tree, path) for path in TRUSTED}
+            if None in trusted.values() or not runs_mains_ci(run, trusted):
                 continue
             attempt = run["run_attempt"]
             for jobs in pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
