@@ -203,7 +203,7 @@ async fn relocate(
     })
     .await?;
     let job = op.clone();
-    operations::run(&state, op.clone(), move |s| relocate::job(s, job, claim));
+    operations::run_held(&state, op.clone(), claim, move |s| relocate::job(s, job));
     Ok(accepted(op))
 }
 

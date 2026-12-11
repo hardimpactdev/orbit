@@ -20,7 +20,9 @@ use orbit_extension::DatabaseCredentialTarget;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
+use super::{
+    JobResult, cancel, db_err, load_step, record_step, require_online, send_action, send_step,
+};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -124,12 +126,17 @@ const STEP_ROLLBACK_STATUS: &str = "rollback.status";
 const STEP_ROLLBACK_WITHDRAW_ROUTES: &str = "rollback.withdraw_routes";
 
 /// Finishes the rollback of a failed `instance.create` or `instance.clone` (`rollback.start` already recorded):
-/// marks the Instance `failed` and withdraws its Routes, skipping any rollback step already recorded.
+/// marks the Instance `failed` and withdraws its Routes, skipping any rollback step already recorded. It finishes even
+/// when the Operation is cancelled during it ([`cancel::settling`]).
 pub(super) async fn finish_failed_provision_rollback(
     state: &AppState,
     id: i64,
     rollback: &Value,
 ) -> JobResult {
+    cancel::settling(provision_rollback(state, id, rollback)).await
+}
+
+async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
     let error: JobError = serde_json::from_value(rollback.clone())
         .map_err(|e| format!("read the recorded provision failure: {e}"))?;
     if load_step(STEP_ROLLBACK_STATUS).await?.is_none() {

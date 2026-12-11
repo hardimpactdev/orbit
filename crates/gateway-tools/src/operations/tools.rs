@@ -23,7 +23,7 @@ use super::{JobResult, db_err, send_action, send_order, step_order_id};
 use crate::{
     AppState,
     db::tools::{self as tdb, Intent, Tool},
-    locks::Claim,
+    locks::Key,
 };
 
 pub use orbit_gateway_core::operations::kinds::tools::APT_REPOSITORY_ADD;
@@ -134,13 +134,12 @@ async fn load(id: i64) -> Result<Tool, String> {
         .ok_or_else(|| format!("tool {id} was removed"))
 }
 
-/// tool.install and tool.update: sends the Tool and records the answer. `claim` holds the node.
+/// tool.install and tool.update: sends the Tool and records the answer. `held` are the keys of the claim the
+/// Operation holds ([`crate::operations::run_held`]); they include the node.
 /// When a Process check rolls the Tool back, restore its confirmed intent.
-pub async fn write(state: AppState, id: i64, verb: &'static str, claim: Claim) -> JobResult {
+pub async fn write(state: AppState, id: i64, verb: &'static str, held: Vec<Key>) -> JobResult {
     let tool = load(id).await?;
-    let result = write_held(&state, &tool, verb, &claim).await;
-    drop(claim);
-    result
+    write_held(&state, &tool, verb, &held).await
 }
 
 /// Runs the normal Tool write while the calling Operation holds the node across multiple phases.
@@ -148,12 +147,9 @@ pub async fn write_held(
     state: &AppState,
     tool: &Tool,
     verb: &'static str,
-    claim: &Claim,
+    held: &[Key],
 ) -> JobResult {
-    if !claim.keys().contains(&crate::locks::Key::new(
-        crate::locks::ResourceKind::Node,
-        &tool.node,
-    )) {
+    if !held.contains(&Key::new(crate::locks::ResourceKind::Node, &tool.node)) {
         return Err("tool write requires its node lock".into());
     }
     let kind = if verb == "install" {
@@ -353,7 +349,8 @@ async fn record_write(
 
 /// tool.remove: the agent removes an owned package (an unowned one only changes its repository's
 /// preference); then the record goes. On failure the Tool stays, `failed` with `remove`.
-pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
+/// The calling Operation holds the node ([`crate::operations::run_held`]).
+pub async fn remove(state: AppState, id: i64) -> JobResult {
     let tool = load(id).await?;
     if tool.is_core() {
         return Err(JobError::coded(
@@ -373,7 +370,6 @@ pub async fn remove(state: AppState, id: i64, claim: Claim) -> JobResult {
         Err(e) => tdb::set_failed(id, "remove", error_code(e), Utc::now()).await,
     }
     .map_err(db_err)?;
-    drop(claim);
     res
 }
 
@@ -566,17 +562,17 @@ fn verb_of(tool: &Tool) -> &'static str {
 }
 
 /// tool.converge (`tool:converge`): every chosen Tool, whatever the node reports.
-pub async fn converge(state: AppState, node: String, ids: Vec<i64>, claim: Claim) -> JobResult {
+/// The calling Operation holds the node ([`crate::operations::run_held`]).
+pub async fn converge(state: AppState, node: String, ids: Vec<i64>) -> JobResult {
     let order = step_order_id(action::TOOL_CONVERGE, "tools");
     let tools = tools_by_id(&node, &ids).await?;
     require_online(&state, &node).await?;
-    let res = converge_tools(&state, &node, &tools, order).await;
-    drop(claim);
-    res
+    converge_tools(&state, &node, &tools, order).await
 }
 
 /// tool.apt_repository_add: publishes the repository with its owned packages' pins.
-pub async fn apt_repository_add(state: AppState, id: i64, claim: Claim) -> JobResult {
+/// The calling Operation holds the node ([`crate::operations::run_held`]).
+pub async fn apt_repository_add(state: AppState, id: i64) -> JobResult {
     let repo = tdb::get_repository(id)
         .await
         .map_err(db_err)?
@@ -596,12 +592,12 @@ pub async fn apt_repository_add(state: AppState, id: i64, claim: Claim) -> JobRe
     tdb::set_repository_status(id, status, code, Utc::now())
         .await
         .map_err(db_err)?;
-    drop(claim);
     res
 }
 
 /// tool.apt_repository_remove: removes the repository's files; then the record goes.
-pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> JobResult {
+/// The calling Operation holds the node ([`crate::operations::run_held`]).
+pub async fn apt_repository_remove(state: AppState, id: i64) -> JobResult {
     let repo = tdb::get_repository(id)
         .await
         .map_err(db_err)?
@@ -623,7 +619,6 @@ pub async fn apt_repository_remove(state: AppState, id: i64, claim: Claim) -> Jo
         Err(e) => tdb::set_repository_status(id, "failed", Some(error_code(e)), Utc::now()).await,
     }
     .map_err(db_err)?;
-    drop(claim);
     res
 }
 

@@ -266,7 +266,7 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
         item.error_code = Some("tool.state_invalid".into());
         return item;
     }
-    match write_held(state, tool, "update", claim).await {
+    match write_held(state, tool, "update", claim.keys()).await {
         Ok(result) => {
             item.new_version = result["installed_version"].as_str().map(str::to_owned);
             item.status = match result["outcome"].as_str() {

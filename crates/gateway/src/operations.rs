@@ -22,7 +22,7 @@ pub async fn resume(state: &AppState) -> db::Result<()> {
 }
 /// The job of a running durable Operation ([`DURABLE`]), rebuilt from what the Operation stored. None for a short
 /// kind, a malformed input, or nodes another job holds.
-fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
+fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
     let s = state.clone();
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
@@ -36,16 +36,15 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 .ok()?;
             let started = op.created_at;
             let check_in_deadline = started + state.node_add_timeout;
-            Box::pin(async move {
-                let res = node_add(s, target, started, check_in_deadline).await;
-                drop(claim);
-                res
-            })
+            Resumed::held(
+                claim,
+                Box::pin(node_add(s, target, started, check_in_deadline)),
+            )
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
-        crate::gateway_release::KIND => crate::gateway_release::job(&s, op),
-        _ => return orbit_gateway_instances::operations::resumable(state, op),
+        crate::gateway_release::KIND => crate::gateway_release::job(&s, op).into(),
+        _ => return orbit_gateway_instances::operations::resumable(state, op).map(Resumed::from),
     })
 }
 

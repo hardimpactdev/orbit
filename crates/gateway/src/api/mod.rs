@@ -40,6 +40,8 @@ mod idempotency_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
+mod secret_json_tests;
+#[cfg(test)]
 mod tasks_extension_tests;
 #[cfg(test)]
 pub(crate) mod tests;

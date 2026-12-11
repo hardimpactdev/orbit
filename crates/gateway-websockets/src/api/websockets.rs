@@ -200,8 +200,7 @@ async fn create(
         Ok((op, version))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let _held = held;
+    operations::run_held(&state, op.clone(), held, move |s| async move {
         websocket_apps::upsert(&s, &app, &version)
             .await
             .map_err(registry_error)?;
@@ -240,15 +239,18 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
         Ok((op, version))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let _app_lock = app_lock;
-        let _registry_lock = registry_lock;
-        websocket_apps::delete(&s, &app.app_id, &version)
-            .await
-            .map_err(registry_error)?;
-        wdb::remove(&name).await.map_err(db_err)?;
-        Ok(json!({"revision": version.revision, "nodes": []}))
-    });
+    operations::run_held(
+        &state,
+        op.clone(),
+        (app_lock, registry_lock),
+        move |s| async move {
+            websocket_apps::delete(&s, &app.app_id, &version)
+                .await
+                .map_err(registry_error)?;
+            wdb::remove(&name).await.map_err(db_err)?;
+            Ok(json!({"revision": version.revision, "nodes": []}))
+        },
+    );
     Ok(accepted(op))
 }
 
@@ -287,8 +289,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
         Ok((op, version, ids))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let _app_lock = app_lock;
+    operations::run_held(&state, op.clone(), app_lock, move |s| async move {
         // A failed KV write rolls back the credentials and the attached environments together.
         super::transaction(async || {
             wdb::rotate(&app, &version, &ids, &values).await?;

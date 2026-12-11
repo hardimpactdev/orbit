@@ -15,9 +15,7 @@
 //! `process.target_inactive`): neither command wakes it.
 //! The Instance's application `.env` is separate from the dev runtime's Orbit-managed `instance.env`.
 
-use axum::{
-    Json, extract::Path, extract::rejection::JsonRejection, http::StatusCode, response::Response,
-};
+use axum::{extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,20 +60,6 @@ struct UpdateBody {
     value: String,
 }
 
-/// The body without echoing what it held: serde's messages may quote the value.
-fn update_body(body: Result<Json<Value>, JsonRejection>) -> ApiResult<String> {
-    let refused = || {
-        ApiError::validation(
-            "value",
-            "the body must be a JSON object with one string `value`",
-        )
-    };
-    let Json(body) = body.map_err(|_| refused())?;
-    serde_json::from_value::<UpdateBody>(body)
-        .map(|b| b.value)
-        .map_err(|_| refused())
-}
-
 /// A production Instance whose values can change: active, with no other change running.
 async fn production_settled(i: &idb::Instance) -> ApiResult<()> {
     if i.status != status::ACTIVE
@@ -104,9 +88,8 @@ async fn production_ready(i: &idb::Instance) -> ApiResult<()> {
 async fn update(
     state: Inject<AppState>,
     Path((id, key)): Path<(String, String)>,
-    body: Result<Json<Value>, JsonRejection>,
+    crate::api::SecretJson(UpdateBody { value }): crate::api::SecretJson<UpdateBody>,
 ) -> ApiResult<Response> {
-    let value = update_body(body)?;
     let found = find(&id).await?;
     if !found.is_production() {
         super::wait_for_processes(&state, found.id).await?;

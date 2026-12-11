@@ -12,8 +12,8 @@
 use std::net::SocketAddr;
 
 use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, Path, rejection::JsonRejection},
+    Extension,
+    extract::{ConnectInfo, Path},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -100,9 +100,8 @@ fn normalize_host_url(raw: &str, node: &db::Node) -> Result<String, ApiError> {
 
 async fn register(
     Extension(caller): Extension<Caller>,
-    body: Result<Json<RegisterBody>, JsonRejection>,
+    crate::api::SecretJson(body): crate::api::SecretJson<RegisterBody>,
 ) -> ApiResult {
-    let Json(body) = body?;
     let environment_id = body.environment_id.trim();
     if environment_id.is_empty() || environment_id.len() > 128 {
         return Err(ApiError::validation(

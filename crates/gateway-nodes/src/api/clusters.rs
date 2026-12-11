@@ -530,9 +530,8 @@ async fn start_router(
         Ok(op)
     })
     .await?;
-    operations::run(state, op.clone(), move |state| async move {
-        let (_cluster, _nodes) = (claim, nodes);
-        jobs::job(state, id, node, change).await
+    operations::run_held(state, op.clone(), (claim, nodes), move |state| {
+        jobs::job(state, id, node, change)
     });
     Ok(super::accepted(op))
 }
@@ -699,13 +698,19 @@ async fn start_membership(
         Ok(op)
     })
     .await?;
-    operations::run(state, op.clone(), move |state| async move {
-        let (_held, _router) = (held, router_claim);
-        match change {
-            jobs::MembershipChange::Add => jobs::node_add_job(state, id, router, node).await,
-            jobs::MembershipChange::Remove => jobs::node_remove_job(state, id, router, node).await,
-        }
-    });
+    operations::run_held(
+        state,
+        op.clone(),
+        (held, router_claim),
+        move |state| async move {
+            match change {
+                jobs::MembershipChange::Add => jobs::node_add_job(state, id, router, node).await,
+                jobs::MembershipChange::Remove => {
+                    jobs::node_remove_job(state, id, router, node).await
+                }
+            }
+        },
+    );
     Ok(super::accepted(op))
 }
 

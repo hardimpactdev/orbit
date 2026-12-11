@@ -519,15 +519,10 @@ fn valid_webhook_secret(s: &str) -> bool {
 /// `github:app:adopt`: takes over an App that already exists with its current key, without rotating it. The Gateway
 /// signs a JWT with the key and reads the App from GitHub (`GET /app`), so only a key GitHub accepts for that App ID is
 /// stored. The answer is `show`'s; run `github:app:sync` for the installations.
-async fn adopt(state: Inject<AppState>, body: Bytes) -> ApiResult {
-    let body: AdoptBody = serde_json::from_slice(&body)
-        // The body holds the key: name the problem without echoing the input.
-        .map_err(|_| {
-            ApiError::validation(
-                "body",
-                "body must be {app_id, private_key, webhook_secret?}",
-            )
-        })?;
+async fn adopt(
+    state: Inject<AppState>,
+    crate::api::SecretJson(body): crate::api::SecretJson<AdoptBody>,
+) -> ApiResult {
     if body.app_id <= 0 {
         return Err(ApiError::validation(
             "app_id",
