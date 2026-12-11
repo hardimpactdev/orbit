@@ -46,9 +46,16 @@ if [ -z "$(fingerprint "$alias")" ]; then
 	changed=changed
 fi
 current=$(fingerprint "$alias")
-if [ "$(fingerprint "$stable")" != "$current" ]; then
-	incus image alias delete --project "$project" "$stable" >/dev/null 2>&1 || true
-	incus image alias create --project "$project" "$stable" "$current"
+previous=$(fingerprint "$stable")
+if [ "$previous" != "$current" ]; then
+	# The stable alias moves in one request, so an Instance create never finds it missing. Only a missing alias is
+	# created.
+	if [ -n "$previous" ]; then
+		incus query -X PUT "/1.0/images/aliases/$stable?project=$project" \
+			--data "{\"target\": \"$current\", \"description\": \"\"}" >/dev/null
+	else
+		incus image alias create --project "$project" "$stable" "$current"
+	fi
 	changed=changed
 fi
 echo "$changed"

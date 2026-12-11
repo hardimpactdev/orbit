@@ -191,8 +191,14 @@ struct Admission {
 }
 
 tokio::task_local! {
-    /// The receipt of the keyed request this task serves.
-    static ADMISSION: Admission;
+    /// The receipt of the keyed request this task serves; `None` inside [`unkeyed`].
+    static ADMISSION: Option<Admission>;
+}
+
+/// Runs `work` outside the keyed request's admission: an internal Operation it records (such as the
+/// `conn.pairing_revoke` an access removal starts) never takes the caller's `Idempotency-Key`.
+pub async fn unkeyed<T>(work: impl Future<Output = T>) -> T {
+    ADMISSION.scope(None, work).await
 }
 
 /// Runs a keyed request's handler. The first Operation the handler records takes `pending` as its
@@ -204,9 +210,11 @@ pub async fn admitting<T>(pending: Pending, handler: impl Future<Output = T>) ->
         admitted: Mutex::new(None),
     };
     ADMISSION
-        .scope(admission, async {
+        .scope(Some(admission), async {
             let answer = handler.await;
-            (answer, ADMISSION.with(Admission::admitted))
+            let admitted =
+                ADMISSION.with(|admission| admission.as_ref().and_then(Admission::admitted));
+            (answer, admitted)
         })
         .await
 }
@@ -220,20 +228,28 @@ impl Admission {
 /// Whether this task serves a keyed request that has yet to record its Operation.
 pub(super) fn awaits_operation() -> bool {
     ADMISSION
-        .try_with(|admission| admission.admitted().is_none())
+        .try_with(|admission| {
+            admission
+                .as_ref()
+                .is_some_and(|admission| admission.admitted().is_none())
+        })
         .unwrap_or(false)
 }
 
 /// Gives the current request's receipt to `op`, which the caller just inserted. An error must
 /// roll that insert back: the Operation never runs without its key.
 pub(super) async fn admit(op: &Operation) -> Result<()> {
-    let Ok(Some(insert)) = ADMISSION.try_with(|admission| admission.take(op)) else {
+    let Ok(Some(insert)) =
+        ADMISSION.try_with(|admission| admission.as_ref().and_then(|admission| admission.take(op)))
+    else {
         return Ok(());
     };
     let stored = async { insert?.insert().await }.await;
     if stored.is_err() {
         let _ = ADMISSION.try_with(|admission| {
-            *admission.admitted.lock().expect("admitted Operation") = None;
+            if let Some(admission) = admission {
+                *admission.admitted.lock().expect("admitted Operation") = None;
+            }
         });
     }
     stored.map(drop)
@@ -241,13 +257,17 @@ pub(super) async fn admit(op: &Operation) -> Result<()> {
 
 impl Admission {
     /// Marks `op` as the Operation that takes the receipt and returns the receipt's insert. `None`
-    /// when another Operation took it, or when the fingerprint is not known from `op`'s input.
+    /// when another Operation took it, when `op` is not of the key's scope (an internal Operation the
+    /// handler starts before or beside its own), or when the fingerprint is not known from `op`'s input.
     fn take(&self, op: &Operation) -> Option<Result<laravel::db::Query<'static>>> {
         let mut admitted = self.admitted.lock().expect("admitted Operation");
         if admitted.is_some() {
             return None;
         }
         let pending = &self.pending;
+        if op.kind != pending.scope {
+            return None;
+        }
         let fingerprint = (pending.fingerprint)(&op.input)?;
         *admitted = Some(op.id);
         Some(
@@ -265,5 +285,61 @@ impl Admission {
                     .bind(ts(op.created_at))
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pending(scope: &'static str) -> Pending {
+        Pending {
+            caller: "10.0.0.1@node".into(),
+            scope,
+            key: "k1".into(),
+            fingerprint: Box::new(|_| Some("fp".into())),
+            secret_verifier: None,
+        }
+    }
+
+    /// An Operation of another kind that a keyed handler records first (an internal `conn.pairing_revoke`), or one
+    /// recorded [`unkeyed`], never takes the caller's key: the handler's own Operation does.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_an_operation_of_the_keys_scope_takes_it() {
+        crate::db::insert_node("a", "10.0.0.5", &[], Utc::now())
+            .await
+            .unwrap();
+        let ((internal, escaped, own), admitted) = admitting(pending("node.role_remove"), async {
+            let internal = crate::operations::record("a", "conn.pairing_revoke", json!({}))
+                .await
+                .unwrap();
+            let escaped = unkeyed(crate::operations::record(
+                "a",
+                "node.role_remove",
+                json!({"role": "x"}),
+            ))
+            .await
+            .unwrap();
+            let own = crate::operations::record("a", "node.role_remove", json!({"role": "y"}))
+                .await
+                .unwrap();
+            (internal, escaped, own)
+        })
+        .await;
+        assert_eq!(admitted, Some(own.id));
+        let stored = find("10.0.0.1@node", "node.role_remove", "k1")
+            .await
+            .unwrap()
+            .expect("the key is stored");
+        assert_eq!(stored.operation_id, own.id);
+        assert_ne!(stored.operation_id, internal.id);
+        assert_ne!(stored.operation_id, escaped.id);
+        assert!(
+            find("10.0.0.1@node", "conn.pairing_revoke", "k1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -773,16 +773,35 @@ async fn duplicate_top_level_json_keys_conflict_with_valid_replay(app: Applicati
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{first}");
 
-    // Duplicate top-level key (plain and unicode-escaped) must not match the canonical JSON fingerprint.
-    for dup in [
-        r#"{"name":"chat","name":"chat"}"#,
-        r#"{"name":"chat","\u006eame":"chat"}"#,
-    ] {
-        let (status, res) =
-            keyed_raw(&s, Method::POST, "/api/v1/websocket-apps", "dup-key", dup).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{dup}: {res}");
-        assert_eq!(res["error"]["code"], "operation.idempotency_conflict");
+    // A duplicate top-level key (plain and unicode-escaped) is refused before any replay or admission, with the key
+    // stored or new: the handler never runs a body whose fingerprint and meaning can differ.
+    for key in ["dup-key", "dup-fresh"] {
+        for dup in [
+            r#"{"name":"chat","name":"chat"}"#,
+            r#"{"name":"chat","\u006eame":"chat"}"#,
+            r#"{"name":"other","name":"chat"}"#,
+        ] {
+            let (status, res) =
+                keyed_raw(&s, Method::POST, "/api/v1/websocket-apps", key, dup).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{key} {dup}: {res}"
+            );
+            assert_eq!(res["error"]["code"], "validation.failed");
+        }
     }
+    assert!(db::websockets::get("other").await.unwrap().is_none());
+    let (status, replay) = keyed(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        "dup-key",
+        Some(json!({"name": "chat"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["data"]["id"], first["data"]["id"]);
 }
 
 /// A test Gateway whose fake agent answers every order and call.

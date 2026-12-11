@@ -1129,6 +1129,63 @@ fn review_stale_limits_are_dropped_without_writing() {
     assert!(!path.exists());
 }
 
+#[test]
+fn a_sleep_drops_limits_of_a_prior_incarnation_and_sleeps() {
+    // A container that restarted outside a wake (an OOM kill, a reboot) leaves the prior incarnation's record behind.
+    let (_dir, power, api) = fixture();
+    let identity = power
+        .identity(&api.instance.lock().expect("instance"))
+        .expect("identity");
+    let base = power.state.join("2");
+    private_dir(&base).expect("state");
+    power.open_limits(&base, &identity).expect("open");
+    let path = base.join("limits.json");
+    let mut record: serde_json::Value = load(&path).expect("record");
+    record["identity"]["incarnation"] = "uuid-gone".into();
+    publish(&path, &record).expect("record");
+    fs::write(api.root.join("memory.swap.max"), "0").expect("fresh limit");
+    fs::write(api.root.join("child/memory.swap.max"), "0").expect("fresh limit");
+
+    let slept = power.sleep_with(&api, "2", "op1").expect("no stale_limits");
+    assert_eq!(slept.sleep, "frozen");
+    let fresh: serde_json::Value = load(&path).expect("a fresh record");
+    let incarnation = api.instance.lock().expect("instance").incarnation.clone();
+    assert_eq!(fresh["identity"]["incarnation"], incarnation.as_str());
+}
+
+#[test]
+fn open_and_close_drop_a_stale_record_without_writing() {
+    let (_dir, power, api) = fixture();
+    let identity = power
+        .identity(&api.instance.lock().expect("instance"))
+        .expect("identity");
+    let base = power.state.join("2");
+    private_dir(&base).expect("state");
+    power.open_limits(&base, &identity).expect("open");
+    let path = base.join("limits.json");
+    let mut record: serde_json::Value = load(&path).expect("record");
+    record["identity"]["boot"] = "boot-gone".into();
+    publish(&path, &record).expect("record");
+    fs::write(api.root.join("memory.swap.max"), "7").expect("a limit");
+
+    power
+        .close_limits(&base, &identity)
+        .expect("a stale record closes");
+    assert!(!path.exists());
+    assert_eq!(read(&api.root.join("memory.swap.max")).expect("read"), "7");
+
+    publish(&path, &record).expect("record");
+    power
+        .open_limits(&base, &identity)
+        .expect("a stale record reopens");
+    let fresh: serde_json::Value = load(&path).expect("a fresh record");
+    assert_eq!(fresh["identity"]["boot"], "boot-1");
+    assert_eq!(
+        read(&api.root.join("memory.swap.max")).expect("read"),
+        "max"
+    );
+}
+
 /// The gate a stalled reader waits on, as a page fault waits on a pager that never answers.
 static STALL: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 fn stalled_reader(

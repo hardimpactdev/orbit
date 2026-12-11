@@ -2558,10 +2558,55 @@ fn container_instance(name: &str) -> Option<u64> {
 /// ([`super::super::instance_lock`]), as every order that changes the Instance does: a step never touches a container
 /// that an `instance.destroy`, deploy or sleep is changing at that moment (an exec or file call Incus admits while
 /// the container still runs can write into its rootfs mount point after the destroy's stop unmounted it).
+///
+/// Under that lock the step reads the container's status again, since the listing can be stale: a container that is
+/// gone, or `Frozen` (a sleeping Instance, a parked `prepare-instance-*`), is skipped, as Incus refuses exec and file
+/// calls on it. Its wake or next start converges it.
 fn converge_existing_containers(
     items: &[serde_json::Value],
     project: &str,
     setting: &str,
+    apply: impl FnMut(&str, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    converge_existing_containers_with(
+        items,
+        project,
+        setting,
+        |name| live_status(items, project, name),
+        apply,
+    )
+}
+
+/// A container's status in Incus now (`None`: gone).
+#[cfg(not(test))]
+fn live_status(
+    _items: &[serde_json::Value],
+    project: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    Ok(crate::executor::instance::incus::instance(project, name)?.map(|present| present.status))
+}
+
+/// Unit tests have no Incus: the listing's status stands in for the live one.
+#[cfg(test)]
+fn live_status(
+    items: &[serde_json::Value],
+    _project: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    Ok(items
+        .iter()
+        .find(|item| item.get("name").and_then(serde_json::Value::as_str) == Some(name))
+        .and_then(|item| item.get("status").and_then(serde_json::Value::as_str))
+        .map(str::to_owned))
+}
+
+/// [`converge_existing_containers`] with `status` reading a container's live Incus status (`None`: gone).
+fn converge_existing_containers_with(
+    items: &[serde_json::Value],
+    project: &str,
+    setting: &str,
+    mut status: impl FnMut(&str) -> Result<Option<String>, String>,
     mut apply: impl FnMut(&str, bool) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let mut changed = false;
@@ -2575,8 +2620,16 @@ fn converge_existing_containers(
         {
             continue;
         }
-        let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
         let _instance = container_instance(name).map(super::super::instance_lock::hold);
+        let running = match status(name) {
+            Ok(None) => continue,
+            Ok(Some(status)) if status == "Frozen" => continue,
+            Ok(Some(status)) => status == "Running",
+            Err(err) => {
+                failures.push(format!("{project}/{name}: {setting}: {err}"));
+                continue;
+            }
+        };
         match apply(name, running) {
             Ok(true) => changed = true,
             Ok(false) => {}
@@ -2641,9 +2694,34 @@ pub fn zram_swap_size_bytes(meminfo: &str) -> Result<u64, String> {
     Ok(half)
 }
 
-/// Renders `/etc/systemd/system/zram-swap.service` (50% RAM, `lz4`, priority 100).
+/// The compression algorithms the zram unit tries in order; a kernel without any keeps its own default.
+pub const ZRAM_ALGORITHMS: [&str; 4] = ["lz4", "zstd", "lzo-rle", "lzo"];
+
+/// Renders `/etc/systemd/system/zram-swap.service` (50% RAM, priority 100).
+///
+/// The unit picks the first of [`ZRAM_ALGORITHMS`] the kernel lists, so a kernel without `lz4` falls back instead of
+/// failing under `set -eu`. It formats `/dev/zram0` only right after it sized the device itself: a `/dev/zram0` that
+/// something else configured is turned on only when it already holds swap, and otherwise the unit fails without
+/// formatting it. Shell variables are written `$$name`, which systemd passes on as `$name`.
 #[must_use]
 pub fn render_zram_swap_unit(size_bytes: u64) -> String {
+    let algorithms = ZRAM_ALGORITHMS.join(" ");
+    let script = [
+        "modprobe zram".to_owned(),
+        "if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi".to_owned(),
+        "if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi".to_owned(),
+        format!(
+            "if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then \
+             for alg in {algorithms}; do \
+             if tr -d \"[]\" < /sys/block/zram0/comp_algorithm | tr \" \" \"\\n\" | grep -qx \"$$alg\"; then \
+             echo \"$$alg\" > /sys/block/zram0/comp_algorithm; break; fi; done; \
+             echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; \
+             elif [ \"$(blkid -p -o value -s TYPE /dev/zram0 2>/dev/null || true)\" != \"swap\" ]; then \
+             echo \"/dev/zram0 is in use and holds no swap: not formatting it\" >&2; exit 1; fi"
+        ),
+        "swapon -p 100 /dev/zram0".to_owned(),
+    ]
+    .join("; ");
     format!(
         "[Unit]\n\
          Description=Configure zram swap\n\
@@ -2652,7 +2730,7 @@ pub fn render_zram_swap_unit(size_bytes: u64) -> String {
          [Service]\n\
          Type=oneshot\n\
          RemainAfterExit=yes\n\
-         ExecStart=/bin/sh -eu -c 'modprobe zram; if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi; if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then echo lz4 > /sys/block/zram0/comp_algorithm; echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; fi; if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi; swapon -p 100 /dev/zram0 || {{ mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }}'\n\
+         ExecStart=/bin/sh -eu -c '{script}'\n\
          ExecStop=/bin/sh -eu -c 'swapoff /dev/zram0 || true; echo 1 > /sys/block/zram0/reset || true'\n\
          \n\
          [Install]\n\
@@ -3895,6 +3973,84 @@ exit 0
         assert!(!IMAGE.contains("tar -C /"));
     }
 
+    /// Runs `instance-image.sh` with a built image already present and a stub `incus`, whose stable alias points at
+    /// `stable` (none when empty). Answers (output, the stub's non-read calls).
+    fn run_image_script(stable: &str) -> (String, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let incus = dir.path().join("incus");
+        std::fs::write(
+            &incus,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1 $2\" = \"image info\" ]; then\n\
+                 \tif [ \"$3\" = orbit-instance ]; then [ -z '{stable}' ] || echo 'Fingerprint: {stable}'; else echo 'Fingerprint: fresh'; fi\n\
+                 \texit 0\n\
+                 fi\n\
+                 printf '%s\\n' \"$*\" >> {log}\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                IMAGE,
+                "image",
+                "p",
+                "orbit-instance",
+                "images:ubuntu",
+                "prepare",
+                "",
+            ])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            calls.lines().map(str::to_owned).collect(),
+        )
+    }
+
+    /// The stable alias moves to a new image in one `PUT`, never a delete then a create that leaves a window without
+    /// it; only a missing alias is created, and an alias already at the image is left alone.
+    #[test]
+    fn the_image_script_moves_the_stable_alias_atomically() {
+        let (out, calls) = run_image_script("old");
+        assert_eq!(out, "changed\n");
+        assert_eq!(
+            calls,
+            [
+                r#"query -X PUT /1.0/images/aliases/orbit-instance?project=p --data {"target": "fresh", "description": ""}"#
+            ]
+        );
+
+        let (out, calls) = run_image_script("");
+        assert_eq!(out, "changed\n");
+        assert_eq!(
+            calls,
+            ["image alias create --project p orbit-instance fresh"]
+        );
+
+        let (out, calls) = run_image_script("fresh");
+        assert_eq!(out, "unchanged\n");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(!IMAGE.contains("alias delete"));
+    }
+
     /// A container records its PHP and Bun minors in its Incus configuration and its `PATH` names them first.
     #[test]
     fn a_container_records_its_selection_and_its_path_follows_it() {
@@ -4271,10 +4427,16 @@ exit 0
         let destroy = crate::executor::instance_lock::hold(901_377);
         let (touched, seen) = mpsc::channel();
         let step = std::thread::spawn(move || {
-            converge_existing_containers(&items, "orbit-instances", "test", |name, _| {
-                touched.send(name.to_owned()).unwrap();
-                Ok(false)
-            })
+            converge_existing_containers_with(
+                &items,
+                "orbit-instances",
+                "test",
+                |_| Ok(Some("Running".to_owned())),
+                |name, _| {
+                    touched.send(name.to_owned()).unwrap();
+                    Ok(false)
+                },
+            )
         });
         assert_eq!(
             seen.recv_timeout(Duration::from_millis(300)),
@@ -4291,6 +4453,57 @@ exit 0
             "instance-901378"
         );
         assert_eq!(step.join().unwrap(), Ok(false));
+    }
+
+    /// A converge step reads each container's status under its lock: a gone or `Frozen` container (a sleeping Instance,
+    /// a parked preparation) is skipped, whatever the listing said, so `node.converge` never fails on it; the live
+    /// status, not the listing's, says whether the container runs.
+    #[test]
+    fn a_converge_step_skips_gone_and_frozen_containers_by_their_live_status() {
+        let items = vec![
+            json!({"name": "instance-901390", "type": "container", "status": "Running"}),
+            json!({"name": "prepare-instance-901391", "type": "container", "status": "Running"}),
+            json!({"name": "instance-901392", "type": "container", "status": "Running"}),
+            json!({"name": "instance-901393", "type": "container", "status": "Frozen"}),
+            json!({"name": "instance-901394", "type": "container", "status": "Stopped"}),
+        ];
+        let live = |name: &str| -> Result<Option<String>, String> {
+            Ok(match name {
+                "instance-901390" => Some("Frozen".into()),
+                "prepare-instance-901391" => Some("Frozen".into()),
+                "instance-901392" => None,
+                "instance-901393" => Some("Running".into()),
+                _ => Some("Stopped".into()),
+            })
+        };
+        let mut touched = Vec::new();
+        let changed = converge_existing_containers_with(
+            &items,
+            "orbit-instances",
+            "test",
+            live,
+            |name, running| {
+                touched.push((name.to_owned(), running));
+                Ok(true)
+            },
+        );
+        assert_eq!(changed, Ok(true));
+        assert_eq!(
+            touched,
+            [
+                ("instance-901393".to_owned(), true),
+                ("instance-901394".to_owned(), false)
+            ]
+        );
+
+        let failed = converge_existing_containers_with(
+            &items[..1],
+            "orbit-instances",
+            "test",
+            |_| Err("incus unreachable".into()),
+            |_, _| panic!("no step without a status"),
+        );
+        assert!(failed.unwrap_err().contains("incus unreachable"));
     }
 
     fn nested_host(dir: &std::path::Path) -> Host {
@@ -4815,6 +5028,100 @@ exit 0
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
     }
 
+    /// Runs the zram unit's `ExecStart` script against a scratch `/sys/block/zram0` and `/proc/swaps`, with stub
+    /// `modprobe`, `mkswap`, `swapon` and `blkid` that log their calls. Answers (exit success, calls, algorithm file).
+    fn run_zram_script(
+        algorithms: &str,
+        disksize: &str,
+        swaps: &str,
+        blkid: &str,
+    ) -> (bool, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let zram = root.join("zram0");
+        std::fs::create_dir_all(&zram).unwrap();
+        std::fs::write(zram.join("comp_algorithm"), algorithms).unwrap();
+        std::fs::write(zram.join("disksize"), disksize).unwrap();
+        std::fs::write(root.join("swaps"), swaps).unwrap();
+        std::fs::write(root.join("blkid-type"), blkid).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = root.join("calls");
+        for (name, body) in [
+            ("modprobe", String::new()),
+            ("mkswap", format!("echo mkswap \"$@\" >> {}", log.display())),
+            ("swapon", format!("echo swapon \"$@\" >> {}", log.display())),
+            (
+                "blkid",
+                format!("cat {}", root.join("blkid-type").display()),
+            ),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let unit = render_zram_swap_unit(4096);
+        let script = unit
+            .split_once("ExecStart=/bin/sh -eu -c '")
+            .and_then(|(_, rest)| rest.split_once("'\n"))
+            .map(|(script, _)| script)
+            .unwrap()
+            .replace("$$", "$")
+            .replace("/sys/block/zram0", &zram.display().to_string())
+            .replace("/proc/swaps", &root.join("swaps").display().to_string());
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let ok = std::process::Command::new("/bin/sh")
+            .args(["-eu", "-c", &script])
+            .env("PATH", path)
+            .status()
+            .unwrap()
+            .success();
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let algorithm = std::fs::read_to_string(zram.join("comp_algorithm")).unwrap();
+        (ok, calls, algorithm)
+    }
+
+    #[test]
+    fn zram_unit_probes_algorithms_and_never_formats_a_foreign_device() {
+        let empty = "Filename\tType\tSize\tUsed\tPriority\n";
+        // lz4 when the kernel has it.
+        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] lz4 zstd\n", "0\n", empty, "");
+        assert!(ok);
+        assert_eq!(algorithm, "lz4\n");
+        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
+        // A kernel without lz4 falls back to zstd instead of failing.
+        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] zstd\n", "0\n", empty, "");
+        assert!(ok);
+        assert_eq!(algorithm, "zstd\n");
+        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
+        // Without any known algorithm the kernel's default stays.
+        let (ok, _, algorithm) = run_zram_script("[deflate] 842\n", "0\n", empty, "");
+        assert!(ok);
+        assert_eq!(algorithm, "[deflate] 842\n");
+        // A device something else sized as swap is only turned on.
+        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "swap\n");
+        assert!(ok);
+        assert_eq!(calls, "swapon -p 100 /dev/zram0\n");
+        // A device something else sized for another use is never formatted.
+        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "ext4\n");
+        assert!(!ok);
+        assert_eq!(calls, "");
+        // An active zram swap is left alone.
+        let (ok, calls, _) = run_zram_script(
+            "[lz4]\n",
+            "4096\n",
+            &format!("{empty}/dev/zram0\tpartition\t4\t0\t100\n"),
+            "",
+        );
+        assert!(ok);
+        assert_eq!(calls, "");
+    }
+
     #[test]
     fn zram_swap_sizing_rendering_and_idempotent_converge() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -4829,12 +5136,17 @@ exit 0
         );
         let unit = render_zram_swap_unit(2 * GIB);
         assert!(unit.contains("modprobe zram"));
-        assert!(unit.contains("echo lz4 > /sys/block/zram0/comp_algorithm"));
+        assert!(unit.contains("for alg in lz4 zstd lzo-rle lzo; do"));
+        assert!(unit.contains("echo \"$$alg\" > /sys/block/zram0/comp_algorithm"));
+        assert!(!unit.contains("echo lz4 >"), "lz4 is probed, never forced");
         assert!(unit.contains(&format!("echo {} > /sys/block/zram0/disksize", 2 * GIB)));
         assert!(unit.contains("grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps"));
-        assert!(unit.contains(
-            "swapon -p 100 /dev/zram0 || { mkswap /dev/zram0 && swapon -p 100 /dev/zram0; }"
-        ));
+        assert_eq!(
+            unit.matches("mkswap").count(),
+            1,
+            "only a device the unit sized is formatted"
+        );
+        assert!(!unit.contains("|| { mkswap"));
         assert!(!unit.contains("!= \"0\" ]; then exit 0"));
 
         assert!(!parse_active_swaps(

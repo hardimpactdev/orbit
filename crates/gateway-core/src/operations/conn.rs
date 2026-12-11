@@ -815,11 +815,13 @@ pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> R
         .is_empty()
     {
         let wait = super::action_timeout(action::CONN_SESSION_REVOKE) + Duration::from_secs(30);
-        let mut op = super::record(
+        // An internal Operation of the caller's request (a role removal, a node access change): it never takes
+        // the request's Idempotency-Key.
+        let mut op = crate::db::idempotency::unkeyed(super::record(
             serving,
             REVOKE,
             json!({"consumer": consumer, "serving": serving}),
-        )
+        ))
         .await
         .map_err(db_err)?;
         let steps = super::Steps {

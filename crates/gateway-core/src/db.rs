@@ -1048,6 +1048,31 @@ pub async fn running_operations() -> Result<Vec<Operation>> {
     .collect()
 }
 
+/// Operations a Gateway database restore ended (`failed` with `code`) whose records no startup has released yet: the
+/// restore leaves their `finished_at` empty until then.
+pub async fn unreleased_restored_operations(code: &str) -> Result<Vec<Operation>> {
+    sql(
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE status = 'failed' AND error_code = ?1 AND finished_at IS NULL ORDER BY rowid",
+    )?
+    .bind(code)
+    .select()
+    .await?
+    .iter()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .collect()
+}
+
+/// Records that a startup released the records of restored Operation `id` ([`unreleased_restored_operations`]).
+pub async fn mark_restored_operation_released(id: Uuid, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE operations SET finished_at = ?2 WHERE id = ?1 AND finished_at IS NULL")?
+        .bind(id.to_string())
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// The newest Operation of `kind` for Instance `instance_id`, if any.
 pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<Option<Operation>> {
     sql(

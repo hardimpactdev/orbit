@@ -391,17 +391,23 @@ async fn read_chunk(
         .get_stream(format!("OBJ_{name}"))
         .await
         .map_err(|_| Missing)?;
+    // No stream sequence follows `u64::MAX`: the read is past the last chunk, never back at the first.
+    let Some(from) = first_after(request.after) else {
+        return Ok(None);
+    };
     match stream
-        .direct_get_next_for_subject(
-            format!("$O.{name}.C.{}", info.nuid),
-            Some(request.after + 1),
-        )
+        .direct_get_next_for_subject(format!("$O.{name}.C.{}", info.nuid), Some(from))
         .await
     {
         Ok(message) => Ok(Some((message.sequence, message.payload))),
         Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
         Err(_) => Err(Missing),
     }
+}
+
+/// The first stream sequence a chunk read after `after` starts from; none past the last possible sequence.
+fn first_after(after: u64) -> Option<u64> {
+    after.checked_add(1)
 }
 
 pub type Credentials = for<'a> fn(
@@ -413,6 +419,13 @@ pub type Credentials = for<'a> fn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_read_after_the_last_sequence_ends_instead_of_wrapping() {
+        assert_eq!(first_after(0), Some(1));
+        assert_eq!(first_after(41), Some(42));
+        assert_eq!(first_after(u64::MAX), None);
+    }
 
     #[test]
     fn the_relay_answers_only_on_the_nodes_own_inbox() {

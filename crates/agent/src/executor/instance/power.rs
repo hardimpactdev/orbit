@@ -273,8 +273,12 @@ pub(in crate::executor) fn wake_live(
     ready: Option<Duration>,
 ) -> Result<orbit_power::WakeReceipt, String> {
     wake_live_with_ready(ctx, instance_id, live, WebProbe::Required, ready, None)
+        .map(|(_, receipt)| receipt)
 }
 
+/// Wakes a live release, and boots it first when it stopped while asleep (an OOM kill, a reboot): the stopped wake
+/// discards the stale sleep state, so the release starts and a second wake closes its limits and probes it. Answers
+/// `("resumed"|"booted", receipt)`.
 fn wake_live_with_ready(
     ctx: &Context,
     instance_id: u64,
@@ -282,13 +286,24 @@ fn wake_live_with_ready(
     probe: WebProbe,
     ready: Option<Duration>,
     on_ready: Option<&mut dyn FnMut()>,
-) -> Result<orbit_power::WakeReceipt, String> {
-    let receipt = resume_release(&ctx.roles, &live.name, probe, ready)?;
+) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
+    let woke = wake_release(
+        || resume_release(&ctx.roles, &live.name, probe, ready),
+        || start_container(&live.project, &live.name, None),
+    )?;
     if let Some(cb) = on_ready {
         cb();
     }
     swap(&ctx.roles, instance_id, false)?;
-    Ok(receipt)
+    Ok(woke)
+}
+
+/// [`wake_with`] for a production release: a release keeps no pinned address to check, so nothing parks it.
+fn wake_release<T>(
+    mut resume: impl FnMut() -> Result<T, String>,
+    boot: impl FnOnce() -> Result<(), String>,
+) -> Result<(&'static str, T), String> {
+    wake_with(|_| resume(), boot, |_| Ok(()), || {})
 }
 
 /// Wakes a sleeping release before a caller changes its guest units.
@@ -796,8 +811,7 @@ fn wake_selected_with_ready(
         let live = super::live(ctx, instance_id)
             .map_err(|error| error.to_string())?
             .ok_or("instance has no live release")?;
-        return wake_live_with_ready(ctx, instance_id, &live, wake.probe, wake.ready, on_ready)
-            .map(|receipt| ("resumed", receipt));
+        return wake_live_with_ready(ctx, instance_id, &live, wake.probe, wake.ready, on_ready);
     }
     wake_container_with_ready(ctx, instance_id, wake, on_ready)
 }
@@ -1212,6 +1226,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "instance.container_frozen_unmanaged");
         assert_eq!(boots, 0);
+    }
+
+    /// A production release that stopped while asleep (an OOM kill, a reboot) boots and wakes, instead of failing every
+    /// visit with `instance.container_stopped`; a frozen one only resumes, and other errors never boot.
+    #[test]
+    fn a_stopped_release_boots_then_wakes() {
+        let events = RefCell::new(Vec::new());
+        let stopped = std::cell::Cell::new(true);
+        let woke = wake_release(
+            || {
+                if stopped.get() {
+                    events.borrow_mut().push("wake:stopped");
+                    Err("instance.container_stopped".into())
+                } else {
+                    events.borrow_mut().push("wake:finish");
+                    Ok("receipt")
+                }
+            },
+            || {
+                events.borrow_mut().push("boot");
+                stopped.set(false);
+                Ok(())
+            },
+        );
+        assert_eq!(woke, Ok(("booted", "receipt")));
+        assert_eq!(*events.borrow(), ["wake:stopped", "boot", "wake:finish"]);
+
+        let woke = wake_release(|| Ok("receipt"), || panic!("a frozen release never boots"));
+        assert_eq!(woke, Ok(("resumed", "receipt")));
+
+        let woke = wake_release::<()>(
+            || Err("instance.container_frozen_unmanaged".into()),
+            || panic!("another error never boots"),
+        );
+        assert_eq!(woke, Err("instance.container_frozen_unmanaged".into()));
+
+        let woke = wake_release::<()>(
+            || Err("instance.container_stopped".into()),
+            || Err("start failed".into()),
+        );
+        assert_eq!(woke, Err("start failed".into()));
     }
 
     /// A container at another address than the recorded one is stopped again (parked) and the wake fails, on the boot

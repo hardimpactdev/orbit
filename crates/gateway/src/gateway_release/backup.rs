@@ -198,7 +198,7 @@ fn copy_fleet_rollout(tx: &Transaction<'_>) -> rusqlite::Result<()> {
                  error = excluded.error, error_code = excluded.error_code, finished_at = excluded.finished_at;
 
              UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
-               error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+               error_code = 'operation.interrupted_by_database_restore', finished_at = NULL
              WHERE status IN ('queued', 'running') AND id = (
                  SELECT json_extract(latest, '$.operation_id') FROM gateway_fleet_rollout
              );",
@@ -228,7 +228,9 @@ fn copy_webhook_events(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
 fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     // The snapshot includes the old release job that took it. Only the live release history
-    // and its idempotency keys should survive a restore. Do not replay old, in-flight jobs.
+    // and its idempotency keys should survive a restore. Do not replay old, in-flight jobs: each ends `failed` with
+    // no `finished_at`, so the next startup puts the records it captured (a Route `removing`) back once
+    // (`interrupt::release_restored`).
     tx.execute_batch(
         "DELETE FROM gateway_releases;
          DELETE FROM operation_progress WHERE operation_id IN (SELECT id FROM operations WHERE kind = 'gateway.release');
@@ -237,7 +239,7 @@ fn replace_release_records(tx: &Transaction<'_>) -> rusqlite::Result<()> {
            WHERE state = 'running' AND operation_id IN (SELECT id FROM operations WHERE status = 'running');
          DELETE FROM operation_steps WHERE operation IN (SELECT id FROM operations WHERE status = 'running');
          UPDATE operations SET status = 'failed', error = 'operation.interrupted_by_database_restore',
-           error_code = 'operation.interrupted_by_database_restore', finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status IN ('queued', 'running');
+           error_code = 'operation.interrupted_by_database_restore', finished_at = NULL WHERE status IN ('queued', 'running');
          INSERT INTO operations (id, node, kind, params, status, result, error, error_code, created_at, finished_at)
            SELECT id, node, kind, params, status, result, error, error_code, created_at, finished_at
            FROM live.operations WHERE kind = 'gateway.release';
@@ -459,15 +461,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(activity, operation.to_string());
-        let stale: (String, String) = db
+        let stale: (String, String, Option<String>) = db
             .query_row(
-                "SELECT status, error_code FROM operations WHERE kind = 'node.add'",
+                "SELECT status, error_code, finished_at FROM operations WHERE kind = 'node.add'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
         assert_eq!(stale.0, "failed");
         assert_eq!(stale.1, "operation.interrupted_by_database_restore");
+        assert_eq!(stale.2, None, "the next startup releases its records");
         let (operation_code, release_code): (String, String) = db
             .query_row(
                 "SELECT operations.error_code, gateway_releases.error_code FROM gateway_releases

@@ -17,6 +17,8 @@ pub const INSTANCE_SETUP: &str = "instance.setup";
 pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
 pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
 pub const GATEWAY_RELEASE: &str = "gateway.release";
+/// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).
+pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
 /// The `node` an Operation over several nodes records; no node can have this name.
 pub const CONVERGE_MANY: &str = "*";
 
@@ -39,6 +41,14 @@ pub fn relocate_keys(input: &Value) -> impl Iterator<Item = Key> {
         .into_iter()
         .map(instances::instance_key)
         .chain(ids(input, "route_ids").into_iter().map(routes::route_key))
+}
+
+/// The Instances a `websocket.app_rotate` rolls new credentials out to, from its input's `instance_ids`: no deploy,
+/// attachment change or other lifecycle change of one runs beside the rollout.
+pub fn websocket_rotate_keys(input: &Value) -> impl Iterator<Item = Key> {
+    ids(input, "instance_ids")
+        .into_iter()
+        .map(instances::instance_key)
 }
 
 /// Operation kinds.
@@ -146,6 +156,7 @@ pub mod instances {
             action::INSTANCE_MAILPIT_SETUP,
             super::NODE_SERVICE_ATTACH,
             super::NODE_SERVICE_DETACH,
+            super::WEBSOCKET_APP_ROTATE,
         ];
         kinds.extend(crate::operations::attach::kind::ALL);
         kinds.extend(super::schedules::ALL);

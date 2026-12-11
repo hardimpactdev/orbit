@@ -760,11 +760,15 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
     } else {
         Ok(json!({"contacted": false}))
     };
+    // The Cluster Router and DNS drop the Route while its row still reads `removing` (they publish only `active`
+    // Routes), before the row goes: a failed refresh keeps the Route, so a retry of the destroy finishes it, instead
+    // of a deleted Route the Router still sends visitors to.
+    let res = match res {
+        Ok(caddy) => cluster.refresh().await.map(|()| caddy),
+        Err(error) => Err(error),
+    };
     match &res {
-        Ok(_) => {
-            rdb::delete(id).await.map_err(db_err)?;
-            cluster.refresh().await?;
-        }
+        Ok(_) => rdb::delete(id).await.map_err(db_err)?,
         Err(_) => rdb::set_status(id, &previous, Utc::now())
             .await
             .map_err(db_err)?,
@@ -920,17 +924,30 @@ struct PublishedRoute {
 
 impl Change {
     fn run(self, state: &AppState, op: db::Operation, route: Route, routed: bool) {
-        if routed {
+        // An update can lose its domain at commit (`rdb::update` answers false): it then withdraws the candidate it
+        // published, outside the commit's transaction, so it commits on its own rather than with the Operation.
+        if routed || matches!(self, Self::Update { .. }) {
             operations::run(state, op, move |s| async move {
                 let member = route.node.clone();
-                let cluster =
-                    operations::cluster_routes::RouteChanges::lock(&s, [member.as_str()]).await?;
+                let cluster = if routed {
+                    Some(
+                        operations::cluster_routes::RouteChanges::lock(&s, [member.as_str()])
+                            .await?,
+                    )
+                } else {
+                    None
+                };
                 let published = self.publish(&s, route).await?;
-                let result = db::transaction(async |_| published.commit().await)
+                let committed = db::transaction(async |_| published.try_commit().await)
                     .await
                     .map_err(db_err)?;
+                let Some(result) = committed else {
+                    return Err(published.withdraw(&s).await);
+                };
                 // The Routes committed: the Router and DNS must follow them even if the Operation is cancelled now.
-                operations::cancel::settling(cluster.refresh()).await?;
+                if let Some(cluster) = cluster {
+                    operations::cancel::settling(cluster.refresh()).await?;
+                }
                 Ok(result)
             });
         } else {
@@ -1069,13 +1086,52 @@ impl PublishedRoute {
 
     /// Commits the Route and its Instance's published environment in one transaction.
     async fn commit(self) -> db::Result<Value> {
+        self.try_commit()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Route domain reservation lost"))
+    }
+
+    /// Withdraws an update whose domain another Route took before the commit: the node renders the Routes SQLite
+    /// still holds again, and the Instance gets its previous `APP_URL` back. It finishes even when the Operation is
+    /// cancelled during it.
+    async fn withdraw(&self, state: &AppState) -> JobError {
+        operations::cancel::settling(async {
+            let mut error = JobError::coded(
+                "route.domain_conflict",
+                format_args!(
+                    "Another Route took domain {} before the update committed; the Route keeps its previous domain.",
+                    self.route.domain
+                ),
+            );
+            if let Err(again) =
+                converge_step(state, &self.route.node, &[], None, "withdraw").await
+            {
+                error = error.map_message(|text| {
+                    format!("{text} Rendering the previous Route again failed: {again}")
+                });
+            }
+            if let Some(id) = self.app_url_instance()
+                && self.app_url_written.is_some()
+                && let Err(again) = restore_app_url(state, id, &self.route.domain).await
+            {
+                error = error.map_message(|text| {
+                    format!("{text} Writing the previous APP_URL back failed: {again}")
+                });
+            }
+            error
+        })
+        .await
+    }
+
+    /// [`Self::commit`], answering `None` and writing nothing when the update's domain was taken since its admission.
+    async fn try_commit(&self) -> db::Result<Option<Value>> {
         let now = Utc::now();
         let route = &self.route;
         match self.change {
             Change::Create => rdb::set_status(route.id, "active", now).await?,
             Change::Update { .. } => {
                 if !rdb::update(route, now).await? {
-                    return Err(laravel::Error::msg("Route domain reservation lost"));
+                    return Ok(None);
                 }
             }
             Change::Target => {
@@ -1092,15 +1148,17 @@ impl PublishedRoute {
             idb::put_environment(id, "APP_URL", &json!(format!("https://{}", route.domain)))
                 .await?;
         }
-        let caddy = self.caddy;
+        let caddy = &self.caddy;
         let written = self.app_url_written;
         if matches!(self.change, Change::Target) {
-            Ok(
+            Ok(Some(
                 json!({"route_id": route.id, "changed": true, "caddy": caddy, "app_url_written": written}),
-            )
+            ))
         } else {
             let route = rdb::get(route.id).await?.map(view);
-            Ok(json!({"route": route, "caddy": caddy, "app_url_written": written}))
+            Ok(Some(
+                json!({"route": route, "caddy": caddy, "app_url_written": written}),
+            ))
         }
     }
 }

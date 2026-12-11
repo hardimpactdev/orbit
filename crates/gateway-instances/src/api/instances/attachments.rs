@@ -630,6 +630,8 @@ async fn websocket_remove(
 ) -> ApiResult<Response> {
     let _ = app(&name).await?;
     super::wait_for_processes(&state, find(&id).await?.id).await?;
+    // As an attach and a rotate do: a detach never interleaves with the app's credential change.
+    let app_lock = attach::lock_websocket_app(&state, &name).await;
     let (op, plan, app_id) = crate::api::transaction(async || {
         let a = app(&name).await?;
         let (i, application) = settled_instance_tx(&state, &id).await?;
@@ -647,7 +649,7 @@ async fn websocket_remove(
         Ok((op, plan, a.id))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| {
+    operations::run_held(&state, op.clone(), app_lock, move |s| {
         websocket_remove_run(s, plan, app_id)
     });
     Ok(accepted(op))

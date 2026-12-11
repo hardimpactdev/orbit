@@ -162,14 +162,67 @@ async fn relocate_keeps_the_role_on_the_source_until_the_target_has_it(app: Appl
         json!({"role": "gateway", "from": "a"})
     );
     let op = finished(&state, res["data"]["id"].as_str().unwrap()).await;
-    // b is offline, so it never took the role: a still holds it, active.
+    // b is offline, so it never took the role: a still holds it, active, and b keeps no row that would block a retry.
     assert_eq!(op["status"], "failed");
     assert_eq!(
         db::get_role("a", "gateway").await.unwrap().unwrap().status,
         "active"
     );
+    assert!(db::get_role("b", "gateway").await.unwrap().is_none());
+
+    // The clean rollback leaves the target free: a retry is admitted, not refused as `role.exists`.
+    let (status, res) = relocate(&state, "b", "gateway", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+}
+
+/// A relocation whose target listener fails and whose rollback cannot remove the role from the target.
+fn relocation_app_with_failed_cleanup() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+            orbit_proto::action::WEBSOCKET_LISTENER => {
+                Err("the registry did not reach Reverb".into())
+            }
+            orbit_proto::action::ROLE_REMOVE => Err("the target refused the removal".into()),
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = relocation_app_with_failed_cleanup)]
+async fn relocate_marks_the_target_role_failed_only_when_its_rollback_fails(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "websocket").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    let (status, res) = relocate(&state, "target", "websocket", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let op = finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    // The role may still be on the target's host: it stays, `failed`, for an operator to remove.
+    assert_eq!(op["status"], "failed");
+    assert!(
+        op["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Target cleanup failed")),
+        "{op}"
+    );
     assert_eq!(
-        db::get_role("b", "gateway").await.unwrap().unwrap().status,
+        db::get_role("source", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert_eq!(
+        db::get_role("target", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "failed"
     );
 }
@@ -1110,14 +1163,8 @@ async fn failed_target_listener_keeps_source_active_and_rolls_back_target(app: A
             .status,
         "active"
     );
-    assert_eq!(
-        db::get_role("target", "websocket")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "failed"
-    );
+    // The rollback removed the role from the target cleanly: no `failed` row is left to block a converge or a retry.
+    assert!(db::get_role("target", "websocket").await.unwrap().is_none());
     assert!(
         db::websockets::node_record("target")
             .await

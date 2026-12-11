@@ -66,6 +66,26 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+/// `value` with every byte but RFC 3986's unreserved ones percent-encoded, so a branch name cannot end a path or a
+/// query early (`#`, `?`), add a parameter (`&`), or decode into another name (`%`, `+`).
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// A branch as the path of its ref: each `/`-separated part encoded on its own, as GitHub reads
+/// `git/ref/heads/feature/x` for branch `feature/x`.
+fn branch_path(branch: &str) -> String {
+    branch.split('/').map(encode).collect::<Vec<_>>().join("/")
+}
+
 fn is_commit(c: &str) -> bool {
     matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -99,10 +119,24 @@ async fn get(
     token: Option<&str>,
     path: &str,
 ) -> Result<(u16, Value), String> {
-    let mut req = crate::github::hardened(client::get(format!(
-        "{}{path}",
-        gateway.github_api.trim_end_matches('/')
-    )))
+    get_query(gateway, repository, token, path, &[]).await
+}
+
+/// [`get`] with `query` pairs, which the client encodes: a value never ends the query or adds a parameter.
+async fn get_query(
+    gateway: &AppState,
+    repository: &Repository,
+    token: Option<&str>,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<(u16, Value), String> {
+    let mut req = crate::github::hardened(
+        client::get(format!(
+            "{}{path}",
+            gateway.github_api.trim_end_matches('/')
+        ))
+        .query(query),
+    )
     .accept("application/vnd.github+json")
     .header("X-GitHub-Api-Version", "2022-11-28")
     .user_agent("orbit-gateway");
@@ -138,7 +172,17 @@ async fn get_ok(
     token: Option<&str>,
     path: &str,
 ) -> Result<Value, SourceError> {
-    match get(gateway, repository, token, path).await {
+    get_ok_query(gateway, repository, token, path, &[]).await
+}
+
+async fn get_ok_query(
+    gateway: &AppState,
+    repository: &Repository,
+    token: Option<&str>,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value, SourceError> {
+    match get_query(gateway, repository, token, path, query).await {
         Ok((200, body)) => Ok(body),
         Ok((status, _)) => Err(SourceError::GateUnavailable(format!(
             "GitHub answered {status}"
@@ -156,8 +200,10 @@ pub async fn head(gateway: &AppState, p: &Project, branch: &str) -> Result<Strin
         )
     })?;
     let path = format!(
-        "/repos/{}/{}/git/ref/heads/{branch}",
-        repository.owner, repository.name
+        "/repos/{}/{}/git/ref/heads/{}",
+        repository.owner,
+        repository.name,
+        branch_path(branch)
     );
     let token = contents_token(gateway, &repository).await;
     match get(gateway, &repository, token.as_deref(), &path).await {
@@ -214,11 +260,12 @@ pub async fn commits(
     let token = contents_token(gateway, &repository).await;
     let repo = format!("{}/{}", repository.owner, repository.name);
     let rows: Vec<GitHubCommit> = serde_json::from_value(
-        get_ok(
+        get_ok_query(
             gateway,
             &repository,
             token.as_deref(),
-            &format!("/repos/{repo}/commits?sha={branch}&per_page={SCAN}"),
+            &format!("/repos/{repo}/commits"),
+            &[("sha", branch), ("per_page", &SCAN.to_string())],
         )
         .await?,
     )
@@ -353,6 +400,62 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), "source.head_unavailable");
         }
+    }
+
+    /// A branch name reaches GitHub as itself: `#`, `?`, `+`, `&` and `%` never end the ref path or the commits query
+    /// early, add a parameter, or decode into another branch; a `/` stays a path separator of the ref.
+    #[laravel::test(app = crate::app::testing)]
+    async fn branch_names_are_encoded_in_the_ref_path_and_the_commits_query() {
+        let p = project("github_app", "github.com/a/shop");
+        let http = client::fake()
+            .with(
+                "api.github.test/repos/a/shop/git/ref/heads/*",
+                json!({"object": {"type": "commit", "sha": sha(7)}}),
+            )
+            .with(
+                "api.github.test/repos/a/shop/commits?*",
+                json!([{"sha": sha(3), "parents": [{"sha": sha(1)}]}]),
+            )
+            .with(
+                "api.github.test/repos/a/shop/compare/*",
+                json!({"status": "ahead"}),
+            );
+        let gateway = gateway().await;
+        let branch = "feat/a+b&per_page=1#x?y%2F";
+        assert_eq!(head(&gateway, &p, branch).await.unwrap(), sha(7));
+        http.assert_sent(|r| {
+            r.url()
+                .ends_with("/repos/a/shop/git/ref/heads/feat/a%2Bb%26per_page%3D1%23x%3Fy%252F")
+        });
+        commits(&gateway, &p, branch, &sha(1)).await.unwrap();
+        let sent: Vec<String> = http.sent().iter().map(|r| r.url().to_owned()).collect();
+        let listed = sent
+            .iter()
+            .find(|url| url.contains("/commits?"))
+            .expect("a commits read");
+        let query = listed.split_once('?').unwrap().1;
+        let pairs: Vec<(String, String)> = reqwest::Url::parse(&format!("https://x/?{query}"))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("sha".to_owned(), branch.to_owned()),
+                ("per_page".to_owned(), SCAN.to_string())
+            ],
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn a_branch_path_encodes_each_part_and_keeps_its_slashes() {
+        assert_eq!(branch_path("main"), "main");
+        assert_eq!(branch_path("feature/x.y_z-1~2"), "feature/x.y_z-1~2");
+        assert_eq!(branch_path("a#b?c"), "a%23b%3Fc");
+        assert_eq!(branch_path("a+b&c=d%e f"), "a%2Bb%26c%3Dd%25e%20f");
+        assert_eq!(branch_path("ünï"), "%C3%BCn%C3%AF");
     }
 
     #[test]

@@ -218,3 +218,96 @@ async fn rotation_updates_stored_keys_and_skips_an_asleep_development_instance(a
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(wdb::get("chat").await.unwrap().is_none());
 }
+
+/// A rotation holds every attached Instance and is refused while another Operation holds one, so its rollout never
+/// runs beside a deploy or an attachment change of that Instance.
+#[laravel::test(app = serving)]
+async fn rotation_requires_idle_attached_instances_and_holds_them(app: Application) {
+    let s = state(&app).await;
+    runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
+    run(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        Some(json!({"name":"chat"})),
+    )
+    .await;
+    let chat = wdb::get("chat").await.unwrap().unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    wdb::set_target(id, chat.id, Utc::now()).await.unwrap();
+    let key = crate::operations::instances::instance_key(id);
+    let other = uuid::Uuid::new_v4();
+    s.locks
+        .hold(other, "instance.deploy", std::slice::from_ref(&key));
+
+    let (status, refused) =
+        call(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "operation.target_busy");
+    assert_eq!(
+        wdb::get("chat")
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_generation,
+        1,
+        "a refused rotation changes nothing"
+    );
+
+    s.locks.release(other);
+    s.bus
+        .agent()
+        .unwrap()
+        .hold_kind(action::INSTANCE_SYNC_ENVIRONMENT);
+    let (status, rotation) =
+        call(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{rotation}");
+    s.bus.agent().unwrap().wait_for_held_receipt().await;
+    assert!(
+        s.locks
+            .held_by(&key, &[crate::operations::kinds::WEBSOCKET_APP_ROTATE]),
+        "the rollout holds the attached Instance"
+    );
+    s.bus.release_held();
+    let done = finished(&s, rotation["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(!s.locks.held_by_other(&key, None));
+}
+
+/// A detach holds the app, as an attach and a rotation do: it waits for a credential change of the app to end.
+#[laravel::test(app = serving)]
+async fn detach_waits_for_the_app_lock(app: Application) {
+    let s = state(&app).await;
+    runtime(Some(&s.bus.agent().unwrap().seal_key("ws"))).await;
+    run(
+        &s,
+        Method::POST,
+        "/api/v1/websocket-apps",
+        Some(json!({"name":"chat"})),
+    )
+    .await;
+    let chat = wdb::get("chat").await.unwrap().unwrap();
+    let id =
+        crate::api::tests::instance_on("ws", "shop", "laravel-app", db::instances::status::ACTIVE)
+            .await;
+    wdb::set_target(id, chat.id, Utc::now()).await.unwrap();
+    let held = crate::operations::attach::lock_websocket_app(&s, "chat").await;
+
+    let uri = format!("/api/v1/instances/{id}/websocket-apps/chat");
+    let detach = call(&s, Method::DELETE, &uri, None);
+    tokio::pin!(detach);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut detach)
+            .await
+            .is_err(),
+        "the detach waits while the app is held"
+    );
+    drop(held);
+    let (status, res) = detach.await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["kind"], "instance.websocket_remove");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
