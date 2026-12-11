@@ -692,3 +692,47 @@ fn exec_hands_the_command_only_a_fixed_path() {
         .expect("env runs");
     assert_eq!(exit.stdout(), format!("PATH={CLEAN_PATH}\n"));
 }
+
+#[test]
+fn a_command_past_its_limit_answers_124_and_its_group_is_gone() {
+    let started = std::time::Instant::now();
+    let exit = NodeSystem::new()
+        .run_for(
+            std::time::Duration::from_millis(300),
+            &strings(&["/bin/sh", "-c", "sleep 60 & echo $!; wait"]),
+        )
+        .expect("sh runs");
+    assert_eq!(exit.code, Some(TIMED_OUT));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let grandchild: i32 = exit.stdout().trim().parse().expect("a pid");
+    let gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(grandchild, 0) };
+        alive != 0
+    });
+    assert!(gone, "the grandchild outlived the limit");
+}
+
+#[test]
+fn a_missing_command_answers_127_as_timeout_did() {
+    let exit = NodeSystem::new()
+        .exec(5, &strings(&["/nonexistent/orbit-host-test"]), None)
+        .expect("a missing command is an exit, not an error");
+    assert_eq!(exit.code, Some(NOT_FOUND));
+    let error = NodeSystem::new()
+        .run(5, &strings(&["/nonexistent/orbit-host-test"]))
+        .expect_err("a missing command fails");
+    assert!(error.contains("cannot run"), "{error}");
+}
+
+#[test]
+fn output_past_the_limit_fails_the_call() {
+    let error = NodeSystem::new()
+        .run_for(
+            std::time::Duration::from_secs(30),
+            &strings(&["/usr/bin/head", "-c", "17000000", "/dev/zero"]),
+        )
+        .expect_err("over the limit");
+    assert!(error.contains("output limit"), "{error}");
+}

@@ -3958,6 +3958,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-atomic-file",
+ "orbit-command",
  "orbit-incus",
  "regex",
  "reqwest",
