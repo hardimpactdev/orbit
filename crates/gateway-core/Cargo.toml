@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 orbit-ai-forwarder = { path = "../ai-forwarder" }
+orbit-command = { path = "../command" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
@@ -20,6 +21,7 @@ hmac.workspace = true
 ipnet = "2"
 laravel-database.workspace = true
 laravel-rust.workspace = true
+libc.workspace = true
 nkeys.workspace = true
 pem = "4"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }

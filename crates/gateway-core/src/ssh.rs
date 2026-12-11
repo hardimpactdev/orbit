@@ -10,6 +10,10 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,6 +21,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
+use orbit_command::BoundedCommand;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -152,7 +157,7 @@ pub async fn scan(
     fingerprint: &str,
     deadline: Instant,
 ) -> Result<HostKey, String> {
-    let mut command = Command::new("ssh-keyscan");
+    let mut command = BoundedCommand::new("ssh-keyscan", Duration::from_secs(30));
     command.args([
         "-T",
         "10",
@@ -163,7 +168,7 @@ pub async fn scan(
         "--",
         &endpoint.host,
     ]);
-    let output = bounded(command, deadline, Duration::from_secs(30)).await?;
+    let output = bounded(command, deadline).await?;
     let mut last = None;
     for line in output.lines() {
         let Some((_, key)) = line.split_once(char::is_whitespace) else {
@@ -190,10 +195,9 @@ impl Identity {
         if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&b'%') {
             return Err(format!("{} is not an absolute key path", path.display()));
         }
-        let mut command = Command::new("ssh-keygen");
+        let mut command = BoundedCommand::new("ssh-keygen", Duration::from_secs(5));
         command.args(["-y", "-P", "", "-f"]).arg(path);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let out = bounded(command, deadline, Duration::from_secs(5))
+        let out = bounded(command, Instant::now() + Duration::from_secs(5))
             .await
             .map_err(|e| format!("read SSH key {}: {e}", path.display()))?;
         let public_key: Vec<&str> = out.split_ascii_whitespace().take(2).collect();
@@ -254,9 +258,61 @@ impl Identity {
     }
 }
 
-/// Runs a child to its end within `budget` and the deadline. Answers its stdout, or the end of its stderr on failure.
-async fn bounded(command: Command, deadline: Instant, budget: Duration) -> Result<String, String> {
-    session(command, &[], deadline.min(Instant::now() + budget)).await
+/// Runs a one-shot child to its end within its own limit and the deadline, through `orbit-command`: its process group is
+/// killed whole when it is stopped, or when the caller drops this future. Answers its stdout, or the end of its stderr on
+/// failure.
+async fn bounded(mut command: BoundedCommand, deadline: Instant) -> Result<String, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _dropped = CancelOnDrop(Arc::clone(&cancel));
+    command
+        .deadline(deadline.into_std())
+        .cancel_on(cancel)
+        .output_limit(OUTPUT_LIMIT);
+    let ran = tokio::task::spawn_blocking(move || command.run())
+        .await
+        .map_err(|e| format!("start {program:?}: {e}"))?;
+    match ran {
+        Ok(out) if out.success() => Ok(out.stdout_lossy()),
+        Ok(out) => Err(format!(
+            "exit {}: {}",
+            out.code().unwrap_or(-1),
+            orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
+        )),
+        Err(orbit_command::Error::TimedOut(_) | orbit_command::Error::Cancelled(_)) => {
+            Err("timed out".into())
+        }
+        Err(orbit_command::Error::Spawn(e)) => Err(format!("start {program:?}: {e}")),
+        Err(e) => Err(format!("{program}: {e}")),
+    }
+}
+
+/// Sets a run's cancellation flag when the future that waits for it is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Kills a session's whole process group unless the session finished: on a failure, a timeout or a dropped future. It is
+/// dropped before the child, so the child is not reaped yet and the group id is still its own.
+struct GroupKill(Option<libc::pid_t>);
+
+impl GroupKill {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // SAFETY: `kill` takes plain integers. The child, the group's leader, is not reaped yet.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
 }
 
 async fn session(
@@ -269,23 +325,44 @@ async fn session(
     }
     let mut child = command
         .kill_on_drop(true)
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("start {:?}: {e}", command.as_std().get_program()))?;
+    let leader = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+    let mut group = GroupKill(leader);
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let work = async {
         let out = async {
             let result: Result<String, String> = async {
-                let mut lines = BufReader::new(stdout).lines();
+                let mut reader = BufReader::new(stdout);
                 let mut kept = String::new();
                 let mut sent = vec![false; sends.len()];
-                while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                loop {
+                    // One line at most `OUTPUT_LIMIT` bytes: a longer one is read in parts, so no line grows without bound.
+                    let mut bytes = Vec::new();
+                    let read = (&mut reader)
+                        .take(OUTPUT_LIMIT as u64)
+                        .read_until(b'\n', &mut bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if read == 0 {
+                        break;
+                    }
+                    if bytes.last() == Some(&b'\n') {
+                        bytes.pop();
+                        if bytes.last() == Some(&b'\r') {
+                            bytes.pop();
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&bytes);
                     if line.starts_with(ASK) {
-                        let Some(at) = sends.iter().position(|(ask, _)| *ask == line) else {
+                        let Some(at) = sends.iter().position(|(ask, _)| *ask == line.as_ref())
+                        else {
                             return Err(format!(
                                 "the node asked for {line}, which this session does not hold"
                             ));
@@ -321,18 +398,29 @@ async fn session(
             if result.is_err() {
                 // The remote side may still wait for input: end it rather than wait for the deadline.
                 drop(stdin.take());
+                if let Some(group) = leader {
+                    // SAFETY: `kill` takes plain integers. The child, the group's leader, is not reaped yet.
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                }
                 let _ = child.start_kill();
             }
             result
         };
         let err = async {
+            // Keep the first `OUTPUT_LIMIT` bytes and drain the rest, so a noisy child never blocks on a full pipe.
             let mut bytes = Vec::new();
-            let mut stderr = stderr.take(OUTPUT_LIMIT as u64);
-            let _ = stderr.read_to_end(&mut bytes).await;
+            let mut stderr = stderr;
+            let _ = (&mut stderr)
+                .take(OUTPUT_LIMIT as u64)
+                .read_to_end(&mut bytes)
+                .await;
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
             bytes
         };
         let (out, err) = tokio::join!(out, err);
         let status = child.wait().await.map_err(|e| e.to_string())?;
+        // Reaped: the group id may name another group now.
+        group.disarm();
         let err = String::from_utf8_lossy(&err);
         let tail = orbit_redact::redact_tail(&err, 5);
         match out {
@@ -430,6 +518,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_drains_a_noisy_stderr_and_kills_its_group() {
+        // 1 MiB of stderr would block a child whose stderr is no longer read.
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 1048576 /dev/zero >&2; echo done"]);
+        let out = session(command, &[], Instant::now() + Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(out, "done\n");
+
+        // At the deadline the grandchild that holds the pipes goes with the child.
+        let pid_file = tempfile::NamedTempFile::new().unwrap();
+        let path = pid_file.path().to_owned();
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("sleep 60 & echo $! > {}; wait", path.display()),
+        ]);
+        let started = std::time::Instant::now();
+        let err = session(command, &[], Instant::now() + Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: libc::pid_t = std::fs::read_to_string(&path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: signal 0 only checks that the process exists.
+            let alive = unsafe { libc::kill(pid, 0) };
+            alive != 0
+        });
+        assert!(gone, "the grandchild outlived the session");
+    }
+
+    #[tokio::test]
     async fn session_reports_stderr_and_times_out() {
         let mut command = Command::new("sh");
         command.args(["-c", "echo boom >&2; exit 3"]);
@@ -451,16 +577,22 @@ mod tests {
         assert!(err.contains("[REDACTED]"), "{err}");
         assert!(err.contains("denied"), "{err}");
 
-        let mut command = Command::new("sleep");
-        command.arg("20");
-        let err = bounded(
-            command,
-            Instant::now() + Duration::from_secs(5),
-            Duration::from_millis(100),
-        )
-        .await
-        .unwrap_err();
+        let command =
+            BoundedCommand::from_argv(&["sleep", "20"], Duration::from_millis(100)).expect("argv");
+        let err = bounded(command, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
         assert_eq!(err, "timed out");
+
+        let command = BoundedCommand::from_argv(
+            &["sh", "-c", "echo nope >&2; exit 4"],
+            Duration::from_secs(5),
+        )
+        .expect("argv");
+        let err = bounded(command, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "exit 4: nope");
 
         let mut command = Command::new("sh");
         command.args(["-c", "echo orbit:send-agent"]);
