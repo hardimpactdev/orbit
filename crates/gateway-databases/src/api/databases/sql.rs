@@ -9,8 +9,7 @@
 //! `sql` out of the recorded input.
 
 use axum::{
-    Json,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse as _, Response},
 };
@@ -166,9 +165,8 @@ fn write_flag(value: Option<&Value>) -> ApiResult<bool> {
 pub(super) async fn query(
     state: Inject<AppState>,
     Path(slug): Path<String>,
-    body: Result<Json<QueryBody>, JsonRejection>,
+    crate::api::SecretJson(body): crate::api::SecretJson<QueryBody>,
 ) -> ApiResult<Response> {
-    let Json(body) = body?;
     let write = write_flag(body.write.as_ref())?;
     let (d, server) = ready(&state, &slug).await?;
     let login = login(&d, &server)?;
@@ -202,10 +200,8 @@ pub(super) async fn query(
         Ok((op, claim))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::send_action(&s, &node, action::DATABASE_WRITE, params).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::send_action(&s, &node, action::DATABASE_WRITE, params).await
     });
     Ok(accepted(op))
 }

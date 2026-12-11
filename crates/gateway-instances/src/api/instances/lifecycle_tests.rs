@@ -704,7 +704,9 @@ async fn destroy_retry_withdraws_routes_after_gateway_restart(app: Application) 
                 operations::record("dev", "instance.destroy", json!({"instance_id": id}))
                     .await
                     .unwrap();
-            operations::resume(&s, operations::resumable).await.unwrap();
+            operations::resume(&s, |s, op| operations::resumable(s, op).map(Into::into))
+                .await
+                .unwrap();
             let interrupted = db::get_operation(interrupted.id).await.unwrap().unwrap();
             assert_eq!(interrupted.status, db::Status::Failed);
             assert_eq!(

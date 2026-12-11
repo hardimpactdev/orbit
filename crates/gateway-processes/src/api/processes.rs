@@ -9,9 +9,8 @@
 //! as `[REDACTED]`, Operation inputs leave them out, and logs have them replaced.
 
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse as _, Response},
 };
@@ -532,9 +531,8 @@ fn valid_user(name: &str) -> bool {
 
 async fn create(
     state: Inject<AppState>,
-    body: Result<Json<StrictValue>, JsonRejection>,
+    crate::api::SecretJson(StrictValue(body)): crate::api::SecretJson<StrictValue>,
 ) -> ApiResult<Response> {
-    let Json(StrictValue(body)) = body?;
     let tool = body.get("tool").cloned();
     let body = validate_create(body)?;
     Ok(accepted(create_operation(&state, body, tool).await?))
@@ -844,9 +842,8 @@ fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String
 async fn update(
     state: Inject<AppState>,
     Path(raw): Path<String>,
-    body: Result<Json<StrictValue>, JsonRejection>,
+    crate::api::SecretJson(StrictValue(body)): crate::api::SecretJson<StrictValue>,
 ) -> ApiResult<Response> {
-    let Json(StrictValue(body)) = body?;
     let Value::Object(body) = body else {
         return Err(ApiError::validation(
             "body",

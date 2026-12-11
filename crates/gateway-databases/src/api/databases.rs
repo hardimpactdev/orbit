@@ -580,13 +580,9 @@ async fn server_create(
         Ok((op, claim))
     })
     .await?;
-    operations::run(&state, op.clone(), {
+    operations::run_held(&state, op.clone(), claim, {
         let (node, address) = (body.node.clone(), address.to_string());
-        move |s| async move {
-            let res = server_create_job(s, node, body.slug, address).await;
-            drop(claim);
-            res
-        }
+        move |s| async move { server_create_job(s, node, body.slug, address).await }
     });
     Ok(accepted(op))
 }
@@ -870,10 +866,8 @@ async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> Ap
         Ok((previous, op, claim))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = server_destroy_job(&s, &server, &previous).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        server_destroy_job(&s, &server, &previous).await
     });
     Ok(accepted(op))
 }
@@ -1102,16 +1096,14 @@ async fn create(
                     })
                     .await?;
                     let slug = existing.slug.clone();
-                    operations::run(&state, op.clone(), {
+                    operations::run_held(&state, op.clone(), claim, {
                         let node = server.node.clone();
                         move |s| async move {
                             let run = CreateRun {
                                 reserved: false,
                                 repair: true,
                             };
-                            let res = create_job(s, node, slug, run).await;
-                            drop(claim);
-                            res
+                            create_job(s, node, slug, run).await
                         }
                     });
                     return Ok(accepted(op));
@@ -1345,13 +1337,9 @@ async fn create(
         Ok((op, claim, run))
     })
     .await?;
-    operations::run(&state, op.clone(), {
+    operations::run_held(&state, op.clone(), claim, {
         let node = server.node.clone();
-        move |s| async move {
-            let res = create_job(s, node, body.slug, run).await;
-            drop(claim);
-            res
-        }
+        move |s| async move { create_job(s, node, body.slug, run).await }
     });
     Ok(accepted(op))
 }
@@ -1468,9 +1456,8 @@ fn valid_database_name_for(driver: &str, name: &str) -> bool {
 /// foreign or elevated roles, without re-creating the database or changing its password.
 async fn register(
     state: Inject<AppState>,
-    body: Result<Json<RegisterBody>, JsonRejection>,
+    crate::api::SecretJson(body): crate::api::SecretJson<RegisterBody>,
 ) -> ApiResult<Response> {
-    let Json(body) = body?;
     if !valid_slug(&body.slug) {
         return Err(ApiError::validation(
             "slug",
@@ -1587,10 +1574,8 @@ async fn register(
         username: body.username,
     };
     let node = server.node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = register_job(s, password, node, spec).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        register_job(s, password, node, spec).await
     });
     Ok(accepted(op))
 }
@@ -1695,9 +1680,8 @@ const UPDATE_FIELDS: [&str; 6] = ["driver", "node", "port", "database", "usernam
 async fn update(
     state: Inject<AppState>,
     Path(slug): Path<String>,
-    body: Result<Json<Value>, JsonRejection>,
+    crate::api::SecretJson(body): crate::api::SecretJson<Value>,
 ) -> ApiResult<Response> {
-    let Json(body) = body?;
     let fields = body
         .as_object()
         .ok_or_else(|| ApiError::validation("body", "the body must be a JSON object"))?;
@@ -1820,7 +1804,7 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
         Ok((op, claim, d))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
         let result = destroy_job(&s, &d).await;
         if result.is_err() {
             // The node may already have removed the database. Keep it unavailable until destroy is retried.
@@ -1828,7 +1812,6 @@ async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult
                 .await
                 .map_err(db_err)?;
         }
-        drop(claim);
         result
     });
     Ok(accepted(op))
@@ -1936,9 +1919,8 @@ fn validate_user(b: &UserBody) -> ApiResult<()> {
 async fn user_create(
     state: Inject<AppState>,
     Path(slug): Path<String>,
-    body: Result<Json<UserBody>, JsonRejection>,
+    crate::api::SecretJson(body): crate::api::SecretJson<UserBody>,
 ) -> ApiResult<Response> {
-    let Json(body) = body?;
     validate_user(&body)?;
     let d = find(&slug).await?;
     if !matches!(d.driver.as_str(), "pgsql" | "mysql") {
@@ -2011,10 +1993,8 @@ async fn user_create(
         replication: body.replication,
     };
     let node = server.node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = user_create_job(s, password, node, slug, user).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        user_create_job(s, password, node, slug, user).await
     });
     Ok(accepted(op))
 }

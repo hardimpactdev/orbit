@@ -235,10 +235,8 @@ pub(super) async fn import(
             return Err(err);
         }
     };
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = job(s, node, hold, object, params).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        job(s, node, hold, object, params).await
     });
     Ok(accepted(op))
 }

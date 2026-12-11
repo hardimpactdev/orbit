@@ -3,7 +3,6 @@
 use std::{collections::HashMap, net::IpAddr, time::Duration};
 
 use axum::{
-    body::Bytes,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -37,20 +36,17 @@ pub(super) fn configure_claim(state: &AppState) -> ApiResult<Claim> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SetBody {
+pub(super) struct SetBody {
     domain: String,
     node: Option<String>,
     webhook_secret: Option<String>,
     sync_github: Option<bool>,
 }
 
-pub(super) async fn set(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
-    let body: SetBody = serde_json::from_slice(&body).map_err(|_| {
-        ApiError::validation(
-            "body",
-            "body must be {domain, node?, webhook_secret?, sync_github?}",
-        )
-    })?;
+pub(super) async fn set(
+    state: Inject<AppState>,
+    crate::api::SecretJson(body): crate::api::SecretJson<SetBody>,
+) -> ApiResult<Response> {
     if body.sync_github == Some(false) && body.webhook_secret.is_none() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

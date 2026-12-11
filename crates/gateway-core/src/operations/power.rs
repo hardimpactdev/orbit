@@ -156,7 +156,13 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
     }
 }
 
+/// Wakes the Instance again after an incomplete sleep. It finishes even when the Operation is cancelled during it
+/// ([`super::cancel::settling`]).
 async fn finish_sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
+    super::cancel::settling(sleep_rollback(state, id, rollback)).await
+}
+
+async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
     let error: super::JobError = serde_json::from_value(rollback.clone())
         .map_err(|e| format!("read the recorded sleep failure: {e}"))?;
     if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {

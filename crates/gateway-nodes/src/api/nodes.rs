@@ -510,10 +510,8 @@ async fn add(
         Ok(operations::record(&name, kind::NODE_ADD, input.clone()).await?)
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::node_add(s, target, now, deadline).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::node_add(s, target, now, deadline).await
     });
     Ok(accepted(op))
 }
@@ -977,10 +975,8 @@ async fn remove(
     })
     .await?;
     let name = node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::node_remove(s, name, offline).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::node_remove(s, name, offline).await
     });
     Ok(accepted(op))
 }
@@ -1049,10 +1045,8 @@ async fn role_add(
         state.node_states.forget(&node);
     }
     let (n2, r2) = (node.clone(), role.clone());
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::role_add(s, n2, r2).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::role_add(s, n2, r2).await
     });
     Ok(accepted(op))
 }
@@ -1164,10 +1158,8 @@ async fn role_remove(
     })
     .await?;
     let (n2, r2) = (node.clone(), role.clone());
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::role_remove(s, n2, r2, purge, previous).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::role_remove(s, n2, r2, purge, previous).await
     });
     Ok(accepted(op))
 }
@@ -1212,10 +1204,8 @@ async fn pool_expand(
     })
     .await?;
     let (n2, p2) = (node.clone(), pool.clone());
-    operations::run(&state, op.clone(), move |s| async move {
-        let res = operations::node_pool_expand(s, n2, p2, size).await;
-        drop(claim);
-        res
+    operations::run_held(&state, op.clone(), claim, move |s| async move {
+        operations::node_pool_expand(s, n2, p2, size).await
     });
     Ok(accepted(op))
 }

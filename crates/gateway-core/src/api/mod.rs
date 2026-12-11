@@ -1,5 +1,7 @@
 //! Shared HTTP response types and Gateway admissions.
 pub mod operations;
+pub mod secret_json;
+pub use secret_json::{SecretJson, secret_json};
 
 use crate::AppState;
 use axum::{

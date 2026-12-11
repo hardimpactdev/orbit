@@ -6,8 +6,7 @@
 //! key keeps the stored value.
 
 use axum::{
-    Json,
-    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Path, Query, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -669,10 +668,9 @@ fn name_taken() -> ApiError {
 
 async fn create(
     Path(project): Path<String>,
-    body: Result<Json<StrictValue>, JsonRejection>,
+    crate::api::SecretJson(StrictValue(body)): crate::api::SecretJson<StrictValue>,
 ) -> ApiResult<Response> {
     crate::api::transaction(async move || {
-        let Json(StrictValue(body)) = body?;
         let p = find_project(&project).await?;
         let body = parse_body(body, SpecWrite::Create)?;
         let mut spec = body.spec.as_ref().map(|s| merge_spec(None, s));
@@ -704,10 +702,9 @@ async fn create(
 /// Replaces the name and environments and applies the sent spec members to the stored spec.
 async fn update(
     Path((project, process)): Path<(String, String)>,
-    body: Result<Json<StrictValue>, JsonRejection>,
+    crate::api::SecretJson(StrictValue(body)): crate::api::SecretJson<StrictValue>,
 ) -> ApiResult {
     crate::api::transaction(async move || {
-        let Json(StrictValue(body)) = body?;
         let p = find_project(&project).await?;
         let body = parse_body(body, SpecWrite::Update)?;
         let stored = find_process(p.id, &process).await?;

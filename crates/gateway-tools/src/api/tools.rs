@@ -470,10 +470,9 @@ async fn usable_repository(node: &str, manager: &str, name: &str) -> ApiResult<A
     Ok(repo)
 }
 
-/// A JSON object body with only known fields.
+/// A JSON object body with only known fields. A refusal never quotes the body ([`crate::api::secret_json`]).
 fn body<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> ApiResult<T> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| ApiError::validation("body", format!("invalid body: {e}")))
+    crate::api::secret_json(bytes)
 }
 
 /// A field that may be absent (`None`), `null` (`Some(None)`) or set.
@@ -731,8 +730,9 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         Ok((operations::record(&b.node, jobs::INSTALL, input).await?, id))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| {
-        jobs::write(s, tool, "install", claim)
+    let held = claim.keys().to_vec();
+    operations::run_held(&state, op.clone(), claim, move |s| {
+        jobs::write(s, tool, "install", held)
     });
     Ok(accepted(op))
 }
@@ -801,8 +801,9 @@ async fn update(
         Ok(operations::record(&tool.node, jobs::UPDATE, input).await?)
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| {
-        jobs::write(s, id, "update", claim)
+    let held = claim.keys().to_vec();
+    operations::run_held(&state, op.clone(), claim, move |s| {
+        jobs::write(s, id, "update", held)
     });
     Ok(accepted(op))
 }
@@ -841,7 +842,7 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
         Ok(operations::record(&tool.node, jobs::REMOVE, input).await?)
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::remove(s, id, claim));
+    operations::run_held(&state, op.clone(), claim, move |s| jobs::remove(s, id));
     Ok(accepted(op))
 }
 
@@ -912,10 +913,10 @@ async fn converge(
     let ids: Vec<i64> = chosen.iter().map(|t| t.id).collect();
     let input = json!({"tool_ids": ids});
     let n = node.clone();
-    let op = operations::start(&state, &node, jobs::CONVERGE, input, move |s| {
-        jobs::converge(s, n, ids, claim)
-    })
-    .await?;
+    let op = operations::record(&node, jobs::CONVERGE, input).await?;
+    operations::run_held(&state, op.clone(), claim, move |s| {
+        jobs::converge(s, n, ids)
+    });
     Ok(accepted(op))
 }
 
@@ -1310,8 +1311,10 @@ fn entries(definition: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn repository_add(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
-    let b: RepositoryBody = body(&bytes)?;
+async fn repository_add(
+    state: Inject<AppState>,
+    crate::api::SecretJson(b): crate::api::SecretJson<RepositoryBody>,
+) -> ApiResult<Response> {
     let node = require_node(&b.node).await?;
     check_manager(&node, "apt")?;
     if !valid_repository_name(&b.name) {
@@ -1351,8 +1354,8 @@ async fn repository_add(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Resp
         Ok((operations::record(&b.node, jobs::APT_REPOSITORY_ADD, input).await?, repo.id))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| {
-        jobs::apt_repository_add(s, id, claim)
+    operations::run_held(&state, op.clone(), claim, move |s| {
+        jobs::apt_repository_add(s, id)
     });
     Ok(accepted(op))
 }
@@ -1379,8 +1382,8 @@ async fn repository_remove(
         Ok(operations::record(&repo.node, jobs::APT_REPOSITORY_REMOVE, input).await?)
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| {
-        jobs::apt_repository_remove(s, id, claim)
+    operations::run_held(&state, op.clone(), claim, move |s| {
+        jobs::apt_repository_remove(s, id)
     });
     Ok(accepted(op))
 }

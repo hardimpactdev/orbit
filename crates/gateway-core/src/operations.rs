@@ -472,7 +472,44 @@ pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> F
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    drop(spawn(state, op, job(state.clone())));
+    drop(spawn(state, op, job(state.clone()), ()));
+}
+
+/// Spawns the job of an Operation [`record`] stored, holding `guard` (a lock claim, a host lock) until the
+/// Operation's outcome is stored. Another request that waits on the guard then reads the settled Operation,
+/// never the running one.
+pub fn run_held<G, Fut>(
+    state: &AppState,
+    op: Operation,
+    guard: G,
+    job: impl FnOnce(AppState) -> Fut,
+) where
+    G: Send + 'static,
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    drop(spawn(state, op, job(state.clone()), guard));
+}
+
+/// The job of a durable Operation a Gateway restart resumes, and the guard it holds until its outcome is stored
+/// ([`run_held`]).
+pub struct Resumed {
+    job: Job,
+    guard: Box<dyn Send>,
+}
+
+impl Resumed {
+    pub fn held<G: Send + 'static>(guard: G, job: Job) -> Self {
+        Self {
+            job,
+            guard: Box::new(guard),
+        }
+    }
+}
+
+impl From<Job> for Resumed {
+    fn from(job: Job) -> Self {
+        Self::held((), job)
+    }
 }
 
 /// Runs a recorded short Operation for a request that returns its completed result.
@@ -484,7 +521,7 @@ pub async fn run_and_wait<Fut>(
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
-    spawn(state, op, job(state.clone())).await
+    spawn(state, op, job(state.clone()), ()).await
 }
 
 /// Runs a local job whose external effects must finish before the lock can be released.
@@ -520,10 +557,13 @@ fn spawn(
     state: &AppState,
     mut op: Operation,
     job: impl Future<Output = JobResult> + Send + 'static,
+    guard: impl Send + 'static,
 ) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
     let settle_release = state.hooks.settle_release;
     spawn_job(state, id, async move {
+        // Dropped when this block ends, after `finish` stored the outcome.
+        let _guard = guard;
         if op.status == Status::Queued {
             match db::claim_operation(id).await {
                 Ok(true) => op.status = Status::Running,
@@ -671,7 +711,7 @@ pub const DURABLE: [&str; 7] = [
 /// ([`interrupt::release`]), so its caller runs it again.
 pub async fn resume(
     state: &AppState,
-    resumable: fn(&AppState, &Operation) -> Option<Job>,
+    resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
     // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
@@ -689,7 +729,7 @@ pub async fn resume(
         };
         if let Some(job) = job {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
-            drop(spawn(state, op, job));
+            drop(spawn(state, op, job.job, job.guard));
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
@@ -1193,6 +1233,147 @@ mod tests {
 
 pub mod cluster_routes;
 pub mod environment;
+
+#[cfg(test)]
+mod run_held_tests {
+    use super::*;
+    use crate::locks::{Key, ResourceKind};
+    use serde_json::json;
+
+    /// A request that waits on the guard of a held Operation reads the settled Operation, never the running one: the
+    /// guard is released only after `db::finish_operation` stored the outcome.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_guard_outlives_the_stored_outcome(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            let op = record("n1", kind::ACTION, json!({})).await.unwrap();
+            let claim = s
+                .locks
+                .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
+                .unwrap();
+            let (go, wait) = tokio::sync::oneshot::channel::<()>();
+            run_held(&s, op.clone(), claim, move |_| async move {
+                wait.await.unwrap();
+                Ok(json!({"done": true}))
+            });
+            // The job runs: the node stays held.
+            assert!(
+                s.locks
+                    .try_claim_all(ResourceKind::Node, &["n1".to_owned()])
+                    .is_err()
+            );
+            go.send(()).unwrap();
+            let next = s
+                .locks
+                .claim(
+                    [Key::new(ResourceKind::Node, "n1")],
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+                .unwrap();
+            let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, Status::Succeeded, "{stored:?}");
+            assert_eq!(stored.result, Some(json!({"done": true})));
+            drop(next);
+        }
+    }
+
+    mod order {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        pub static GUARD_DROPPED: AtomicBool = AtomicBool::new(false);
+        pub static STORED_WHILE_HELD: AtomicBool = AtomicBool::new(false);
+
+        pub struct Guard;
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                GUARD_DROPPED.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// Stands in for the outcome store: it records whether the guard was still held when it ran.
+        pub fn store<'a>(
+            op: &'a mut crate::db::Operation,
+            outcome: super::JobResult,
+        ) -> futures::future::BoxFuture<'a, crate::db::Result<()>> {
+            Box::pin(async move {
+                STORED_WHILE_HELD.store(!GUARD_DROPPED.load(Ordering::SeqCst), Ordering::SeqCst);
+                super::conclude(op, outcome);
+                crate::db::finish_operation(op).await
+            })
+        }
+    }
+
+    fn store_outcome_in_order() -> laravel::Application {
+        crate::testing::testing_with(|state| state.hooks.settle_release = Some(order::store))
+    }
+
+    /// The guard is dropped only after the outcome store ran, whatever the scheduling.
+    #[laravel::test(app = store_outcome_in_order)]
+    async fn the_guard_is_dropped_after_the_outcome_is_stored(app: laravel::Application) {
+        use std::sync::atomic::Ordering;
+        let s = crate::api::tests::state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let op = record("n1", kinds::GATEWAY_RELEASE, json!({}))
+            .await
+            .unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        struct Signal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Signal {
+            fn drop(&mut self) {
+                let _ = self.0.take().map(|done| done.send(()));
+            }
+        }
+        // Dropped in field order: the flag first, then the signal the test waits for.
+        run_held(&s, op, (order::Guard, Signal(Some(done))), |_| async {
+            Ok(json!({}))
+        });
+        finished.await.unwrap();
+        assert!(order::GUARD_DROPPED.load(Ordering::SeqCst));
+        assert!(
+            order::STORED_WHILE_HELD.load(Ordering::SeqCst),
+            "the guard was released before the outcome was stored"
+        );
+    }
+
+    /// A resumed job holds its guard the same way.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_resumed_job_holds_its_guard_until_the_outcome_is_stored(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let op = record("n1", kind::NODE_CONVERGE, json!({})).await.unwrap();
+        fn resumable(state: &AppState, _: &Operation) -> Option<Resumed> {
+            let claim = state
+                .locks
+                .try_claim_all(crate::locks::ResourceKind::Node, &["n1".to_owned()])
+                .ok()?;
+            Some(Resumed::held(
+                claim,
+                Box::pin(async { Ok(json!({"resumed": true})) }),
+            ))
+        }
+        resume(&s, resumable).await.unwrap();
+        let next = s
+            .locks
+            .claim(
+                [Key::new(ResourceKind::Node, "n1")],
+                Some(Duration::from_secs(10)),
+            )
+            .await
+            .unwrap();
+        let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Succeeded, "{stored:?}");
+        drop(next);
+    }
+}
 
 #[cfg(test)]
 mod order_id_tests {

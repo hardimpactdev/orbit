@@ -32,14 +32,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Job, JobResult, db_err, kind, load_step, online, record_step, send_order, step_order_id, tools,
+    Job, JobResult, Resumed, db_err, kind, load_step, online, record_step, send_order,
+    step_order_id, tools,
 };
 use crate::{
     AppState,
     api::routes::mailpit,
     converge::{Desired, MetTool, Plan, agent_in_sync, desired_tool, desired_tools, plan},
     db::{self, Operation},
-    locks::Claim,
 };
 
 /// One node to converge: its desired roles with the status each had at admission, and whether its
@@ -143,8 +143,9 @@ fn changes_agent(work: &Plan) -> bool {
         .any(|t| t.manager == db::tools::AGENT_MANAGER)
 }
 
-/// Converges `targets`. `claim` holds the nodes until the job ends.
-pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim) -> JobResult {
+/// Converges `targets`. The calling Operation holds their nodes until its outcome is stored
+/// ([`crate::operations::run_held`]), past the post-converge hooks.
+pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult {
     let started = Instant::now();
     // Each node's `node.converge`, `tool.converge` and `websocket.listener` orders, whether it needs them or not.
     let orders: Vec<Orders> = (0..targets.len())
@@ -227,7 +228,6 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     for (i, out) in ordinary.into_iter().chain(agent) {
         results[i] = Some(out);
     }
-    drop(claim);
     let mut nodes = Map::new();
     let mut failures = Vec::new();
     for (target, result) in targets.iter().zip(results) {
@@ -686,7 +686,7 @@ impl Rebind {
 
 /// The job of a running `node.converge`, rebuilt after a Gateway restart: its nodes and roles from the records, its plans
 /// from the Operation's `plan` step ([`plans`]). It holds the nodes again until it ends; none when one is held.
-pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if op.kind != kind::NODE_CONVERGE {
         return None;
     }
@@ -708,7 +708,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
         .try_claim_all(crate::locks::ResourceKind::Node, &names)
         .ok()?;
     let state = state.clone();
-    Some(Box::pin(async move {
+    let job: Job = Box::pin(async move {
         let mut targets = Vec::new();
         for name in names {
             targets.push(match db::get_node(&name).await.map_err(db_err)? {
@@ -721,8 +721,9 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Job> {
                 },
             });
         }
-        run(state, targets, full, claim).await
-    }))
+        run(state, targets, full).await
+    });
+    Some(Resumed::held(claim, job))
 }
 
 /// Whether `record_roles` activates `websocket` right away or leaves its activation until

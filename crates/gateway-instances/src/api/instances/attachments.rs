@@ -575,9 +575,8 @@ async fn websocket_add(
                 plan,
                 target_id,
             } = *admitted;
-            operations::run(&state, op.clone(), move |s| async move {
-                let _app_lock = app_lock;
-                websocket_add_run(s, plan, target_id).await
+            operations::run_held(&state, op.clone(), app_lock, move |s| {
+                websocket_add_run(s, plan, target_id)
             });
             Ok(accepted(op))
         }

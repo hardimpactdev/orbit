@@ -24,6 +24,11 @@ pub async fn settling<T>(future: impl Future<Output = T>) -> T {
     SETTLING.scope((), future).await
 }
 
+/// Whether the current task runs inside [`settling`].
+fn is_settling() -> bool {
+    SETTLING.try_with(|()| ()).is_ok()
+}
+
 #[derive(Default)]
 pub struct Runs(Mutex<HashMap<Uuid, Arc<Run>>>);
 
@@ -80,11 +85,15 @@ async fn requested(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|requested| *requested).await;
 }
 
-/// A wait that makes no changes can stop as soon as cancellation is requested.
+/// A wait that makes no changes can stop as soon as cancellation is requested. Inside [`settling`] it runs to its
+/// end: the readback or recovery it belongs to must finish.
 pub async fn wait<T>(future: impl Future<Output = Result<T, JobError>>) -> Result<T, JobError> {
     let Ok(run) = STEPS.try_with(|s| Arc::clone(&s.run)) else {
         return future.await;
     };
+    if is_settling() {
+        return future.await;
+    }
     tokio::select! {
         biased;
         () = requested(run.requested.subscribe()) => {
@@ -107,7 +116,7 @@ pub(super) async fn send(
         return send.await;
     };
     // Let the job's existing failure path finish its cleanup after it observes cancellation.
-    if SETTLING.try_with(|()| ()).is_ok() || run.stopped.load(Ordering::Acquire) {
+    if is_settling() || run.stopped.load(Ordering::Acquire) {
         return send.await;
     }
     tokio::pin!(send);
@@ -134,4 +143,51 @@ pub(super) async fn send(
         run.stopped.store(true, Ordering::Release);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operations::Steps;
+
+    /// Runs `work` as a job whose cancellation was already requested.
+    async fn cancelled_job<T>(work: impl Future<Output = T>) -> T {
+        let run = Arc::new(Run::default());
+        run.requested.send_replace(true);
+        STEPS
+            .scope(
+                Steps {
+                    operation: Uuid::new_v4(),
+                    sent: Mutex::default(),
+                    run,
+                },
+                work,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_wait_stops_at_a_cancel_request() {
+        let result = cancelled_job(wait(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, JobError>("finished")
+        }))
+        .await;
+        assert_eq!(result.unwrap_err().code(), rpc::CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn a_wait_inside_settling_runs_to_its_end() {
+        let (result, stopped) = cancelled_job(async {
+            let result = settling(wait(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<_, JobError>("finished")
+            }))
+            .await;
+            (result, stopped())
+        })
+        .await;
+        assert_eq!(result.unwrap(), "finished");
+        assert!(!stopped, "a settling wait must not mark the job stopped");
+    }
 }

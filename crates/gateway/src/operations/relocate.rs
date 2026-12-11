@@ -6,14 +6,14 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::{
-    Job, JobError, JobResult, attach, cancel, db_err, install_role, load_step, record_step,
+    JobError, JobResult, Resumed, attach, cancel, db_err, install_role, load_step, record_step,
     require_online, role_remove_params, role_remove_unchanged_refusal, send_step, step_order_id,
 };
 use crate::{
     AppState,
     api::routes as route_api,
     db::{self, Operation, routes, websockets},
-    locks::{Claim, ResourceKind},
+    locks::ResourceKind,
 };
 
 pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
@@ -24,7 +24,7 @@ const PREPARING: &str = "target.preparing";
 const ROLLBACK: &str = "target.rollback";
 const REMOVED: &str = "source.removed";
 
-pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
+pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     let role = op.input["role"].as_str()?;
     let from = op.input["from"].as_str()?;
     if !RELOCATABLE.contains(&role) || from == op.node {
@@ -34,10 +34,14 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
         .locks
         .try_claim_all(ResourceKind::Node, &[from.to_owned(), op.node.clone()])
         .ok()?;
-    Some(Box::pin(job(state.clone(), op.clone(), claim)))
+    Some(Resumed::held(
+        claim,
+        Box::pin(job(state.clone(), op.clone())),
+    ))
 }
 
-pub async fn job(state: AppState, op: Operation, _nodes: Claim) -> JobResult {
+/// The calling Operation holds the source and target nodes ([`crate::operations::run_held`]).
+pub async fn job(state: AppState, op: Operation) -> JobResult {
     let role = op.input["role"].as_str().ok_or("relocation has no role")?;
     let from = op.input["from"]
         .as_str()

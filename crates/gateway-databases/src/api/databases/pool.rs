@@ -239,13 +239,9 @@ pub(super) async fn release(
     })
     .await?;
     let node = server.node.clone();
-    operations::run(&state, op.clone(), {
+    operations::run_held(&state, op.clone(), claim, {
         let slug = d.slug.clone();
-        move |s| async move {
-            let res = release_job(s, node, slug, lease.id, lease.database_name).await;
-            drop(claim);
-            res
-        }
+        move |s| async move { release_job(s, node, slug, lease.id, lease.database_name).await }
     });
     Ok(accepted(op))
 }
@@ -320,13 +316,9 @@ pub(super) async fn cleanup(
     })
     .await?;
     let node = server.node.clone();
-    operations::run(&state, op.clone(), {
+    operations::run_held(&state, op.clone(), claim, {
         let slug = d.slug.clone();
-        move |s| async move {
-            let res = cleanup_job(s, node, slug, lease_ids, databases).await;
-            drop(claim);
-            res
-        }
+        move |s| async move { cleanup_job(s, node, slug, lease_ids, databases).await }
     });
     Ok(accepted(op))
 }

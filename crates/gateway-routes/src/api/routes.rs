@@ -929,7 +929,8 @@ impl Change {
                 let result = db::transaction(async |_| published.commit().await)
                     .await
                     .map_err(db_err)?;
-                cluster.refresh().await?;
+                // The Routes committed: the Router and DNS must follow them even if the Operation is cancelled now.
+                operations::cancel::settling(cluster.refresh()).await?;
                 Ok(result)
             });
         } else {
@@ -1045,7 +1046,12 @@ impl PublishedRoute {
         Ok(awake)
     }
 
+    /// Restores the previous publication and APP_URL. It finishes even when the Operation is cancelled during it.
     async fn rollback(&self, state: &AppState, id: i64, error: JobError) -> JobError {
+        operations::cancel::settling(self.restore(state, id, error)).await
+    }
+
+    async fn restore(&self, state: &AppState, id: i64, error: JobError) -> JobError {
         let mut error = JobError::coded("route.app_url_failed", format_args!("{error}"));
         if let Err(again) = self.change.fail_create(&self.route).await {
             error = error.map_message(|text| format!("{text}; marking the Route failed: {again}"));

@@ -121,8 +121,8 @@ pub(crate) struct Admitted {
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
-        operations::run(state, self.operation, move |s| {
-            operations::converge::run(s, self.targets, self.full, self.claim)
+        operations::run_held(state, self.operation, self.claim, move |s| {
+            operations::converge::run(s, self.targets, self.full)
         });
     }
 }
@@ -1049,10 +1049,10 @@ mod tests {
                     std::slice::from_ref(&first),
                 )
                 .unwrap();
-            let err =
-                crate::operations::converge::run((*state).clone(), vec![target], false, claim)
-                    .await
-                    .unwrap_err();
+            let err = crate::operations::converge::run((*state).clone(), vec![target], false)
+                .await
+                .unwrap_err();
+            drop(claim);
             assert!(
                 err.message().contains("node.role_conflict")
                     && err.message().contains(&format!(
