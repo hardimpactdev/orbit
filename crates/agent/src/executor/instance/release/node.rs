@@ -1176,29 +1176,18 @@ impl<'a> Node<'a> {
     }
 
     /// Each shared path becomes a link into `/srv/shared`, seeded once from the checkout; a Laravel
-    /// application with a shared `storage` gets `public/storage`, as Orbit's `link_public_storage`.
+    /// application with a shared `storage` gets its standard `storage/*` subdirectories and
+    /// `public/storage` symlink even on a split web node whose staged workspace omitted `/storage`.
     pub(super) fn shared_links_in(
         &self,
         container: &str,
         application: &str,
         shared_paths: &[String],
     ) -> Result<(), ActionError> {
-        let script = r#"app=$1; shift
-install -d -o agent -g www-data -m 2770 /srv/shared
-setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX /srv/shared
-for p in "$@"; do
-  here=/srv/workspace/$p; there=/srv/shared/$p
-  if [ ! -d "$there" ]; then install -d -o agent -g www-data -m 2770 "$there"; fi
-  if [ -d "$here" ] && [ ! -L "$here" ]; then cp -a --update=none "$here/." "$there/"; fi
-  rm -rf "$here"; install -d -o agent -g www-data "$(dirname "$here")"; ln -s "$there" "$here"; chown -h agent:www-data "$here"
-done
-if [ -f "$app/artisan" ] && [ -d "$app/public" ] && [ -L "$app/storage" ] && [ ! -e "$app/public/storage" ] && [ ! -L "$app/public/storage" ]; then
-  install -d -o agent -g www-data "$app/storage/app/public"
-  ln -s ../storage/app/public "$app/public/storage"; chown -h agent:www-data "$app/public/storage"
-fi"#;
         let mut args = vec![application];
         args.extend(shared_paths.iter().map(String::as_str));
-        self.sh(container, 300, script, &args).map(drop)
+        self.sh(container, 300, SHARED_LINKS_SCRIPT, &args)
+            .map(drop)
     }
 
     fn shared_links(&self) -> Result<(), ActionError> {
@@ -2345,6 +2334,32 @@ fn mirror_holds(
         [orbit_git::Answer::Commits(found)] if !found.is_empty()
     ))
 }
+
+/// Ensures `/srv/shared` exists with canonical ACLs, symlinks each shared path into `/srv/workspace`,
+/// and ensures Laravel's standard `storage/*` subdirectories and `public/storage` symlink resolve
+/// even on a split web node whose staged workspace omitted `/storage` while preserving an existing
+/// `public/storage -> ../storage/app/public` symlink.
+const SHARED_LINKS_SCRIPT: &str = r#"ws=${ORBIT_WORKSPACE_DIR:-/srv/workspace}
+shared=${ORBIT_SHARED_DIR:-/srv/shared}
+app=$1; shift
+install -d -o agent -g www-data -m 2770 "$shared"
+setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX "$shared"
+for p in "$@"; do
+  here=$ws/$p; there=$shared/$p
+  if [ ! -d "$there" ]; then install -d -o agent -g www-data -m 2770 "$there"; fi
+  if [ -d "$here" ] && [ ! -L "$here" ]; then cp -a --update=none "$here/." "$there/"; fi
+  rm -rf "$here"; install -d -o agent -g www-data "$(dirname "$here")"; ln -s "$there" "$here"; chown -h agent:www-data "$here"
+done
+if [ -f "$app/artisan" ] && [ -L "$app/storage" ]; then
+  for sub in app/public app/private framework/cache/data framework/sessions framework/views logs; do
+    if [ ! -d "$app/storage/$sub" ]; then
+      install -d -o agent -g www-data -m 2770 "$app/storage/$sub"
+    fi
+  done
+  if [ -d "$app/public" ] && [ ! -e "$app/public/storage" ] && [ ! -L "$app/public/storage" ]; then
+    ln -s ../storage/app/public "$app/public/storage"; chown -h agent:www-data "$app/public/storage"
+  fi
+fi"#;
 
 /// Stamp written at the root of a stripped production workspace (when `.git` is absent)
 /// so readiness verification can confirm the deployed commit.
@@ -4278,5 +4293,65 @@ mod tests {
             stderr.contains("READY_ERR:revision:missing_stamp"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    fn shared_links_script_creates_laravel_storage_subdirs_even_when_public_storage_link_exists() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let ws = dir.path().join("ws");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(ws.join("public")).unwrap();
+        fs::write(ws.join("artisan"), "#!/usr/bin/env php\n").unwrap();
+        // Simulate a split web workspace: `/storage` was excluded during staging, while
+        // `public/storage -> ../storage/app/public` already exists from the worker stage.
+        symlink("../storage/app/public", ws.join("public/storage")).unwrap();
+
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_stub(
+            "install",
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -d) shift ;;\n    -o|-g|-m) shift 2 ;;\n    *) mkdir -p \"$1\"; shift ;;\n  esac\ndone\n",
+        );
+        write_stub("setfacl", "#!/bin/sh\nexit 0\n");
+        write_stub("chown", "#!/bin/sh\nexit 0\n");
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .env("PATH", &path_env)
+            .env("ORBIT_WORKSPACE_DIR", &ws)
+            .env("ORBIT_SHARED_DIR", &shared)
+            .args([
+                "-euc",
+                SHARED_LINKS_SCRIPT,
+                "bash",
+                ws.to_str().unwrap(),
+                "storage",
+            ])
+            .output()
+            .expect("run SHARED_LINKS_SCRIPT");
+        assert!(
+            out.status.success(),
+            "SHARED_LINKS_SCRIPT failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // `public/storage` symlink must now resolve to the created shared directory.
+        assert!(ws.join("public/storage").exists());
+        assert!(shared.join("storage/app/public").is_dir());
+        assert!(shared.join("storage/app/private").is_dir());
+        assert!(shared.join("storage/framework/cache/data").is_dir());
+        assert!(shared.join("storage/framework/sessions").is_dir());
+        assert!(shared.join("storage/framework/views").is_dir());
+        assert!(shared.join("storage/logs").is_dir());
     }
 }
