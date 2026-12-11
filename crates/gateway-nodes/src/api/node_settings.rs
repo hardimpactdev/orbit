@@ -573,6 +573,15 @@ async fn update_node(
         Ok(())
     })
     .await?;
+    if name.is_some()
+        && let Err(error) = crate::nats_auth::disconnect_node(state, &current.name).await
+    {
+        tracing::warn!(
+            node = %current.name,
+            %error,
+            "disconnecting the node's NATS connections after rename failed"
+        );
+    }
     if key.is_some() || address.is_some() || name.is_some() {
         crate::vpn::refresh(state).await;
     }

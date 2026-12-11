@@ -602,6 +602,9 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
         .map_err(db_err)?;
     state.presence.forget(&node);
     state.node_states.forget(&node);
+    if let Err(error) = crate::nats_auth::disconnect_node(&state, &node).await {
+        tracing::warn!(%node, %error, "disconnecting the node's NATS connections after removal failed");
+    }
     crate::vpn::refresh(&state).await;
     Ok(json!({
         "contacted": agent.is_some(),

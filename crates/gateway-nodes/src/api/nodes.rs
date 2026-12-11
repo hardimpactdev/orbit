@@ -765,7 +765,7 @@ async fn self_enroll(
     let reenroll = bool_flags(&body, &["reenroll"])?[0];
     let node_name = caller.node.clone();
     let _claim = claim_node_operation(&state, std::slice::from_ref(&node_name))?;
-    let (updated, nats_seed) = super::transaction(async || {
+    let (updated, nats_seed, rotated_key) = super::transaction(async || {
         ensure_no_running_node_operation(&node_name).await?;
         let current = find_node(&node_name).await?;
         if current.platform != "macos" {
@@ -778,13 +778,21 @@ async fn self_enroll(
             ));
         }
         check_self_enrollment(&state, &caller, &current, reenroll).await?;
+        let rotated_key = current.nats_key.is_some();
         let (nats_key, nats_seed) = nats_auth::issue_node_key();
         db::enable_node_agent(&node_name, &nats_key).await?;
         let updated = find_node(&node_name).await?;
-        Ok((updated, nats_seed))
+        Ok((updated, nats_seed, rotated_key))
     })
     .await?;
     state.presence.forget(&node_name);
+    if rotated_key && let Err(error) = nats_auth::disconnect_node(&state, &node_name).await {
+        tracing::warn!(
+            node = %node_name,
+            %error,
+            "disconnecting the node's NATS connections after self-enrollment key rotation failed"
+        );
+    }
     let ip = updated
         .wireguard_ip
         .clone()

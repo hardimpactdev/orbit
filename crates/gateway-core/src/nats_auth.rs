@@ -677,6 +677,7 @@ async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
 
 async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()> {
     let server = state.nats.server_info().server_id;
+    anyhow::ensure!(!server.is_empty(), "NATS server is not connected");
     let server_subject = format!("{SERVER_REQUEST}.{server}");
     kick_connections(
         |limit| {
