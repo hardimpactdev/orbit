@@ -30,7 +30,12 @@ struct Fleet {
 }
 
 fn client() -> reqwest::ClientBuilder {
-    Client::builder()
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "dev fanout proof helper configures no_proxy, no redirects, and 30s timeout"
+    )]
+    let builder = Client::builder();
+    builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))

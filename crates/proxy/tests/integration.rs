@@ -207,9 +207,9 @@ async fn start_http_origin() -> SocketAddr {
                     );
                     Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(text))))
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                #[expect(clippy::disallowed_methods, reason = "loopback test echo server")]
+                let builder = hyper::server::conn::http1::Builder::new();
+                let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
             });
         }
     });

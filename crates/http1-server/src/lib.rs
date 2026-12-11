@@ -85,6 +85,10 @@ impl Limits {
     /// The HTTP/1 builder with these limits' timer, header read timeout and keep-alive.
     #[must_use]
     pub fn builder(&self) -> http1::Builder {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "orbit-http1-server is the hardened wrapper around hyper HTTP/1 Builder"
+        )]
         let mut builder = http1::Builder::new();
         builder
             .timer(TokioTimer::new())

@@ -20,4 +20,9 @@ disallowed-methods = [
     { path = "laravel::db::Connection::transaction", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
     { path = "laravel::db::Connection::transaction_with_attempts", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
     { path = "laravel::db::Connection::begin", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "reqwest::Client::new", reason = "use orbit_http::HardenedClient (no proxy env, explicit timeouts, redirect/retry guards)", allow-invalid = true },
+    { path = "reqwest::Client::builder", reason = "use orbit_http::HardenedClient (no proxy env, explicit timeouts, redirect/retry guards)", allow-invalid = true },
+    { path = "reqwest::blocking::Client::new", reason = "use orbit_http::HardenedClient (or explicitly document why blocking reqwest is required)", allow-invalid = true },
+    { path = "reqwest::blocking::Client::builder", reason = "use orbit_http::HardenedClient (or explicitly document why blocking reqwest is required)", allow-invalid = true },
+    { path = "hyper::server::conn::http1::Builder::new", reason = "use orbit_http1_server::serve or serve_with_slot (bounded slots, header read timeout, accept backoff)", allow-invalid = true },
 ]

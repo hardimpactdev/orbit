@@ -102,7 +102,12 @@ impl HardenedClient {
 
     /// A new client builder with the hardening applied.
     pub fn builder(&self) -> ClientBuilder {
-        self.apply(Client::builder())
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "orbit-http is the hardened wrapper around reqwest::Client::builder"
+        )]
+        let builder = Client::builder();
+        self.apply(builder)
     }
 }
 

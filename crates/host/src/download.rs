@@ -66,6 +66,10 @@ fn client(
     };
     let no_proxy = setting("NO_PROXY", "no_proxy");
     // Match only the plain Orbit relay, without inheriting ALL_PROXY or other system settings.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking download helper applies explicit no_proxy, timeout, and redirect policy"
+    )]
     let mut builder = Client::builder()
         .no_proxy()
         .referer(false)

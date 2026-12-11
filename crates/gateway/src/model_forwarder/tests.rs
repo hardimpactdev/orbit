@@ -213,7 +213,12 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         let bearer = String::from_utf8(auth.stdout).unwrap();
         assert_eq!(bearer, token);
 
-        let web = reqwest::Client::builder().no_proxy().timeout(LIMIT).build().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "loopback test HTTP client")]
+        let web = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(LIMIT)
+            .build()
+            .unwrap();
         let catalog = || web.get(format!("{origin}/v1/models")).bearer_auth(&bearer);
         let completion = || web.post(format!("{origin}/v1/chat/completions")).bearer_auth(&bearer)
             .json(&json!({"model": GROK, "stream": true, "messages": []}));
