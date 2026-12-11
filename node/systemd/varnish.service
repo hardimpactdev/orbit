@@ -7,11 +7,11 @@ After=network-online.target {{caddy_unit}}
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=exec
 LimitNOFILE=131072
-LimitMEMLOCK=82000
+LimitMEMLOCK=85983232
 ExecStart=/usr/sbin/varnishd \
-  -j unix,user={{user}} \
+  -j unix,user={{user}},workuser={{user}} \
   -F \
   -n {{work_dir}} \
   -a 127.0.0.1:{{port}} \
