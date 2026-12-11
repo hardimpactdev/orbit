@@ -209,6 +209,7 @@ impl Host for SystemHost {
         );
         command
             .args(args)
+            .on_overflow(orbit_command::Overflow::Truncate)
             .env("LC_ALL", "C")
             .env("DEBIAN_FRONTEND", "noninteractive")
             .env("NEEDRESTART_MODE", "l");
