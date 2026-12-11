@@ -6,7 +6,7 @@
 //! reloads only on a change, and a failed reload puts the old file back and reloads again.
 
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 const DROP_IN: &[u8] = b"# Managed by Orbit (node.setup).\nPermitRootLogin no\n";
 
@@ -21,11 +21,13 @@ pub trait Sshd {
 
 pub struct SystemSshd;
 
+/// One `sshd` or `systemctl` call's bound.
+const SSHD_LIMIT: Duration = Duration::from_secs(60);
+
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
+    let mut command = orbit_command::BoundedCommand::new(program, SSHD_LIMIT);
+    command.args(args);
+    let out = command.run().map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

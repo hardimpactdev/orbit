@@ -801,10 +801,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
 pub(crate) fn in_container() -> bool {
     static NESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NESTED.get_or_init(|| {
-        std::process::Command::new("systemd-detect-virt")
-            .args(["--container", "--quiet"])
-            .status()
-            .is_ok_and(|s| s.success())
+        host_command("systemd-detect-virt", &["--container", "--quiet"])
+            .is_ok_and(|out| out.success())
     })
 }
 
@@ -1894,10 +1892,8 @@ pub fn converge(
             ]
             .iter()
             .map(|args| {
-                std::process::Command::new("ip")
-                    .args(*args)
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                host_command("ip", args)
+                    .map(|o| o.stdout_lossy())
                     .map_err(|e| format!("ip: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -2682,13 +2678,7 @@ pub fn zram_module_available() -> bool {
     if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
         return true;
     }
-    std::process::Command::new("modprobe")
-        .args(["-n", "-q", "zram"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    host_command("modprobe", &["-n", "-q", "zram"]).is_ok_and(|out| out.success())
 }
 
 /// Loads `zram` if not already present, returning `false` when the kernel does not ship `zram`
@@ -2697,13 +2687,7 @@ fn probe_zram_module() -> bool {
     if Path::new("/sys/module/zram").exists() || Path::new("/sys/class/zram-control").exists() {
         return true;
     }
-    std::process::Command::new("modprobe")
-        .arg("zram")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    host_command("modprobe", &["zram"]).is_ok_and(|out| out.success())
 }
 
 /// Determines `Facts::swap_active` for `app-prod` drift detection:
@@ -2747,13 +2731,8 @@ pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
         nested,
         probe_zram_module,
         |unit| {
-            std::process::Command::new("systemctl")
-                .args(["is-enabled", "--quiet", unit])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            host_command("systemctl", &["is-enabled", "--quiet", unit])
+                .is_ok_and(|out| out.success())
         },
         |unit| run_systemctl(&["enable", unit]),
         |unit, reload| {
@@ -2767,12 +2746,9 @@ pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("systemctl")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+    let out = host_command("systemctl", args)
         .map_err(|e| format!("systemctl {}: {e}", args.join(" ")))?;
-    if out.status.success() {
+    if out.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2876,12 +2852,9 @@ fn ensure_btrfs_available() -> Result<(), String> {
     if has_btrfs() {
         return Ok(());
     }
-    let out = std::process::Command::new("modprobe")
-        .arg("btrfs")
-        .stdin(std::process::Stdio::null())
-        .output()
+    let out = host_command("modprobe", &["btrfs"])
         .map_err(|e| format!("instance.host_unavailable: cannot load btrfs module: {e}"))?;
-    if out.status.success() && has_btrfs() {
+    if out.success() && has_btrfs() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3138,14 +3111,10 @@ pub fn pool_order(
 /// Whether `dataset` exists according to `zfs list -H -o name -- <dataset>`. Fails closed on
 /// unexpected errors so a broken or unreadable `zfs` invocation is never mistaken for absence.
 fn zfs_dataset_exists(dataset: &str) -> Result<bool, String> {
-    let out = std::process::Command::new("zfs")
-        .args(["list", "-H", "-o", "name", "--", dataset])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!("instance.host_unavailable: cannot check ZFS dataset {dataset}: {e}")
-        })?;
-    if out.status.success() {
+    let out = host_command("zfs", &["list", "-H", "-o", "name", "--", dataset]).map_err(|e| {
+        format!("instance.host_unavailable: cannot check ZFS dataset {dataset}: {e}")
+    })?;
+    if out.success() {
         return Ok(true);
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3161,13 +3130,22 @@ fn zfs_dataset_exists(dataset: &str) -> Result<bool, String> {
 
 /// The type of the filesystem at `path`, as `stat -f` names it.
 fn filesystem(path: &str) -> Option<String> {
-    let out = std::process::Command::new("stat")
-        .args(["-f", "-c", "%T", "--", path])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let out = host_command("stat", &["-f", "-c", "%T", "--", path]).ok()?;
+    out.success().then(|| out.stdout_lossy().trim().to_owned())
+}
+
+/// One short host command's bound: `systemctl restart` may wait out a unit's stop timeout (90 s by default).
+const HOST_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+
+/// Runs one host command through `orbit-command`: a process group killed whole at [`HOST_COMMAND_LIMIT`], and capped
+/// output.
+fn host_command(
+    program: &str,
+    args: &[&str],
+) -> Result<orbit_command::Output, orbit_command::Error> {
+    let mut command = orbit_command::BoundedCommand::new(program, HOST_COMMAND_LIMIT);
+    command.args(args);
+    command.run()
 }
 
 #[cfg(test)]

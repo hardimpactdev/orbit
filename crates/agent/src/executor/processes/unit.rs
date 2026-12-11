@@ -15,7 +15,7 @@ use std::{
     fmt, fs, io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 /// What a program printed. A failed step keeps it in its error.
@@ -361,15 +361,17 @@ fn tail(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_STREAM_BYTES)..]).into_owned()
 }
 
+/// How long one program on the node may take. systemd may wait out a unit's stop timeout (90 s by default) before a
+/// restart. A program stopped at the limit has its process group killed and answers 124, as `timeout` did.
+const PROGRAM_LIMIT: std::time::Duration = std::time::Duration::from_secs(150);
+
 pub struct System;
 
 impl Programs for System {
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output {
-        match Command::new(program)
-            .args(arguments)
-            .stdin(Stdio::null())
-            .output()
-        {
+        let mut command = orbit_command::BoundedCommand::new(program, PROGRAM_LIMIT);
+        command.args(arguments);
+        match command.run() {
             Ok(output) => Output {
                 exit_code: output.status.code().unwrap_or(-1),
                 stdout: tail(&output.stdout),
@@ -377,6 +379,11 @@ impl Programs for System {
                     &String::from_utf8_lossy(&output.stderr),
                     MAX_STREAM_BYTES,
                 ),
+            },
+            Err(orbit_command::Error::TimedOut(partial)) => Output {
+                exit_code: 124,
+                stdout: tail(&partial.stdout),
+                stderr: format!("{program}: timed out after {}s", PROGRAM_LIMIT.as_secs()),
             },
             Err(error) => Output {
                 exit_code: 127,

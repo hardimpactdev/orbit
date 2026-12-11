@@ -335,3 +335,20 @@ fn debug_hides_output() {
         .expect("runs");
     assert!(!format!("{out:?}").contains("secret"));
 }
+
+#[test]
+fn from_std_keeps_the_callers_command_and_bounds_it() {
+    let mut std_command = std::process::Command::new("/bin/sh");
+    std_command
+        .args(["-c", "printf '%s' \"$ONLY\"; sleep 60"])
+        .env_clear()
+        .env("ONLY", "kept")
+        .stdin(std::process::Stdio::inherit());
+    let started = Instant::now();
+    let error = BoundedCommand::from_std(std_command, Duration::from_millis(200))
+        .run()
+        .expect_err("times out");
+    assert!(error.is_timeout());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(error.partial().expect("partial").stdout, b"kept");
+}

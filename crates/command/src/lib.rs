@@ -250,6 +250,14 @@ impl BoundedCommand {
         }
     }
 
+    /// A run of a [`Command`] the caller has built, with its program, arguments, environment, folder and `pre_exec`
+    /// hooks. Its standard streams and process group are replaced: the run sets them as for [`BoundedCommand::new`].
+    pub fn from_std(command: Command, timeout: Duration) -> Self {
+        let mut bounded = Self::new("", timeout);
+        bounded.command = command;
+        bounded
+    }
+
     /// A run of `argv[0]` with the rest of `argv` as its arguments. `None` for an empty `argv`.
     pub fn from_argv<S: AsRef<OsStr>>(argv: &[S], timeout: Duration) -> Option<Self> {
         let (program, rest) = argv.split_first()?;

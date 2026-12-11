@@ -3212,6 +3212,7 @@ dependencies = [
  "orbit-ai-forwarder",
  "orbit-atomic-file",
  "orbit-caddy",
+ "orbit-command",
  "orbit-core-yaml",
  "orbit-docker",
  "orbit-firewall",

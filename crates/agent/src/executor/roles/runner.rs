@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
 use orbit_agent_database::server as database_server;
@@ -818,13 +818,15 @@ fn wait_http(url: &str, secs: u32) -> Result<(), String> {
     }
 }
 
+/// One role command's bound: package installs wait up to 300 s for the dpkg lock before they download and unpack.
+const COMMAND_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 fn succeeds(argv: &[&str]) -> bool {
-    Command::new(argv[0])
-        .args(&argv[1..])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let Some(mut command) = orbit_command::BoundedCommand::from_argv(argv, COMMAND_LIMIT) else {
+        return false;
+    };
+    command.discard_stdout().discard_stderr();
+    command.run().is_ok_and(|out| out.success())
 }
 
 pub(super) fn command(argv: &[&str]) -> Result<String, String> {
@@ -837,13 +839,17 @@ pub(super) fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String,
     command_result(argv[0], command_output(argv, env)?)
 }
 
+/// Runs a command through `orbit-command`: a process group killed whole at [`COMMAND_LIMIT`], and capped output.
 fn command_output(argv: &[&str], env: &[(&str, &str)]) -> Result<Output, String> {
-    Command::new(argv[0])
-        .args(&argv[1..])
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", argv[0]))
+    let mut command =
+        orbit_command::BoundedCommand::from_argv(argv, COMMAND_LIMIT).ok_or("no command")?;
+    command.envs(env.iter().copied());
+    let out = command.run().map_err(|e| format!("{}: {e}", argv[0]))?;
+    Ok(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 fn command_result(program: &str, out: Output) -> Result<String, String> {
@@ -1070,7 +1076,10 @@ exit 1
 
     fn me() -> (String, String) {
         let id = |flag: &str| {
-            let out = Command::new("id").arg(flag).output().expect("id runs");
+            let out = std::process::Command::new("id")
+                .arg(flag)
+                .output()
+                .expect("id runs");
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
         (id("-un"), id("-gn"))

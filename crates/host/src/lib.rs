@@ -173,7 +173,12 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn exec(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        run_bounded(secs(seconds), argv, Env::Path, Some(stdin.unwrap_or_default()))
+        run_bounded(
+            secs(seconds),
+            argv,
+            Env::Path,
+            Some(stdin.unwrap_or_default()),
+        )
     }
 
     /// Downloads a file to a new path using the Node's egress settings.
@@ -270,8 +275,7 @@ fn run_bounded(
     env: Env,
     stdin: Option<&[u8]>,
 ) -> Result<Exit, String> {
-    let mut command =
-        orbit_command::BoundedCommand::from_argv(argv, limit).ok_or("no command")?;
+    let mut command = orbit_command::BoundedCommand::from_argv(argv, limit).ok_or("no command")?;
     match env {
         Env::Inherit => {}
         Env::Path => {

@@ -29,7 +29,6 @@ mod sshd;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
-    process::Command,
     sync::LazyLock,
     time::Duration,
 };
@@ -195,7 +194,8 @@ pub trait Host {
     fn execute(&mut self, call: &Invocation) -> Result<CommandOutput, String>;
 }
 
-/// Executes commands on the host under `/usr/bin/timeout` with non-interactive C locale.
+/// Executes commands on the host through `orbit-command`, with non-interactive C locale. A command stopped at its limit
+/// has its process group killed and answers 124, as `timeout` did.
 pub struct SystemHost;
 
 impl Host for SystemHost {
@@ -203,21 +203,32 @@ impl Host for SystemHost {
         let Some((program, args)) = call.argv.split_first() else {
             return Err("empty command".into());
         };
-        let out = Command::new("/usr/bin/timeout")
-            .arg("--kill-after=5s")
-            .arg(format!("{}s", call.timeout_secs))
-            .arg(program)
+        let mut command = orbit_command::BoundedCommand::new(
+            program,
+            std::time::Duration::from_secs(call.timeout_secs),
+        );
+        command
             .args(args)
             .env("LC_ALL", "C")
             .env("DEBIAN_FRONTEND", "noninteractive")
-            .env("NEEDRESTART_MODE", "l")
-            .output()
-            .map_err(|e| format!("{program}: {e}"))?;
-        Ok(CommandOutput {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+            .env("NEEDRESTART_MODE", "l");
+        match command.run() {
+            Ok(out) => Ok(CommandOutput {
+                code: out.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            }),
+            Err(orbit_command::Error::TimedOut(partial)) => Ok(CommandOutput {
+                code: 124,
+                stdout: String::from_utf8_lossy(&partial.stdout).into_owned(),
+                stderr: format!(
+                    "{}\ntimed out after {}s",
+                    String::from_utf8_lossy(&partial.stderr),
+                    call.timeout_secs
+                ),
+            }),
+            Err(e) => Err(format!("{program}: {e}")),
+        }
     }
 }
 
