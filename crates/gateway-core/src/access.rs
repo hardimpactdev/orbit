@@ -100,6 +100,14 @@ impl TrustedProxies {
         self.0.contains(&ip)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.0
+    }
+
     /// Resolves the caller IP from a socket peer and HTTP headers.
     /// Returns `(resolved_ip, via_trusted_proxy)`. Fails closed to `0.0.0.0` if a trusted proxy
     /// omits or sends a malformed `X-Forwarded-For` header.

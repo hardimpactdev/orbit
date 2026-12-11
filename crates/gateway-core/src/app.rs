@@ -104,7 +104,14 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             config.database.default = CONNECTION.into();
         })
         .with_migrations(migrations())
-        .with_middleware(|middleware, _| {
+        .with_middleware(|middleware, config| {
+            // Keep laravel-rust's kernel proxy filter aligned with `ORBIT_TRUSTED_PROXIES`;
+            // otherwise the kernel strips `X-Forwarded-For` and `X-Forwarded-Proto` before
+            // `identify_caller` runs, failing every proxied request closed to `0.0.0.0`.
+            let trusted = config.section::<crate::access::TrustedProxies>();
+            if !trusted.is_empty() {
+                middleware.trust_proxies(trusted.addresses().iter().map(ToString::to_string));
+            }
             // The API takes JSON as sent and has no browser clients. Admission checks the request's Host against
             // `access::GatewayHosts` itself, so a refusal has the API's envelope and also applies under test.
             middleware
