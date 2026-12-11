@@ -100,6 +100,10 @@ struct Node {
 }
 
 async fn node(delay: Option<Duration>, fail: bool) -> Node {
+    node_with_allowed(delay, fail, AllowedPeers::current_uid()).await
+}
+
+async fn node_with_allowed(delay: Option<Duration>, fail: bool, allowed: AllowedPeers) -> Node {
     let (tx, notices) = tokio::sync::mpsc::unbounded_channel();
     let fake = Arc::new(Fake {
         app: app().await,
@@ -113,7 +117,7 @@ async fn node(delay: Option<Duration>, fail: bool) -> Node {
     let socket = dir.path().join("run/wake.sock");
     let listener = crate::wake::bind(socket.to_str().unwrap()).unwrap();
     let waker = Waker::new(Arc::clone(&fake));
-    tokio::spawn(serve(listener, Arc::new(waker)));
+    tokio::spawn(serve(listener, Arc::new(waker), allowed));
     Node {
         fake,
         socket,
@@ -282,4 +286,80 @@ async fn a_woken_container_that_answers_is_proxied() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"app /");
+}
+
+#[test]
+fn root_and_dynamic_caddy_user_are_the_only_admitted_peers() {
+    let policy = AllowedPeers::root_or_user("orbit-caddy");
+
+    // Before the Caddy role creates `orbit-caddy`, only root (uid 0) is admitted.
+    assert!(policy.allows_with(0, |_| Ok(None)));
+    assert!(!policy.allows_with(998, |_| Ok(None)));
+    assert!(!policy.allows_with(1000, |_| Ok(None)));
+
+    // Once `orbit-caddy` exists, the same policy resolves it dynamically without restarting the agent.
+    let lookup = |name: &str| {
+        assert_eq!(name, "orbit-caddy");
+        Ok(Some(998))
+    };
+    assert!(policy.allows_with(0, lookup));
+    assert!(policy.allows_with(998, lookup));
+    assert!(!policy.allows_with(999, lookup));
+    assert!(!policy.allows_with(1000, lookup));
+
+    // A passwd lookup error fails closed for non-root peers while still admitting root.
+    let err_lookup = |_: &str| Err(std::io::Error::other("passwd unavailable"));
+    assert!(policy.allows_with(0, err_lookup));
+    assert!(!policy.allows_with(998, err_lookup));
+
+    // Real passwd lookup: root is admitted; a non-root UID with a missing caddy user is refused.
+    let missing = AllowedPeers::root_or_user("orbit-no-such-caddy-user");
+    assert!(missing.allows(0));
+    assert!(!missing.allows(65_534));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_authorized_uid_is_admitted_and_served() {
+    let node = node_with_allowed(Some(Duration::ZERO), false, AllowedPeers::current_uid()).await;
+    let (status, _, body) = visit(&node.socket, "shop.orbit", "/ok").await;
+    assert_eq!((status, body), (200, "app /ok".into()));
+    assert_eq!(node.fake.unfreezes.load(Ordering::SeqCst), 1);
+    assert_eq!(*node.fake.swapped_back.lock().unwrap(), [7]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unauthorized_uid_is_rejected_at_admit_without_waking_or_proxying() {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let other_uid = unsafe { libc::geteuid() }.wrapping_add(1);
+    let node = node_with_allowed(
+        Some(Duration::ZERO),
+        false,
+        AllowedPeers::exact([other_uid]),
+    )
+    .await;
+
+    for _ in 0..2 {
+        let mut stream = UnixStream::connect(&node.socket).await.unwrap();
+        let _ = stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: shop.orbit\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut answer = Vec::new();
+        // Server closes the socket immediately at `admit` before reading HTTP headers; depending on
+        // timing, the peer observes EOF (Ok(0)) or ECONNRESET after writing.
+        match tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+            .await
+            .expect("unauthorized peer was not closed promptly")
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("unexpected read error from rejected peer: {error}"),
+        }
+        assert!(
+            answer.is_empty(),
+            "rejected peer must receive no HTTP response, got {:?}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+    assert_eq!(node.fake.unfreezes.load(Ordering::SeqCst), 0);
+    assert!(node.fake.swapped_back.lock().unwrap().is_empty());
 }

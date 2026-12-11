@@ -270,17 +270,121 @@ where
     }
 }
 
-/// Serves `listener` until it fails, HTTP/1.1 as Caddy speaks it to an upstream. Every visit from the public internet
-/// reaches this socket, so it runs under the shared accept loop's guards: transient `accept` errors back off, at most
-/// [`LIMITS`] connections are served at once and a client must send its headers in time.
+/// Which local Unix peer UIDs may connect to `wake.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedPeers {
+    /// Production policy: `root` (`uid == 0`) or the UID currently resolved for `<prefix>-caddy` via `getpwnam_r`, so
+    /// Caddy is admitted automatically even when `orbit-agent` started before the Caddy role created `<prefix>-caddy`.
+    RootOrUser(String),
+    /// Explicit set of allowed UIDs (for unit and integration tests running as an unprivileged developer account).
+    #[cfg(test)]
+    Exact(Vec<u32>),
+}
+
+impl AllowedPeers {
+    /// Production policy for `wake.sock`: allow only `root` (`uid == 0`) or `caddy_user` (`<prefix>-caddy`).
+    pub fn root_or_user(caddy_user: impl Into<String>) -> Self {
+        Self::RootOrUser(caddy_user.into())
+    }
+
+    /// Allows only the current process's effective UID (for tests running as an unprivileged account).
+    #[cfg(test)]
+    pub fn current_uid() -> Self {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        Self::Exact(vec![unsafe { libc::geteuid() }])
+    }
+
+    /// Allows only the explicit UIDs in `uids`.
+    #[cfg(test)]
+    pub fn exact(uids: impl Into<Vec<u32>>) -> Self {
+        Self::Exact(uids.into())
+    }
+
+    /// Whether `uid` is authorized under this policy, resolving user names through `lookup_uid`.
+    fn allows_with(
+        &self,
+        uid: u32,
+        lookup_uid: impl FnOnce(&str) -> std::io::Result<Option<u32>>,
+    ) -> bool {
+        match self {
+            Self::RootOrUser(user) => {
+                if uid == 0 {
+                    return true;
+                }
+                match lookup_uid(user) {
+                    Ok(Some(caddy_uid)) => uid == caddy_uid,
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            user = %user,
+                            %error,
+                            "failed looking up caddy user for wake.sock peer check"
+                        );
+                        false
+                    }
+                }
+            }
+            #[cfg(test)]
+            Self::Exact(uids) => uids.contains(&uid),
+        }
+    }
+
+    /// Whether `uid` is authorized under this policy.
+    pub fn allows(&self, uid: u32) -> bool {
+        self.allows_with(uid, |name| {
+            crate::executor::accounts::user(name).map(|user| user.map(|account| account.uid))
+        })
+    }
+
+    /// Kernel-verified `SO_PEERCRED` check run before taking a connection slot on `wake.sock`.
+    pub fn admit(&self, stream: &UnixStream) -> Option<()> {
+        let cred = match stream.peer_cred() {
+            Ok(cred) => cred,
+            Err(error) => {
+                tracing::warn!(%error, "refused wake.sock peer: failed to read SO_PEERCRED");
+                return None;
+            }
+        };
+        let uid = cred.uid();
+        if self.allows(uid) {
+            Some(())
+        } else {
+            tracing::warn!(
+                uid,
+                pid = ?cred.pid(),
+                "refused unauthorized wake.sock peer"
+            );
+            None
+        }
+    }
+}
+
+/// Serves `listener` until it fails, HTTP/1.1 as Caddy speaks it to an upstream, admitting only peers authorized by
+/// `allowed` via kernel `SO_PEERCRED` before they take a connection slot.
 pub async fn serve<B: Backend>(
     listener: UnixListener,
     waker: Arc<Waker<B>>,
+    allowed: AllowedPeers,
 ) -> std::io::Result<()> {
+    serve_with_admit(listener, waker, move |stream| allowed.admit(stream)).await
+}
+
+/// Serves `listener` until it fails, HTTP/1.1 as Caddy speaks it to an upstream. Every accepted connection is checked
+/// with `admit` before taking a connection slot under the shared accept loop's guards: transient `accept` errors back
+/// off, at most [`LIMITS`] connections are served at once and a client must send its headers in time.
+pub async fn serve_with_admit<B, A>(
+    listener: UnixListener,
+    waker: Arc<Waker<B>>,
+    mut admit: A,
+) -> std::io::Result<()>
+where
+    B: Backend,
+    A: FnMut(&UnixStream) -> Option<()>,
+{
     orbit_http1_server::serve(
         listener,
         LIMITS,
-        |_: &UnixStream, _: &_| Some(()),
+        move |stream: &UnixStream, _: &_| admit(stream),
         |()| {
             let waker = Arc::clone(&waker);
             hyper::service::service_fn(move |request| {

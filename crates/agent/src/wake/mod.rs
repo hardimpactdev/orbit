@@ -220,8 +220,7 @@ async fn send_notice(client: async_nats::Client, subject: String, notice: PowerN
     );
 }
 
-/// Binds `wake.sock` for Caddy's user: the folder is made when missing, a stale socket from an earlier agent goes.
-pub fn bind(path: &str) -> std::io::Result<tokio::net::UnixListener> {
+fn bind_raw(path: &str) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt as _;
     let file = std::path::Path::new(path);
     if let Some(parent) = file.parent()
@@ -234,20 +233,109 @@ pub fn bind(path: &str) -> std::io::Result<tokio::net::UnixListener> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let listener = tokio::net::UnixListener::bind(file)?;
-    // Caddy runs as its own user. A visit to `wake.sock` can only wake an Instance, as a visit to its site can.
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o666))?;
+    tokio::net::UnixListener::bind(file)
+}
+
+/// Binds a node-local Unix socket mounted into unprivileged Instance containers (`reports.sock`, `credentials.sock`).
+/// Container processes connect from shifted user-namespace UIDs and are authenticated by kernel peer credentials in
+/// each server's `admit` filter.
+pub(crate) fn bind_container_socket(path: &str) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let listener = bind_raw(path)?;
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
     Ok(listener)
+}
+
+/// Binds `wake.sock` with owner-only (`0600`) permissions: the folder is made when missing and a stale socket from an
+/// earlier agent goes.
+pub fn bind(path: &str) -> std::io::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let listener = bind_raw(path)?;
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(listener)
+}
+
+/// Binds `wake.sock` and applies defense-in-depth permissions for `group` (`root:<group>` mode `0660` when running as
+/// root and `group` exists, `0600` otherwise).
+pub fn bind_for_group(path: &str, group: &str) -> std::io::Result<tokio::net::UnixListener> {
+    let listener = bind(path)?;
+    if let Err(error) = tighten_permissions(std::path::Path::new(path), group) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(listener)
+}
+
+/// Desired `(owner_uid, owner_gid)` and mode for `wake.sock`.
+///
+/// Running as root with `<prefix>-caddy` present: `root:<prefix>-caddy` `0660` so Caddy can connect while other
+/// unprivileged accounts are denied at the filesystem level (in addition to `SO_PEERCRED`). Running as root before
+/// `<prefix>-caddy` exists: `root:root` `0600` until the Caddy role installs and calls [`tighten_permissions`].
+/// Running unprivileged (unit tests): keep the current owner with mode `0600`.
+fn desired_socket_access(is_root: bool, group_gid: Option<u32>) -> (Option<(u32, u32)>, u32) {
+    match (is_root, group_gid) {
+        (true, Some(gid)) => (Some((0, gid)), 0o660),
+        (true, None) => (Some((0, 0)), 0o600),
+        (false, _) => (None, 0o600),
+    }
+}
+
+/// Tightens `wake.sock` ownership and permissions for `group` (`root:<group>` `0660` when running as root and `group`
+/// exists; `0600` otherwise). Returns `Ok(true)` if ownership or mode changed, or `Ok(false)` if the socket is absent
+/// or already configured.
+pub fn tighten_permissions(path: &std::path::Path, group: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _, lchown};
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a Unix socket", path.display()),
+        ));
+    }
+
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let group_gid = crate::executor::accounts::group_id(group)?;
+    let (target_owner, target_mode) = desired_socket_access(is_root, group_gid);
+
+    let mut changed = false;
+    if let Some((uid, gid)) = target_owner
+        && (meta.uid() != uid || meta.gid() != gid)
+    {
+        lchown(path, Some(uid), Some(gid))?;
+        changed = true;
+    }
+    if changed || meta.mode() & 0o7777 != target_mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(target_mode))?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Serves `wake.sock` for the node until the listener fails.
 pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<()> {
     let path = crate::executor::instance::wake_socket(&ctx.roles);
-    let listener = bind(&path)?;
+    let caddy_user = crate::executor::roles::caddy::user(&ctx.roles);
+    let listener = bind_for_group(&path, &caddy_user)?;
+    let allowed = server::AllowedPeers::root_or_user(caddy_user);
     tracing::info!(socket = %path, "serving wake.sock");
     let waker = Arc::new(server::Waker::new(Arc::new(Node::new(Arc::clone(&ctx)))));
     tokio::select! {
-        result = server::serve(listener, Arc::clone(&waker)) => result?,
+        result = server::serve(listener, Arc::clone(&waker), allowed) => result?,
         result = calendar::run(crate::executor::roles::caddy::node(&ctx.roles), waker) => result?,
         () = idle::run(Arc::clone(&ctx), settings) => {}
     }
@@ -257,6 +345,7 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     #[test]
     fn ready_upstreams_serves_address_until_guard_drops() {
@@ -281,5 +370,50 @@ mod tests {
         });
         assert!(outcome.is_err());
         assert_eq!(upstreams.get(99), None);
+    }
+
+    #[test]
+    fn desired_socket_access_requires_root_and_caddy_group_for_group_access() {
+        assert_eq!(
+            desired_socket_access(true, Some(998)),
+            (Some((0, 998)), 0o660)
+        );
+        assert_eq!(desired_socket_access(true, None), (Some((0, 0)), 0o600));
+        assert_eq!(desired_socket_access(false, Some(998)), (None, 0o600));
+        assert_eq!(desired_socket_access(false, None), (None, 0o600));
+    }
+
+    #[tokio::test]
+    async fn bind_and_tighten_permissions_lock_down_wake_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("run/wake.sock");
+        // Missing socket is a no-op.
+        assert!(!tighten_permissions(&socket, "orbit-no-such-caddy-group").unwrap());
+
+        let _listener =
+            bind_for_group(socket.to_str().unwrap(), "orbit-no-such-caddy-group").unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&socket).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // Loosening permissions is repaired by tighten_permissions and then idempotent.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(tighten_permissions(&socket, "orbit-no-such-caddy-group").unwrap());
+        assert_eq!(
+            std::fs::symlink_metadata(&socket).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(!tighten_permissions(&socket, "orbit-no-such-caddy-group").unwrap());
+
+        // Non-socket paths are refused instead of being chmod/chowned.
+        let file = dir.path().join("not-a-socket");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            tighten_permissions(&file, "orbit-no-such-caddy-group")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

@@ -62,7 +62,7 @@ fn the_base_names_the_admin_socket_storage_and_ports() {
     let config = json_of(&config(&base(80, 443), &State::default()));
     assert_eq!(
         config["admin"]["listen"],
-        "unix//run/orbit-caddy/admin.sock"
+        "unix//run/orbit-caddy/admin.sock|0600"
     );
     assert_eq!(config["admin"]["config"]["persist"], true);
     assert_eq!(config["storage"]["root"], "/var/lib/orbit/caddy");
@@ -614,7 +614,7 @@ fn the_metrics_listener_only_exposes_metrics_for_the_scraper_and_awake_routed_in
     assert!(servers[SITES]["automatic_https"].is_null());
     assert_eq!(
         config["admin"]["listen"],
-        "unix//run/orbit-caddy/admin.sock"
+        "unix//run/orbit-caddy/admin.sock|0600"
     );
 }
 

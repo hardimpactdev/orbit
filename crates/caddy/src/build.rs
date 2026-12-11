@@ -263,7 +263,9 @@ pub fn config(base: &Base, state: &State) -> Config {
 
     Config {
         admin: Admin {
-            listen: format!("unix/{}", base.admin_socket),
+            // Mode 0600 (with RuntimeDirectoryMode=0700 and UMask=0077 in caddy.service) restricts the admin socket
+            // to Caddy's user and root.
+            listen: format!("unix/{}|0600", base.admin_socket),
             config: AdminConfig { persist: true },
         },
         logging: Logging { logs },

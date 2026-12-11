@@ -41,7 +41,7 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Makes the report socket in its folder, which every Instance container mounts.
 pub fn bind(prefix: &str) -> std::io::Result<UnixListener> {
-    crate::wake::bind(&reporter::socket(prefix))
+    crate::wake::bind_container_socket(&reporter::socket(prefix))
 }
 
 /// Answers reports until the listener fails; each queued run wakes [`deliver`]. Only an Instance container of this

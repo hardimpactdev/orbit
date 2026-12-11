@@ -61,6 +61,7 @@ async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
     let wake = tokio::spawn(server::serve(
         listener,
         Arc::new(Waker::new(Arc::clone(&power))),
+        server::AllowedPeers::current_uid(),
     ));
     assert_eq!(
         caddy
