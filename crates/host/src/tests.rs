@@ -352,6 +352,32 @@ fn file_ensure_places_a_file_and_repeats_without_change() {
 }
 
 #[test]
+fn file_and_lock_opens_refuse_a_symlink_with_eloop() {
+    let fake = Fake::new();
+    fake.write("/srv/target", b"keep");
+    let link = fake.path("/srv/link");
+    std::os::unix::fs::symlink("target", &link).expect("link");
+
+    let ids = owner("0600").ids(&fake, "test").expect("owner");
+    let read = crate::fs::read(&link).expect_err("read link");
+    assert_eq!(read.raw_os_error(), Some(libc::ELOOP));
+    let ensure = crate::fs::ensure(&link, b"new", ids).expect_err("ensure link");
+    assert_eq!(ensure.raw_os_error(), Some(libc::ELOOP));
+    let lock =
+        lock_exclusive(&fake, "/srv/link", std::time::Duration::ZERO).expect_err("lock link");
+    assert_eq!(lock.code, "host.lock_invalid");
+    assert_eq!(
+        lock.detail,
+        std::io::Error::from_raw_os_error(libc::ELOOP).to_string()
+    );
+    assert_eq!(
+        fs::read_link(link).expect("link remains"),
+        Path::new("target")
+    );
+    assert_eq!(fake.read("/srv/target"), b"keep");
+}
+
+#[test]
 fn file_ensure_replaces_a_symlink_with_a_file() {
     let fake = Fake::new();
     fake.write("/srv/target", b"keep\n");

@@ -10,9 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Ids;
 
-/// `O_NOFOLLOW`: a link in a file's place is replaced, never followed.
-pub(crate) const NOFOLLOW: i32 = 0o400_000;
-
 /// A file's device and inode: the same file under any of its names.
 pub(crate) type Identity = (u64, u64);
 
@@ -24,12 +21,12 @@ pub(crate) fn read(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids)>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if !meta.file_type().is_file() {
+    if !meta.is_file() && !meta.is_symlink() {
         return Err(std::io::Error::other("not a plain file"));
     }
     let mut stream = File::options()
         .read(true)
-        .custom_flags(NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(dest)?;
     let held = stream.metadata()?;
     if !held.file_type().is_file() {
@@ -47,27 +44,22 @@ pub(crate) fn read(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids)>> {
     )))
 }
 
-/// Converges file content and attributes. An attribute-only change acts on the opened file.
+/// Converges an existing regular file. An attribute-only change acts on the opened file.
 pub(crate) fn ensure(dest: &Path, content: &[u8], ids: Ids) -> std::io::Result<bool> {
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_file() {
-            let mut stream = File::options()
-                .read(true)
-                .custom_flags(NOFOLLOW)
-                .open(dest)?;
-            let meta = stream.metadata()?;
-            let mut current = Vec::new();
-            stream.read_to_end(&mut current)?;
-            if meta.file_type().is_file() && current == content {
-                let drift =
-                    (meta.uid(), meta.gid(), meta.mode() & 0o7777) != (ids.uid, ids.gid, ids.mode);
-                if drift {
-                    fchown(&stream, Some(ids.uid), Some(ids.gid))?;
-                    stream.set_permissions(fs::Permissions::from_mode(ids.mode))?;
-                }
-                return Ok(drift);
-            }
+    let mut stream = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dest)?;
+    let meta = stream.metadata()?;
+    let mut current = Vec::new();
+    stream.read_to_end(&mut current)?;
+    if meta.file_type().is_file() && current == content {
+        let drift = (meta.uid(), meta.gid(), meta.mode() & 0o7777) != (ids.uid, ids.gid, ids.mode);
+        if drift {
+            fchown(&stream, Some(ids.uid), Some(ids.gid))?;
+            stream.set_permissions(fs::Permissions::from_mode(ids.mode))?;
         }
+        return Ok(drift);
     }
     replace(dest, content, ids)?;
     Ok(true)
@@ -110,7 +102,7 @@ pub(crate) fn replace(dest: &Path, content: &[u8], ids: Ids) -> std::io::Result<
         File::options()
             .write(true)
             .create_new(true)
-            .custom_flags(NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(path)
     })?;

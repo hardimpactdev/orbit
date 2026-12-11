@@ -8,13 +8,6 @@ use std::path::Path;
 use crate::fs;
 use crate::{absolute, invalid, Changes, Failure, Owner, System};
 
-/// `O_DIRECTORY`: the open fails unless the path is a folder.
-const DIRECTORY: i32 = 0o200_000;
-/// `O_NONBLOCK`: a pipe swapped in for a source never holds the open.
-const NONBLOCK: i32 = 0o4000;
-/// `ELOOP`: an `O_NOFOLLOW` open met a link.
-const LOOP: i32 = 40;
-
 /// The desired state of a path on the Node.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -78,8 +71,13 @@ fn ensure(system: &impl System, input: FileEnsure<'_>) -> Result<u32, Failure> {
             }
             let dest = system.path(&path);
             let ids = owner.ids(system, "file.ensure_failed")?;
-            let changed =
-                fs::ensure(&dest, content, ids).map_err(|error| failed(error.to_string()))?;
+            // Replace a link at the destination. Only open a file we observed as regular.
+            let changed = if stdfs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_file()) {
+                fs::ensure(&dest, content, ids)
+            } else {
+                fs::replace(&dest, content, ids).map(|()| true)
+            }
+            .map_err(|error| failed(error.to_string()))?;
             match fs::read(&dest).map_err(|error| failed(error.to_string()))? {
                 Some((current, held)) if current == content && held == ids => {}
                 _ => return Err(failed(format!("{path} read-back"))),
@@ -106,7 +104,7 @@ fn ensure(system: &impl System, input: FileEnsure<'_>) -> Result<u32, Failure> {
             // Owner and mode change through the folder itself, opened without following a link.
             let folder = stdfs::File::options()
                 .read(true)
-                .custom_flags(fs::NOFOLLOW | DIRECTORY)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
                 .open(&dest)
                 .map_err(|error| failed(error.to_string()))?;
             let meta = folder
@@ -204,10 +202,10 @@ pub fn read_file_source(path: &str) -> Result<Vec<u8>, Failure> {
     // The path can change between the look and the open: the open itself refuses a link, and the opened file must be plain.
     let mut stream = stdfs::File::options()
         .read(true)
-        .custom_flags(fs::NOFOLLOW | NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)
         .map_err(|error| match error.raw_os_error() {
-            Some(LOOP) => linked(),
+            Some(libc::ELOOP) => linked(),
             _ if error.kind() == std::io::ErrorKind::NotFound => missing(),
             _ => failed(error),
         })?;

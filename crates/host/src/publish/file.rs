@@ -11,7 +11,7 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{fchown, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use crate::fs::{scratch, Identity, NOFOLLOW};
+use crate::fs::{scratch, Identity};
 
 /// Owner and mode of a published file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +35,7 @@ impl Candidate {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(path)
         })?;
         let mut candidate = Self { path, file };
