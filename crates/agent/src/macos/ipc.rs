@@ -97,7 +97,7 @@ const ADMIN_GID: u32 = 80;
 
 /// The local accounts that may drive the daemon over the socket.
 ///
-/// Every method changes or reads privileged state (the node's enrollment, root `wg-quick` tunnels, Homebrew
+/// Every method changes or reads privileged state (the node's enrollment, the WireGuard tunnel, Homebrew
 /// upgrades), so the daemon serves a connection only when its peer is root, the daemon's own account, the user at
 /// the console or the enrolled primary user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,7 +475,11 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
         "networks.connect" => {
             let id = req.params["id"].as_str().unwrap_or("");
             state.wireguard.connect(id)?;
-            state.record_activity("reconnect", format!("Connected to {id}"), None, "ok");
+            let message = match state.wireguard.interface() {
+                Some(ifname) => format!("Connected to {id} on {ifname}"),
+                None => format!("Connected to {id}"),
+            };
+            state.record_activity("reconnect", message, None, "ok");
             Ok(json!({ "active": id }))
         }
         "networks.disconnect" => {

@@ -1,0 +1,454 @@
+//! Manager tests on a mock host, and a real encrypted WireGuard exchange between two engines over loopback UDP.
+//! None of them needs root or touches the Mac's network.
+
+use std::net::Ipv6Addr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use base64::Engine as _;
+use boringtun::x25519::{PublicKey, StaticSecret};
+use tokio::sync::mpsc;
+
+use super::config::tests::{KEY_A, KEY_B, KEY_C, safe};
+use super::sysnet::tests::MockSysNet;
+use super::utun::ChannelTun;
+use super::*;
+
+/// The test ends of the channel devices the mock opener hands out, kept so the engines keep running.
+type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)>>>;
+
+fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManager, Ends) {
+    let ends: Ends = Arc::default();
+    let opener_ends = Arc::clone(&ends);
+    let backend = Backend {
+        sys,
+        open_tun: Arc::new(move || {
+            let (in_tx, in_rx) = mpsc::channel(16);
+            let (out_tx, out_rx) = mpsc::channel(16);
+            let mut ends = opener_ends.lock().unwrap();
+            let name = format!("utun{}", 40 + ends.len());
+            ends.push((in_tx, out_rx));
+            Ok(OpenedTun::Channel(
+                name,
+                ChannelTun {
+                    inbound: in_rx,
+                    outbound: out_tx,
+                },
+            ))
+        }),
+    };
+    (WireGuardManager::with_backend(dir, backend), ends)
+}
+
+fn wait_for(mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("condition not met in time");
+}
+
+fn network(address: &str) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = {address}/32\nDNS = 10.44.0.1, orbit\n\
+         [Peer]\nPublicKey = {KEY_B}\nAllowedIPs = 10.44.0.0/16\nEndpoint = 203.0.113.7:51820\n"
+    )
+}
+
+#[test]
+fn connects_and_disconnects_with_apple_tools_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet {
+        gateway_v4: Some("192.168.1.1".into()),
+        ..MockSysNet::default()
+    });
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    // A full-tunnel config: the endpoint gets a host route around the tunnel.
+    let text = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\nDNS = 10.44.0.1, orbit\nMTU = 1400\n\
+         [Peer]\nPublicKey = {KEY_B}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.7:51820\n"
+    );
+    // A 32-character network id: no interface name limit applies.
+    let id = "a-very-long-orbit-network-id-32c";
+    assert_eq!(id.len(), 32);
+    wg.import(id, Some("Home"), &text).unwrap();
+    wg.connect(id).unwrap();
+
+    assert_eq!(wg.active_id().as_deref(), Some(id));
+    assert_eq!(wg.interface().as_deref(), Some("utun40"));
+    assert!(wg.list()[0].active);
+    let up = sys.commands();
+    assert_eq!(
+        up,
+        [
+            "/usr/sbin/scutil <<list State:/Network/Service/orbit-wg-[^/]+/DNS;quit;",
+            "/sbin/route -n get -inet default",
+            "/sbin/ifconfig utun40 inet 10.44.0.6/32 10.44.0.6 alias",
+            "/sbin/ifconfig utun40 mtu 1400",
+            "/sbin/ifconfig utun40 up",
+            "/sbin/route -q -n add -inet -host 203.0.113.7 192.168.1.1",
+            "/sbin/route -q -n add -inet 0.0.0.0/1 -interface utun40",
+            "/sbin/route -q -n add -inet 128.0.0.0/1 -interface utun40",
+            "/usr/sbin/scutil <<d.init;d.add ServerAddresses * 10.44.0.1;d.add SearchDomains * orbit;\
+             d.add SupplementalMatchDomains * orbit;set State:/Network/Service/orbit-wg-utun40/DNS;quit;",
+        ]
+    );
+
+    wg.disconnect().unwrap();
+    assert_eq!(wg.active_id(), None);
+    assert_eq!(wg.interface(), None);
+    assert_eq!(
+        &sys.commands()[up.len()..],
+        [
+            "/usr/sbin/scutil <<remove State:/Network/Service/orbit-wg-utun40/DNS;quit;",
+            "/sbin/route -q -n delete -inet 128.0.0.0/1 -interface utun40",
+            "/sbin/route -q -n delete -inet 0.0.0.0/1 -interface utun40",
+            "/sbin/route -q -n delete -inet -host 203.0.113.7 192.168.1.1",
+        ]
+    );
+    for cmd in sys.commands() {
+        let lower = cmd.to_lowercase();
+        assert!(
+            !lower.contains("brew") && !lower.contains("wg-quick") && !lower.contains("/usr/local"),
+            "{cmd}"
+        );
+    }
+    // A second disconnect has nothing to do.
+    let before = sys.commands().len();
+    wg.disconnect().unwrap();
+    assert_eq!(sys.commands().len(), before);
+}
+
+#[test]
+fn rolls_back_and_records_nothing_when_setup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    sys.fail_on.lock().unwrap().push("ServerAddresses".into());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+
+    let err = wg.connect("home").unwrap_err();
+    assert!(err.contains("mock failure"), "{err}");
+    assert_eq!(wg.active_id(), None);
+    assert_eq!(wg.interface(), None);
+    let cmds = sys.commands();
+    assert_eq!(
+        cmds.last().map(String::as_str),
+        Some("/sbin/route -q -n delete -inet 10.44.0.0/16 -interface utun40"),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn switching_networks_takes_the_old_tunnel_down_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.import("work", None, &network("10.44.0.7")).unwrap();
+    wg.connect("home").unwrap();
+    wg.connect("work").unwrap();
+
+    assert_eq!(wg.active_id().as_deref(), Some("work"));
+    assert_eq!(wg.interface().as_deref(), Some("utun41"));
+    let cmds = sys.commands();
+    let home_down = cmds
+        .iter()
+        .position(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS"))
+        .expect("home's DNS key is removed");
+    let work_up = cmds
+        .iter()
+        .position(|c| c.contains("utun41 inet 10.44.0.7/32"))
+        .expect("work comes up");
+    assert!(home_down < work_up, "{cmds:?}");
+}
+
+#[test]
+fn a_second_manager_of_the_store_reaches_the_running_tunnel() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.connect("home").unwrap();
+
+    // As `node.remove` cleanup does: a new manager for the same state directory.
+    let other = WireGuardManager::new(dir.path());
+    assert_eq!(other.interface().as_deref(), Some("utun40"));
+    other.disconnect().unwrap();
+    assert_eq!(wg.interface(), None);
+    assert!(
+        sys.commands()
+            .iter()
+            .any(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS"))
+    );
+}
+
+#[test]
+fn shutdown_and_drop_tear_down_but_keep_the_active_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+
+    wg.connect("home").unwrap();
+    wg.shutdown();
+    assert_eq!(wg.interface(), None);
+    assert_eq!(
+        wg.active_id().as_deref(),
+        Some("home"),
+        "the next start restores it"
+    );
+    let removed = |sys: &MockSysNet, ifname: &str| {
+        sys.commands()
+            .iter()
+            .filter(|c| {
+                c.contains(&format!(
+                    "remove State:/Network/Service/orbit-wg-{ifname}/DNS"
+                ))
+            })
+            .count()
+    };
+    assert_eq!(removed(&sys, "utun40"), 1);
+
+    wg.restore_active();
+    assert_eq!(wg.interface().as_deref(), Some("utun41"));
+    let clone = wg.clone();
+    drop(wg);
+    assert_eq!(removed(&sys, "utun41"), 0, "a live clone keeps the tunnel");
+    drop(clone);
+    assert_eq!(
+        removed(&sys, "utun41"),
+        1,
+        "dropping the last manager takes the tunnel down"
+    );
+}
+
+#[test]
+fn a_fatal_device_error_tears_the_host_setup_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.connect("home").unwrap();
+
+    // Closing the device ends the engine with an error.
+    ends.lock().unwrap().clear();
+    wait_for(|| {
+        sys.commands()
+            .iter()
+            .any(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS"))
+    });
+    // A later disconnect does not tear down twice.
+    let before = sys.commands().len();
+    wg.disconnect().unwrap();
+    assert_eq!(sys.commands().len(), before);
+}
+
+#[test]
+fn imports_create_and_replace_private_config_files() {
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let wg = WireGuardManager::new(dir.path());
+    let path = wg.conf_path("home");
+    let safe = safe();
+    wg.import("home", None, &safe).unwrap();
+    let first = fs::metadata(&path).unwrap();
+    assert_eq!(first.mode() & 0o777, 0o600);
+
+    // A re-import must never write new key material into an older, readable inode.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let replacement = safe.replace(KEY_A, KEY_C);
+    wg.import("home", None, &replacement).unwrap();
+    let second = fs::metadata(&path).unwrap();
+    assert_ne!(first.ino(), second.ino());
+    assert_eq!(second.mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+}
+
+#[test]
+fn never_stores_or_runs_an_unsafe_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    let unsafe_config = format!("{}PostUp = touch /tmp/pwned\n", safe());
+
+    assert!(wg.import("home", None, &unsafe_config).is_err());
+    assert!(wg.list().is_empty());
+
+    // A config an earlier agent version stored is refused before anything runs.
+    wg.import("home", None, &safe()).unwrap();
+    fs::write(wg.conf_path("home"), &unsafe_config).unwrap();
+    let err = wg.connect("home").unwrap_err();
+    assert!(err.contains("must not set PostUp"), "{err}");
+    assert!(sys.commands().is_empty(), "{:?}", sys.commands());
+    assert!(
+        ends.lock().unwrap().is_empty(),
+        "no tunnel device was opened"
+    );
+
+    // The store gives no path outside itself.
+    assert_eq!(
+        wg.connect("../home").unwrap_err(),
+        "unknown network: ../home"
+    );
+}
+
+// --- The real data plane over loopback ---------------------------------------------------------------------------
+
+fn public_of(private_b64: &str) -> String {
+    let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(private_b64)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let public = PublicKey::from(&StaticSecret::from(bytes));
+    base64::engine::general_purpose::STANDARD.encode(public.as_bytes())
+}
+
+fn ipv4_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = u16::try_from(20 + payload.len()).unwrap();
+    let mut p = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0];
+    p[2..4].copy_from_slice(&total.to_be_bytes());
+    p.extend_from_slice(&src);
+    p.extend_from_slice(&dst);
+    p.extend_from_slice(payload);
+    p
+}
+
+fn ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(payload.len()).unwrap();
+    let mut p = vec![0x60, 0, 0, 0];
+    p.extend_from_slice(&len.to_be_bytes());
+    p.extend_from_slice(&[17, 64]);
+    p.extend_from_slice(&src.octets());
+    p.extend_from_slice(&dst.octets());
+    p.extend_from_slice(payload);
+    p
+}
+
+struct Side {
+    to_engine: mpsc::Sender<Vec<u8>>,
+    from_engine: mpsc::Receiver<Vec<u8>>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+fn spawn_side(text: &str, endpoint: Option<SocketAddr>, udp: tokio::net::UdpSocket) -> Side {
+    let cfg = parse_config(text).unwrap();
+    let (in_tx, in_rx) = mpsc::channel(16);
+    let (out_tx, out_rx) = mpsc::channel(16);
+    let tun = TunDevice::Channel(ChannelTun {
+        inbound: in_rx,
+        outbound: out_tx,
+    });
+    let engine = Engine::new(&cfg, &[endpoint], tun, udp);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(engine.run(cancel.clone()));
+    Side {
+        to_engine: in_tx,
+        from_engine: out_rx,
+        cancel,
+        task,
+    }
+}
+
+async fn next(side: &mut Side) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(10), side.from_engine.recv())
+        .await
+        .expect("a packet within 10 seconds")
+        .expect("the engine is running")
+}
+
+#[tokio::test]
+async fn two_engines_complete_a_handshake_and_carry_ipv4_and_ipv6_both_ways() {
+    let udp_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = udp_b.local_addr().unwrap();
+
+    let config_a = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.1/32, fd44::1/128\n\
+         [Peer]\nPublicKey = {}\nPresharedKey = {KEY_C}\nAllowedIPs = 10.44.0.2/32, fd44::2/128\nEndpoint = {addr_b}\n",
+        public_of(KEY_B)
+    );
+    // B has no endpoint for A: it learns it from A's authenticated handshake.
+    let config_b = format!(
+        "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.2/32, fd44::2/128\n\
+         [Peer]\nPublicKey = {}\nPresharedKey = {KEY_C}\nAllowedIPs = 10.44.0.1/32, fd44::1/128\n",
+        public_of(KEY_A)
+    );
+    let mut a = spawn_side(&config_a, Some(addr_b), udp_a);
+    let mut b = spawn_side(&config_b, None, udp_b);
+
+    // IPv4, A to B: queued during the handshake, then sent encrypted.
+    let ping = ipv4_packet([10, 44, 0, 1], [10, 44, 0, 2], b"hello over wireguard");
+    a.to_engine.send(ping.clone()).await.unwrap();
+    let got = next(&mut b).await;
+    assert_eq!(got[..4], [0, 0, 0, 2], "AF_INET utun header");
+    assert_eq!(got[4..], ping[..]);
+
+    // The reply, B to A, over the session B learned.
+    let pong = ipv4_packet([10, 44, 0, 2], [10, 44, 0, 1], b"hello back");
+    b.to_engine.send(pong.clone()).await.unwrap();
+    let got = next(&mut a).await;
+    assert_eq!(got[..4], [0, 0, 0, 2]);
+    assert_eq!(got[4..], pong[..]);
+
+    // IPv6 both ways.
+    let (v6a, v6b): (Ipv6Addr, Ipv6Addr) = ("fd44::1".parse().unwrap(), "fd44::2".parse().unwrap());
+    let ping6 = ipv6_packet(v6a, v6b, b"six");
+    a.to_engine.send(ping6.clone()).await.unwrap();
+    let got = next(&mut b).await;
+    assert_eq!(got[..4], [0, 0, 0, 30], "AF_INET6 utun header");
+    assert_eq!(got[4..], ping6[..]);
+    let pong6 = ipv6_packet(v6b, v6a, b"six back");
+    b.to_engine.send(pong6.clone()).await.unwrap();
+    assert_eq!(next(&mut a).await[4..], pong6[..]);
+
+    // A packet whose source lies outside A's AllowedIPs on B is dropped; the next good one still arrives.
+    let spoofed = ipv4_packet([10, 44, 0, 99], [10, 44, 0, 2], b"spoofed");
+    a.to_engine.send(spoofed).await.unwrap();
+    let good = ipv4_packet([10, 44, 0, 1], [10, 44, 0, 2], b"genuine");
+    a.to_engine.send(good.clone()).await.unwrap();
+    assert_eq!(next(&mut b).await[4..], good[..]);
+
+    // A packet for no peer goes nowhere.
+    let stray = ipv4_packet([10, 44, 0, 1], [192, 0, 2, 1], b"nowhere");
+    a.to_engine.send(stray).await.unwrap();
+
+    for side in [a, b] {
+        side.cancel.cancel();
+        side.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_engine_ignores_traffic_from_an_unknown_key() {
+    let udp_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = udp_b.local_addr().unwrap();
+    // A knows B, but B expects a different peer key (C's).
+    let config_a = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.1/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.2/32\nEndpoint = {addr_b}\n",
+        public_of(KEY_B)
+    );
+    let config_b = format!(
+        "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.2/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.1/32\n",
+        public_of(KEY_C)
+    );
+    let a = spawn_side(&config_a, Some(addr_b), udp_a);
+    let mut b = spawn_side(&config_b, None, udp_b);
+    a.to_engine
+        .send(ipv4_packet([10, 44, 0, 1], [10, 44, 0, 2], b"x"))
+        .await
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(1500), b.from_engine.recv()).await;
+    assert!(res.is_err(), "B delivered a packet from an unknown key");
+    for side in [a, b] {
+        side.cancel.cancel();
+        side.task.await.unwrap().unwrap();
+    }
+}

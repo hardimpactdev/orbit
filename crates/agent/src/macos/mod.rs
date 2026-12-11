@@ -90,9 +90,42 @@ async fn run() -> anyhow::Result<()> {
     let started_at: DateTime<Utc> = Utc::now();
     let wg = wireguard::WireGuardManager::new(&state_dir);
     if host::is_root() {
-        wg.restore_active();
+        let restore = wg.clone();
+        tokio::task::spawn_blocking(move || restore.restore_active())
+            .await
+            .context("restore the active WireGuard tunnel")?;
     }
 
+    let outcome = serve(state_dir, socket_path, saved, started_at, wg.clone()).await;
+    // Every way out takes the tunnel down, so no route or DNS key outlives the daemon. The active network stays
+    // recorded and comes back on the next start.
+    let _ = tokio::task::spawn_blocking(move || wg.shutdown()).await;
+    outcome
+}
+
+/// Resolves on SIGINT, or on SIGTERM, which launchd sends to stop the daemon.
+async fn stop_signal() {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(err) => {
+            tracing::warn!(%err, "could not watch SIGTERM");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+async fn serve(
+    state_dir: String,
+    socket_path: PathBuf,
+    saved: config::SavedConfig,
+    started_at: DateTime<Utc>,
+    wg: wireguard::WireGuardManager,
+) -> anyhow::Result<()> {
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());
@@ -137,7 +170,7 @@ async fn run() -> anyhow::Result<()> {
                     return Ok(());
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            () = stop_signal() => {
                 tracing::info!("shutting down");
                 return Ok(());
             }
@@ -313,7 +346,7 @@ async fn run() -> anyhow::Result<()> {
         _ = presence_loop => {}
         _ = state_loop => {}
         _ = shutdown.notified() => tracing::info!("node removed; shutting down"),
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        () = stop_signal() => tracing::info!("shutting down"),
     }
     Ok(())
 }
@@ -474,7 +507,8 @@ mod tests {
         wg.import(
             "home",
             Some("Home Orbit"),
-            "[Interface]\nPrivateKey = x\nAddress = 10.44.0.6/32\n",
+            "[Interface]\nPrivateKey = +NPQcuzZ3QCwQS9EmrPeLMNElFiWqoMU/kOXySjukKw=\nAddress = 10.44.0.6/32\n\
+             [Peer]\nPublicKey = DII9OX2SIjj1FA1UTRN2OpoLMojiAwyTZDbbM5K6FGQ=\nAllowedIPs = 10.44.0.0/16\n",
         )
         .unwrap();
         let list = wg.list();
