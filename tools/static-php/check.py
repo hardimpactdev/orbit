@@ -1,8 +1,16 @@
 """Check that the static PHP CLI and FrankenPHP of one build load exactly the definition's extensions, the CLI its CLI-only ones,
 and that both have mbstring's regex functions."""
+import argparse
+import json
 import os
+from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
+
+VERSION = re.compile(r'[0-9]+\.[0-9]+')
+PHP_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 
 # Prints a marker, the PHP version, the ini files PHP read, and what `php -m` prints, so both binaries are read the same way.
 # PHP prints its startup warnings, such as an extension it cannot load, before the marker. FrankenPHP before PHP 8.6 runs
@@ -94,5 +102,48 @@ def check(php, frankenphp, php_version, extensions, modules, cli_extensions):
     for name, argv, _ in runs[:2]:
         found.extend(regex_problems(name, argv))
     return found
+
+
+def check_definition(version, folder, definition):
+    """Read another commit's definition.json strictly as data and verify both binaries against it.
+
+    Lives in check.py (not build.py) so hardening the proof check does not perturb build.py's build id hash."""
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise StaticPhpError(f'The version is not X.Y: {version!r}.')
+    section = json.loads(Path(definition).read_text())
+    versions = section.get('versions')
+    if not isinstance(versions, dict) or version not in versions:
+        raise StaticPhpError(f'The definition has no version {version!r}.')
+    pin = versions[version]
+    php_version = pin.get('php_version') if isinstance(pin, dict) else None
+    if not isinstance(php_version, str) or not PHP_VERSION.fullmatch(php_version):
+        raise StaticPhpError(f'versions.{version}.php_version is not X.Y.Z: {php_version!r}.')
+    cli_extensions = section['cli_extensions']
+    without = set(section['without']) | set(cli_extensions)
+    extensions = [name for name in pin['extensions'] if name not in without]
+    folder = Path(folder).resolve()
+    problems_found = check(str(folder / 'php'), str(folder / 'frankenphp'), php_version, extensions,
+                           str(folder.parent / 'modules'), cli_extensions)
+    if problems_found:
+        raise StaticPhpError('\n'.join(problems_found))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Check static PHP binaries against a definition.json read only as data.')
+    parser.add_argument('--definition', required=True, type=Path)
+    parser.add_argument('--version', required=True)
+    parser.add_argument('--bin', required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        check_definition(args.version, args.bin, args.definition)
+    except (StaticPhpError, KeyError, json.JSONDecodeError, OSError) as error:
+        print(f'static-php-check: {error}', file=sys.stderr)
+        return 1
+    print(f'Static PHP {args.version} matches {args.definition}.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
 
 

@@ -180,7 +180,7 @@ jobs:
       - name: Check both binaries against the definition
         env:
           VERSION: ${{ matrix.build.version }}
-        run: python3 .proof/tools/static-php/build.py check --definition tools/static-php/definition.json --version "$VERSION" --bin "$STATIC"
+        run: python3 .proof/tools/static-php/check.py --definition tools/static-php/definition.json --version "$VERSION" --bin "$STATIC"
 
       # Only glibc stays shared, and with the container's php-cli.ini only the CLI loads the CLI-only extensions, such as PCOV.
       - name: Prove the build
