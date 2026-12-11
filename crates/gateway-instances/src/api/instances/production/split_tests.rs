@@ -1459,3 +1459,48 @@ async fn split_rollback_web_unreachable_refuses_blind_abort(app: Application) {
     );
     assert_eq!(cutovers[0].params["phase"], "rollback_prepare");
 }
+
+#[laravel::test(app = split_app)]
+async fn split_deploy_bumps_incus_peer_port_past_coexistence_caddy_https_port(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    // Configure web node as coexistence host with Caddy HTTPS on 8444.
+    db::node_settings::set_settings(
+        "web",
+        &orbit_proto::RoleSettings {
+            caddy_http_port: Some(8080),
+            caddy_https_port: Some(8444),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let id = setup_split_instance().await;
+    add_split_processes(id).await;
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let trust = find_runs(&runs, "web", action::INCUS_PEER_TRUST_ENSURE);
+    assert_eq!(trust.len(), 1);
+    assert_eq!(trust[0].params["bind_address"], format!("{WEB_LAN}:8445"));
+
+    let prepare = find_runs(&runs, "worker", action::INSTANCE_SPLIT_WORKER_PREPARE);
+    assert_eq!(prepare.len(), 1);
+    assert_eq!(
+        prepare[0].params["push_target"]["target_base_url"],
+        format!("https://{WEB_LAN}:8445")
+    );
+}

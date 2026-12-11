@@ -715,6 +715,7 @@ pub async fn resume(
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
     interrupt::release_restored().await?;
+    db::conn::release_orphaned_node_ports().await?;
     let running = db::running_operations().await?;
     // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
     // when it is marked failed.

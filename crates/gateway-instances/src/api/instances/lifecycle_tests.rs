@@ -1200,3 +1200,168 @@ async fn logs_of_a_production_instance_name_its_flavor(app: Application) {
     assert_eq!(read.params["flavor"], "production");
     assert_eq!(read.params["instance_id"], id);
 }
+
+/// When `instance.transfer_import` fails (or times out / loses its reply) after `STEP_IMPORT_STARTED`
+/// was recorded — before `STEP_IMPORT` is written — rollback MUST run idempotent `instance.destroy`
+/// on destination BEFORE restoring and waking the source, preventing active-active split-brain.
+/// A failure before `STEP_IMPORT_STARTED` (e.g. export failure) skips destination destroy.
+#[laravel::test(app = failing_transfer_app)]
+async fn transfer_import_failure_after_start_destroys_destination_before_waking_source(
+    app: Application,
+) {
+    use crate::operations::transfer::{Plan, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.0.0.5", true).await;
+    dev_node("b", "10.0.0.6", true).await;
+    for node in ["a", "b"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+
+    // Case 1: export fails before STEP_IMPORT_STARTED -> no destination INSTANCE_DESTROY.
+    let before = agent.runs().len();
+    let export_plan = Plan {
+        instance_id: id,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: "fail-export-split".into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: None,
+        conn_to: None,
+    };
+    let op_export = operations::record("a", TRANSFER, export_plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op_export.clone(), move |st| transfer(st, export_plan));
+    super::tests::settle(&s, &json!({"id": op_export.id.to_string()})).await;
+    let runs = agent.runs();
+    let export_runs = &runs[before..];
+    assert!(
+        !export_runs
+            .iter()
+            .any(|r| r.node == "b" && r.kind == action::INSTANCE_DESTROY),
+        "export failure before STEP_IMPORT_STARTED should not destroy destination: {export_runs:?}"
+    );
+
+    // Case 2: import fails after STEP_IMPORT_STARTED (before STEP_IMPORT) -> destination
+    // INSTANCE_DESTROY MUST run strictly before source restore and wake.
+    let before = agent.runs().len();
+    let import_plan = Plan {
+        instance_id: id,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: "fail-import-split".into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: None,
+        conn_to: None,
+    };
+    let op_import = operations::record("a", TRANSFER, import_plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op_import.clone(), move |st| transfer(st, import_plan));
+    super::tests::settle(&s, &json!({"id": op_import.id.to_string()})).await;
+    let done = db::get_operation(op_import.id).await.unwrap().unwrap();
+    assert_eq!(done.status, db::Status::Failed);
+    let runs = agent.runs();
+    let import_runs = &runs[before..];
+    let destroy_at = import_runs
+        .iter()
+        .position(|r| r.node == "b" && r.kind == action::INSTANCE_DESTROY)
+        .expect("rollback must send idempotent INSTANCE_DESTROY to destination");
+    let restore_at = import_runs
+        .iter()
+        .position(|r| r.node == "a" && r.kind == action::INSTANCE_TRANSFER_RESTORE)
+        .expect("rollback must restore source");
+    let wake_at = import_runs
+        .iter()
+        .position(|r| r.node == "a" && r.kind == action::INSTANCE_WAKE)
+        .expect("rollback must wake source");
+    assert!(
+        destroy_at < restore_at && restore_at < wake_at,
+        "expected b:destroy ({destroy_at}) < a:restore ({restore_at}) < a:wake ({wake_at}): {import_runs:?}"
+    );
+}
+
+fn failing_restore_transfer_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| {
+            let transfer = params["transfer"].as_str().unwrap_or_default();
+            match kind {
+                action::INSTANCE_TRANSFER_EXPORT => {
+                    Ok(json!({"transfer": transfer, "sha256": "a".repeat(64), "bytes": 1024}))
+                }
+                action::INSTANCE_TRANSFER_IMPORT => Err(orbit_proto::ActionError::coded(
+                    "instance.transfer_archive_mismatch",
+                    "not the one sent",
+                )),
+                action::INSTANCE_TRANSFER_RESTORE => Err(orbit_proto::ActionError::coded(
+                    "action.failed",
+                    "source node failed to restore",
+                )),
+                _ => Ok(json!({})),
+            }
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Even when rollback fails to restore the source after destroying the destination container,
+/// the destination's `conn_port_reservations` row is released immediately and never leaked.
+#[laravel::test(app = failing_restore_transfer_app)]
+async fn transfer_rollback_releases_destination_conn_port_even_when_source_restore_fails(
+    app: Application,
+) {
+    use crate::operations::transfer::{Plan, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.0.0.5", true).await;
+    dev_node("b", "10.0.0.6", true).await;
+    for node in ["a", "b"] {
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+    }
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    db::conn::reserve(id, "a", "10.0.0.5", (3800, 3999), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db::conn::hold_port(id, "b", 3802, now).await.unwrap());
+
+    let plan = Plan {
+        instance_id: id,
+        source: "a".into(),
+        destination: "b".into(),
+        transfer: "fail-restore-0001".into(),
+        container: "instance-1".into(),
+        address: "10.253.0.20".into(),
+        conn_from: Some(3800),
+        conn_to: Some(3802),
+    };
+    let op = operations::record("a", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op.clone(), move |st| transfer(st, plan));
+    super::tests::settle(&s, &json!({"id": op.id.to_string()})).await;
+    let done = db::get_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(done.status, db::Status::Failed);
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("the rollback failed too"),
+        "{done:?}"
+    );
+    assert!(
+        db::conn::held_ports(id).await.unwrap().is_empty(),
+        "destination conn_port_reservations must be released once destination is destroyed"
+    );
+}
