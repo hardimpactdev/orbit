@@ -5,10 +5,74 @@
 //! boot of a development container (create, a wake that boots, a transfer's import) and with the web folders on a
 //! transfer's import and a seed archive's first start, so a boot reads only this node's values and nothing restarts.
 
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
-use super::{AGENT_UID, bridge_gateway, incus, mail};
+use super::{bridge_gateway, incus, mail};
 use crate::{credentials, executor::Context};
+
+/// Removes a legacy regular `/home/agent/.orbit-model.env` without touching symlinks or directories.
+pub(super) fn remove_legacy_model_env(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let legacy = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::LEGACY_MODEL_ENV)
+        .map_err(incus::incus_error)?;
+    match client
+        .stat_file(legacy, deadline)
+        .map_err(incus::incus_error)?
+    {
+        Some(info) if info.kind == orbit_incus::FileKind::File => client
+            .delete_file(legacy, deadline)
+            .map_err(incus::incus_error),
+        _ => Ok(false),
+    }
+}
+
+fn sync_model_files(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    config: Option<(Ipv4Addr, &str)>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for (path, contents) in orbit_ai_forwarder::model_files(config) {
+        changed |= if let Some(contents) = contents {
+            let mode = if path == orbit_ai_forwarder::MODEL_ENV {
+                "0600"
+            } else {
+                "0644"
+            };
+            incus::push_file_changed_with(
+                client,
+                project,
+                name,
+                path,
+                0,
+                0,
+                mode,
+                contents.as_bytes(),
+            )?
+        } else {
+            let path =
+                orbit_incus::FilePath::new(project, name, path).map_err(incus::incus_error)?;
+            client
+                .delete_file(path, Instant::now() + Duration::from_secs(30))
+                .map_err(incus::incus_error)?
+        };
+    }
+    changed |= remove_legacy_model_env(
+        client,
+        project,
+        name,
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    Ok(changed)
+}
 
 pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result<bool, String> {
     let s = ctx.roles.effective();
@@ -29,29 +93,12 @@ pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result
         None
     };
     let client = orbit_incus::Local::default();
-    let mut changed = false;
-    for (path, contents) in
-        orbit_ai_forwarder::model_files(config.as_ref().map(|(ip, token)| (*ip, token.as_str())))
-    {
-        changed |= if let Some(contents) = contents {
-            let (gid, mode) = if path == orbit_ai_forwarder::MODEL_ENV {
-                (AGENT_UID, "0640")
-            } else {
-                (0, "0644")
-            };
-            incus::push_file_changed(project, name, path, 0, gid, mode, contents.as_bytes())?
-        } else {
-            let path =
-                orbit_incus::FilePath::new(project, name, path).map_err(incus::incus_error)?;
-            client
-                .delete_file(
-                    path,
-                    std::time::Instant::now() + std::time::Duration::from_secs(30),
-                )
-                .map_err(incus::incus_error)?
-        };
-    }
-    Ok(changed)
+    sync_model_files(
+        &client,
+        project,
+        name,
+        config.as_ref().map(|(ip, token)| (*ip, token.as_str())),
+    )
 }
 
 pub(super) fn sync_running_model_env(
@@ -319,5 +366,110 @@ mod tests {
             ]
         );
         assert!(stale_runtime_files("orbit").is_empty());
+    }
+
+    #[test]
+    fn sync_model_files_writes_root_owned_0600_env_and_removes_legacy_regular_file() {
+        let fake = orbit_incus::fake::Fake::new();
+        let local = orbit_incus::Local::at(&fake.socket());
+        fake.insert(
+            "/1.0/instances/demo?project=orbit-dev",
+            serde_json::json!({"status": "Stopped"}),
+        );
+        let dir = b"HTTP/1.0 200 OK\r\nX-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n";
+        let ok = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let missing = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        let file_resp = |mode: &str, body: &[u8]| {
+            let mut out = format!(
+                "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: {mode}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(body);
+            out
+        };
+        let ex = |method: &str, path: &str, headers: &[&str], body: &[u8], reply: &[u8]| {
+            fake.file_exchange(
+                &format!(
+                    "{method} /1.0/instances/demo/files?project=orbit-dev&path={path} HTTP/1.0"
+                ),
+                headers,
+                body,
+                reply,
+            );
+        };
+        let config = (Ipv4Addr::new(10, 253, 7, 1), "fixture");
+        let files = orbit_ai_forwarder::model_files(Some(config));
+        let env_body = files[0].1.as_ref().unwrap().as_bytes();
+        let drop_in_body = files[1].1.as_ref().unwrap().as_bytes();
+
+        let parents = [
+            "%2Fetc",
+            "%2Fetc%2Fsystemd",
+            "%2Fetc%2Fsystemd%2Fsystem",
+            "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d",
+        ];
+        let env_path = "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2Fmodel.env";
+        let drop_in_path =
+            "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2F90-orbit-model.conf";
+        let legacy_path = "%2Fhome%2Fagent%2F.orbit-model.env";
+
+        for (target, mode, body) in [
+            (env_path, "0600", env_body),
+            (drop_in_path, "0644", drop_in_body),
+        ] {
+            // ensure_parents
+            for p in parents {
+                ex("HEAD", p, &[], b"", dir);
+            }
+            // ensure_file: missing leaf + parent dir check
+            ex("HEAD", target, &[], b"", missing);
+            ex("HEAD", parents[3], &[], b"", dir);
+            // publish_file (stopped): leaf stat + put + readback
+            ex("HEAD", target, &[], b"", missing);
+            ex(
+                "POST",
+                target,
+                &[
+                    "X-Incus-type: file",
+                    "X-Incus-uid: 0",
+                    "X-Incus-gid: 0",
+                    &format!("X-Incus-mode: {mode}"),
+                ],
+                body,
+                ok,
+            );
+            ex("HEAD", target, &[], b"", &file_resp(mode, b""));
+            // ensure_file readback
+            ex("GET", target, &[], b"", &file_resp(mode, body));
+        }
+        // Legacy regular file in `/home/agent` is removed.
+        ex("HEAD", legacy_path, &[], b"", &file_resp("0640", b""));
+        ex("DELETE", legacy_path, &[], b"", ok);
+
+        assert!(sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn remove_legacy_model_env_ignores_symlinks() {
+        let fake = orbit_incus::fake::Fake::new();
+        let local = orbit_incus::Local::at(&fake.socket());
+        let symlink = b"HTTP/1.0 200 OK\r\nX-Incus-type: symlink\r\nX-Incus-uid: 2750\r\nX-Incus-gid: 2750\r\nX-Incus-mode: 0777\r\nContent-Length: 0\r\n\r\n";
+        fake.file_exchange(
+            "HEAD /1.0/instances/demo/files?project=orbit-dev&path=%2Fhome%2Fagent%2F.orbit-model.env HTTP/1.0",
+            &[],
+            b"",
+            symlink,
+        );
+        let removed = remove_legacy_model_env(
+            &local,
+            "orbit-dev",
+            "demo",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("symlink ignored");
+        assert!(!removed);
+        fake.assert_file_exchanges_finished();
     }
 }

@@ -316,11 +316,12 @@ fn imported(
         ));
     }
     crate::require_repository(system, CODE, repository, crate::Kind::Repository)?;
-    let (mut settings, _) = transport(source);
+    let (allow_protocol, mut settings, _) = transport(source);
     // The prerequisites are verified before every answer, so a repository that lacks one never reads as importable.
     let verified = system.run(
         REMOTE_SECONDS,
         repository,
+        allow_protocol,
         &settings,
         &[],
         &["bundle", "verify", "--quiet", "--", bundle.as_str()],
@@ -362,7 +363,14 @@ fn imported(
         bundle.as_str(),
         reference,
     ];
-    let ran = system.run(REMOTE_SECONDS, repository, &settings, &[], &args)?;
+    let ran = system.run(
+        REMOTE_SECONDS,
+        repository,
+        allow_protocol,
+        &settings,
+        &[],
+        &args,
+    )?;
     if ran.code != Some(0) {
         return Err(transport_failure(source, "fetch", &ran));
     }
@@ -492,7 +500,7 @@ fn mirror_heads(
     let Checked::Url(url, _) = source else {
         return Err(invalid("tracking_heads requires HTTPS"));
     };
-    let (settings, credential) = transport(source);
+    let (allow_protocol, settings, credential) = transport(source);
     // Both remote calls below (the first listing of a new repository and the fetch) go through the service's relay, as every
     // other HTTPS fetch does: a Node that reaches its remote only through that relay can fetch a new repository too.
     let proxied = proxy_env(system, source, credential);
@@ -520,6 +528,7 @@ fn mirror_heads(
         let heads = system.run(
             REMOTE_SECONDS,
             &scratch.0,
+            allow_protocol,
             &settings,
             env,
             &["ls-remote", "--refs", "--heads", "--", url],
@@ -560,6 +569,7 @@ fn mirror_heads(
     let result = system.run(
         REMOTE_SECONDS,
         repository,
+        allow_protocol,
         &settings,
         env,
         &[
@@ -637,28 +647,27 @@ impl Drop for Scratch {
 
 use std::os::unix::fs::DirBuilderExt as _;
 
-/// The settings and environment one source's calls take.
-fn transport<'a>(source: &'a Checked<'_>) -> (Vec<String>, &'a [(String, String)]) {
+/// The `GIT_ALLOW_PROTOCOL` value, settings, and environment one source's calls take.
+fn transport<'a>(
+    source: &'a Checked<'_>,
+) -> (Option<&'static str>, Vec<String>, &'a [(String, String)]) {
     match source {
         Checked::Url(_, credential) => (
+            Some("https"),
             fetching("protocol.https.allow=always"),
             credential
                 .as_ref()
                 .map_or(&[][..], |credential| &credential.env),
         ),
         // A bundle is read through Git's file transport, and the file was checked to be a plain file.
-        Checked::Bundle(_) => (fetching("protocol.file.allow=always"), &[]),
+        Checked::Bundle(_) => (Some("file"), fetching("protocol.file.allow=always"), &[]),
     }
 }
 
-/// The settings of a source's calls: no bundle URI, then the source's one transport. Git 2.53 downloads a configured
-/// `fetch.bundleURI` before it asks the remote, whatever `protocol.allow` and `transfer.bundleURI` say, so the empty value
-/// is what turns it off; `transfer.bundleURI=false` keeps a server from advertising one.
+/// The extra setting for one source's calls: its single allowed transport (`transfer.bundleURI=false` and
+/// `fetch.bundleURI=` are already part of [`crate::HardenedGit::FIXED_CONFIG`] on every call).
 pub(crate) fn fetching(transport: &str) -> Vec<String> {
-    ["transfer.bundleURI=false", "fetch.bundleURI=", transport]
-        .iter()
-        .map(|setting| (*setting).to_owned())
-        .collect()
+    vec![transport.to_owned()]
 }
 
 /// A failure of one transport call: Git's own message only when no credential took part.
@@ -697,7 +706,7 @@ fn listed(
     source: &Checked<'_>,
     reference: &str,
 ) -> Result<Option<String>, Failure> {
-    let (settings, env) = transport(source);
+    let (allow_protocol, settings, env) = transport(source);
     let (args, separator): (Vec<&str>, char) = match source {
         Checked::Url(url, _) => (vec!["ls-remote", "--refs", "--", url, reference], '\t'),
         Checked::Bundle(bundle) => (vec!["bundle", "list-heads", "--", bundle], ' '),
@@ -705,6 +714,7 @@ fn listed(
     let ran = system.run(
         REMOTE_SECONDS,
         at,
+        allow_protocol,
         &settings,
         &proxy_env(system, source, env),
         &args,
@@ -743,12 +753,13 @@ pub fn remote_head(
     let url = https(url)?;
     let credential = credential.map(|line| askpass(line, url)).transpose()?;
     let source = Checked::Url(url, credential);
-    let (settings, env) = transport(&source);
+    let (allow_protocol, settings, env) = transport(&source);
     // Outside any repository, in a private empty folder, as the first listing of a new repository.
     let scratch = Scratch::new(system.identity)?;
     let ran = system.run(
         REMOTE_SECONDS,
         &scratch.0,
+        allow_protocol,
         &settings,
         &proxy_env(system, &source, env),
         &["ls-remote", "--symref", "--", url, "HEAD"],
@@ -773,7 +784,7 @@ fn fetched(
     reference: &str,
     into: &str,
 ) -> Result<String, Failure> {
-    let (settings, env) = transport(source);
+    let (allow_protocol, settings, env) = transport(source);
     let from = match source {
         Checked::Url(url, _) => *url,
         Checked::Bundle(bundle) => bundle.as_str(),
@@ -792,6 +803,7 @@ fn fetched(
     let ran = system.run(
         REMOTE_SECONDS,
         repository,
+        allow_protocol,
         &settings,
         &proxy_env(system, source, env),
         &args,

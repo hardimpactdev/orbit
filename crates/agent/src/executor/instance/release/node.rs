@@ -2400,27 +2400,38 @@ fn mirror_holds(
 /// and ensures Laravel's standard `storage/*` subdirectories and `public/storage` symlink resolve
 /// even on a split web node whose staged workspace omitted `/storage` while preserving an existing
 /// `public/storage -> ../storage/app/public` symlink.
+///
+/// Only `/srv/shared` creation and ACL setup run as container root; all `/srv/workspace` and per-path
+/// operations drop to `agent` via `runuser` so the kernel enforces that symlinks planted inside
+/// `/srv/workspace` can never delete, overwrite, or create files in root-owned directories.
 const SHARED_LINKS_SCRIPT: &str = r#"ws=${ORBIT_WORKSPACE_DIR:-/srv/workspace}
 shared=${ORBIT_SHARED_DIR:-/srv/shared}
 app=$1; shift
 install -d -o agent -g www-data -m 2770 "$shared"
 setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX "$shared"
+runuser -u agent -- bash -euc '
+ws=$1; shared=$2; app=$3; shift 3
 for p in "$@"; do
   here=$ws/$p; there=$shared/$p
-  if [ ! -d "$there" ]; then install -d -o agent -g www-data -m 2770 "$there"; fi
+  if [ ! -d "$there" ]; then install -d -g www-data -m 2770 "$there"; fi
   if [ -d "$here" ] && [ ! -L "$here" ]; then cp -a --update=none "$here/." "$there/"; fi
-  rm -rf "$here"; install -d -o agent -g www-data "$(dirname "$here")"; ln -s "$there" "$here"; chown -h agent:www-data "$here"
+  rm -rf "$here"
+  if [ ! -d "$(dirname "$here")" ]; then install -d -g www-data -m 2770 "$(dirname "$here")"; fi
+  ln -s "$there" "$here"
+  chgrp -h www-data "$here"
 done
 if [ -f "$app/artisan" ] && [ -L "$app/storage" ]; then
   for sub in app/public app/private framework/cache/data framework/sessions framework/views logs; do
     if [ ! -d "$app/storage/$sub" ]; then
-      install -d -o agent -g www-data -m 2770 "$app/storage/$sub"
+      install -d -g www-data -m 2770 "$app/storage/$sub"
     fi
   done
   if [ -d "$app/public" ] && [ ! -e "$app/public/storage" ] && [ ! -L "$app/public/storage" ]; then
-    ln -s ../storage/app/public "$app/public/storage"; chown -h agent:www-data "$app/public/storage"
+    ln -s ../storage/app/public "$app/public/storage"
+    chgrp -h www-data "$app/public/storage"
   fi
-fi"#;
+fi
+' bash "$ws" "$shared" "$app" ${@+"$@"}"#;
 
 /// Stamp written at the root of a stripped production workspace (when `.git` is absent)
 /// so readiness verification can confirm the deployed commit.
@@ -2457,10 +2468,10 @@ if ! systemctl is-active --quiet -- "$web"; then echo "READY_ERR:web_inactive" >
 /// Checkout script run inside the preparation container. Preserves `vendor/`, `node_modules/`, and
 /// `bootstrap/cache/` at both the repository root and any subdirectory application path (`$3`) so input-gated
 /// production build steps never skip after their dependency trees were cleaned. Git runs hardened ([`HardenedGit`]); only
-/// the bundle fetch allows one transport, the local file protocol.
+/// the bundle fetch allows one transport (`GIT_ALLOW_PROTOCOL=file` and `protocol.file.allow=always`).
 fn checkout_script(needs_bundle: bool) -> String {
     const FETCH: &str = r#"[ -d .git ] || orbit_git init -q --initial-branch orbit/unborn
-orbit_git -c protocol.file.allow=always fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
+orbit_git_with_protocol file fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
 "#;
     const CHECKOUT: &str = r#"orbit_git read-tree "$2"
 orbit_git update-index -q --refresh >/dev/null 2>&1 || true
@@ -4425,6 +4436,54 @@ mod tests {
     }
 
     #[test]
+    fn checkout_script_blocks_ext_protocol_override_in_workspace_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program)
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run("git", &["init", "-q", "-b", "main"]);
+        run("git", &["config", "user.email", "test@orbit.test"]);
+        run("git", &["config", "user.name", "Orbit Test"]);
+        fs::write(ws.join("index.php"), "<?php echo 1;\n").unwrap();
+        run("git", &["add", "index.php"]);
+        run("git", &["commit", "-q", "-m", "first"]);
+        let first = run("git", &["rev-parse", "HEAD"]);
+
+        let marker = dir.path().join("pwned");
+        run("git", &["config", "protocol.ext.allow", "always"]);
+        run(
+            "git",
+            &[
+                "config",
+                &format!("url.ext::touch {} #.insteadOf", marker.display()),
+                "/tmp/release.bundle",
+            ],
+        );
+        let out = std::process::Command::new("bash")
+            .current_dir(&ws)
+            .args(["-euc", &checkout_script(true), "bash", "main", &first, ""])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "checkout_script(true) must refuse ext protocol"
+        );
+        assert!(!marker.exists(), "ext protocol executed!");
+    }
+
+    #[test]
     fn parse_captured_work_reads_batched_unit_states() {
         let out = "orbit-process-1-ssr.service\t1\t1\norbit-schedule-2.timer\t0\t1\n\n";
         assert_eq!(
@@ -4651,6 +4710,7 @@ mod tests {
         // `public/storage -> ../storage/app/public` already exists from the worker stage.
         symlink("../storage/app/public", ws.join("public/storage")).unwrap();
 
+        let runuser_log = dir.path().join("runuser.log");
         let write_stub = |name: &str, body: &str| {
             let p = bin.join(name);
             fs::write(&p, body).unwrap();
@@ -4658,10 +4718,26 @@ mod tests {
         };
         write_stub(
             "install",
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -d) shift ;;\n    -o|-g|-m) shift 2 ;;\n    *) mkdir -p \"$1\"; shift ;;\n  esac\ndone\n",
+            &format!(
+                "#!/bin/sh\necho \"install(${{ORBIT_TEST_AS_AGENT:-root}}): $*\" >> '{}'\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -d) shift ;;\n    -o|-g|-m) shift 2 ;;\n    *) mkdir -p \"$1\"; shift ;;\n  esac\ndone\n",
+                runuser_log.display()
+            ),
         );
-        write_stub("setfacl", "#!/bin/sh\nexit 0\n");
-        write_stub("chown", "#!/bin/sh\nexit 0\n");
+        write_stub(
+            "setfacl",
+            &format!(
+                "#!/bin/sh\necho \"setfacl(${{ORBIT_TEST_AS_AGENT:-root}}): $*\" >> '{}'\nexit 0\n",
+                runuser_log.display()
+            ),
+        );
+        write_stub("chgrp", "#!/bin/sh\nexit 0\n");
+        write_stub(
+            "runuser",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" != \"-u\" ] || [ \"$2\" != \"agent\" ] || [ \"$3\" != \"--\" ]; then\n  echo \"unexpected runuser args: $*\" >&2; exit 99\nfi\necho \"runuser: $*\" >> '{}'\nshift 3\nexport ORBIT_TEST_AS_AGENT=agent\nexec \"$@\"\n",
+                runuser_log.display()
+            ),
+        );
 
         let path_env = format!(
             "{}:{}",
@@ -4686,6 +4762,15 @@ mod tests {
             "SHARED_LINKS_SCRIPT failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // Only `/srv/shared` creation and `setfacl` ran as root; everything else ran under `runuser -u agent`.
+        let log = fs::read_to_string(&runuser_log).unwrap();
+        let root_lines: Vec<&str> = log.lines().filter(|l| l.contains("(root):")).collect();
+        assert_eq!(root_lines.len(), 2, "unexpected root commands:\n{log}");
+        assert!(root_lines[0].starts_with("install(root):"));
+        assert!(root_lines[0].ends_with(shared.to_str().unwrap()));
+        assert!(root_lines[1].starts_with("setfacl(root):"));
+        assert!(log.lines().any(|l| l.starts_with("runuser: -u agent -- ")));
+        assert!(log.lines().any(|l| l.starts_with("install(agent):")));
         // `public/storage` symlink must now resolve to the created shared directory.
         assert!(ws.join("public/storage").exists());
         assert!(shared.join("storage/app/public").is_dir());
@@ -4707,5 +4792,64 @@ mod tests {
         assert!(!is_frozen_status(Some("Running")));
         assert!(!is_frozen_status(Some("Stopped")));
         assert!(!is_frozen_status(None));
+    }
+
+    #[test]
+    fn shared_links_script_cannot_mutate_readonly_dir_via_workspace_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let ws = dir.path().join("ws");
+        let shared = dir.path().join("shared");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("secret");
+        fs::write(&victim, "keep-me").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        symlink(&outside, ws.join("escape")).unwrap();
+
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_stub(
+            "install",
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -d) shift ;;\n    -o|-g|-m) shift 2 ;;\n    *) mkdir -p \"$1\"; shift ;;\n  esac\ndone\n",
+        );
+        write_stub("setfacl", "#!/bin/sh\nexit 0\n");
+        write_stub("chgrp", "#!/bin/sh\nexit 0\n");
+        write_stub(
+            "runuser",
+            "#!/bin/sh\n[ \"$1\" = \"-u\" ] && [ \"$2\" = \"agent\" ] && [ \"$3\" = \"--\" ] || exit 99\nshift 3\nexec \"$@\"\n",
+        );
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .env("PATH", &path_env)
+            .env("ORBIT_WORKSPACE_DIR", &ws)
+            .env("ORBIT_SHARED_DIR", &shared)
+            .args([
+                "-euc",
+                SHARED_LINKS_SCRIPT,
+                "bash",
+                ws.to_str().unwrap(),
+                "escape/secret",
+            ])
+            .output()
+            .expect("run SHARED_LINKS_SCRIPT");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !out.status.success(),
+            "expected symlink into read-only dir to fail"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
     }
 }
