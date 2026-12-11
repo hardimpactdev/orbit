@@ -135,8 +135,25 @@ pub fn is_agent(input: &ToolInput) -> bool {
     input.manager == MANAGER
 }
 
-/// One agent write at a time in this agent; the swap's unit name keeps a second swap out.
+/// One agent write at a time in this agent; [`ACTIVE_SWAP`] holds the guard across the window
+/// between `write` preparing a plan and the swap unit starting (or being abandoned).
 static BUSY: Mutex<()> = Mutex::new(());
+static ACTIVE_SWAP: Mutex<Option<Uuid>> = Mutex::new(None);
+
+fn active_swap() -> std::sync::MutexGuard<'static, Option<Uuid>> {
+    ACTIVE_SWAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Releases the in-process swap guard for `id` once its swap was abandoned or its restart wait
+/// expired without restarting this process.
+pub fn release_swap(id: Uuid) {
+    let mut active = active_swap();
+    if *active == Some(id) {
+        *active = None;
+    }
+}
 
 thread_local! {
     /// The swap a write on this thread prepared; the executor starts it after the answer is sent.
@@ -356,6 +373,9 @@ fn busy() -> ToolError {
 /// Installs or updates the agent Tool on this node. The swap starts after the answer is sent.
 pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
     let _one = BUSY.try_lock().map_err(|_| busy())?;
+    if active_swap().is_some() {
+        return Err(busy());
+    }
     if !under_systemd() {
         return Err(ToolError::new(
             "tool.agent_not_under_systemd",
@@ -395,6 +415,7 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
             }
             write_json(&plan_path(&node.state, plan.id), &plan)
                 .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("plan: {e}")))?;
+            *active_swap() = Some(plan.id);
             let mut out = answer("swapping", "applied", &previous);
             out["install_id"] = json!(plan.id);
             out["swap_unit"] = json!(format!("{}.service", node.swap_unit));
@@ -476,6 +497,7 @@ pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
         },
     );
     remove_plan(&plan_path(&node.state, plan.id));
+    release_swap(plan.id);
 }
 
 #[cfg(test)]

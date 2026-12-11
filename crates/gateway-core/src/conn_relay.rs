@@ -11,7 +11,7 @@ use futures::{StreamExt as _, stream::FuturesUnordered};
 use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
-    jetstream::{self, Acknowledge, Verdict, with_progress_ack},
+    jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
     rpc::{TaskMetrics, TaskMetricsReply, TaskTurn},
     stream,
 };
@@ -158,14 +158,14 @@ fn unavailable() -> Refusal {
     )
 }
 
-/// The Conn observations consumer's durable pull messages.
-pub type ObservationMessages = async_nats::jetstream::consumer::pull::Stream;
+/// The Conn observations consumer's resilient durable pull stream.
+pub type ObservationMessages = ConsumerPullStream;
 
 /// Makes or keeps the Gateway's durable Conn observations consumer and opens its pull stream.
 ///
 /// # Errors
 ///
-/// Returns the JetStream error when the stream, consumer or pull cannot be opened.
+/// Returns the JetStream error when the stream, consumer or initial pull cannot be opened.
 pub async fn start_observations(state: &AppState) -> anyhow::Result<ObservationMessages> {
     use async_nats::jetstream::consumer::{self, AckPolicy};
 
@@ -183,8 +183,7 @@ pub async fn start_observations(state: &AppState) -> anyhow::Result<ObservationM
         })
         .await
         .map_err(|error| anyhow::anyhow!("Conn observations consumer: {error}"))?;
-    consumer
-        .messages()
+    ConsumerPullStream::open_consumer(consumer)
         .await
         .map_err(|error| anyhow::anyhow!("Conn observations pull: {error}"))
 }
@@ -198,17 +197,21 @@ pub async fn observations(state: &AppState) -> anyhow::Result<()> {
     serve_observations(start_observations(state).await?).await
 }
 
-/// Relays the observations [`start_observations`] opened until the pull stream ends. A failed observation is settled
-/// on its own and never ends the relay.
+/// Relays the observations [`start_observations`] opened until the pull stream ends fatally.
+/// Transient pull errors are recovered inside [`ObservationMessages`]; a failed observation is
+/// settled on its own and never ends the relay.
 ///
 /// # Errors
 ///
 /// Always returns why the pull stream ended.
 pub async fn serve_observations(messages: ObservationMessages) -> anyhow::Result<()> {
-    relay(messages, |node, observation| async move {
-        deliver(&node, &observation).await
-    })
-    .await;
+    relay_with(
+        messages,
+        HELD_TIMEOUT,
+        |_| PullFailure::Fatal,
+        |node, observation| async move { deliver(&node, &observation).await },
+    )
+    .await?;
     anyhow::bail!("Conn observation subscription ended")
 }
 
@@ -217,6 +220,10 @@ pub async fn serve_observations(messages: ObservationMessages) -> anyhow::Result
 const OBSERVATION_ACK_WAIT: Duration = Duration::from_secs(120);
 /// When JetStream sends a refused or failed observation again. Later observations of its Instance wait for it.
 const REDELIVER_AFTER: Duration = Duration::from_secs(15);
+/// Longest time a lane waits for a held sequence to be redelivered before releasing the hold.
+/// Covers both normal NAK redelivery and a lost NAK falling back to [`OBSERVATION_ACK_WAIT`], while
+/// guaranteeing a sequence evicted from the limits-retained stream cannot deadlock the lane.
+const HELD_TIMEOUT: Duration = Duration::from_secs(135);
 
 /// What the relay reads from one JetStream delivery.
 trait Delivery: Acknowledge + Send + Sync + 'static {
@@ -241,12 +248,20 @@ impl Delivery for Message {
     }
 }
 
+/// A held stream sequence waiting for redelivery, bounded by `until` so an evicted sequence cannot
+/// deadlock its Instance's lane forever.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    sequence: u64,
+    until: tokio::time::Instant,
+}
+
 /// One Instance's observations in stream order.
 struct Lane<M> {
     /// An observation of this Instance is being delivered.
     applying: bool,
     /// The sequence of an observation that waits for redelivery. Later observations wait behind it.
-    held: Option<u64>,
+    held: Option<Held>,
     queue: VecDeque<PendingObservation<M>>,
 }
 
@@ -273,14 +288,27 @@ struct PendingObservation<M> {
     observation: conn::Observation,
 }
 
-/// Reads `messages` until the stream ends. Each Instance's observations are delivered one at a time in stream order;
-/// an observation that must come back holds back the later observations of its Instance until it is delivered again.
-async fn relay<M, E, D, F>(
+fn next_hold_deadline<M>(lanes: &HashMap<u64, Lane<M>>) -> Option<tokio::time::Instant> {
+    lanes
+        .values()
+        .filter_map(|lane| lane.held.map(|held| held.until))
+        .min()
+}
+
+/// Reads `messages` until the stream ends or returns a fatal pull error. Each Instance's
+/// observations are delivered one at a time in stream order; an observation that must come back
+/// holds back later observations of its Instance up to `held_timeout` so an evicted sequence can
+/// never deadlock the lane.
+async fn relay_with<M, E, C, D, F>(
     mut messages: impl futures::Stream<Item = Result<M, E>> + Unpin,
+    held_timeout: Duration,
+    classify: C,
     deliver: D,
-) where
+) -> anyhow::Result<()>
+where
     M: Delivery,
     E: std::fmt::Display,
+    C: Fn(&E) -> PullFailure,
     D: Fn(String, conn::Observation) -> F,
     F: Future<Output = anyhow::Result<bool>>,
 {
@@ -289,6 +317,7 @@ async fn relay<M, E, D, F>(
     let mut started = HashSet::new();
     let apply = |pending| apply_observation(pending, &deliver);
     loop {
+        let next_expiry = next_hold_deadline(&lanes);
         tokio::select! {
             Some((instance, sequence, settled)) = applying.next() => {
                 started.remove(&sequence);
@@ -296,7 +325,10 @@ async fn relay<M, E, D, F>(
                 let lane_state = lane.get_mut();
                 lane_state.applying = false;
                 if settled == Settle::Redeliver {
-                    lane_state.held = Some(sequence);
+                    lane_state.held = Some(Held {
+                        sequence,
+                        until: tokio::time::Instant::now() + held_timeout,
+                    });
                 } else if let Some(next) = lane_state.queue.pop_front() {
                     lane_state.applying = true;
                     started.insert(next.sequence);
@@ -306,11 +338,51 @@ async fn relay<M, E, D, F>(
                     lane.remove();
                 }
             }
+            () = async {
+                match next_expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = tokio::time::Instant::now();
+                let expired: Vec<u64> = lanes
+                    .iter()
+                    .filter_map(|(instance, lane)| {
+                        lane.held
+                            .filter(|held| held.until <= now)
+                            .map(|_| *instance)
+                    })
+                    .collect();
+                for instance in expired {
+                    let Entry::Occupied(mut lane) = lanes.entry(instance) else { continue };
+                    let lane_state = lane.get_mut();
+                    if let Some(held) = lane_state.held.take() {
+                        tracing::warn!(
+                            instance,
+                            sequence = held.sequence,
+                            "held Conn observation missed redelivery window; releasing lane"
+                        );
+                    }
+                    if !lane_state.applying
+                        && let Some(next) = lane_state.queue.pop_front()
+                    {
+                        lane_state.applying = true;
+                        started.insert(next.sequence);
+                        applying.push(apply(next));
+                    }
+                    if lane.get().idle() {
+                        lane.remove();
+                    }
+                }
+            }
             message = messages.next() => {
-                let Some(message) = message else { return };
+                let Some(message) = message else { return Ok(()) };
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
+                        if classify(&error) == PullFailure::Fatal {
+                            anyhow::bail!("Conn observation pull failed: {error}");
+                        }
                         tracing::warn!(%error, "Conn observation pull failed");
                         continue;
                     }
@@ -321,7 +393,7 @@ async fn relay<M, E, D, F>(
                     continue;
                 }
                 let lane = lanes.entry(pending.observation.instance_id).or_default();
-                if lane.held == Some(pending.sequence) {
+                if lane.held.is_some_and(|held| held.sequence == pending.sequence) {
                     lane.held = None;
                 } else if let Some(queued) = lane.queue.iter_mut().find(|queued| queued.sequence == pending.sequence) {
                     // Keep the newest delivery, whose acknowledgement JetStream expects.
@@ -605,30 +677,47 @@ mod tests {
     }
 
     type Sender = futures::channel::mpsc::UnboundedSender<Result<Fake, String>>;
+    type RelayHandle = (
+        Sender,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    );
 
     /// Runs the relay on a channel of deliveries. `deliver` answers each delivery in turn and records the events it saw.
     fn relay_with(
         answers: impl Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync + 'static,
-    ) -> (Sender, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    ) -> RelayHandle {
+        relay_with_timeout(HELD_TIMEOUT, answers)
+    }
+
+    fn relay_with_timeout(
+        held_timeout: Duration,
+        answers: impl Fn(&str, usize) -> anyhow::Result<bool> + Send + Sync + 'static,
+    ) -> RelayHandle {
         let (send, receive) = futures::channel::mpsc::unbounded();
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let answers = Arc::new(answers);
         let log = Arc::clone(&seen);
-        let relay = tokio::spawn(relay(receive, move |node, observation| {
-            assert_eq!(node, "node-1");
-            let log = Arc::clone(&log);
-            let answers = Arc::clone(&answers);
-            async move {
-                let attempt = {
-                    let mut log = log.lock().unwrap();
-                    log.push(observation.event_id.clone());
-                    log.iter()
-                        .filter(|event| **event == observation.event_id)
-                        .count()
-                };
-                answers(&observation.event_id, attempt)
-            }
-        }));
+        let relay = tokio::spawn(super::relay_with(
+            receive,
+            held_timeout,
+            |err: &String| jetstream::classify_status_text(err),
+            move |node, observation| {
+                assert_eq!(node, "node-1");
+                let log = Arc::clone(&log);
+                let answers = Arc::clone(&answers);
+                async move {
+                    let attempt = {
+                        let mut log = log.lock().unwrap();
+                        log.push(observation.event_id.clone());
+                        log.iter()
+                            .filter(|event| **event == observation.event_id)
+                            .count()
+                    };
+                    answers(&observation.event_id, attempt)
+                }
+            },
+        ));
         (send, seen, relay)
     }
 
@@ -682,6 +771,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), relay)
             .await
             .expect("the relay ends with its subscription")
+            .unwrap()
             .unwrap();
     }
 
@@ -724,6 +814,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), relay)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
     }
 
@@ -742,6 +833,36 @@ mod tests {
         drop(send);
         tokio::time::timeout(Duration::from_secs(1), relay)
             .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// If a held sequence is evicted from the stream and never redelivered, the lane releases the
+    /// hold once the hold timeout expires so later observations for that Instance are delivered.
+    #[tokio::test]
+    async fn an_evicted_held_sequence_recovers_after_timeout() {
+        let (send, seen, relay) =
+            relay_with_timeout(Duration::from_millis(60), |event, _| Ok(event != "evicted"));
+        let (first, first_acks) = observed(1, 1, 7, "evicted");
+        let (second, second_acks) = observed(2, 1, 7, "after-eviction");
+        send.unbounded_send(Ok(first)).unwrap();
+        send.unbounded_send(Ok(second)).unwrap();
+        until("the refused observation is sent back", || {
+            first_acks.sent() == [Sent::Nak(Some(REDELIVER_AFTER))]
+        })
+        .await;
+        // Sequence 1 is never redelivered (simulating eviction from the Limits stream).
+        until(
+            "the queued observation is released after hold timeout",
+            || second_acks.sent() == [Sent::Ack],
+        )
+        .await;
+        assert_eq!(*seen.lock().unwrap(), ["evicted", "after-eviction"]);
+        drop(send);
+        tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
             .unwrap()
             .unwrap();
     }

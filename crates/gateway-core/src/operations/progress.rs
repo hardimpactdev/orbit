@@ -20,6 +20,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         .nats
         .subscribe(subject::progress_all(&state.subject_prefix))
         .await?;
+    state.nats.flush().await?;
     while let Some(msg) = sub.next().await {
         let Some(node) = subject::progress_node(&state.subject_prefix, &msg.subject) else {
             continue;

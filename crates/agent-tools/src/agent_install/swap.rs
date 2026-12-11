@@ -26,7 +26,7 @@ pub const HEALTH_WAIT: Duration = Duration::from_secs(30);
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
 /// How long one `systemctl` command may take.
-const COMMAND_LIMIT: Duration = Duration::from_secs(90);
+pub const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
 /// What the swap needs; the agent Tool's write leaves it next to the agent's state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
