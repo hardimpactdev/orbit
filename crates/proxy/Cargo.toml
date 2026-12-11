@@ -12,6 +12,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { workspace = true, features = ["io-util", "net", "signal", "sync", "time"] }
 tracing.workspace = true
+orbit-http1-server = { path = "../http1-server" }
 
 [lints]
 workspace = true

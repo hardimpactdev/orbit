@@ -1,4 +1,9 @@
-use std::{convert::Infallible, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use http_body_util::{BodyExt as _, Full, Limited, combinators::UnsyncBoxBody};
@@ -6,15 +11,18 @@ use hyper::{
     HeaderMap, Request, Response, StatusCode,
     body::{Bytes, Incoming},
     header::{self, HeaderValue},
-    server::conn::http1,
     service::service_fn,
 };
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioIo, TokioTimer},
+    rt::TokioExecutor,
 };
+use orbit_http1_server::Limits;
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
 
 use crate::{
     NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot, TaskGuardClient, TaskGuardDecision,
@@ -22,6 +30,8 @@ use crate::{
 };
 
 const MAX_JSON: usize = 32 * 1024 * 1024;
+/// The bridge's connections: model responses stream for minutes, so only the headers have a deadline.
+const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 /// Conn and task runners pass these values to Claude, Codex, and Grok. The token is only a bridge credential.
@@ -115,9 +125,44 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
         .ok()
 }
 
-#[derive(Deserialize)]
-struct ModelRequest {
-    model: String,
+/// The `model` of a JSON inference request body.
+///
+/// The relay forwards the body as it came, and an upstream may match JSON keys case-insensitively (Go's
+/// `encoding/json` takes the last key that case-folds to a field name). So the body must hold exactly one top-level
+/// key that case-folds to `model`, spelled `model`; otherwise the guard could check one model while the upstream runs
+/// another.
+fn request_model(body: &[u8]) -> Option<String> {
+    struct Model;
+    impl<'de> serde::de::Visitor<'de> for Model {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut model = None;
+            let mut ambiguous = false;
+            while let Some(key) = map.next_key::<String>()? {
+                if !key.chars().flat_map(char::to_lowercase).eq("model".chars()) {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                } else if key != "model" || model.is_some() {
+                    ambiguous = true;
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                } else {
+                    model = Some(map.next_value::<String>()?);
+                }
+            }
+            Ok(model.filter(|_| !ambiguous))
+        }
+    }
+    let mut input = serde_json::Deserializer::from_slice(body);
+    let model = serde::Deserializer::deserialize_map(&mut input, Model).ok()?;
+    input.end().ok()?;
+    model
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,34 +219,32 @@ impl Forwarder {
         })
     }
 
-    /// Serves the bridge listener, restricting clients to the actual Instance subnet.
+    /// Serves the bridge listener, restricting clients to the actual Instance subnet. A refused client never takes one
+    /// of the [`LIMITS`] connection slots.
     ///
     /// # Errors
     ///
-    /// Returns an error if the listener can no longer accept connections.
+    /// Returns an error if the listener can no longer accept connections; transient `accept` errors back off.
     pub async fn serve(
         self,
         listener: TcpListener,
         allowed: impl Fn(IpAddr) -> bool,
     ) -> std::io::Result<()> {
         let forwarder = Arc::new(self);
-        loop {
-            let (socket, peer) = listener.accept().await?;
-            if !allowed(peer.ip()) {
-                continue;
-            }
-            let forwarder = Arc::clone(&forwarder);
-            tokio::spawn(async move {
-                let service = service_fn(|request| async {
-                    Ok::<_, Infallible>(forwarder.forward(request).await)
-                });
-                let _ = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10))
-                    .serve_connection(TokioIo::new(socket), service)
-                    .await;
-            });
-        }
+        orbit_http1_server::serve(
+            listener,
+            LIMITS,
+            |_: &TcpStream, peer: &SocketAddr| allowed(peer.ip()).then_some(()),
+            |()| {
+                let forwarder = Arc::clone(&forwarder);
+                service_fn(move |request| {
+                    let forwarder = Arc::clone(&forwarder);
+                    async move { Ok::<_, Infallible>(forwarder.forward(request).await) }
+                })
+            },
+            std::future::pending(),
+        )
+        .await
     }
 
     async fn forward(&self, request: Request<Incoming>) -> Response<Body> {
@@ -226,13 +269,10 @@ impl Forwarder {
             Route::Models => None,
             Route::Gemini(model) => Some(model.to_owned()),
             Route::JsonModel => {
-                let Ok(input) = serde_json::from_slice::<ModelRequest>(&body) else {
+                let Some(model) = request_model(&body).filter(|model| !model.is_empty()) else {
                     return refusal(StatusCode::BAD_REQUEST, "model_required");
                 };
-                if input.model.is_empty() {
-                    return refusal(StatusCode::BAD_REQUEST, "model_required");
-                }
-                Some(input.model)
+                Some(model)
             }
         };
         let target = {
@@ -307,6 +347,60 @@ impl Forwarder {
         match serde_json::to_vec(&list) {
             Ok(body) => json(StatusCode::OK, body.into()),
             Err(_) => refusal(StatusCode::BAD_GATEWAY, "invalid_model_list"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_model;
+
+    #[test]
+    fn request_model_reads_the_one_model_key() {
+        assert_eq!(
+            request_model(br#"{"model":"claude","messages":[{"model":"x"}],"stream":true}"#)
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            request_model(br#"{"mod\u0065l":"claude"}"#).as_deref(),
+            Some("claude")
+        );
+    }
+
+    #[test]
+    fn request_model_refuses_keys_an_upstream_could_read_instead() {
+        for body in [
+            &br#"{"model":"allowed","MODEL":"denied"}"#[..],
+            br#"{"Model":"denied","model":"allowed"}"#,
+            br#"{"model":"allowed","model":"denied"}"#,
+            br#"{"mOdEl":"denied"}"#,
+            br#"{"model":"allowed","mod\u0045l":"denied"}"#,
+        ] {
+            assert_eq!(
+                request_model(body),
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn request_model_needs_one_json_object_with_a_string_model() {
+        for body in [
+            &br#"{"model":7}"#[..],
+            b"{}",
+            br#"["model"]"#,
+            br#"{"model":"a"} {"model":"b"}"#,
+            b"",
+        ] {
+            assert_eq!(
+                request_model(body),
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
         }
     }
 }

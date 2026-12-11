@@ -9,18 +9,17 @@
 //! The agent never execs into a container for this. It sends when a report arrives or the agent starts; only a send that
 //! failed is tried again, after a pause that doubles up to five minutes, while undelivered runs remain.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::{
-    Method, Request, Response, StatusCode, body::Bytes, server::conn::http1, service::service_fn,
-};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Request, Response, StatusCode, body::Bytes, service::service_fn};
+use orbit_http1_server::Limits;
 use orbit_proto::{ScheduleRunReply, subject};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 use crate::executor::roles::Settings;
 use crate::executor::schedules::{
@@ -28,9 +27,10 @@ use crate::executor::schedules::{
     runs::{self, Caller, Ended},
 };
 
-/// How long one connection may take.
-const TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_CONNECTIONS: usize = 32;
+/// One request per connection, which may take 12 seconds in all and 5 to send its headers.
+const LIMITS: Limits = Limits::new(32, Duration::from_secs(5))
+    .connection_timeout(Duration::from_secs(12))
+    .one_request_per_connection();
 /// A report holds at most one line per Schedule of the container, each well under 128 bytes.
 const MAX_REPORT: usize = runs::MAX_REPORT_LINES * 128;
 /// How long the Gateway may take to answer one run.
@@ -44,62 +44,72 @@ pub fn bind(prefix: &str) -> std::io::Result<UnixListener> {
     crate::wake::bind(&reporter::socket(prefix))
 }
 
-/// Answers reports until the listener fails; each queued run wakes [`deliver`].
+/// Answers reports until the listener fails; each queued run wakes [`deliver`]. Only an Instance container of this
+/// node gets a connection slot.
 pub async fn serve(
     listener: UnixListener,
     settings: Settings,
     queued: Arc<Notify>,
 ) -> anyhow::Result<()> {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let settings = Arc::new(settings);
-    loop {
-        let permit = Arc::clone(&permits).acquire_owned().await?;
-        let (stream, _) = listener.accept().await?;
-        let caller = crate::peer::cgroup(&stream)
-            .as_deref()
-            .and_then(crate::peer::top_level)
-            .and_then(|root| runs::caller(&settings, root));
-        let settings = Arc::clone(&settings);
-        let queued = Arc::clone(&queued);
-        tokio::spawn(async move {
-            let _permit = permit;
-            serve_connection(stream, caller, |caller, report| {
-                let settings = Arc::clone(&settings);
-                let queued = Arc::clone(&queued);
+    orbit_http1_server::serve(
+        listener,
+        LIMITS,
+        |stream: &UnixStream, _: &_| {
+            crate::peer::cgroup(stream)
+                .as_deref()
+                .and_then(crate::peer::top_level)
+                .and_then(|root| runs::caller(&settings, root))
+        },
+        |caller| {
+            let settings = Arc::clone(&settings);
+            let queued = Arc::clone(&queued);
+            service_fn(move |request| {
+                let (settings, queued, caller) =
+                    (Arc::clone(&settings), Arc::clone(&queued), caller.clone());
                 async move {
-                    let held = tokio::task::spawn_blocking(move || {
-                        runs::accept(&settings, &caller, &report)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|held| held);
-                    if !matches!(&held, Ok(held) if held.is_empty()) {
-                        queued.notify_one();
-                    }
-                    held
+                    let accept = |caller, report| {
+                        queue(Arc::clone(&settings), Arc::clone(&queued), caller, report)
+                    };
+                    Ok::<_, Infallible>(respond(Some(caller), request, &accept).await)
                 }
             })
-            .await;
-        });
-    }
+        },
+        std::future::pending(),
+    )
+    .await?;
+    Ok(())
 }
 
-/// Serves one connection from `caller` (none when the peer is no Instance container of this node).
+/// Queues the runs `caller` reported and answers what the node now holds of them.
+async fn queue(
+    settings: Arc<Settings>,
+    queued: Arc<Notify>,
+    caller: Caller,
+    report: String,
+) -> Result<String, String> {
+    let held = tokio::task::spawn_blocking(move || runs::accept(&settings, &caller, &report))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|held| held);
+    if !matches!(&held, Ok(held) if held.is_empty()) {
+        queued.notify_one();
+    }
+    held
+}
+
+/// Serves one connection from `caller` (none when the peer is no Instance container of this node) under the same
+/// limits as [`serve`], for tests.
+#[cfg(test)]
 pub(crate) async fn serve_connection<F, A>(stream: UnixStream, caller: Option<Caller>, accept: A)
 where
     A: Fn(Caller, String) -> F,
     F: Future<Output = Result<String, String>>,
 {
     let service = service_fn(|request| async {
-        Ok::<_, std::convert::Infallible>(respond(caller.clone(), request, &accept).await)
+        Ok::<_, Infallible>(respond(caller.clone(), request, &accept).await)
     });
-    let _ = tokio::time::timeout(
-        TIMEOUT,
-        http1::Builder::new()
-            .keep_alive(false)
-            .serve_connection(TokioIo::new(stream), service),
-    )
-    .await;
+    let _ = orbit_http1_server::serve_connection(stream, &LIMITS, service).await;
 }
 
 async fn respond<B, F, A>(

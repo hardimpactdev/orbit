@@ -204,3 +204,82 @@ async fn a_failed_wake_or_an_unknown_host_never_reaches_an_app() {
     assert_eq!(visit(&node.socket, "other.orbit", "/").await.0, 502);
     assert!(node.fake.swapped_back.lock().unwrap().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn wake_sock_closes_a_visitor_that_never_finishes_its_headers() {
+    let node = node(None, false).await;
+    let mut slow = UnixStream::connect(&node.socket).await.unwrap();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: shop.orbit\r\nX-Slow: ")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), slow.read_to_end(&mut answer))
+        .await
+        .expect("wake.sock kept a slowloris connection open")
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(!String::from_utf8_lossy(&answer).contains("200 OK"));
+    assert_eq!(node.fake.unfreezes.load(Ordering::SeqCst), 0);
+}
+
+fn empty_request() -> Request<http_body_util::Empty<Bytes>> {
+    Request::builder()
+        .uri("/")
+        .header(header::HOST, "shop.orbit")
+        .body(http_body_util::Empty::new())
+        .unwrap()
+}
+
+const QUICK: Upstream = Upstream {
+    connect: Duration::from_millis(200),
+    handshake: Duration::from_millis(200),
+    response: Duration::from_millis(300),
+};
+
+#[tokio::test]
+async fn a_woken_container_that_never_answers_gets_504_within_the_response_bound() {
+    // Accepts connections and reads, but never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy(&address, empty_request(), QUICK),
+    )
+    .await
+    .expect("proxy waited past its response bound");
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn a_woken_container_that_cannot_be_reached_gets_502_within_the_connect_bound() {
+    // A port nobody listens on refuses at once.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let response = proxy(&address, empty_request(), QUICK).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    // A blackholed address either fails at once or times out; either way the visit is answered promptly.
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy("10.255.255.1:80", empty_request(), QUICK),
+    )
+    .await
+    .expect("proxy waited past its connect bound");
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_woken_container_that_answers_is_proxied() {
+    let address = app().await;
+    let response = proxy(&address, empty_request(), QUICK).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"app /");
+}

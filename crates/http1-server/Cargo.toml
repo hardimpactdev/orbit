@@ -1,0 +1,20 @@
+[package]
+name = "orbit-http1-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The one hardened HTTP/1 accept loop of Orbit's node-local servers."
+
+[dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

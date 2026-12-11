@@ -19,7 +19,8 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpStream, UnixListener};
+use orbit_http1_server::Limits;
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 
 /// How long a production Instance's visit waits for its wake before it gets `503`.
 pub const PROD_HOLD: Duration = Duration::from_secs(10);
@@ -192,7 +193,7 @@ pub async fn handle<B: Backend>(
         },
     };
     match woken {
-        Ok(address) => proxy(&address, request).await,
+        Ok(address) => proxy(&address, request, UPSTREAM).await,
         Err(_) if target.flavor == Flavor::Prod => {
             retry_later("The Instance could not wake. Try again shortly.")
         }
@@ -207,8 +208,36 @@ pub async fn handle<B: Backend>(
     }
 }
 
-/// Sends `request` to the container at `address` and streams its answer back.
-async fn proxy(address: &str, request: Request<Incoming>) -> Response<Body> {
+/// How long a held visit's way to its woken container may take at each step.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Upstream {
+    /// Opening the TCP connection.
+    pub connect: Duration,
+    /// The HTTP/1 handshake on it.
+    pub handshake: Duration,
+    /// Sending the request until the response's headers arrive; the body then streams without a deadline.
+    pub response: Duration,
+}
+
+/// The [`Upstream`] steps of every proxied visit.
+pub(super) const UPSTREAM: Upstream = Upstream {
+    connect: Duration::from_secs(10),
+    handshake: Duration::from_secs(10),
+    response: Duration::from_secs(60),
+};
+
+/// `wake.sock`'s connections. Caddy reuses them for many visits, which each may wait for a wake, so only the request
+/// headers have a deadline.
+const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
+
+/// Sends `request` to the container at `address` and streams its answer back: `502` when the container cannot be
+/// reached, `504` when it does not answer within [`Upstream::response`].
+pub(super) async fn proxy<B>(address: &str, request: Request<B>, limits: Upstream) -> Response<Body>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let unreachable = |e: &dyn std::fmt::Display| {
         tracing::warn!(%address, error = %e, "proxy a woken visit");
         text(
@@ -216,43 +245,52 @@ async fn proxy(address: &str, request: Request<Incoming>) -> Response<Body> {
             "The Instance woke but did not answer.",
         )
     };
-    let stream = match TcpStream::connect(address).await {
-        Ok(stream) => stream,
-        Err(e) => return unreachable(&e),
+    let stream = match tokio::time::timeout(limits.connect, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return unreachable(&e),
+        Err(_) => return unreachable(&"connect timed out"),
     };
-    let (mut sender, connection) =
-        match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-            Ok(pair) => pair,
-            Err(e) => return unreachable(&e),
-        };
+    let handshake = hyper::client::conn::http1::handshake(TokioIo::new(stream));
+    let (mut sender, connection) = match tokio::time::timeout(limits.handshake, handshake).await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return unreachable(&e),
+        Err(_) => return unreachable(&"handshake timed out"),
+    };
     tokio::spawn(connection);
-    match sender.send_request(request).await {
-        Ok(response) => response.map(BodyExt::boxed),
-        Err(e) => unreachable(&e),
+    match tokio::time::timeout(limits.response, sender.send_request(request)).await {
+        Ok(Ok(response)) => response.map(BodyExt::boxed),
+        Ok(Err(e)) => unreachable(&e),
+        Err(_) => {
+            tracing::warn!(%address, "a woken visit's container did not answer in time");
+            text(
+                StatusCode::GATEWAY_TIMEOUT,
+                "The Instance woke but did not answer in time.",
+            )
+        }
     }
 }
 
-/// Serves `listener` until it fails: one task per connection, HTTP/1.1 as Caddy speaks it to an upstream.
+/// Serves `listener` until it fails, HTTP/1.1 as Caddy speaks it to an upstream. Every visit from the public internet
+/// reaches this socket, so it runs under the shared accept loop's guards: transient `accept` errors back off, at most
+/// [`LIMITS`] connections are served at once and a client must send its headers in time.
 pub async fn serve<B: Backend>(
     listener: UnixListener,
     waker: Arc<Waker<B>>,
 ) -> std::io::Result<()> {
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let waker = Arc::clone(&waker);
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |request| {
+    orbit_http1_server::serve(
+        listener,
+        LIMITS,
+        |_: &UnixStream, _: &_| Some(()),
+        |()| {
+            let waker = Arc::clone(&waker);
+            hyper::service::service_fn(move |request| {
                 let waker = Arc::clone(&waker);
                 async move { Ok::<_, Infallible>(handle(waker, request).await) }
-            });
-            if let Err(error) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                tracing::debug!(%error, "wake.sock connection ended");
-            }
-        });
-    }
+            })
+        },
+        std::future::pending(),
+    )
+    .await
 }
 
 #[cfg(test)]
