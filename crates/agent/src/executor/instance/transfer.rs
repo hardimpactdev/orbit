@@ -15,7 +15,9 @@
 //!
 //! An import that the agent's restart cut off runs again under the same order. It finds the container its first run
 //! made, discards it and imports the archive again ([`clear_destination`]); the archive stays in the in-bucket until
-//! the import answers.
+//! the import answers. A finished import writes its receipt ([`import_receipt`]) before it lets go of its claim, so an
+//! order that comes back after the import finished, but before the journal stored its answer, answers the same
+//! container and address again instead of refusing the container as another's.
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
@@ -84,6 +86,73 @@ fn import_claim(ctx: &Context, instance_id: u64) -> Result<PathBuf, String> {
     let dir = Path::new(&ctx.roles.state).join("transfers");
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     Ok(dir.join(format!("instance-{instance_id}.import")))
+}
+
+/// `<state>/transfers/instance-<id>.imported`: the answer of the last import that finished making this Instance's
+/// container on this node, with the transfer that made it.
+fn import_receipt(ctx: &Context, instance_id: u64) -> Result<PathBuf, String> {
+    let dir = Path::new(&ctx.roles.state).join("transfers");
+    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(dir.join(format!("instance-{instance_id}.imported")))
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+struct Receipt {
+    transfer: String,
+    container: String,
+    address: String,
+}
+
+/// Writes the finished import's receipt, replaced in one rename and synced, before the claim goes.
+fn write_receipt(path: &Path, receipt: &Receipt) -> Result<(), String> {
+    let body = serde_json::to_vec(receipt).map_err(|e| e.to_string())?;
+    orbit_atomic_file::Publish::new(0o600)
+        .write(path, &body)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// The answer an earlier run of this same transfer gave, while its container still exists; none otherwise. A receipt
+/// of another transfer is stale and goes.
+fn earlier_import(
+    path: &Path,
+    transfer: &str,
+    exists: impl FnOnce(&str) -> Result<bool, String>,
+) -> Result<Option<Value>, String> {
+    let Some(receipt) = fs::read(path)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Receipt>(&body).ok())
+    else {
+        return Ok(None);
+    };
+    if receipt.transfer != transfer {
+        let _ = fs::remove_file(path);
+        return Ok(None);
+    }
+    if !exists(&receipt.container)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"container": receipt.container, "address": receipt.address}),
+    ))
+}
+
+/// Removes the seed archives an agent that stopped mid-download left in `<state>/transfers`. Runs at startup, before the
+/// agent takes orders, so no download is in progress.
+pub fn sweep_seed_archives(state: &str) {
+    let dir = Path::new(state).join("transfers");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("seed-") && name.ends_with(".tar.zst") {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(file = %name, "removed a stale seed archive"),
+                Err(e) => tracing::warn!(file = %name, error = %e, "remove a stale seed archive"),
+            }
+        }
+    }
 }
 
 /// The transfer a claim names; none when no import claimed the Instance.
@@ -238,6 +307,14 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
     let claim = import_claim(ctx, p.instance_id)?;
+    let receipt = import_receipt(ctx, p.instance_id)?;
+    // This transfer's import already finished: the order came back before the journal stored its answer.
+    if let Some(answer) = earlier_import(&receipt, &p.transfer, |container| {
+        incus::exists(&project, container)
+    })? {
+        let _ = fs::remove_file(&claim);
+        return Ok(answer);
+    }
     clear_destination(
         &name,
         incus::exists(&project, &name)?,
@@ -296,6 +373,19 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             .and_then(|()| super::power::ensure_awake(ctx, p.instance_id, None))
             .and_then(|()| address(&project, &name))
             .and_then(|a| super::pin_address(&project, &name, &a).map(|()| a));
+        // The receipt is written before the claim goes: from then on a redelivered order answers the container it
+        // made instead of refusing it.
+        let started = started.and_then(|address| {
+            write_receipt(
+                &receipt,
+                &Receipt {
+                    transfer: p.transfer.clone(),
+                    container: name.clone(),
+                    address: address.clone(),
+                },
+            )
+            .map(|()| address)
+        });
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {
@@ -705,6 +795,74 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "incus.instance_delete_failed");
+    }
+
+    #[test]
+    fn a_finished_import_answers_its_redelivered_order_from_its_receipt() {
+        let dir = std::env::temp_dir().join(format!("orbit-receipt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("instance-7.imported");
+        let receipt = Receipt {
+            transfer: "operation-1".into(),
+            container: "instance-7".into(),
+            address: "10.253.1.20".into(),
+        };
+
+        // No receipt: the import runs.
+        assert_eq!(earlier_import(&path, "operation-1", |_| Ok(true)), Ok(None));
+
+        write_receipt(&path, &receipt).unwrap();
+        // The same transfer gets the saved container and address while the container exists.
+        assert_eq!(
+            earlier_import(&path, "operation-1", |c| Ok(c == "instance-7")),
+            Ok(Some(
+                json!({"container": "instance-7", "address": "10.253.1.20"})
+            ))
+        );
+        // A container that went is not answered.
+        assert_eq!(
+            earlier_import(&path, "operation-1", |_| Ok(false)),
+            Ok(None)
+        );
+        assert!(path.exists());
+        // Another transfer's receipt is stale and goes.
+        assert_eq!(earlier_import(&path, "operation-2", |_| Ok(true)), Ok(None));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweeps_only_stale_seed_archives() {
+        let state = std::env::temp_dir().join(format!("orbit-sweep-{}", uuid::Uuid::new_v4()));
+        let dir = state.join("transfers");
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "seed-0b7c.tar.zst",
+            "operation-1.tar.zst",
+            "instance-7.import",
+            "instance-7.imported",
+            "seed-notes.txt",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        sweep_seed_archives(state.to_str().unwrap());
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "instance-7.import",
+                "instance-7.imported",
+                "operation-1.tar.zst",
+                "seed-notes.txt"
+            ]
+        );
+        // A state folder without transfers is fine.
+        sweep_seed_archives(state.join("missing").to_str().unwrap());
+        let _ = fs::remove_dir_all(&state);
     }
 
     #[test]

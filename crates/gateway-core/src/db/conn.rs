@@ -78,16 +78,98 @@ pub async fn free_port(node: &str, ports: (u16, u16)) -> Result<Option<u16>> {
     Ok(next_port(ports, &used, used.last().copied()))
 }
 
-/// The ports reserved on `node`, oldest first.
+/// The ports reserved on `node`, oldest first: the servers' ports and those a transfer holds there.
 async fn used_ports(node: &str) -> Result<Vec<u16>> {
-    sql("SELECT port FROM conn_environments WHERE node = ?1 ORDER BY created_at, instance_id")?
+    sql(
+        "SELECT port, created_at, instance_id FROM conn_environments WHERE node = ?1
+         UNION ALL
+         SELECT port, created_at, instance_id FROM conn_port_reservations WHERE node = ?1
+         ORDER BY 2, 3",
+    )?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        u16::try_from(r.try_get::<i64>(0)?)
+            .map_err(|_| laravel::Error::msg("stored Conn port out of range"))
+    })
+    .collect()
+}
+
+/// Holds `port` on `node` for the Instance's transfer, outside `conn_environments`, so no other server takes it.
+/// `false` when another Instance's server or transfer holds it; holding it again for the same Instance is a no-op.
+pub async fn hold_port(
+    instance_id: i64,
+    node: &str,
+    port: u16,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let taken =
+        sql("SELECT 1 FROM conn_environments WHERE node = ?1 AND port = ?2 AND instance_id != ?3")?
+            .bind(node)
+            .bind(i64::from(port))
+            .bind(instance_id)
+            .select_one()
+            .await?
+            .is_some();
+    if taken {
+        return Ok(false);
+    }
+    sql(
+        "INSERT INTO conn_port_reservations (node, port, instance_id, created_at)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (node, port) DO NOTHING",
+    )?
+    .bind(node)
+    .bind(i64::from(port))
+    .bind(instance_id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    let holder: Option<i64> =
+        sql("SELECT instance_id FROM conn_port_reservations WHERE node = ?1 AND port = ?2")?
+            .bind(node)
+            .bind(i64::from(port))
+            .select_one()
+            .await?
+            .map(|r| r.try_get(0))
+            .transpose()?;
+    Ok(holder == Some(instance_id))
+}
+
+/// Lets go of the port the Instance's transfer held on `node`.
+pub async fn release_port(instance_id: i64, node: &str, port: u16) -> Result<()> {
+    sql("DELETE FROM conn_port_reservations WHERE node = ?1 AND port = ?2 AND instance_id = ?3")?
         .bind(node)
+        .bind(i64::from(port))
+        .bind(instance_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Lets go of every port the Instance's transfers held.
+pub async fn release_ports(instance_id: i64) -> Result<()> {
+    sql("DELETE FROM conn_port_reservations WHERE instance_id = ?1")?
+        .bind(instance_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The ports the Instance's transfers hold, as `(node, port)`.
+pub async fn held_ports(instance_id: i64) -> Result<Vec<(String, u16)>> {
+    sql("SELECT node, port FROM conn_port_reservations WHERE instance_id = ?1 ORDER BY node, port")?
+        .bind(instance_id)
         .select()
         .await?
         .iter()
         .map(|r| {
-            u16::try_from(r.try_get::<i64>(0)?)
-                .map_err(|_| laravel::Error::msg("stored Conn port out of range"))
+            Ok((
+                r.try_get(0)?,
+                u16::try_from(r.try_get::<i64>(1)?)
+                    .map_err(|_| laravel::Error::msg("stored Conn port out of range"))?,
+            ))
         })
         .collect()
 }

@@ -2,22 +2,31 @@
 //! chart, with Swamp replaced by NATS; ported from `gw:families/instance/transfer.rs`'s step order).
 //!
 //! 1. `instance.transfer_export` on the source: the container stops and its export goes into the source's out-bucket.
-//!    The Gateway checks it, copies it into the destination's in-bucket and deletes the source's copy
-//!    ([`crate::objects`]): no node reads another node's objects.
+//!    The Gateway checks it and copies it into the destination's in-bucket ([`crate::objects`]): no node reads another
+//!    node's objects. The source's copy goes only once the copy is recorded; a resumed copy keeps a destination object
+//!    whose size and digest match the export.
 //! 2. `instance.transfer_import` on the destination: the export becomes a started container there.
 //! 3. `instance.connection_environment` on the destination: re-renders `.env` and network access (ACL and `/etc/hosts`)
 //!    for the destination node (`php:NativeInstanceTransferIntent.php:33-52`).
 //! 4. `instance.wake` on the destination: waits until the Instance serves.
-//! 5. The records move (Instance, stored `.env`, Processes, Routes); each Process unit rendered for another
-//!    projection renders again on the destination; `route.caddy_converge` on the destination, then on the source.
-//! 6. `instance.destroy` on the source.
+//! 5. Cutover: the records move (Instance, stored `.env`, the Conn record onto the port admission held on the
+//!    destination) in one transaction that records `forward.cutover`.
+//! 6. After cutover: `route.caddy_converge` on the destination, then on the source, the cluster routing, the Conn
+//!    revocations and publication on the destination, then `instance.destroy` on the source.
 //!
-//! A failure in steps 1 to 5 moves the records back, renders both nodes' Routes again, deletes the destination's
-//! container when the import made one, and runs `instance.transfer_restore` on the source, which wakes or starts the
-//! container again through the node's power path; then the Gateway waits until it serves, renders stale Process units
-//! again, and records the Instance `awake`. Every forward step, the rollback start, and every rollback step are
-//! recorded in `operation_steps` with distinct step keys (`forward.*`, `rollback.*`) and distinct order steps, so a
-//! Gateway restart mid-rollback always finishes the rollback and never replays the forward path.
+//! A failure before cutover moves nothing: the Gateway deletes the destination's container when the import made one and
+//! runs `instance.transfer_restore` on the source, which wakes or starts the container again through the node's power
+//! path; then it waits until it serves, renders stale Process units again, and records the Instance `awake`.
+//!
+//! After cutover the destination may serve visits and take writes, so the transfer never destroys it and never goes back
+//! to the source: each remaining step records itself and is tried again with fresh order ids; when every attempt fails,
+//! the transfer fails as `instance.transfer_incomplete` and leaves the Instance on the destination.
+//!
+//! The Conn ports stay held (`conn_port_reservations`) until the transfer settles: the destination's from admission
+//! until cutover, the source's from cutover until its old container is gone or the rollback finished. Every forward
+//! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
+//! (`forward.*`, `rollback.*`), so a Gateway restart mid-rollback always finishes the rollback and a restart after
+//! cutover always goes forward.
 
 use crate::operations::JobError;
 
@@ -47,6 +56,10 @@ const STEP_ENVIRONMENT: &str = "forward.environment";
 const STEP_WAKE: &str = "forward.wake";
 const STEP_MOVE_INSTANCE: &str = "forward.move_instance";
 const STEP_CONN_REVOCATIONS: &str = "forward.conn_revocations";
+/// Recorded in the records' move transaction: from here on the transfer only goes forward.
+const STEP_CUTOVER: &str = "forward.cutover";
+const STEP_CONN_REVOKE_DEST: &str = "forward.conn_revoke.destination";
+const STEP_PUBLISH_CONN: &str = "forward.publish_conn";
 const STEP_CONVERGE_DEST: &str = "forward.converge.destination";
 const STEP_CONVERGE_SOURCE: &str = "forward.converge.source";
 const STEP_ROLLBACK_START: &str = "rollback.start";
@@ -127,22 +140,22 @@ async fn load(id: i64) -> Result<Instance, String> {
         .ok_or_else(|| format!("instance {id} was removed"))
 }
 
-/// Why the forward path stopped: a failure before cutover triggers rollback, while a failure
-/// cleaning up the old source container after cutover does not roll the Instance back.
+/// Why the work after cutover stopped: a step to try again, or a failed cleanup of the old source container, which
+/// leaves the moved Instance as it is.
 enum StepError {
-    Rollback(JobError),
+    Retry(JobError),
     Cleanup(JobError),
 }
 
 impl From<String> for StepError {
     fn from(e: String) -> Self {
-        Self::Rollback(e.into())
+        Self::Retry(e.into())
     }
 }
 
 impl From<JobError> for StepError {
     fn from(e: JobError) -> Self {
-        Self::Rollback(e)
+        Self::Retry(e)
     }
 }
 
@@ -154,25 +167,62 @@ struct Rollback {
     moved: bool,
 }
 
+/// How many times the work after cutover runs before the transfer fails, leaving the Instance on the destination.
+const AFTER_CUTOVER_ATTEMPTS: u32 = 5;
+
+/// The wait before attempt `attempt` (1 or later) of the work after cutover.
+fn retry_delay(attempt: u32) -> std::time::Duration {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    let base = std::time::Duration::from_millis(5);
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    let base = std::time::Duration::from_secs(2);
+    base * 2u32.pow(attempt.saturating_sub(1).min(4))
+}
+
+/// The step name of an order the work after cutover sends on attempt `attempt`. The agent answers an order id it already
+/// ran with its journaled answer, a failure included, so each later attempt sends a fresh id.
+fn attempt_step(step: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        return step.to_owned();
+    }
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    format!("{step}-r{attempt}-{}", &nonce[..6])
+}
+
+/// Whether the records moved to the destination: the point of no return. `STEP_MOVE_INSTANCE` alone marks a transfer an
+/// earlier Gateway release ran, which recorded no `STEP_CUTOVER`.
+async fn cut_over() -> Result<bool, String> {
+    Ok(load_step(STEP_CUTOVER).await?.is_some() || load_step(STEP_MOVE_INSTANCE).await?.is_some())
+}
+
 pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         let rollback = serde_json::from_value(rollback)
             .map_err(|e| format!("read the recorded transfer failure: {e}"))?;
         return finish_rollback(&state, &plan, rollback).await;
     }
-    match steps(&state, &plan).await {
-        Ok(out) => Ok(out),
-        Err(StepError::Cleanup(e)) => Err(e),
-        Err(StepError::Rollback(e)) => {
-            let rollback = Rollback {
-                error: e.map_message(|text| orbit_redact::redact_credentials(&text)),
-                imported: load_step(STEP_IMPORT).await?.is_some(),
-                moved: load_step(STEP_MOVE_INSTANCE).await?.is_some(),
-            };
-            record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
-            finish_rollback(&state, &plan, rollback).await
+    let mut cluster = None;
+    if !cut_over().await? {
+        match before_cutover(&state, &plan).await {
+            Ok(held) => cluster = Some(held),
+            // Before cutover no visit reached the destination: the source comes back as it was.
+            Err(e) if !cut_over().await? => {
+                let rollback = Rollback {
+                    error: e.map_message(|text| orbit_redact::redact_credentials(&text)),
+                    imported: load_step(STEP_IMPORT).await?.is_some(),
+                    moved: false,
+                };
+                record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
+                return finish_rollback(&state, &plan, rollback).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "transfer: the cutover committed; the move goes on")
+            }
         }
     }
+    // After cutover the destination may already serve visits and take writes: never destroy it and never wake the stale
+    // source again. The remaining work goes forward, also when the caller cancels.
+    super::cancel::settling(after_cutover(&state, &plan, cluster)).await
 }
 
 async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> JobResult {
@@ -199,9 +249,48 @@ async fn finish_rollback(state: &AppState, plan: &Plan, rollback: Rollback) -> J
     }
 }
 
-async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
+/// The destination's private address, where its Conn Server publishes. Checked before anything moves.
+async fn require_private_destination(plan: &Plan) -> Result<(), JobError> {
+    let node = crate::db::get_node(&plan.destination)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {} was removed", plan.destination))?;
+    crate::api::private_address(&node).map(drop).map_err(|_| {
+        JobError::coded(
+            "instance.transfer_destination_address",
+            format_args!(
+                "node {} must have a private IPv4 address as its host to serve the Instance's Conn Server, not {}",
+                node.name, node.host
+            ),
+        )
+    })
+}
+
+/// Every reversible step: the export, its copy, the import, the destination's environment and wake, the Conn port on
+/// the destination; then the records move in one transaction that also records `STEP_CUTOVER`. Answers the held
+/// cluster routing, so the destination's Routes publish before any other change reads the moved records.
+async fn before_cutover<'a>(
+    state: &'a AppState,
+    plan: &'a Plan,
+) -> Result<super::cluster_routes::RouteChanges<'a>, JobError> {
     let (i, p) = instances::load(plan.instance_id).await?;
     let id = json!(plan.instance_id);
+    if let Some(port) = plan.conn_to {
+        require_private_destination(plan).await?;
+        // Admission held the port; an Operation an earlier release admitted holds it now.
+        let now = Utc::now();
+        let held = db::transaction(async |_| {
+            cdb::hold_port(plan.instance_id, &plan.destination, port, now).await
+        })
+        .await
+        .map_err(db_err)?;
+        if !held {
+            return Err(JobError::coded(
+                "conn.port_unavailable",
+                format_args!("port {port} on {}", plan.destination),
+            ));
+        }
+    }
     let exported = match load_step(STEP_EXPORT).await? {
         Some(done) => done,
         None => {
@@ -222,15 +311,37 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         }
     };
     if load_step(STEP_COPY).await?.is_none() {
-        let from = crate::objects::Source::Out(&plan.source);
-        crate::objects::hand_over(state, from, &plan.destination, &plan.transfer)
-            .await
-            .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
+        let expected = crate::objects::Expected {
+            bytes: exported["bytes"]
+                .as_u64()
+                .ok_or("export: the answer has no bytes")?,
+            sha256: exported["sha256"]
+                .as_str()
+                .ok_or("export: the answer has no sha256")?,
+        };
+        // The export stays in the source's out-bucket until the copy is recorded: a restart in between finds it, and
+        // accepts a copy already in the destination's in-bucket once its size and digest match.
+        crate::objects::copy_export(
+            state,
+            &plan.source,
+            &plan.destination,
+            &plan.transfer,
+            expected,
+        )
+        .await
+        .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
         record_step(STEP_COPY, &json!({})).await?;
     }
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
+            // The copy is recorded: the export leaves the source's out-bucket.
+            crate::objects::delete(
+                state,
+                crate::objects::Place::Out(&plan.source),
+                &plan.transfer,
+            )
+            .await;
             // The destination writes its own bridge gateway into the container's egress, web and mail files, so it
             // needs the web server's folders.
             // `web` goes only for a Project that serves web: admission refused an agent that does not take it.
@@ -263,13 +374,7 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             out
         }
     };
-    let field = |k: &str| {
-        imported[k]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(format!("import: the answer has no {k}"))
-    };
-    let (container, address) = (field("container")?, field("address")?);
+    let (container, address) = imported_container(&imported)?;
     // Re-render `.env` and network access (ACL and `/etc/hosts`) for the destination node
     // (`php:NativeInstanceTransferIntent.php:33-52`) before waking and cutting over traffic.
     let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
@@ -314,16 +419,92 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
         .await?;
         record_step(STEP_WAKE, &json!({})).await?;
     }
+    if let Some(port) = plan.conn_to {
+        // Checked before cutover, so the Conn publication after it cannot fail on its params.
+        super::instances::conn_publication(&i, &plan.destination, port).await?;
+    }
     let cluster = plan.lock_routes(state).await?;
-    let revocations = move_records(plan, &container, &address, &dest_env).await?;
+    move_records(plan, &container, &address, &dest_env).await?;
+    Ok(cluster)
+}
+
+/// The container and address the import answered.
+fn imported_container(imported: &Value) -> Result<(String, String), String> {
+    let field = |k: &str| {
+        imported[k]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(format!("import: the answer has no {k}"))
+    };
+    Ok((field("container")?, field("address")?))
+}
+
+/// The work after cutover, tried [`AFTER_CUTOVER_ATTEMPTS`] times. When every attempt fails, the transfer fails as
+/// `instance.transfer_incomplete` and leaves the Instance on the destination with whatever already moved.
+async fn after_cutover(
+    state: &AppState,
+    plan: &Plan,
+    mut cluster: Option<super::cluster_routes::RouteChanges<'_>>,
+) -> JobResult {
+    let mut last = None;
+    for attempt in 0..AFTER_CUTOVER_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
+        match finish_move(state, plan, attempt, cluster.take()).await {
+            Ok(out) => return Ok(out),
+            Err(StepError::Cleanup(e)) => return Err(e),
+            Err(StepError::Retry(e)) => {
+                tracing::warn!(attempt, error = %e, "transfer: work after cutover failed; trying again");
+                last = Some(e);
+            }
+        }
+    }
+    let error = last.map_or_else(|| "no attempt ran".to_owned(), |e| e.to_string());
+    Err(JobError::coded(
+        "instance.transfer_incomplete",
+        format_args!(
+            "the Instance runs on {} since the cutover and its old container on {} stays stopped; finishing the move \
+             failed: {}",
+            plan.destination,
+            plan.source,
+            orbit_redact::redact_credentials(&error)
+        ),
+    ))
+}
+
+/// One attempt at the work after cutover. Each step records itself, so a later attempt or a resumed Operation goes on
+/// from the first step not done.
+async fn finish_move(
+    state: &AppState,
+    plan: &Plan,
+    attempt: u32,
+    cluster: Option<super::cluster_routes::RouteChanges<'_>>,
+) -> Result<Value, StepError> {
+    let i = load(plan.instance_id).await?;
+    let id = json!(plan.instance_id);
+    let exported = load_step(STEP_EXPORT)
+        .await?
+        .ok_or_else(|| "the transfer recorded no export".to_owned())?;
+    let imported = load_step(STEP_IMPORT)
+        .await?
+        .ok_or_else(|| "the transfer recorded no import".to_owned())?;
+    let (container, address) = imported_container(&imported)?;
+    let revocations = load_conn_revocations().await?.unwrap_or_default();
+    let cluster = match cluster {
+        Some(held) => held,
+        None => plan.lock_routes(state).await?,
+    };
     if load_step(STEP_CONVERGE_DEST).await?.is_none() {
-        crate::api::routes::converge_step(state, &plan.destination, &[], None, "forward-dest")
+        let step = attempt_step("forward-dest", attempt);
+        crate::api::routes::converge_step(state, &plan.destination, &[], None, &step)
             .await
             .map_err(|e| format!("route on {}: {e}", plan.destination))?;
         record_step(STEP_CONVERGE_DEST, &json!({})).await?;
     }
     if load_step(STEP_CONVERGE_SOURCE).await?.is_none() {
-        crate::api::routes::converge_step(state, &plan.source, &[], None, "forward-source")
+        let step = attempt_step("forward-source", attempt);
+        crate::api::routes::converge_step(state, &plan.source, &[], None, &step)
             .await
             .map_err(|e| format!("route on {}: {e}", plan.source))?;
         record_step(STEP_CONVERGE_SOURCE, &json!({})).await?;
@@ -331,25 +512,31 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
     cluster.refresh().await?;
     drop(cluster);
     if let Some(port) = plan.conn_to {
-        conn::revoke_transfer(
-            state,
-            plan.instance_id,
-            &plan.destination,
-            "destination",
-            &revocations,
-        )
-        .await?;
-        send_step(
-            state,
-            &plan.destination,
-            action::INSTANCE_TRANSFER_PUBLISH_CONN,
-            "publish-conn",
-            json!({
-                "instance_id": id,
-                "conn": instances::conn_publication(&i, &plan.destination, port).await?,
-            }),
-        )
-        .await?;
+        if load_step(STEP_CONN_REVOKE_DEST).await?.is_none() {
+            conn::revoke_transfer(
+                state,
+                plan.instance_id,
+                &plan.destination,
+                &attempt_step("destination", attempt),
+                &revocations,
+            )
+            .await?;
+            record_step(STEP_CONN_REVOKE_DEST, &json!({})).await?;
+        }
+        if load_step(STEP_PUBLISH_CONN).await?.is_none() {
+            send_step(
+                state,
+                &plan.destination,
+                action::INSTANCE_TRANSFER_PUBLISH_CONN,
+                &attempt_step("publish-conn", attempt),
+                json!({
+                    "instance_id": id,
+                    "conn": instances::conn_publication(&i, &plan.destination, port).await?,
+                }),
+            )
+            .await?;
+            record_step(STEP_PUBLISH_CONN, &json!({})).await?;
+        }
     }
     // The Instance has moved: a failed cleanup no longer rolls it back.
     super::cancel::settling(send_step(
@@ -369,7 +556,11 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
             ),
         ))
     })?;
+    // The old container is gone: the transfer settles and lets go of the ports it held.
     forget_revoked(&revocations)
+        .await
+        .map_err(|error| StepError::Cleanup(error.into()))?;
+    release_ports(plan.instance_id)
         .await
         .map_err(|error| StepError::Cleanup(error.into()))?;
     Ok(json!({
@@ -382,18 +573,21 @@ async fn steps(state: &AppState, plan: &Plan) -> Result<Value, StepError> {
     }))
 }
 
-/// Moves the authority and records a stable batch of HTTP revocations before publication on the destination.
+async fn release_ports(instance_id: i64) -> Result<(), String> {
+    db::transaction(async |_| cdb::release_ports(instance_id).await)
+        .await
+        .map_err(db_err)
+}
+
+/// The cutover: moves the authority and records a stable batch of HTTP revocations before publication on the
+/// destination, in one transaction that also records `STEP_CUTOVER`. The Conn record takes the port held on the
+/// destination, and the source's port stays held until the transfer settles.
 async fn move_records(
     plan: &Plan,
     container: &str,
     address: &str,
     environment: &Map<String, Value>,
-) -> Result<Vec<cdb::Revocation>, JobError> {
-    let move_instance = load_step(STEP_MOVE_INSTANCE).await?.is_none();
-    let revocations = load_conn_revocations().await?;
-    if !move_instance && (plan.conn_to.is_none() || revocations.is_some()) {
-        return Ok(revocations.unwrap_or_default());
-    }
+) -> Result<(), JobError> {
     let conn_target = match plan.conn_to {
         Some(port) => Some((host(&plan.destination).await?, port)),
         None => None,
@@ -401,24 +595,30 @@ async fn move_records(
     let now = Utc::now();
     let mut unavailable_port = None;
     let moved = db::transaction(async |_| {
-        if move_instance {
-            idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
-            idb::set_environment(plan.instance_id, environment, now).await?;
-            if let Some(op) = current_operation() {
-                db::put_operation_step(op, STEP_MOVE_INSTANCE, &json!({}), now).await?;
+        idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
+        idb::set_environment(plan.instance_id, environment, now).await?;
+        let revocations = match conn_target {
+            Some((ref host, port)) => {
+                cdb::relocate(plan.instance_id, &plan.destination, host, port, now)
+                    .await
+                    .inspect_err(|_| unavailable_port = Some(port))?;
+                cdb::release_port(plan.instance_id, &plan.destination, port).await?;
+                if let Some(from) = plan.conn_from {
+                    cdb::hold_port(plan.instance_id, &plan.source, from, now).await?;
+                }
+                conn::transfer_removed(plan.instance_id, &plan.destination).await?
             }
-        }
-        let Some((host, port)) = conn_target else {
-            return Ok(Vec::new());
+            None => Vec::new(),
         };
-        cdb::relocate(plan.instance_id, &plan.destination, &host, port, now)
-            .await
-            .inspect_err(|_| unavailable_port = Some(port))?;
-        let revocations = conn::transfer_removed(plan.instance_id, &plan.destination).await?;
         if let Some(op) = current_operation() {
-            db::put_operation_step(op, STEP_CONN_REVOCATIONS, &json!(&revocations), now).await?;
+            db::put_operation_step(op, STEP_MOVE_INSTANCE, &json!({}), now).await?;
+            if conn_target.is_some() {
+                db::put_operation_step(op, STEP_CONN_REVOCATIONS, &json!(&revocations), now)
+                    .await?;
+            }
+            db::put_operation_step(op, STEP_CUTOVER, &json!({}), now).await?;
         }
-        Ok(revocations)
+        Ok(())
     })
     .await;
     moved.map_err(|error| {
@@ -562,7 +762,9 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_WAKE, &json!({})).await?;
     }
-    power::record_awake(state, &i).await.map_err(Into::into)
+    power::record_awake(state, &i).await?;
+    // The source serves again: the ports the transfer held go.
+    release_ports(plan.instance_id).await.map_err(Into::into)
 }
 
 async fn host(node: &str) -> Result<String, String> {

@@ -725,12 +725,24 @@ fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, A
         exposed_services: Vec::new(),
     };
     m.save_record(&j.sha, &record)?;
-    m.save_inventory(&Inventory {
+    // The journal records `verified` before `inventory.json` names the new live: a crash between the two then retires
+    // (which writes the inventory again) instead of switching back to a predecessor the inventory no longer names.
+    j.verified = true;
+    save(m, j)?;
+    save_verified_inventory(m, j)?;
+    Ok(Outcome::Done(()))
+}
+
+/// Makes `inventory.json` name this Operation's release as live and its predecessor as old; writes only on a change.
+fn save_verified_inventory(m: &mut impl Releases, j: &Journal) -> Result<(), ActionError> {
+    let verified = Inventory {
         live: Some(j.sha.clone()),
         old: j.previous.clone(),
-    })?;
-    j.verified = true;
-    save(m, j).map(Outcome::Done)
+    };
+    if m.inventory()? != verified {
+        m.save_inventory(&verified)?;
+    }
+    Ok(())
 }
 
 /// Stops `sha`'s web server once ([`Releases::stop_web`]), which finishes its in-flight requests.
@@ -746,6 +758,7 @@ fn drain(m: &mut impl Releases, j: &mut Journal, sha: &str) -> Result<(), Action
 /// Orbit's `retire`: the former live drains and stops, kept for rollback; the release before it goes.
 fn retire(m: &mut impl Releases, j: &mut Journal) -> Result<(), ActionError> {
     check_selection(m, Some(&j.sha))?;
+    save_verified_inventory(m, j)?;
     if let Some(previous) = j.previous.clone()
         && !j.parked_previous
     {
@@ -776,6 +789,12 @@ fn release_unused(
 ) -> Result<(), ActionError> {
     if j.retired || j.cleaned {
         return Ok(());
+    }
+    // An agent that died after `inventory.json` named this release live (journals written before `verified` was saved
+    // first) passed the public check: the release serves and is retired, never switched back.
+    if !j.verified && j.switch_started && m.inventory()?.live.as_deref() == Some(j.sha.as_str()) {
+        j.verified = true;
+        save(m, j)?;
     }
     if j.verified {
         return retire(m, j);

@@ -183,6 +183,101 @@ pub async fn hand_over(
     Ok(())
 }
 
+/// An export's size and lowercase hexadecimal SHA-256, as the node that wrote it reported them.
+#[derive(Debug, Clone, Copy)]
+pub struct Expected<'a> {
+    pub bytes: u64,
+    pub sha256: &'a str,
+}
+
+/// Copies node `from`'s export `name` into node `to`'s in-bucket and leaves it in `from`'s out-bucket: the caller
+/// deletes it ([`delete`]) only once it durably recorded the copy, so a Gateway restart between the copy and that record
+/// still finds the export. An object already in `to`'s in-bucket with the expected size and digest is the copy an
+/// interrupted run made: it stays and nothing is copied again. The source must match `expected` too, and so must the
+/// copy once written.
+pub async fn copy_export(
+    state: &AppState,
+    from: &str,
+    to: &str,
+    name: &str,
+    expected: Expected<'_>,
+) -> Result<(), String> {
+    let source = object::out_bucket(&state.subject_prefix, from);
+    let target = object::in_bucket(&state.subject_prefix, to);
+    // Tests: the fake agent stands in for the object store.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        agent.object_moved(format!("{source} -> {target} (kept): {name}"));
+        return Ok(());
+    }
+    let target_store = bucket(&state.nats, target.clone()).await?;
+    if let Ok(info) = target_store.info(name).await
+        && holds_expected(&info, name, expected)
+    {
+        return Ok(());
+    }
+    let from_store = bucket(&state.nats, source.clone()).await?;
+    let info = from_store
+        .info(name)
+        .await
+        .map_err(|e| format!("read object {name}: {e}"))?;
+    written_by_node(&info, &source, name)?;
+    if !holds_expected(&info, name, expected) {
+        return Err(format!(
+            "object.refused: {name} in {source} is not the export the node reported"
+        ));
+    }
+    copy_to_node(
+        &state.nats,
+        &state.subject_prefix,
+        &from_store,
+        false,
+        &source,
+        to,
+        name,
+    )
+    .await?;
+    let copied = target_store
+        .info(name)
+        .await
+        .map_err(|e| format!("read object {name} in {target}: {e}"))?;
+    if !holds_expected(&copied, name, expected) {
+        drop_object(&target_store, name).await;
+        return Err(format!(
+            "the copy of {name} in {target} does not match the export the node reported"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `info` describes a whole, plain object `name` of the expected size and SHA-256.
+fn holds_expected(
+    info: &jetstream::object_store::ObjectInfo,
+    name: &str,
+    expected: Expected<'_>,
+) -> bool {
+    use base64::Engine as _;
+    use std::fmt::Write as _;
+
+    let link = info.options.as_ref().is_some_and(|o| o.link.is_some());
+    if info.deleted || link || info.name != name || info.size as u64 != expected.bytes {
+        return false;
+    }
+    let Some(raw) = info
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("SHA-256="))
+        .and_then(|d| base64::engine::general_purpose::URL_SAFE.decode(d).ok())
+    else {
+        return false;
+    };
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex == expected.sha256
+}
+
 /// Copies object `name` from `from` (the bucket `source`) into node `to`'s in-bucket; `check` the metadata first when a
 /// node wrote it.
 pub async fn copy_to_node(
@@ -426,6 +521,54 @@ mod tests {
         assert!(!subject::own_inbox("a", "_INBOX.ab.x1"));
         assert!(!subject::own_inbox("a", "_INBOX.b.x1"));
         assert!(!subject::own_inbox("a", "omega.agent.b.orders"));
+    }
+
+    #[test]
+    fn a_resumed_copy_keeps_only_an_object_of_the_expected_size_and_digest() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+
+        let bytes = b"export";
+        let sha = sha2::Sha256::digest(bytes);
+        let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+        let digest = format!(
+            "SHA-256={}",
+            base64::engine::general_purpose::URL_SAFE.encode(sha)
+        );
+        let info = |v: serde_json::Value| {
+            serde_json::from_value::<jetstream::object_store::ObjectInfo>(v).unwrap()
+        };
+        let whole = serde_json::json!({"name": "t1", "bucket": "omega-in-b", "nuid": "N1",
+            "size": bytes.len(), "chunks": 1, "digest": digest});
+        let expected = Expected {
+            bytes: bytes.len() as u64,
+            sha256: &hex,
+        };
+        assert!(holds_expected(&info(whole.clone()), "t1", expected));
+        for (key, value) in [
+            ("size", serde_json::json!(bytes.len() - 1)),
+            ("digest", serde_json::json!("SHA-256=AAAA")),
+            ("digest", serde_json::Value::Null),
+            ("name", serde_json::json!("t2")),
+            ("deleted", serde_json::json!(true)),
+            (
+                "options",
+                serde_json::json!({"link": {"bucket": "omega-in-c", "name": "t1"}}),
+            ),
+        ] {
+            let mut other = whole.clone();
+            other[key] = value;
+            assert!(!holds_expected(&info(other), "t1", expected), "{key}");
+        }
+        let other_sha = "0".repeat(64);
+        assert!(!holds_expected(
+            &info(whole),
+            "t1",
+            Expected {
+                sha256: &other_sha,
+                ..expected
+            }
+        ));
     }
 
     #[test]

@@ -100,18 +100,31 @@ async fn start(
         };
         // The Conn Server moves with the container: a port on the destination, recorded when the records move.
         let conn_from = crate::db::conn::get(i.id).await?.map(|c| c.port);
+        // The port is held from admission, so no Conn Server created on the destination meanwhile takes it, and the
+        // destination must publish on a private address before anything moves.
         let conn_to = match conn_from {
             None => None,
-            Some(_) => Some(
-                crate::db::conn::free_port(&body.node, state.conn_ports)
+            Some(_) => {
+                let destination = db::get_node(&body.node).await?.ok_or_else(|| {
+                    ApiError::validation("node", format!("node {} not found", body.node))
+                })?;
+                crate::api::private_address(&destination)?;
+                let port = crate::db::conn::free_port(&body.node, state.conn_ports)
                     .await?
                     .ok_or_else(|| {
                         ApiError::conflict(
                             "conn.port_unavailable",
                             format!("node {} has no free Conn Server port", body.node),
                         )
-                    })?,
-            ),
+                    })?;
+                if !crate::db::conn::hold_port(i.id, &body.node, port, chrono::Utc::now()).await? {
+                    return Err(ApiError::conflict(
+                        "conn.port_unavailable",
+                        format!("port {port} on {} is taken", body.node),
+                    ));
+                }
+                Some(port)
+            }
         };
         let plan = transfer::Plan {
             instance_id: i.id,

@@ -1099,3 +1099,77 @@ fn before_activation_steps_skip_when_declared_inputs_are_unchanged() {
     run(&mut m, &p4).unwrap();
     assert!(m.did("step:install-js"), "changed command must rerun");
 }
+
+/// The agent dies after the journal recorded `verified` but before `inventory.json` named the new live: the retry
+/// retires the former live and writes the inventory, and never switches back.
+#[test]
+fn a_crash_before_the_inventory_write_retires_and_records_the_new_live() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.crash_at = Some("save_inventory".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    assert!(journal(&m).verified);
+    assert_eq!(m.inventory.live.as_deref(), Some("c1"));
+    m.calls.clear();
+    // The Gateway reads the live link back after the failed Operation and admits the next one against it.
+    let mut p = plan(&mut m, "op3", "c3", Action::Deploy);
+    p.expected_live = Some("c2".into());
+    let out = run(&mut m, &p).unwrap();
+    assert_eq!(out["phases"]["recover"]["state"], "done");
+    assert!(m.did("retire:c1"), "{:?}", m.calls);
+    assert!(!m.did("restore_work:c1"), "{:?}", m.calls);
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c3".into()),
+            old: Some("c2".into())
+        }
+    );
+}
+
+/// A journal left by an agent that saved `inventory.json` (live: the candidate) and died before it recorded
+/// `verified`: recovery marks it verified and retires the former live instead of failing the switch-back forever.
+#[test]
+fn recovery_treats_an_inventory_naming_the_candidate_as_verified() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.crash_at = Some("stop_web:c1".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    let mut j = journal(&m);
+    j.verified = false;
+    j.quiesced = false;
+    m.save_journal(&j).unwrap();
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+
+    // The same Operation's retry and a later Operation's recovery both retire.
+    m.calls.clear();
+    run(&mut m, &p).unwrap();
+    assert!(journal(&m).verified && journal(&m).retired);
+    assert!(m.did("retire:c1"), "{:?}", m.calls);
+    assert!(!m.did("restore_work:c1"), "{:?}", m.calls);
+
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.crash_at = Some("stop_web:c1".into());
+    let p = plan(&mut m, "op2", "c2", Action::Deploy);
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    let mut j = journal(&m);
+    j.verified = false;
+    j.quiesced = false;
+    m.save_journal(&j).unwrap();
+    m.calls.clear();
+    let out = deploy(&mut m, "op3", "c3").unwrap();
+    assert_eq!(out["phases"]["recover"]["state"], "done");
+    assert!(m.did("retire:c1"), "{:?}", m.calls);
+    assert!(!m.did("restore_work:c1"), "{:?}", m.calls);
+    assert!(m.releases.contains_key("c2"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c3".into()),
+            old: Some("c2".into())
+        }
+    );
+}
