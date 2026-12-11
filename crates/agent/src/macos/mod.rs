@@ -288,6 +288,7 @@ async fn run() -> anyhow::Result<()> {
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
         let shutdown = Arc::clone(&shutdown);
+        let in_flight = nats::InFlight::default();
         async move {
             loop {
                 if let Err(err) = nats::run_orders(
@@ -297,6 +298,7 @@ async fn run() -> anyhow::Result<()> {
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
                     Arc::clone(&shutdown),
+                    in_flight.clone(),
                 )
                 .await
                 {

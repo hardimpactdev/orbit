@@ -161,5 +161,4 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) {
             tracing::warn!(%error, "forward event pull");
         }
     }
-    tracing::error!("event replay subscription ended");
 }

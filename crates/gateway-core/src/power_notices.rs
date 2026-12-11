@@ -12,9 +12,18 @@ use crate::{
 };
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let requests =
-        NodeRequests::subscribe(&state.nats, subject::power_all(&state.subject_prefix)).await?;
-    // The listener is started after Operation recovery marks interrupted holds revoking.
+    let requests = subscribe(&state).await?;
+    serve(state, requests).await
+}
+
+/// Subscribes to every node's power notices. The Gateway subscribes during boot and serves after Operation recovery.
+pub async fn subscribe(state: &AppState) -> anyhow::Result<NodeRequests> {
+    NodeRequests::subscribe(&state.nats, subject::power_all(&state.subject_prefix)).await
+}
+
+/// Answers power notices on `requests` until the subscription ends.
+pub async fn serve(state: AppState, requests: NodeRequests) -> anyhow::Result<()> {
+    // The listener is served after Operation recovery marks interrupted holds revoking.
     let startup = state.clone();
     laravel::task::spawn(async move {
         if let Err(err) = conn::retry_revocations_after_restart(&startup).await {

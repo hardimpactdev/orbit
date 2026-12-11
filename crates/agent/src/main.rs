@@ -21,6 +21,8 @@ mod executor;
 mod github_credentials;
 #[cfg(any(test, target_os = "linux"))]
 mod host_maintenance;
+#[cfg(unix)]
+mod journal;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]

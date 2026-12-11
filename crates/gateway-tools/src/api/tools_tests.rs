@@ -1719,3 +1719,31 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert!(!pkgs.contains(&("mas", "1091189122")));
     assert!(inv.processes.is_empty());
 }
+
+/// A macOS pin is admitted only for the managers that install an exact version, and only as an exact version.
+#[test]
+fn macos_pins_are_admitted_only_for_exact_version_managers() {
+    let code = |manager: &str, version: Option<&str>| {
+        super::check_pin(manager, version, None)
+            .err()
+            .map(|error| error.code.to_owned())
+    };
+    for manager in ["npm", "pnpm", "bun", "vp"] {
+        assert_eq!(code(manager, Some("1.2.3")), None, "{manager}");
+        assert_eq!(
+            code(manager, Some("^1.2")).as_deref(),
+            Some("tool.package_invalid"),
+            "{manager}"
+        );
+    }
+    for manager in ["brew", "brew-cask", "mas", "composer", "uv", "cargo"] {
+        assert_eq!(code(manager, None), None, "{manager}");
+        assert_eq!(
+            code(manager, Some("1.2.3")).as_deref(),
+            Some("tool.package_invalid"),
+            "{manager}"
+        );
+    }
+    // apt keeps its Debian versions.
+    assert_eq!(code("apt", Some("1:9.6p1-3")), None);
+}

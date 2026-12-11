@@ -245,8 +245,15 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
             biased;
             _ = &mut cancel => (),
             () = shutting_down => (),
-            () = serve => tracing::warn!("AI Router guard subscriptions ended"),
-            () = task_admissions => tracing::warn!("AI Router task guard subscription ended"),
+            // A required responder: without it nodes lose their guards while the Gateway stays up.
+            () = serve => orbit_gateway_core::ready::fail(
+                "AI Router guard subscriptions",
+                "the subscription ended",
+            ),
+            () = task_admissions => orbit_gateway_core::ready::fail(
+                "AI Router task guard subscription",
+                "the subscription ended",
+            ),
         }
         let _ = guards.unsubscribe().await;
         let _ = activation.unsubscribe().await;

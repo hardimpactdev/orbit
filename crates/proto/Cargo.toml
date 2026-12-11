@@ -12,7 +12,7 @@ jsonc-parser = { version = "0.34", features = ["serde"] }
 semver = "1"
 serde_yaml_ng = "0.10"
 toml = "0.8"
-tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio = { workspace = true, features = ["io-util", "sync", "time", "macros"] }
 futures.workspace = true
 tracing.workspace = true
 chrono.workspace = true
@@ -28,3 +28,6 @@ zeroize = { workspace = true, features = ["serde"] }
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
