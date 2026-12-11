@@ -235,7 +235,8 @@ fn retrying_node_removal_finishes_revoking_sessions_after_the_grant_is_gone() {
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{failed}");
         assert_eq!(failed["error"]["code"], "node_access.revoke_failed");
-        assert!(db::node_removal::claimed("phone").await.unwrap());
+        // The removal never started, so it released its claim; the grants it removed stay removed.
+        assert!(!db::node_removal::claimed("phone").await.unwrap());
         assert!(db::get_node("phone").await.unwrap().is_some());
         assert!(!db::access::has_grant("phone", "sabre").await.unwrap());
         let pending = cdb::revoking(id, "phone").await.unwrap();
@@ -1052,6 +1053,28 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
+        // Only Gateway authority makes a server the primary agent.
+        let (status, body) = send_as(
+            &s,
+            nick_ip,
+            Method::POST,
+            "/api/v1/conn/environments",
+            Some(json!({
+                "environment_id": "host-env-nick",
+                "label": "nick",
+                "url": url,
+                "admin_session": "admin-tok-1",
+                "is_primary_agent": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.required");
+        assert!(cdb::node_env("nick").await.unwrap().is_none());
+        db::access::add_grant("nick", SERVING_NODE, now)
+            .await
+            .unwrap();
+
         // Register `nick`'s host Conn Server as `nick`.
         let (status, body) = send_as(
             &s,
@@ -1262,5 +1285,303 @@ fn unregister_keeps_unrevoked_host_sessions_until_a_retry_revokes_them() {
         let host = fake.lock().unwrap();
         assert!(host.held_sessions.is_empty());
         assert_eq!(host.logged_out_tokens, ["admin-tok-1"]);
+    });
+}
+
+const NICK: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 6));
+const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 8));
+const MINI: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 9));
+
+/// A host node whose registered host is the local listener's, so a fake Conn Server on it passes the URL check.
+async fn host_node(name: &str, ip: IpAddr) {
+    db::insert_node(name, "127.0.0.1", &[], Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address(name, Some(&ip.to_string()))
+        .await
+        .unwrap();
+}
+
+async fn register_as(
+    s: &TestState,
+    ip: IpAddr,
+    environment: &str,
+    url: &str,
+    admin: &str,
+) -> (StatusCode, Value) {
+    send_as(
+        s,
+        ip,
+        Method::POST,
+        "/api/v1/conn/environments",
+        Some(json!({"environment_id": environment, "label": environment, "url": url, "admin_session": admin})),
+    )
+    .await
+}
+
+async fn hold_on(s: &TestState, ip: IpAddr, environment: &str) -> String {
+    let (status, body) = send_as(
+        s,
+        ip,
+        Method::GET,
+        &format!("/api/v1/conn/environments/{environment}/session"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["access_token"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_new_environment_id_revokes_the_replaced_servers_sessions_and_logs_it_out() {
+    with_agent(answer, async |s, _agent| {
+        let (old_url, old) = start_fake_host_conn("env-old", "admin-old", None).await;
+        let (new_url, new) = start_fake_host_conn("env-new", "admin-new", None).await;
+        host_node("nick", NICK).await;
+        host_node("polar", POLAR).await;
+        db::access::add_grant("polar", "nick", Utc::now())
+            .await
+            .unwrap();
+        let (status, body) = register_as(&s, NICK, "env-old", &old_url, "admin-old").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        hold_on(&s, POLAR, "env-old").await;
+        assert_eq!(old.lock().unwrap().held_sessions.len(), 1);
+
+        // The old server does not confirm the revocation: the replacement waits, and nothing is forgotten.
+        old.lock().unwrap().fail_revoke = true;
+        let (status, body) = register_as(&s, NICK, "env-new", &new_url, "admin-new").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "conn.revoke_failed");
+        assert_eq!(
+            cdb::node_env("nick").await.unwrap().unwrap().environment_id,
+            "env-old"
+        );
+        assert_eq!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        old.lock().unwrap().fail_revoke = false;
+        let (status, body) = register_as(&s, NICK, "env-new", &new_url, "admin-new").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            cdb::node_env("nick").await.unwrap().unwrap().environment_id,
+            "env-new"
+        );
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let old = old.lock().unwrap();
+            assert!(
+                old.held_sessions.is_empty(),
+                "the held bearer is revoked on the old server"
+            );
+            assert_eq!(old.logged_out_tokens, ["admin-old"]);
+        }
+        assert!(new.lock().unwrap().logged_out_tokens.is_empty());
+        // The new server issues a new session.
+        hold_on(&s, POLAR, "env-new").await;
+        assert_eq!(new.lock().unwrap().held_sessions.len(), 1);
+    });
+}
+
+#[test]
+fn a_forced_unregister_needs_gateway_authority_and_drops_a_dead_server() {
+    with_agent(answer, async |s, _agent| {
+        let (url, fake) = start_fake_host_conn("env-nick", "admin-nick", None).await;
+        host_node("nick", NICK).await;
+        host_node("polar", POLAR).await;
+        db::access::add_grant("polar", "nick", Utc::now())
+            .await
+            .unwrap();
+        let (status, body) = register_as(&s, NICK, "env-nick", &url, "admin-nick").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        hold_on(&s, POLAR, "env-nick").await;
+        // The server is gone.
+        fake.lock().unwrap().fail_revoke = true;
+        let environment = "/api/v1/conn/environments/env-nick";
+
+        let (status, body) = send_as(&s, NICK, Method::DELETE, environment, None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let (status, body) = send_as(
+            &s,
+            NICK,
+            Method::DELETE,
+            environment,
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.required");
+        let (status, body) = send_as(
+            &s,
+            NICK,
+            Method::DELETE,
+            environment,
+            Some(json!({"force": "yes"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(cdb::node_env("nick").await.unwrap().is_some());
+
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            environment,
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["removed"], true);
+        assert!(cdb::node_env("nick").await.unwrap().is_none());
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (status, _) = send_as(
+            &s,
+            POLAR,
+            Method::GET,
+            "/api/v1/conn/environments/env-nick/session",
+            None,
+        )
+        .await;
+        // An unknown environment needs Gateway authority, so polar learns nothing about it.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    });
+}
+
+#[test]
+fn an_older_unregister_never_deletes_a_newer_registration() {
+    with_agent(answer, async |_s, _agent| {
+        host_node("nick", NICK).await;
+        let now = Utc::now();
+        cdb::upsert_node_env(
+            "nick",
+            "env-1",
+            "nick",
+            "http://127.0.0.1:1",
+            "a",
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        cdb::upsert_node_env(
+            "nick",
+            "env-2",
+            "nick",
+            "http://127.0.0.1:1",
+            "a",
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(!cdb::delete_node_env("nick", "env-1").await.unwrap());
+        assert_eq!(
+            cdb::node_env("nick").await.unwrap().unwrap().environment_id,
+            "env-2"
+        );
+        assert!(cdb::delete_node_env("nick", "env-2").await.unwrap());
+    });
+}
+
+/// nick serves a Conn Server polar holds a session on, and holds a session on mini's.
+async fn nick_serves_polar_and_holds_on_mini(
+    s: &TestState,
+) -> (
+    Arc<std::sync::Mutex<FakeHostConnState>>,
+    Arc<std::sync::Mutex<FakeHostConnState>>,
+) {
+    let (nick_url, nick) = start_fake_host_conn("env-nick", "admin-nick", None).await;
+    let (mini_url, mini) = start_fake_host_conn("env-mini", "admin-mini", None).await;
+    host_node("nick", NICK).await;
+    host_node("polar", POLAR).await;
+    host_node("mini", MINI).await;
+    let now = Utc::now();
+    db::access::add_grant("polar", "nick", now).await.unwrap();
+    db::access::add_grant("nick", "mini", now).await.unwrap();
+    let (status, body) = register_as(s, NICK, "env-nick", &nick_url, "admin-nick").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = register_as(s, MINI, "env-mini", &mini_url, "admin-mini").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    hold_on(s, POLAR, "env-nick").await;
+    hold_on(s, NICK, "env-mini").await;
+    (nick, mini)
+}
+
+#[test]
+fn an_offline_removal_skips_the_dead_nodes_own_server_and_revokes_its_sessions_elsewhere() {
+    with_agent(answer, async |s, _agent| {
+        let (nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+        // nick is dead: its own Conn Server answers nothing.
+        nick.lock().unwrap().fail_revoke = true;
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/nick",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("nick").await.unwrap().is_none());
+        assert!(
+            mini.lock().unwrap().held_sessions.is_empty(),
+            "nick's session on mini is revoked"
+        );
+        assert!(cdb::node_env("nick").await.unwrap().is_none());
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cdb::all_node_sessions_for_serving("mini")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn a_removal_whose_revocation_fails_releases_its_claim() {
+    with_agent(answer, async |s, _agent| {
+        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+        mini.lock().unwrap().fail_revoke = true;
+        let removal = json!({"offline": true, "force": true});
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/nick",
+            Some(removal.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        assert!(db::get_node("nick").await.unwrap().is_some());
+        assert!(!db::node_removal::claimed("nick").await.unwrap());
+
+        mini.lock().unwrap().fail_revoke = false;
+        let (status, body) = call(&s, Method::DELETE, "/api/v1/nodes/nick", Some(removal)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(mini.lock().unwrap().held_sessions.is_empty());
     });
 }

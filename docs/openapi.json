@@ -20237,7 +20237,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Binds the calling node to one Conn profile, replacing any earlier binding.",
+        "description": "Binds a node, by default the calling node, to one Conn profile, replacing any earlier binding. Only a Gateway admin binds; another device may only confirm the profile it is already bound to.",
         "requestBody": {
           "required": true,
           "content": {
@@ -20250,6 +20250,10 @@
                 "properties": {
                   "profile_id": {
                     "type": "integer"
+                  },
+                  "node": {
+                    "type": "string",
+                    "description": "The node to bind. Defaults to the calling node; another node needs Gateway authority."
                   }
                 }
               }
@@ -20332,7 +20336,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Returns every Conn profile, by name.",
+        "description": "Returns every Conn profile, by name. Requires Gateway authority.",
         "responses": {
           "200": {
             "description": "The profiles.",
@@ -20391,7 +20395,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Creates a Conn profile with an empty workspace list at settings version 1. Names are unique.",
+        "description": "Creates a Conn profile with an empty workspace list at settings version 1. Names are unique. Requires Gateway authority.",
         "requestBody": {
           "required": true,
           "content": {
@@ -20471,7 +20475,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Returns the profile's settings document with the version, time and writer of each section. Attached threads whose Conn environments have been removed are omitted.",
+        "description": "Returns the profile's settings document with the version, time and writer of each section. Attached threads whose Conn environments have been removed, or whose serving node the caller has no direct grant to, are omitted. A Gateway admin reads any profile; another device reads only the profile it is bound to (`403 node_access.required` otherwise).",
         "parameters": [
           {
             "name": "profile",
@@ -20566,7 +20570,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Writes the sent sections, each with the version the client read, all or none. A stale section returns `conn.settings_version_conflict` with the current document version and the versions of the submitted sections. Null removes an optional section or clears the hidden threads list. New attached threads and Orbit panels that specify an environmentId must reference a registered Conn environment the caller can reach.",
+        "description": "Writes the sent sections, each with the version the client read, all or none. A stale section returns `conn.settings_version_conflict` with the current document version and the versions of the submitted sections. Null removes an optional section or clears the hidden threads list. New attached threads and Orbit panels that specify an environmentId must reference a registered Conn environment the caller can reach. Stored attached threads the caller cannot see are kept. A Gateway admin writes any profile; another device writes only the profile it is bound to (`403 node_access.required` otherwise).",
         "parameters": [
           {
             "name": "profile",
@@ -20698,7 +20702,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Registers or refreshes the calling WireGuard node's host Conn Server with an Orbit Gateway admin session. Verifies the server descriptor and admin session over WireGuard, stores the admin session encrypted, and revokes earlier Orbit Gateway sessions on the server.",
+        "description": "Registers or refreshes the calling WireGuard node's host Conn Server with an Orbit Gateway admin session. Verifies the server descriptor and admin session over WireGuard, stores the admin session encrypted, and revokes earlier Orbit Gateway sessions on the server. A new `environment_id` replaces the server: the sessions held on the old one are revoked there and its admin session is logged out first (`502 conn.revoke_failed` when the old server does not confirm; repeat, or unregister it with `force`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -20731,7 +20735,7 @@
                   },
                   "is_primary_agent": {
                     "type": "boolean",
-                    "description": "Optional flag marking this host Node as the primary agent entry point."
+                    "description": "Optional flag marking this host Node as the primary agent entry point. Making a node the primary agent requires Gateway authority (`403 node_access.required`)."
                   }
                 }
               }
@@ -20838,12 +20842,29 @@
         "tags": [
           "Conn"
         ],
-        "description": "Removes a host Node's Conn Server registration (called by the owning node or a caller with Gateway authority), revokes its held sessions, and logs out the Gateway's admin session.",
+        "description": "Removes a host Node's Conn Server registration (called by the owning node or a caller with Gateway authority), revokes its held sessions, and logs out the Gateway's admin session. When the server does not confirm a revocation the record stays (`502 conn.revoke_failed`). With `force` (Gateway authority only) the record and its held sessions are dropped without contacting the server, for a Conn Server that is gone.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ConnEnvironmentId"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "Drop the record and its held sessions without contacting the server. Requires Gateway authority."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Unregister result.",

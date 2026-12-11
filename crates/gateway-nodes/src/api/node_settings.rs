@@ -264,7 +264,11 @@ async fn update_node(
         names.push(new.to_owned());
     }
     let _claim = claim_node_operation(state, &names)?;
-    let _access_claim = if requested_name.is_some() || body.contains_key("wireguard_ip") {
+    // A rename, an address and a key are the node's identity: changing one ends the sessions bound to the old one.
+    let _access_claim = if requested_name.is_some()
+        || body.contains_key("wireguard_ip")
+        || body.contains_key("wireguard_public_key")
+    {
         Some(
             state
                 .locks
@@ -279,6 +283,11 @@ async fn update_node(
     // A value equal to the stored one is no change.
     let name = requested_name.filter(|n| *n != current.name);
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
+    // The name is the node's identity and its platform decides what enrollment admits (`nodes/whoami/enroll` takes
+    // only macOS peers), so only Gateway authority changes either. A grant to the node is not enough.
+    if name.is_some() || platform.is_some() {
+        super::require_access(state, caller, &access::Scope::Gateway).await?;
+    }
     // A WireGuard key is the node's network identity. Like its address, only Gateway authority sets it: whoever
     // holds the matching private key becomes the node.
     if body.contains_key("wireguard_public_key") {
@@ -430,7 +439,7 @@ async fn update_node(
             "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
         ));
     }
-    if name.is_some() || address.is_some() {
+    if name.is_some() || address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
                 "node.removing",

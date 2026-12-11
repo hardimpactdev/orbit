@@ -675,6 +675,11 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     .await?;
     // The node's seal key is gone; its next presence put records the one its agent holds now.
     state.presence.forget(&node);
+    // Connections admitted with the old key keep their JWTs until they expire. End them now: the old key no longer
+    // passes the auth callout, so only the agent holding the new seed reconnects.
+    if let Err(error) = nats_auth::disconnect_node(&state, &node).await {
+        tracing::warn!(%node, %error, "disconnecting the node's NATS connections after a key rotation failed");
+    }
     let tools = db::tools::list(&updated.name).await?;
     let runtimes = converge::runtimes_digest(&updated).await?;
     let conn = db::conn::node_env_summary(&updated.name).await?;
@@ -964,7 +969,16 @@ async fn remove(
         db::access::remove_node_grants(&node).await?;
         Ok(())
     }).await?;
-    access::revoke_identity(&state, &node, access::Revocation::Identity).await?;
+    // The removal claim keeps records off the node. A revocation that fails before the removal Operation starts
+    // ends this request, so it releases the claim: the node stays usable and a repeat starts over.
+    if let Err(error) =
+        access::revoke_identity(&state, &node, access::Revocation::Removal { offline }).await
+    {
+        if let Err(release) = db::node_removal::release(&node).await {
+            tracing::warn!(%node, %release, "releasing the node removal claim failed");
+        }
+        return Err(error);
+    }
     let op = super::transaction(async || {
         Ok(operations::record(
             &node,

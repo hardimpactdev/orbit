@@ -1,7 +1,10 @@
 //! The six profile operations, shared by HTTP and MCP through the API router.
 //!
-//! A profile is a named settings document that the nodes bound to it share. A caller is the node it acts as; it reads
-//! and writes the profile it is bound to through `conn:me`, and any profile by id or name.
+//! A profile is a named settings document that the nodes bound to it share: one user's devices. A caller is the node
+//! it acts as. Gateway admins create, list and bind profiles and read and write any of them. Any other device reads
+//! `conn:me` and reads and writes only the profile it is bound to. Node grants still decide, per device, which Conn
+//! servers and threads a profile shows: `attachedThreads` lists only threads on servers the caller has a direct grant
+//! to.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +33,46 @@ fn not_found(key: &str) -> Refusal {
     Refusal::new(404, "not_found", format!("no Conn profile {key}"))
 }
 
+fn admin_required(what: &str) -> Refusal {
+    Refusal::new(
+        403,
+        "node_access.required",
+        format!("Only a Gateway admin may {what}."),
+    )
+}
+
+/// The calling node and whether it holds Gateway authority.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Viewer<'a> {
+    pub(crate) node: &'a str,
+    pub(crate) admin: bool,
+}
+
+impl Viewer<'_> {
+    fn require_admin(&self, what: &str) -> Result<()> {
+        if self.admin {
+            Ok(())
+        } else {
+            Err(admin_required(what))
+        }
+    }
+
+    /// The profile a path names, when the viewer may use it. A device that is not a Gateway admin reaches only the
+    /// profile it is bound to; any other key, an unknown one included, is refused the same way so it reveals nothing.
+    async fn profile(&self, key: &str) -> Result<Profile> {
+        let found = store::find(key).await?;
+        if self.admin {
+            return found.ok_or_else(|| not_found(key));
+        }
+        match (found, store::binding(self.node).await?) {
+            (Some(profile), Some(bound)) if profile.id == bound => Ok(profile),
+            _ => Err(admin_required(
+                "use a Conn profile this node is not bound to",
+            )),
+        }
+    }
+}
+
 /// A profile as lists show it.
 fn summary(p: &Profile) -> Value {
     json!({
@@ -40,15 +83,16 @@ fn summary(p: &Profile) -> Value {
     })
 }
 
-/// The profile's settings document with the version and writer of each section. `updated_by` is the node that last
-/// wrote a section, or null once that node is gone.
-async fn settings(host: &dyn Host, mut p: Profile) -> Result<Value> {
+/// The profile's settings document as `node` sees it, with the version and writer of each section. `updated_by` is the
+/// node that last wrote a section, or null once that node is gone. `attachedThreads` keeps only threads on servers
+/// `node` has a direct grant to, so a device sharing a profile never learns of threads it cannot open.
+async fn settings(host: &dyn Host, node: &str, mut p: Profile) -> Result<Value> {
     if let Some(threads) = p
         .settings
         .get_mut(sections::ATTACHED_THREADS)
         .and_then(thread_entries_mut)
     {
-        let access = environment_access(host, threads, None).await?;
+        let access = environment_access(host, threads, Some(node)).await?;
         threads.retain(|entry| {
             thread_key(entry)
                 .is_some_and(|(id, _)| access.get(id) == Some(&ConnEnvironmentAccess::Allowed))
@@ -89,9 +133,18 @@ pub(crate) async fn me(node: &str) -> Result<Value> {
     caller_view(node).await
 }
 
-/// `conn:me:profile`: binds the calling node to one profile, `{"profile_id": <id>}`, replacing any earlier binding.
-pub(crate) async fn bind(node: &str, body: &Value) -> Result<Value> {
+/// `conn:me:profile`: binds a node to one profile, `{"profile_id": <id>, "node": <name>}`, replacing any earlier
+/// binding. `node` defaults to the caller. Only a Gateway admin binds: a device may only confirm the binding it has.
+pub(crate) async fn bind(host: &dyn Host, viewer: Viewer<'_>, body: &Value) -> Result<Value> {
     let mut v = Validator::default();
+    let node = match body.get("node") {
+        None | Some(Value::Null) => Some(viewer.node.to_owned()),
+        Some(Value::String(node)) if !node.is_empty() => Some(node.clone()),
+        Some(_) => {
+            v.fail("node", "The node field must be a node name.");
+            None
+        }
+    };
     let id = match body.get("profile_id") {
         Some(id) if id.is_i64() => id.as_i64(),
         None | Some(Value::Null) => {
@@ -105,26 +158,42 @@ pub(crate) async fn bind(node: &str, body: &Value) -> Result<Value> {
     };
     v.finish()?;
     let id = id.unwrap_or_default();
+    let node = node.unwrap_or_default();
+    if !viewer.admin {
+        if node != viewer.node {
+            return Err(admin_required("bind another node to a Conn profile"));
+        }
+        if store::binding(&node).await? != Some(id) {
+            return Err(admin_required("bind a node to a Conn profile"));
+        }
+    } else if node != viewer.node && host.node(&node).await?.is_none() {
+        let mut v = Validator::default();
+        v.fail("node", "The selected node is invalid.");
+        v.finish()?;
+    }
     store::transaction(async {
         if store::by_id(id).await?.is_none() {
             let mut v = Validator::default();
             v.fail("profile_id", "The selected profile_id is invalid.");
             v.finish()?;
         }
-        store::bind(node, id, &now()).await
+        store::bind(&node, id, &now()).await
     })
     .await?;
-    caller_view(node).await
+    caller_view(&node).await
 }
 
-/// `conn:profile:list`: every profile, by name.
-pub(crate) async fn list() -> Result<Value> {
+/// `conn:profile:list`: every profile, by name. Gateway admins only.
+pub(crate) async fn list(viewer: Viewer<'_>) -> Result<Value> {
+    viewer.require_admin("list Conn profiles")?;
     let profiles: Vec<Value> = store::list().await?.iter().map(summary).collect();
     Ok(json!({ "data": profiles }))
 }
 
-/// `conn:profile:create`: a new profile, `{"name": "..."}`, with an empty workspace list at version 1.
-pub(crate) async fn create(body: &Value) -> Result<Value> {
+/// `conn:profile:create`: a new profile, `{"name": "..."}`, with an empty workspace list at version 1. Gateway admins
+/// only.
+pub(crate) async fn create(viewer: Viewer<'_>, body: &Value) -> Result<Value> {
+    viewer.require_admin("create Conn profiles")?;
     let mut v = Validator::default();
     let name = if let Some(fields) = body.as_object() {
         v.required_string("", fields, "name", NAME_MAX_CHARS)
@@ -149,9 +218,9 @@ pub(crate) async fn create(body: &Value) -> Result<Value> {
 }
 
 /// `conn:profile:settings:show`: the profile's settings document, by id or name.
-pub(crate) async fn show(host: &dyn Host, key: &str) -> Result<Value> {
-    let profile = store::find(key).await?.ok_or_else(|| not_found(key))?;
-    Ok(json!({ "data": settings(host, profile).await? }))
+pub(crate) async fn show(host: &dyn Host, viewer: Viewer<'_>, key: &str) -> Result<Value> {
+    let profile = viewer.profile(key).await?;
+    Ok(json!({ "data": settings(host, viewer.node, profile).await? }))
 }
 
 /// One section a patch changes.
@@ -257,9 +326,15 @@ struct ProfileUpdated {
 /// One section at another version refuses the whole request with 409 `conn.settings_version_conflict`, so a phone's
 /// font change never conflicts with a Mac's theme change, but two edits of the same section do. All or none: each
 /// written section moves to its next version, and so does the document.
-pub(crate) async fn patch(host: &dyn Host, node: &str, key: &str, body: &Value) -> Result<Value> {
+pub(crate) async fn patch(
+    host: &dyn Host,
+    viewer: Viewer<'_>,
+    key: &str,
+    body: &Value,
+) -> Result<Value> {
+    let node = viewer.node;
     store::transaction(async {
-        let mut profile = store::find(key).await?.ok_or_else(|| not_found(key))?;
+        let mut profile = viewer.profile(key).await?;
         let (changes, lookups) = changes(body)?;
         apply(host, &mut profile, node, changes, lookups, &now()).await?;
         store::save(&profile).await?;
@@ -273,7 +348,7 @@ pub(crate) async fn patch(host: &dyn Host, node: &str, key: &str, body: &Value) 
             },
         })
         .await?;
-        Ok(json!({ "data": settings(host, profile).await? }))
+        Ok(json!({ "data": settings(host, node, profile).await? }))
     })
     .await
 }
@@ -399,6 +474,7 @@ async fn environment_access(
 
 /// Existing entries may survive a device's merge even if that device cannot itself connect to them.
 /// New entries need a direct grant to the server's node, and carried entries whose server is gone are dropped.
+/// Stored entries the device cannot see were never shown to it, so it cannot have meant to remove them: they stay.
 async fn admit_threads(
     host: &dyn Host,
     node: &str,
@@ -430,5 +506,25 @@ async fn admit_threads(
         thread_key(entry)
             .is_some_and(|(id, _)| access.get(id) != Some(&ConnEnvironmentAccess::Missing))
     });
+    let sent: BTreeSet<(String, String)> = threads
+        .iter()
+        .filter_map(thread_key)
+        .map(|(e, t)| (e.to_owned(), t.to_owned()))
+        .collect();
+    let hidden: Vec<Value> = stored
+        .and_then(|section| section.get("threads"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            thread_key(entry).is_some_and(|(e, t)| !sent.contains(&(e.to_owned(), t.to_owned())))
+        })
+        .cloned()
+        .collect();
+    let hidden_access = environment_access(host, &hidden, Some(node)).await?;
+    threads.extend(hidden.into_iter().filter(|entry| {
+        thread_key(entry)
+            .is_some_and(|(id, _)| hidden_access.get(id) == Some(&ConnEnvironmentAccess::Denied))
+    }));
     Ok(())
 }

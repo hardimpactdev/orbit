@@ -266,6 +266,34 @@ fn an_orbit_panel_needs_a_web_url_or_a_loopback_dev_url() {
         with(&|p| p["url"] = json!("ftp://example.com/")),
         ["v.items.0.url"]
     );
+    for bad in [
+        "https://:443/",
+        "https:///path",
+        "https://example.com:0/",
+        "https://example.com:99999/",
+        "https://example.com:http/",
+        "https://exa%mple.com/",
+        "https://[::1/",
+        "https://[::1]x/",
+    ] {
+        assert_eq!(with(&|p| p["url"] = json!(bad)), ["v.items.0.url"], "{bad}");
+    }
+    for good in [
+        "https://tasks.example.com:8443/a?b#c",
+        "http://10.44.0.1",
+        "https://[fd00::1]:443/",
+        "https://shop.orbit",
+    ] {
+        assert_eq!(
+            with(&|p| p["url"] = json!(good)),
+            Vec::<String>::new(),
+            "{good}"
+        );
+    }
+    assert_eq!(
+        with(&|p| p["previewUrl"] = json!("https://user@example.com/")),
+        ["v.items.0.previewUrl"]
+    );
     assert_eq!(
         with(&|p| {
             p.as_object_mut().unwrap().remove("url");

@@ -752,7 +752,8 @@ fn is_tool_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// An absolute HTTP or HTTPS URL with a host and no credentials, spaces or control characters.
+/// An absolute HTTP or HTTPS URL with a host, an optional port from 1 to 65535, and no credentials, spaces or control
+/// characters.
 fn is_web_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let Some(rest) = lower
@@ -761,12 +762,53 @@ fn is_web_url(url: &str) -> bool {
     else {
         return false;
     };
+    if url
+        .chars()
+        .any(|c| c.is_ascii_control() || c == ' ' || c == '\\')
+    {
+        return false;
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !url
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        // A bracketed IPv6 host.
+        let Some((host, after)) = v6.split_once(']') else {
+            return false;
+        };
+        if !host
             .chars()
-            .any(|c| c.is_ascii_control() || c == ' ' || c == '\\')
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        if after.is_empty() {
+            (host, None)
+        } else if let Some(port) = after.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return false;
+        }
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        if !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') || !c.is_ascii())
+        {
+            return false;
+        }
+        (host, port)
+    };
+    !host.is_empty()
+        && port.is_none_or(|p| {
+            !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+        })
 }
 
 /// An HTTP loopback URL (`localhost`, `127.0.0.1` or `[::1]`) with an explicit port from 1 to 65535 and no credentials.

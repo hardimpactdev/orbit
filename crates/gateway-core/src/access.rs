@@ -600,9 +600,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "conn/environments/{environment}/session" => param("environment")
             .cloned()
             .map_or(Scope::Gateway, Scope::Conn),
-        "conn/me" | "conn/me/profile" | "conn/profiles" | "conn/profiles/{profile}/settings" => {
-            Scope::Collection
-        }
+        // Profiles sync one user's devices. Listing and creating them is fleet administration; a device reads its own
+        // binding and its bound profile, which the `conn` extension checks against the caller.
+        "conn/profiles" => Scope::Gateway,
+        "conn/me" | "conn/me/profile" | "conn/profiles/{profile}/settings" => Scope::Collection,
         path if path.starts_with("nodes/{node}") => {
             param("node").cloned().map_or(Scope::Gateway, Scope::Node)
         }
@@ -766,10 +767,16 @@ pub async fn record_serving(serving: &crate::Serving) -> laravel::Result<()> {
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = db::Result<()>> + Send + 'a>>;
 
 /// The access ending for an identity. A node change withdraws sessions on both sides.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Revocation<'a> {
+    /// One grant ends: the consumer's sessions on `serving` go.
     Grant { serving: &'a str },
+    /// The node's identity changes (name, address or key): every session on either side goes, and so do its NATS
+    /// connections.
     Identity,
+    /// The node is being removed. Like [`Revocation::Identity`], except that an `offline` removal does not contact the
+    /// node itself: the sessions its own Conn Server holds die with it and their records go with the node.
+    Removal { offline: bool },
 }
 
 /// The route budget allows time for the claims, database work and the bounded revocation hooks.
