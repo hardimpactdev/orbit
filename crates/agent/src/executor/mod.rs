@@ -71,6 +71,9 @@ pub struct Context {
     pub logs: logs::Hub,
     /// The private DNS server the `vpn` node runs.
     pub dns: orbit_agent_vpn::dns::Dns,
+    /// The orders running now; background host changes hold it so the agent's own restart waits
+    /// for them ([`bus::Running::hold`]).
+    pub running: bus::Running,
 }
 
 /// Runs one action by its kind.
@@ -310,6 +313,7 @@ pub(crate) mod tests {
             schedule_runs_queued: Default::default(),
             logs: logs::Hub::detached(),
             dns: orbit_agent_vpn::dns::Dns::detached(&state),
+            running: bus::Running::default(),
         }
     }
 

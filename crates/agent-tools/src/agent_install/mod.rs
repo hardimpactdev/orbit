@@ -65,8 +65,56 @@ pub fn record_path(state: &Path) -> PathBuf {
     state.join("agent-install.json")
 }
 
-fn plan_path(state: &Path) -> PathBuf {
-    state.join("agent-install-plan.json")
+/// The swap plan file for one install, keyed by its id, so two installs never share a plan.
+pub fn plan_path(state: &Path, id: Uuid) -> PathBuf {
+    state.join(format!("{PLAN_PREFIX}{}.json", id.simple()))
+}
+
+const PLAN_PREFIX: &str = "agent-install-plan-";
+/// The single shared plan file older agents wrote; swept like an orphan.
+const LEGACY_PLAN: &str = "agent-install-plan.json";
+/// A plan file older than this belongs to no swap: a swap reads its plan when it starts and ends
+/// within minutes.
+const ORPHAN_PLAN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Removes plan files no swap can still need: the legacy shared plan file and per-plan files
+/// older than [`ORPHAN_PLAN_AGE`]. A fresh plan file may belong to a swap about to start, so it
+/// stays. Returns the removed files.
+pub fn sweep_plans(state: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(state) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let plan = name.starts_with(PLAN_PREFIX) && name.ends_with(".json");
+        if !plan && name != LEGACY_PLAN {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ORPHAN_PLAN_AGE);
+        if (name == LEGACY_PLAN || old) && fs::remove_file(entry.path()).is_ok() {
+            removed.push(entry.path());
+        }
+    }
+    removed
+}
+
+/// Removes one plan file; a missing file is fine.
+pub fn remove_plan(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%err, path = %path.display(), "could not remove the agent install plan");
+    }
 }
 
 /// Writes `value` as JSON (mode 0600) under a new name, then renames it over `path`.
@@ -343,7 +391,10 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
                 unit: node.unit.clone(),
                 state: node.state.clone(),
             };
-            write_json(&plan_path(&node.state), &plan)
+            for old in sweep_plans(&node.state) {
+                tracing::info!(path = %old.display(), "removed an orphaned agent install plan");
+            }
+            write_json(&plan_path(&node.state, plan.id), &plan)
                 .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("plan: {e}")))?;
             let mut out = answer("swapping", "applied", &previous);
             out["install_id"] = json!(plan.id);
@@ -355,19 +406,37 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
 }
 
 /// Starts the swap in its transient unit, from the running version's binary. Runs after the
-/// action's answer is sent. A swap that cannot start leaves the running version and records why.
-/// Returns whether the swap started.
+/// action's answer is sent. A swap that cannot start leaves the running version, records why and
+/// removes its plan file. Returns whether the swap started.
 pub fn start(node: &Node, plan: &swap::Plan) -> bool {
-    let started = Command::new("systemd-run")
+    start_with(node, plan, |command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    })
+}
+
+/// The `systemd-run` command that starts `plan`'s swap with its own plan file.
+fn swap_command(node: &Node, plan: &swap::Plan) -> Command {
+    let mut command = Command::new("systemd-run");
+    command
         .arg(format!("--unit={}", node.swap_unit))
         .args(["--collect", "--quiet", "--property=Type=exec"])
         .arg(runtime::agent(&plan.root, &plan.previous))
         .arg(SWAP_ARG)
-        .arg(plan_path(&node.state))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .arg(plan_path(&node.state, plan.id));
+    command
+}
+
+/// [`start`] with `run` carrying out the `systemd-run` command.
+fn start_with(
+    node: &Node,
+    plan: &swap::Plan,
+    run: impl FnOnce(&mut Command) -> io::Result<std::process::ExitStatus>,
+) -> bool {
+    let started = run(&mut swap_command(node, plan));
     match started {
         Ok(status) if status.success() => {
             tracing::info!(id = %plan.id, version = %plan.version, unit = %node.swap_unit, "agent swap started");
@@ -375,23 +444,33 @@ pub fn start(node: &Node, plan: &swap::Plan) -> bool {
         }
         other => {
             tracing::error!(?other, "agent swap did not start");
-            swap::store(
+            abandon(
+                node,
                 plan,
-                &InstallRecord {
-                    id: plan.id,
-                    version: plan.version.clone(),
-                    previous: plan.previous.clone(),
-                    outcome: InstallOutcome::RolledBack,
-                    error: Some(format!(
-                        "tool.agent_swap_start_failed: systemd-run ended with {other:?}"
-                    )),
-                    error_code: Some("tool.agent_swap_start_failed".into()),
-                    at: Utc::now(),
-                },
+                "tool.agent_swap_start_failed",
+                &format!("systemd-run ended with {other:?}"),
             );
             false
         }
     }
+}
+
+/// Records that `plan`'s swap never started, so the running version stays, and removes its plan
+/// file. The heartbeat reports the record under the plan's install id.
+pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
+    swap::store(
+        plan,
+        &InstallRecord {
+            id: plan.id,
+            version: plan.version.clone(),
+            previous: plan.previous.clone(),
+            outcome: InstallOutcome::RolledBack,
+            error: Some(format!("{code}: {reason}")),
+            error_code: Some(code.into()),
+            at: Utc::now(),
+        },
+    );
+    remove_plan(&plan_path(&node.state, plan.id));
 }
 
 #[cfg(test)]

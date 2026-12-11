@@ -112,7 +112,7 @@ fn failed(error: impl std::fmt::Display) -> ActionError {
 }
 
 fn find_exporter(primary_user: Option<&str>) -> Option<String> {
-    host::run_output(host::user_command(primary_user, "brew", &["--prefix"]).ok()?)
+    host::run_output(host::brew_read_command(primary_user, &["--prefix"]).ok()?)
         .ok()
         .map(|prefix| Path::new(prefix.trim()).join("opt/node_exporter/bin/node_exporter"))
         .filter(|path| path.is_absolute() && path.is_file())
