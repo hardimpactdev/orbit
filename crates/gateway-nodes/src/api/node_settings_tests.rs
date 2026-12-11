@@ -478,6 +478,7 @@ async fn varnish_role_settings_validate_update_and_clear(app: Application) {
             "varnish_admin_port": 16182,
             "varnish_origin_port": 16183,
             "varnish_memory_mb": 256,
+            "varnish_ignore_cookies": ["_ga", "_ga_*", "cookie.consent"],
         })),
     )
     .await;
@@ -486,13 +487,35 @@ async fn varnish_role_settings_validate_update_and_clear(app: Application) {
     assert_eq!(reply["data"]["settings"]["varnish_admin_port"], 16182);
     assert_eq!(reply["data"]["settings"]["varnish_origin_port"], 16183);
     assert_eq!(reply["data"]["settings"]["varnish_memory_mb"], 256);
+    assert_eq!(
+        reply["data"]["settings"]["varnish_ignore_cookies"],
+        json!(["_ga", "_ga_*", "cookie.consent"])
+    );
 
-    // Colliding Varnish ports and out-of-range memory are rejected with 422.
+    // Explicit empty array is allowed (strictly pass on any Cookie header).
+    let (st, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/edge/settings",
+        Some(json!({"varnish_ignore_cookies": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["data"]["settings"]["varnish_ignore_cookies"],
+        json!([])
+    );
+
+    // Colliding Varnish ports, out-of-range memory, and invalid cookie patterns are rejected with 422.
     for bad in [
         json!({"varnish_port": 16182}),
         json!({"varnish_origin_port": 16181}),
         json!({"varnish_memory_mb": 8}),
         json!({"varnish_memory_mb": 8192}),
+        json!({"varnish_ignore_cookies": ["*"]}),
+        json!({"varnish_ignore_cookies": ["bad;cookie"]}),
+        json!({"varnish_ignore_cookies": [123]}),
+        json!({"varnish_ignore_cookies": "not-an-array"}),
     ] {
         let (st, reply) = call(
             &s,
@@ -514,6 +537,7 @@ async fn varnish_role_settings_validate_update_and_clear(app: Application) {
             "varnish_admin_port": null,
             "varnish_origin_port": null,
             "varnish_memory_mb": null,
+            "varnish_ignore_cookies": null,
         })),
     )
     .await;

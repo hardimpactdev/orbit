@@ -27370,6 +27370,28 @@
             "maximum": 4096,
             "default": 128,
             "description": "Varnish in-memory malloc cache size in MiB (default `128`, range `16` to `4096`, used by the `ingress` role)."
+          },
+          "varnish_ignore_cookies": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "default": [
+              "_ga",
+              "_ga_*",
+              "_gid",
+              "_gat",
+              "_gat_*",
+              "__utm*",
+              "__cf_bm"
+            ],
+            "description": "Non-auth cookie names or trailing-`*` prefixes Varnish ignores before deciding whether a request is cookieless (`hash`) or carries app cookies (`pass`, leaving `Cookie` untouched). Pass `[]` to bypass on every cookie, or `null` to restore Orbit's conservative defaults."
           }
         }
       },

@@ -90,6 +90,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "varnish_admin_port",
     "varnish_origin_port",
     "varnish_memory_mb",
+    "varnish_ignore_cookies",
 ];
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
@@ -160,6 +161,30 @@ fn opt_string(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<St
     }
 }
 
+fn opt_string_list(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<Vec<String>>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(ApiError::validation(
+                        key,
+                        format!("Every entry in {key} must be a string."),
+                    ));
+                };
+                out.push(s.to_owned());
+            }
+            Ok(Some(Some(out)))
+        }
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be an array of strings or null."),
+        )),
+    }
+}
+
 /// Validates and merges a JSON `settings` patch into `current.settings`.
 ///
 /// Refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node
@@ -224,6 +249,9 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_u32(map, "varnish_memory_mb")? {
         next.varnish_memory_mb = v;
+    }
+    if let Some(v) = opt_string_list(map, "varnish_ignore_cookies")? {
+        next.varnish_ignore_cookies = v;
     }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));

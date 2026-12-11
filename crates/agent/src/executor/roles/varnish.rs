@@ -36,6 +36,80 @@ pub fn work_dir(s: &Settings) -> String {
     format!("{}/varnish", s.lib())
 }
 
+fn cookie_pattern_to_regex(pattern: &str) -> String {
+    let (literal, wildcard) = match pattern.strip_suffix('*') {
+        Some(prefix) => (prefix, true),
+        None => (pattern, false),
+    };
+    let mut escaped = String::with_capacity(literal.len() + 8);
+    for ch in literal.chars() {
+        if ch == '.' {
+            escaped.push_str("\\.");
+        } else {
+            escaped.push(ch);
+        }
+    }
+    if wildcard {
+        escaped.push_str("[^=;]*");
+    }
+    escaped
+}
+
+/// Renders the `vcl_recv` cookie handling block for `ignore_cookies`.
+///
+/// Only configured non-auth tracking/CDN cookies are stripped from a scratch copy; if any other
+/// cookie remains, the request returns `pass` with its original `Cookie` header intact.
+pub fn render_cookie_handling(ignore_cookies: &[String]) -> String {
+    let mut patterns = Vec::new();
+    for raw in ignore_cookies {
+        if orbit_proto::role_settings::is_varnish_cookie_pattern(raw) {
+            let regex = cookie_pattern_to_regex(raw);
+            if !patterns.contains(&regex) {
+                patterns.push(regex);
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return concat!(
+            "    # Pass any request carrying cookies untouched; never strip app cookies.\n",
+            "    if (req.http.Cookie) {\n",
+            "        return (pass);\n",
+            "    }",
+        )
+        .to_owned();
+    }
+    let alternation = patterns.join("|");
+    format!(
+        "    # Ignore only configured non-auth tracking/CDN cookies when checking for app cookies.\n\
+         \x20   # Any remaining cookie triggers pass with the original Cookie header intact.\n\
+         \x20   if (req.http.Cookie) {{\n\
+         \x20       set req.http.X-Orbit-App-Cookies = \";\" + req.http.Cookie;\n\
+         \x20       set req.http.X-Orbit-App-Cookies = regsuball(req.http.X-Orbit-App-Cookies, \";[ \\t]+\", \";\");\n\
+         \x20       set req.http.X-Orbit-App-Cookies = regsuball(req.http.X-Orbit-App-Cookies, \";({alternation})=[^;]*\", \"\");\n\
+         \x20       set req.http.X-Orbit-App-Cookies = regsuball(req.http.X-Orbit-App-Cookies, \"^[; \\t]+|[; \\t]+$\", \"\");\n\
+         \x20       if (req.http.X-Orbit-App-Cookies != \"\") {{\n\
+         \x20           unset req.http.X-Orbit-App-Cookies;\n\
+         \x20           return (pass);\n\
+         \x20       }}\n\
+         \x20       unset req.http.X-Orbit-App-Cookies;\n\
+         \x20       unset req.http.Cookie;\n\
+         \x20   }}"
+    )
+}
+
+pub fn render_vcl(s: &Settings) -> String {
+    let origin_port = s.varnish_origin_port.to_string();
+    let cookie_handling = render_cookie_handling(&s.varnish_ignore_cookies);
+    render(
+        VCL,
+        &[
+            ("prefix", &s.prefix),
+            ("origin_port", &origin_port),
+            ("cookie_handling", &cookie_handling),
+        ],
+    )
+}
+
 pub fn install(s: &Settings) -> Vec<Step> {
     let effective = s.effective();
     let s = &effective;
@@ -46,7 +120,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
     let work = work_dir(s);
     let port = s.varnish_port.to_string();
     let admin_port = s.varnish_admin_port.to_string();
-    let origin_port = s.varnish_origin_port.to_string();
     let memory_mb = s.varnish_memory_mb.to_string();
     let caddy_unit = caddy::unit(s);
 
@@ -73,7 +146,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
         Step::Dir(Owned::new(work.clone(), &user, &user, 0o750)),
         Step::File {
             owned: Owned::new(vcl.clone(), "root", &user, 0o644),
-            content: render(VCL, &[("prefix", &s.prefix), ("origin_port", &origin_port)]),
+            content: render_vcl(s),
             check: Some(vec![
                 "/usr/sbin/varnishd".into(),
                 "-j".into(),
@@ -173,5 +246,27 @@ mod tests {
             step,
             Step::Service { unit, .. } if unit == "orbit-omega-varnish.service"
         )));
+    }
+
+    #[test]
+    fn vcl_uses_fail_safe_cookie_handling_without_hardcoded_paths_or_page_gate() {
+        let mut s = settings("orbit");
+        let default_vcl = render_vcl(&s);
+        assert!(default_vcl.contains("_ga|_ga_[^=;]*|_gid|_gat|_gat_[^=;]*|__utm[^=;]*|__cf_bm"));
+        assert!(default_vcl.contains("return (pass);"));
+        assert!(!default_vcl.contains("livewire"));
+        assert!(!default_vcl.contains("page=[0-9]+"));
+        assert!(default_vcl.contains("std.querysort(req.url)"));
+
+        // Custom list escapes dots and translates trailing `*` wildcards.
+        s.varnish_ignore_cookies = vec!["cookie.consent".into(), "_pk_*".into()];
+        let custom_vcl = render_vcl(&s);
+        assert!(custom_vcl.contains(";(cookie\\.consent|_pk_[^=;]*)=[^;]*"));
+
+        // Empty list passes on any Cookie header without stripping.
+        s.varnish_ignore_cookies = Vec::new();
+        let strict_vcl = render_vcl(&s);
+        assert!(strict_vcl.contains("if (req.http.Cookie) {\n        return (pass);\n    }"));
+        assert!(!strict_vcl.contains("set req.http.X-Orbit-App-Cookies"));
     }
 }

@@ -100,6 +100,8 @@ impl Config {
                 varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
                 varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
                 varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
+                varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(
+                ),
                 state: format!("/var/lib/{prefix}/agent"),
                 instance_proxy: opt_str("ORBIT_INSTANCE_PROXY"),
                 instance_project: None,
@@ -551,6 +553,8 @@ mod tests {
                 varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
                 varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
                 varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
+                varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(
+                ),
                 state: state.to_string_lossy().into_owned(),
                 instance_proxy: None,
                 instance_project: None,

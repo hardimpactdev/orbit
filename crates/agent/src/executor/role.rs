@@ -162,6 +162,7 @@ where
             orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
         )?,
         varnish_memory_mb: None,
+        varnish_ignore_cookies: None,
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;

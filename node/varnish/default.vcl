@@ -63,34 +63,27 @@ sub vcl_recv {
         return (pass);
     }
 
-    # Never cache admin, auth, preview, settings, Livewire, or health endpoints.
-    if (req.url ~ "^/(admin|livewire-[^/]+|livewire|previews|settings|login|logout|register|forgot-password|reset-password|two-factor|user|passkeys|up|filament)(/|$|\?)") {
-        return (pass);
-    }
-
     # Never cache requests carrying Authorization credentials.
     if (req.http.Authorization) {
         return (pass);
     }
 
-    # Strip tracking query parameters so shared links hit cache.
+    # Never trust client-supplied internal scratch headers.
+    unset req.http.X-Orbit-App-Cookies;
+
+{{cookie_handling}}
+
+    # Strip tracking query parameters on cookieless cacheable requests so shared links hit cache.
     if (req.url ~ "[?&](utm_[^=&]+|fbclid|gclid|mc_cid|mc_eid)=") {
         set req.url = regsuball(req.url, "&(utm_[^=&]+|fbclid|gclid|mc_cid|mc_eid)=[^&]*", "");
         set req.url = regsuball(req.url, "\?(utm_[^=&]+|fbclid|gclid|mc_cid|mc_eid)=[^&]*&", "?");
         set req.url = regsub(req.url, "\?(utm_[^=&]+|fbclid|gclid|mc_cid|mc_eid)=[^&]*$", "");
     }
 
-    # Allow only clean pagination query parameters; pass any other query string.
+    # Normalize query parameter ordering; each app decides via Cache-Control which queries cache.
     if (req.url ~ "\?") {
         set req.url = std.querysort(req.url);
-        if (req.url !~ "^[^?]+\?page=[0-9]+$") {
-            return (pass);
-        }
     }
-
-    # Cacheable public paths are stateless: drop client cookies before lookup so
-    # stale session cookies do not bypass the cache or leak across visitors.
-    unset req.http.Cookie;
 
     return (hash);
 }
@@ -140,6 +133,7 @@ sub vcl_backend_fetch {
     if (bereq.http.Host) {
         set bereq.http.X-Orbit-Cache-Host = regsub(std.tolower(bereq.http.Host), ":[0-9]+$", "");
     }
+    unset bereq.http.X-Orbit-App-Cookies;
     unset bereq.http.X-Orbit-Internal-Purge;
     unset bereq.http.X-Orbit-Cache-Site;
     unset bereq.http.X-Orbit-Cache-Purge-Token;
@@ -181,8 +175,9 @@ sub vcl_backend_response {
     }
 
     # Do not cache private, Set-Cookie, non-200, or unflagged responses.
+    # Keep hit-for-miss short so random query-string probes expire quickly.
     set beresp.uncacheable = true;
-    set beresp.ttl = 120s;
+    set beresp.ttl = 30s;
     return (deliver);
 }
 

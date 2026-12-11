@@ -48,12 +48,13 @@ pub struct Settings {
     /// (owned by Gateway `RoleSettings`, default 1025 / 8025).
     pub mailpit_smtp_port: u16,
     pub mailpit_ui_port: u16,
-    /// Varnish's loopback HTTP, admin, and Caddy origin ports plus memory cap on an ingress node
-    /// (owned by Gateway `RoleSettings`, defaults 16081 / 16082 / 16083 / 128 MiB).
+    /// Varnish's loopback HTTP, admin, and Caddy origin ports plus memory cap and ignored cookies
+    /// on an ingress node (owned by Gateway `RoleSettings`).
     pub varnish_port: u16,
     pub varnish_admin_port: u16,
     pub varnish_origin_port: u16,
     pub varnish_memory_mb: u32,
+    pub varnish_ignore_cookies: Vec<String>,
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
     pub state: String,
     /// The HTTP proxy every process in an Instance container reaches the internet through
@@ -159,7 +160,7 @@ impl Settings {
         use orbit_proto::role_settings::{
             DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
             DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
-            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT,
+            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
         };
         let mut out = self.clone();
         out.http_port = rs.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
@@ -177,6 +178,10 @@ impl Settings {
             .varnish_origin_port
             .unwrap_or(DEFAULT_VARNISH_ORIGIN_PORT);
         out.varnish_memory_mb = rs.varnish_memory_mb.unwrap_or(DEFAULT_VARNISH_MEMORY_MB);
+        out.varnish_ignore_cookies = rs
+            .varnish_ignore_cookies
+            .clone()
+            .unwrap_or_else(default_varnish_ignore_cookies);
         out.role_settings = Some(rs.clone());
         out
     }
@@ -823,6 +828,7 @@ pub(crate) mod tests {
             varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
             varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
             varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
+            varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(),
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
             instance_project: None,
