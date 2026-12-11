@@ -228,6 +228,40 @@ async fn configure(s: &TestState, host: &dyn Host, projects: Value) -> Operation
         .unwrap()
 }
 
+/// Like [`configure`], but tolerates a brief `409 extension.busy` while a background `schedule_reconcile()`
+/// triggered by a failed-restart `pool.release` finishes holding the node lock. Any other refusal (such as
+/// `ci.place_held`) still fails immediately.
+async fn configure_after_reconcile(
+    s: &TestState,
+    host: &dyn Host,
+    projects: Value,
+) -> OperationFacts {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = call(
+            s,
+            Method::PUT,
+            CONFIGURE,
+            Some(json!({"projects": projects})),
+        )
+        .await;
+        if status == StatusCode::CONFLICT
+            && code(&body) == "extension.busy"
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(!body.to_string().contains(REGISTRATION));
+        let id = serde_json::from_value(body["data"]["id"].clone()).unwrap();
+        return host
+            .wait_operation(id, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+}
+
 async fn listing(s: &TestState) -> Value {
     let (status, body) = call(s, Method::GET, PATH, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -425,7 +459,9 @@ async fn factory_runner_release_frees_the_place_when_the_restart_fails() {
         assert_eq!(pool.claim(&*host, NODE, next).await.unwrap(), Some(1));
         pool.release(&*host, NODE, next).await.unwrap();
         assert_eq!(
-            configure(&s, &*host, json!([])).await.status,
+            configure_after_reconcile(&s, &*host, json!([]))
+                .await
+                .status,
             OperationStatus::Succeeded
         );
         assert_eq!(listing(&s).await, json!({"data": []}));
