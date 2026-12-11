@@ -681,7 +681,14 @@ fn proxy(
     let mut transport = transport(dial, true);
     let mut dial_address = dial.address.clone();
     let server_name = restricted.map(|policy| policy.tls_server_name.as_str());
-    let headers = if let Some(name) = server_name.or_else(|| dial.production_host()) {
+    let mut request = HeaderOperations {
+        set: BTreeMap::new(),
+        delete: vec![
+            orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
+            "X-Orbit-Forwarded-Proto".into(),
+        ],
+    };
+    if let Some(name) = server_name.or_else(|| dial.production_host()) {
         if restricted.is_none()
             && let Some(member) = cluster_upstream(state, name)
         {
@@ -694,21 +701,16 @@ fn proxy(
                 pem_files: vec![authority.root.certificate.clone()],
             }),
         });
-        let mut request = HeaderOperations {
-            set: BTreeMap::from([("Host".into(), vec![name.into()])]),
-            delete: Vec::new(),
-        };
+        request.set.insert("Host".into(), vec![name.into()]);
         if restricted.is_some() {
             // The stack's proxy sees this node as its peer. Carry the visitor IP resolved here.
             request
                 .set
                 .insert("X-Plausible-IP".into(), vec![CLIENT_IP.into()]);
-            request.delete = ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            request
+                .delete
+                .extend(["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"].map(str::to_owned));
         }
-        Some(ProxyHeaders { request })
     } else if site.publication == Publication::Private && dial.is_tls_ip() {
         // Private HTTPS proxy to an IP literal (e.g. a WireGuard peer) uses the Route's domain
         // as Host and TLS SNI while validating against the host's trusted root store.
@@ -716,20 +718,13 @@ fn proxy(
             server_name: Some(site.domain.clone()),
             ca: None,
         });
-        Some(ProxyHeaders {
-            request: HeaderOperations {
-                set: BTreeMap::from([("Host".into(), vec![site.domain.clone()])]),
-                delete: Vec::new(),
-            },
-        })
-    } else {
-        None
-    };
+        request.set.insert("Host".into(), vec![site.domain.clone()]);
+    }
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream { dial: dial_address }],
         transport: Some(transport),
         flush_interval: Some(-1),
-        headers,
+        headers: Some(ProxyHeaders { request }),
         ..ReverseProxy::default()
     }))
 }

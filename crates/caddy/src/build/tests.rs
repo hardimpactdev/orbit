@@ -217,7 +217,10 @@ fn restricted_proxy_passes_caddys_client_ip_to_plausible() {
         proxy["headers"]["request"],
         json!({
             "set": {"Host": ["analytics.orbit"], "X-Plausible-IP": ["{http.vars.client_ip}"]},
-            "delete": ["CF-Connecting-IP", "B-Forwarded-For", "Forwarded"],
+            "delete": [
+                "X-Orbit-Forwarded-Peer", "X-Orbit-Forwarded-Proto",
+                "CF-Connecting-IP", "B-Forwarded-For", "Forwarded",
+            ],
         })
     );
 }
@@ -447,9 +450,11 @@ fn a_protected_private_proxy_checks_the_original_peer_before_proxying() {
         json!([2])
     );
     assert_eq!(check["upstreams"][0]["dial"], "10.44.0.7:8080");
+    let proxy = &routes[1]["handle"][0];
+    assert_eq!(proxy["upstreams"][0]["dial"], "127.0.0.1:13000");
     assert_eq!(
-        routes[1]["handle"][0]["upstreams"][0]["dial"],
-        "127.0.0.1:13000"
+        proxy["headers"]["request"]["delete"],
+        json!(["X-Orbit-Forwarded-Peer", "X-Orbit-Forwarded-Proto"])
     );
 }
 
