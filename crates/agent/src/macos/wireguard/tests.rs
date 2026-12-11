@@ -15,9 +15,9 @@ use super::utun::ChannelTun;
 use super::*;
 
 /// The test ends of the channel devices the mock opener hands out, kept so the engines keep running.
-type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)>>>;
+pub(crate) type Ends = Arc<Mutex<Vec<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>)>>>;
 
-fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManager, Ends) {
+pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManager, Ends) {
     let ends: Ends = Arc::default();
     let opener_ends = Arc::clone(&ends);
     let backend = Backend {
@@ -293,6 +293,165 @@ fn never_stores_or_runs_an_unsafe_config() {
         wg.connect("../home").unwrap_err(),
         "unknown network: ../home"
     );
+}
+
+#[test]
+fn full_tunnel_ipv6_uses_scoped_gateway_and_skips_connected_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet {
+        gateway_v6: Some("fe80::1%en0".into()),
+        ..MockSysNet::default()
+    });
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    let text = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = fd44::6/64\nDNS = fd44::1, orbit\nMTU = 1380\n\
+         [Peer]\nPublicKey = {KEY_B}\nAllowedIPs = fd44::/64, ::/0\nEndpoint = [2001:db8::7]:51820\n"
+    );
+    wg.import("v6", Some("IPv6"), &text).unwrap();
+    wg.connect("v6").unwrap();
+
+    let up = sys.commands();
+    assert_eq!(
+        up,
+        [
+            "/usr/sbin/scutil <<list State:/Network/Service/orbit-wg-[^/]+/DNS;quit;",
+            "/sbin/route -n get -inet6 default",
+            "/sbin/ifconfig utun40 inet6 fd44::6/64 alias",
+            "/sbin/ifconfig utun40 mtu 1380",
+            "/sbin/ifconfig utun40 up",
+            "/sbin/route -q -n add -inet6 -host 2001:db8::7 fe80::1%en0",
+            "/sbin/route -q -n add -inet6 ::/1 -interface utun40",
+            "/sbin/route -q -n add -inet6 8000::/1 -interface utun40",
+            "/usr/sbin/scutil <<d.init;d.add ServerAddresses * fd44::1;d.add SearchDomains * orbit;\
+             d.add SupplementalMatchDomains * orbit;set State:/Network/Service/orbit-wg-utun40/DNS;quit;",
+        ]
+    );
+
+    wg.disconnect().unwrap();
+    assert_eq!(
+        &sys.commands()[up.len()..],
+        [
+            "/usr/sbin/scutil <<remove State:/Network/Service/orbit-wg-utun40/DNS;quit;",
+            "/sbin/route -q -n delete -inet6 8000::/1 -interface utun40",
+            "/sbin/route -q -n delete -inet6 ::/1 -interface utun40",
+            "/sbin/route -q -n delete -inet6 -host 2001:db8::7 fe80::1%en0",
+        ]
+    );
+}
+
+#[test]
+fn disconnect_holds_lock_across_stop_and_active_file_removal_against_concurrent_connect() {
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct GateSysNet {
+        inner: Arc<MockSysNet>,
+        paused_once: AtomicBool,
+        in_teardown: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl SysNet for GateSysNet {
+        fn run(&self, cmd: &sysnet::SysCommand) -> Result<String, String> {
+            let stdin = cmd.stdin.as_deref().unwrap_or_default();
+            if stdin.starts_with("remove State:/Network/Service/orbit-wg-utun40/DNS")
+                && !self.paused_once.swap(true, Ordering::SeqCst)
+            {
+                {
+                    let mut entered = self.in_teardown.0.lock().unwrap();
+                    *entered = true;
+                    self.in_teardown.1.notify_all();
+                }
+                let mut go = self.release.0.lock().unwrap();
+                while !*go {
+                    go = self.release.1.wait(go).unwrap();
+                }
+            }
+            self.inner.run(cmd)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let inner = Arc::new(MockSysNet::default());
+    let gate = Arc::new(GateSysNet {
+        inner: Arc::clone(&inner),
+        paused_once: AtomicBool::new(false),
+        in_teardown: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    });
+    let ends: Ends = Arc::default();
+    let opener_ends = Arc::clone(&ends);
+    let backend = Backend {
+        sys: Arc::clone(&gate) as Arc<dyn SysNet>,
+        open_tun: Arc::new(move || {
+            let (in_tx, in_rx) = mpsc::channel(16);
+            let (out_tx, out_rx) = mpsc::channel(16);
+            let mut ends = opener_ends.lock().unwrap();
+            let name = format!("utun{}", 40 + ends.len());
+            ends.push((in_tx, out_rx));
+            Ok(OpenedTun::Channel(
+                name,
+                ChannelTun {
+                    inbound: in_rx,
+                    outbound: out_tx,
+                },
+            ))
+        }),
+    };
+    let wg = WireGuardManager::with_backend(dir.path(), backend);
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.import("work", None, &network("10.44.0.7")).unwrap();
+    wg.connect("home").unwrap();
+
+    // Start disconnect; it will pause inside `stop()` while holding `self.lock()`.
+    let wg_disc = wg.clone();
+    let disc_thread = std::thread::spawn(move || wg_disc.disconnect());
+    {
+        let mut entered = gate.in_teardown.0.lock().unwrap();
+        while !*entered {
+            entered = gate.in_teardown.1.wait(entered).unwrap();
+        }
+    }
+
+    // Launch a concurrent `connect("work")` while `disconnect()` is mid-teardown.
+    let wg_conn = wg.clone();
+    let conn_started = Arc::new(AtomicBool::new(false));
+    let conn_started_bg = Arc::clone(&conn_started);
+    let conn_thread = std::thread::spawn(move || {
+        conn_started_bg.store(true, Ordering::SeqCst);
+        wg_conn.connect("work")
+    });
+    wait_for(|| conn_started.load(Ordering::SeqCst));
+    // Give `connect("work")` time to block on `self.lock()`.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !inner.commands().iter().any(|c| c.contains("utun41")),
+        "connect must block until disconnect finishes stop() and active_file removal"
+    );
+
+    // Let `disconnect()` finish.
+    {
+        let mut go = gate.release.0.lock().unwrap();
+        *go = true;
+        gate.release.1.notify_all();
+    }
+    disc_thread.join().unwrap().unwrap();
+    conn_thread.join().unwrap().unwrap();
+
+    // `work` must still be active and running; `disconnect()` must NOT have removed `work`'s active file.
+    assert_eq!(wg.active_id().as_deref(), Some("work"));
+    assert_eq!(wg.interface().as_deref(), Some("utun41"));
+    let cmds = inner.commands();
+    let home_down = cmds
+        .iter()
+        .position(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS"))
+        .unwrap();
+    let work_up = cmds
+        .iter()
+        .position(|c| c.contains("utun41 inet 10.44.0.7/32"))
+        .unwrap();
+    assert!(home_down < work_up, "{cmds:?}");
 }
 
 // --- The real data plane over loopback ---------------------------------------------------------------------------

@@ -17,7 +17,9 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::state::STATE_INTERVAL_SECS;
 use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc, subject};
+use tokio::net::UnixListener;
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
 
@@ -55,6 +57,10 @@ pub fn main() -> anyhow::Result<std::process::ExitCode> {
 }
 
 async fn run() -> anyhow::Result<()> {
+    // Install one process-wide SIGTERM/SIGINT watcher at the very start of startup so a signal
+    // arriving during restore, enrollment, or NATS connect is never missed.
+    let shutdown = install_shutdown_token();
+
     let state_dir = std::env::var("ORBIT_STATE_DIR")
         .ok()
         .filter(|s| !s.is_empty())
@@ -89,42 +95,98 @@ async fn run() -> anyhow::Result<()> {
 
     let started_at: DateTime<Utc> = Utc::now();
     let wg = wireguard::WireGuardManager::new(&state_dir);
-    if host::is_root() {
+    run_daemon(
+        state_dir,
+        socket_path,
+        saved,
+        started_at,
+        wg,
+        host::is_root(),
+        shutdown,
+    )
+    .await
+}
+
+async fn run_daemon(
+    state_dir: String,
+    socket_path: PathBuf,
+    saved: config::SavedConfig,
+    started_at: DateTime<Utc>,
+    wg: wireguard::WireGuardManager,
+    restore_tunnel: bool,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    // Bind and lock the single-instance IPC socket BEFORE restoring WireGuard so a second
+    // accidental daemon never wipes the running daemon's DNS keys before failing on the lock.
+    let (listener, _ipc_lock) = ipc::bind(&socket_path)?.into_parts();
+
+    if restore_tunnel && !shutdown.is_cancelled() {
         let restore = wg.clone();
         tokio::task::spawn_blocking(move || restore.restore_active())
             .await
             .context("restore the active WireGuard tunnel")?;
     }
 
-    let outcome = serve(state_dir, socket_path, saved, started_at, wg.clone()).await;
-    // Every way out takes the tunnel down, so no route or DNS key outlives the daemon. The active network stays
-    // recorded and comes back on the next start.
+    let outcome = if shutdown.is_cancelled() {
+        Ok(())
+    } else {
+        serve(state_dir, listener, saved, started_at, wg.clone(), shutdown).await
+    };
+    // Every way out takes the tunnel down while `_ipc_lock` is still held, so no route or DNS key
+    // outlives the daemon and no second instance races teardown. The active network stays recorded
+    // and comes back on the next start.
     let _ = tokio::task::spawn_blocking(move || wg.shutdown()).await;
     outcome
 }
 
-/// Resolves on SIGINT, or on SIGTERM, which launchd sends to stop the daemon.
-async fn stop_signal() {
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(term) => term,
-        Err(err) => {
-            tracing::warn!(%err, "could not watch SIGTERM");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
+/// Registers SIGTERM (sent by launchd) and SIGINT synchronously and cancels the returned token
+/// when either signal arrives.
+fn install_shutdown_token() -> CancellationToken {
+    let token = CancellationToken::new();
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        match (sigterm, sigint) {
+            (Ok(mut term), Ok(mut int)) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }
+            (Ok(mut term), Err(err)) => {
+                tracing::warn!(%err, "could not watch SIGINT");
+                let _ = term.recv().await;
+            }
+            (Err(err), Ok(mut int)) => {
+                tracing::warn!(%err, "could not watch SIGTERM");
+                let _ = int.recv().await;
+            }
+            (Err(term_err), Err(int_err)) => {
+                tracing::warn!(%term_err, %int_err, "could not watch SIGTERM or SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+        cancel.cancel();
+    });
+    token
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 async fn serve(
     state_dir: String,
-    socket_path: PathBuf,
+    listener: UnixListener,
     saved: config::SavedConfig,
     started_at: DateTime<Utc>,
     wg: wireguard::WireGuardManager,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
@@ -144,16 +206,14 @@ async fn serve(
         wireguard: wg,
         enroll_tx,
     });
-    // Bind before anything else depends on the socket: a socket that cannot be locked down stops the daemon.
-    let listener = ipc::bind(&socket_path)?;
-    tokio::spawn({
+    let _ipc_task = AbortOnDrop(tokio::spawn({
         let s = ipc_state.clone();
         async move {
-            if let Err(err) = ipc::serve(listener, s).await {
+            if let Err(err) = ipc::serve_listener(listener, s).await {
                 tracing::error!(%err, "local IPC stopped");
             }
         }
-    });
+    }));
 
     // Wait for enrollment over local IPC (or immediate if already enrolled on disk).
     let enrolled = loop {
@@ -170,7 +230,7 @@ async fn serve(
                     return Ok(());
                 }
             }
-            () = stop_signal() => {
+            () = shutdown.cancelled() => {
                 tracing::info!("shutting down");
                 return Ok(());
             }
@@ -194,7 +254,7 @@ async fn serve(
 
     let flag = nats_connected.clone();
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    let client = async_nats::ConnectOptions::with_nkey(seed)
+    let connect = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&node))
         .name(format!("orbit-agent-{node}"))
         .retry_on_initial_connect()
@@ -210,9 +270,14 @@ async fn serve(
                 }
             }
         })
-        .connect(&nats_url)
-        .await
-        .with_context(|| format!("connect to NATS at {nats_url}"))?;
+        .connect(&nats_url);
+    let client = tokio::select! {
+        res = connect => res.with_context(|| format!("connect to NATS at {nats_url}"))?,
+        () = shutdown.cancelled() => {
+            tracing::info!("shutting down");
+            return Ok(());
+        }
+    };
     nats_connected.store(
         client.connection_state() == async_nats::connection::State::Connected,
         Ordering::Relaxed,
@@ -229,7 +294,7 @@ async fn serve(
     let js = async_nats::jetstream::new(client.clone());
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
-    let shutdown = Arc::new(Notify::new());
+    let node_removed = Arc::new(Notify::new());
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
@@ -237,7 +302,7 @@ async fn serve(
         started_at,
     });
 
-    let presence_loop = tokio::spawn({
+    let mut presence_loop = tokio::spawn({
         let js = js.clone();
         let node = node.clone();
         let seal_public = seal_public.clone();
@@ -264,7 +329,7 @@ async fn serve(
         }
     });
 
-    let state_loop = tokio::spawn({
+    let mut state_loop = tokio::spawn({
         let js = js.clone();
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
@@ -290,7 +355,7 @@ async fn serve(
         }
     });
 
-    let _rpc_loop = tokio::spawn({
+    let _rpc_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
@@ -312,15 +377,15 @@ async fn serve(
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
-    });
+    }));
 
-    let _orders_loop = tokio::spawn({
+    let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix;
         let seal = Arc::clone(&seal);
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
-        let shutdown = Arc::clone(&shutdown);
+        let node_removed = Arc::clone(&node_removed);
         let in_flight = nats::InFlight::default();
         async move {
             loop {
@@ -330,7 +395,7 @@ async fn serve(
                     Arc::clone(&seal),
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
-                    Arc::clone(&shutdown),
+                    Arc::clone(&node_removed),
                     in_flight.clone(),
                 )
                 .await
@@ -340,14 +405,16 @@ async fn serve(
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
-    });
+    }));
 
     tokio::select! {
-        _ = presence_loop => {}
-        _ = state_loop => {}
-        _ = shutdown.notified() => tracing::info!("node removed; shutting down"),
-        () = stop_signal() => tracing::info!("shutting down"),
+        _ = &mut presence_loop => {}
+        _ = &mut state_loop => {}
+        _ = node_removed.notified() => tracing::info!("node removed; shutting down"),
+        () = shutdown.cancelled() => tracing::info!("shutting down"),
     }
+    presence_loop.abort();
+    state_loop.abort();
     Ok(())
 }
 
@@ -752,5 +819,115 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
         assert!(host::valid_cargo_package("cargo-deny"));
         assert!(!host::valid_cargo_package("1bad"));
         assert!(!host::valid_cargo_package("bad/crate"));
+    }
+
+    #[tokio::test]
+    async fn second_daemon_fails_ipc_bind_before_restoring_wireguard_or_wiping_dns() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("agent.sock");
+        let _first = ipc::bind(&socket).unwrap();
+
+        let (wg, sys, _ends) = wireguard::WireGuardManager::mock_for_test(dir.path());
+        wg.import(
+            "home",
+            Some("Home"),
+            "[Interface]\nPrivateKey = +NPQcuzZ3QCwQS9EmrPeLMNElFiWqoMU/kOXySjukKw=\nAddress = 10.44.0.6/32\nDNS = 10.44.0.1\n\
+             [Peer]\nPublicKey = DII9OX2SIjj1FA1UTRN2OpoLMojiAwyTZDbbM5K6FGQ=\nAllowedIPs = 10.44.0.0/16\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+
+        let err = run_daemon(
+            dir.path().to_string_lossy().into_owned(),
+            socket,
+            config::SavedConfig::default(),
+            Utc::now(),
+            wg.clone(),
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        assert!(
+            sys.commands().is_empty(),
+            "second daemon must not run restore_active or touch DNS before failing ipc::bind: {:?}",
+            sys.commands()
+        );
+        assert_eq!(wg.interface(), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_token_cancels_nats_connect_and_tears_down_wireguard_cleanly() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let state_dir = dir.path().to_string_lossy().into_owned();
+        let socket = dir.path().join("agent.sock");
+
+        // Grab an unused local TCP port so `retry_on_initial_connect()` blocks waiting for NATS.
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        config::write_nats_seed(&state_dir, &seed).unwrap();
+        let saved = config::SavedConfig {
+            node: Some("mac-test".into()),
+            nats_url: Some(format!("nats://127.0.0.1:{port}")),
+            subject_prefix: Some("orbit".into()),
+            primary_user: Some("daemon".into()),
+            auto_maintain: false,
+        };
+        config::save(&state_dir, &saved).unwrap();
+
+        let (wg, sys, _ends) = wireguard::WireGuardManager::mock_for_test(dir.path());
+        wg.import(
+            "home",
+            Some("Home"),
+            "[Interface]\nPrivateKey = +NPQcuzZ3QCwQS9EmrPeLMNElFiWqoMU/kOXySjukKw=\nAddress = 10.44.0.6/32\nDNS = 10.44.0.1\n\
+             [Peer]\nPublicKey = DII9OX2SIjj1FA1UTRN2OpoLMojiAwyTZDbbM5K6FGQ=\nAllowedIPs = 10.44.0.0/16\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("wireguard/active"), "home").unwrap();
+
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_daemon(
+            state_dir,
+            socket,
+            saved,
+            Utc::now(),
+            wg.clone(),
+            true,
+            shutdown.clone(),
+        ));
+
+        // Wait until restore_active has brought the tunnel up and serve() is retrying NATS connect.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while wg.interface().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("tunnel restored");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("daemon exits promptly on shutdown during NATS connect")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(wg.interface(), None, "tunnel torn down on shutdown");
+        assert_eq!(
+            wg.active_id().as_deref(),
+            Some("home"),
+            "active network stays recorded for next boot"
+        );
+        assert!(
+            sys.commands()
+                .iter()
+                .any(|c| c.contains("remove State:/Network/Service/orbit-wg-utun40/DNS")),
+            "DNS key removed during shutdown: {:?}",
+            sys.commands()
+        );
     }
 }

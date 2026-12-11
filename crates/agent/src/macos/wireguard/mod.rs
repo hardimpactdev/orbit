@@ -164,6 +164,15 @@ impl WireGuardManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(
+        state_dir: impl AsRef<Path>,
+    ) -> (Self, Arc<sysnet::tests::MockSysNet>, tests::Ends) {
+        let sys = Arc::new(sysnet::tests::MockSysNet::default());
+        let (wg, ends) = tests::mock_manager(state_dir.as_ref(), Arc::clone(&sys));
+        (wg, sys, ends)
+    }
+
     fn active_file(&self) -> PathBuf {
         self.dir.join("active")
     }
@@ -265,14 +274,13 @@ impl WireGuardManager {
     /// Brings network `id` up, replacing any running tunnel. Connecting the running network again restarts it.
     pub fn connect(&self, id: &str) -> Result<(), String> {
         let cfg = self.checked_conf(id)?;
-        if let Some(prev) = self.active_id()
-            && prev != id
-        {
-            let _ = self.disconnect();
-        }
         let mut slot = self.lock();
+        let switching = self.active_id().as_deref().is_some_and(|prev| prev != id);
         if let Some(mut old) = slot.take() {
             old.stop();
+        }
+        if switching {
+            let _ = fs::remove_file(self.active_file());
         }
         let tunnel = self.start(id, &cfg)?;
         if let Err(e) = orbit_atomic_file::publish_file(&self.active_file(), id.as_bytes(), 0o600) {
@@ -313,7 +321,7 @@ impl WireGuardManager {
 
         let endpoint_ips: Vec<Option<IpAddr>> =
             endpoints.iter().map(|e| e.map(|a| a.ip())).collect();
-        let bypass: Vec<(IpAddr, IpAddr)> = sysnet::captured_endpoints(cfg, &endpoint_ips)
+        let bypass: Vec<(IpAddr, String)> = sysnet::captured_endpoints(cfg, &endpoint_ips)
             .into_iter()
             .filter_map(|ip| sysnet::default_gateway(sys.as_ref(), ip).map(|gw| (ip, gw)))
             .collect();
@@ -349,8 +357,10 @@ impl WireGuardManager {
 
     /// Takes the tunnel down and forgets the active network.
     pub fn disconnect(&self) -> Result<(), String> {
-        let running = self.lock().take();
-        drop(running);
+        let mut slot = self.lock();
+        if let Some(mut running) = slot.take() {
+            running.stop();
+        }
         match fs::remove_file(self.active_file()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -360,9 +370,10 @@ impl WireGuardManager {
 
     /// Takes the tunnel down when the daemon stops, and keeps the active network so the next start restores it.
     pub fn shutdown(&self) {
-        let running = self.lock().take();
-        if let Some(tunnel) = running {
+        let mut slot = self.lock();
+        if let Some(mut tunnel) = slot.take() {
             tracing::info!(id = %tunnel.id, interface = %tunnel.ifname, "stopping WireGuard tunnel");
+            tunnel.stop();
         }
     }
 
