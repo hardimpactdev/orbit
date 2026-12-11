@@ -132,6 +132,66 @@ const STAGE_DEVICE: &str = "workspace-stage";
 /// Incus disk device name mounting `workspace-<id>-<sha12>` at `/srv/workspace` on web releases.
 const WORKSPACE_DEVICE: &str = "workspace";
 
+/// Returns `true` when `split_web_deploy` is a JetStream redelivery of the same operation whose
+/// switchover already committed `commit` on this web node.
+fn is_web_post_switch_redelivery(
+    action: SplitWebAction,
+    operation: &str,
+    commit: &str,
+    expected_live: Option<&str>,
+    inventory: &Inventory,
+    live_link: Option<&str>,
+    candidate_operation: Option<&str>,
+) -> bool {
+    let switched = inventory.live.as_deref() == Some(commit) || live_link == Some(short(commit));
+    if !switched {
+        return false;
+    }
+    match action {
+        SplitWebAction::Deploy => {
+            let inventory_matches = inventory.live.as_deref() == expected_live
+                || (inventory.live.as_deref() == Some(commit)
+                    && inventory.old.as_deref() == expected_live);
+            inventory_matches && candidate_operation == Some(operation)
+        }
+        SplitWebAction::Rollback => {
+            let post_inventory = inventory.live.as_deref() == Some(commit)
+                && inventory.old.as_deref() == expected_live;
+            let pre_inventory = live_link == Some(short(commit))
+                && inventory.live.as_deref() == expected_live
+                && inventory.old.as_deref() == Some(commit);
+            post_inventory || pre_inventory
+        }
+    }
+}
+
+/// Resolves `(previous, previous_old)` for `ActivateCandidate` so redelivery after
+/// `inventory.json` already names `commit` as live remains idempotent and never discards the
+/// retained `old` release.
+fn activate_candidate_targets(
+    inventory: &Inventory,
+    commit: &str,
+    requested_previous: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if inventory.live.as_deref() == Some(commit) {
+        let previous = requested_previous
+            .filter(|prev| *prev != commit)
+            .map(str::to_owned)
+            .or_else(|| inventory.old.clone().filter(|old| old != commit));
+        (previous, None)
+    } else {
+        let previous = requested_previous
+            .map(str::to_owned)
+            .or_else(|| inventory.live.clone())
+            .filter(|prev| prev != commit);
+        let previous_old = inventory
+            .old
+            .clone()
+            .filter(|old| old != commit && Some(old) != previous.as_ref());
+        (previous, previous_old)
+    }
+}
+
 /// Persistent staging custom volume holding stripped web workspace snapshots for Instance `id`.
 pub(super) fn staging_volume_name(id: u64) -> String {
     format!("workspace-stage-{id}")
@@ -947,35 +1007,57 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
     let inventory = node.inventory()?;
-    if node.live_link()?.as_deref() != p.expected_live.as_deref().map(short)
-        || inventory.live != p.expected_live
-    {
-        return Err(ActionError::coded(
-            "deployment.selection_invalid",
-            "admitted live differs from the web release inventory",
-        ));
-    }
-    match p.action {
-        SplitWebAction::Deploy
-            if [&inventory.live, &inventory.old].contains(&&Some(p.commit.clone())) =>
-        {
-            return Err(ActionError::coded(
-                "deployment.selection_invalid",
-                "the commit is already retained as live or old: deploy another commit, or roll back to old",
-            ));
-        }
-        SplitWebAction::Rollback if inventory.old.as_deref() != Some(p.commit.as_str()) => {
-            return Err(ActionError::coded(
-                "rollback.release_not_retained",
-                "the selected release is not old",
-            ));
-        }
-        _ => {}
-    }
-
+    let live_link = node.live_link()?;
     let pool = instances::pool(node.s(), FLAVOR);
     let candidate_name = node.name(&p.commit);
     let workspace_vol = workspace_volume_name(p.instance_id, &p.commit);
+
+    let candidate_operation = if inventory.live.as_deref() == Some(p.commit.as_str())
+        || live_link.as_deref() == Some(short(&p.commit))
+    {
+        incus::instance(node.project_name(), &candidate_name)?
+            .and_then(|c| c.config.get(&format!("{KEY}operation")).cloned())
+    } else {
+        None
+    };
+    let already_switched = is_web_post_switch_redelivery(
+        p.action,
+        &p.operation,
+        &p.commit,
+        p.expected_live.as_deref(),
+        &inventory,
+        live_link.as_deref(),
+        candidate_operation.as_deref(),
+    );
+
+    if !already_switched {
+        if live_link.as_deref() != p.expected_live.as_deref().map(short)
+            || inventory.live != p.expected_live
+        {
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "admitted live differs from the web release inventory",
+            ));
+        }
+        match p.action {
+            SplitWebAction::Deploy
+                if [&inventory.live, &inventory.old].contains(&&Some(p.commit.clone())) =>
+            {
+                return Err(ActionError::coded(
+                    "deployment.selection_invalid",
+                    "the commit is already retained as live or old: deploy another commit, or roll back to old",
+                ));
+            }
+            SplitWebAction::Rollback if inventory.old.as_deref() != Some(p.commit.as_str()) => {
+                return Err(ActionError::coded(
+                    "rollback.release_not_retained",
+                    "the selected release is not old",
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let artifact = match p.action {
         SplitWebAction::Deploy => p
             .artifact
@@ -988,9 +1070,22 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
             .unwrap_or_else(|| format!("sha256:{}", p.commit)),
     };
 
-    // Materialize or wake candidate web container and verify local readiness.
-    let prepare_res: Result<String, ActionError> = (|| {
-        match p.action {
+    let previous = p.expected_live.clone();
+    let previous_old = if already_switched && inventory.live.as_deref() == Some(p.commit.as_str()) {
+        None
+    } else {
+        inventory.old.clone()
+    };
+
+    let ip = if already_switched {
+        // JetStream redelivery after switchover: ensure the switched web release is awake and
+        // enabled, skip materialize/switch, and finish post-switch steps idempotently.
+        node.resume(&p.commit)?;
+        node.enable(&p.commit, &[])?;
+        node.address(&p.commit)?
+    } else {
+        // Materialize or wake candidate web container and verify local readiness.
+        let prepare_res: Result<String, ActionError> = (|| match p.action {
             SplitWebAction::Deploy => {
                 let staging_volume = p
                     .staging_volume
@@ -1138,76 +1233,81 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
                     Ok(Outcome::Done(ip))
                 })
             }
-        }
-    })();
+        })();
 
-    let ip = match prepare_res {
-        Ok(ip) => ip,
-        Err(err) => {
+        let ip = match prepare_res {
+            Ok(ip) => ip,
+            Err(err) => {
+                match p.action {
+                    SplitWebAction::Deploy => {
+                        let _ = delete_container(None, node.project_name(), &candidate_name);
+                        let _ = delete_workspace_volume(node.project_name(), &pool, &workspace_vol);
+                    }
+                    SplitWebAction::Rollback => {
+                        let _ = node.stop_web(&p.commit);
+                        let _ = node.retire(&p.commit);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        // Switchover: Caddy upstream + live symlink + enable FrankenPHP + public HTTPS /up x3.
+        let saved_upstream = node.upstream()?;
+        let upstream = node.dial_to(&ip);
+
+        let switch_res: Result<(), ActionError> = (|| {
+            phases.run("switch", || {
+                node.route_switch(Some(&upstream), Some(&p.commit))?;
+                node.enable(&p.commit, &[])?;
+                Ok(Outcome::Done(()))
+            })?;
+            phases.run("public_ready", || {
+                let port = node.s().effective().https_port;
+                let ca = node.fleet_root(&p.routes);
+                probe_public_rounds(
+                    &orbit_host::NodeSystem::new(),
+                    &p.routes,
+                    port,
+                    &p.health_path,
+                    ca.as_deref(),
+                    3,
+                    Duration::from_secs(60),
+                )?;
+                Ok(Outcome::Done(()))
+            })
+        })();
+
+        if let Err(err) = switch_res {
+            // Reverse Caddy + live symlink back to previous live and clean up failed candidate.
+            if let Some(prev) = &previous {
+                let _ = node.thaw_if_frozen(prev);
+            }
+            let restore_err = node
+                .route_switch(saved_upstream.as_deref(), previous.as_deref())
+                .err();
+            let _ = node.disable_web(&p.commit);
+            let _ = node.set_autostart(&p.commit, false);
+            let _ = node.stop_web(&p.commit);
             match p.action {
                 SplitWebAction::Deploy => {
                     let _ = delete_container(None, node.project_name(), &candidate_name);
                     let _ = delete_workspace_volume(node.project_name(), &pool, &workspace_vol);
                 }
                 SplitWebAction::Rollback => {
-                    let _ = node.stop_web(&p.commit);
                     let _ = node.retire(&p.commit);
                 }
             }
-            return Err(err);
+            return Err(match restore_err {
+                Some(r) => {
+                    err.map_message(|text| format!("{text}; restoring previous failed: {r}"))
+                }
+                None => err,
+            });
         }
+
+        ip
     };
-
-    // Switchover: Caddy upstream + live symlink + enable FrankenPHP + public HTTPS /up x3.
-    let saved_upstream = node.upstream()?;
-    let previous = inventory.live.clone();
-    let previous_old = inventory.old.clone();
-    let upstream = node.dial_to(&ip);
-
-    let switch_res: Result<(), ActionError> = (|| {
-        phases.run("switch", || {
-            node.route_switch(Some(&upstream), Some(&p.commit))?;
-            node.enable(&p.commit, &[])?;
-            Ok(Outcome::Done(()))
-        })?;
-        phases.run("public_ready", || {
-            let port = node.s().effective().https_port;
-            let ca = node.fleet_root(&p.routes);
-            probe_public_rounds(
-                &orbit_host::NodeSystem::new(),
-                &p.routes,
-                port,
-                &p.health_path,
-                ca.as_deref(),
-                3,
-                Duration::from_secs(60),
-            )?;
-            Ok(Outcome::Done(()))
-        })
-    })();
-
-    if let Err(err) = switch_res {
-        // Reverse Caddy + live symlink back to previous live and clean up failed candidate.
-        let restore_err = node
-            .route_switch(saved_upstream.as_deref(), previous.as_deref())
-            .err();
-        let _ = node.disable_web(&p.commit);
-        let _ = node.set_autostart(&p.commit, false);
-        let _ = node.stop_web(&p.commit);
-        match p.action {
-            SplitWebAction::Deploy => {
-                let _ = delete_container(None, node.project_name(), &candidate_name);
-                let _ = delete_workspace_volume(node.project_name(), &pool, &workspace_vol);
-            }
-            SplitWebAction::Rollback => {
-                let _ = node.retire(&p.commit);
-            }
-        }
-        return Err(match restore_err {
-            Some(r) => err.map_message(|text| format!("{text}; restoring previous failed: {r}")),
-            None => err,
-        });
-    }
 
     // Verified: record inventory & release metadata, drain/retire previous web, run after_steps, discard old-before.
     let build_bytes = match p.action {
@@ -1225,15 +1325,23 @@ pub fn split_web_deploy(ctx: &Context, params: &Value) -> Result<Value, ActionEr
             exposed_services: Vec::new(),
         },
     )?;
-    node.save_inventory(&Inventory {
+    let target_inventory = Inventory {
         live: Some(p.commit.clone()),
         old: previous.clone(),
-    })?;
+    };
+    if inventory != target_inventory {
+        node.save_inventory(&target_inventory)?;
+    }
 
-    if let Some(prev) = &previous {
+    if let Some(prev) = &previous
+        && prev != &p.commit
+    {
         phases.run("retire_previous", || {
-            node.stop_web(prev)?;
-            node.retire(prev)?;
+            if !node.parked(prev)? {
+                node.thaw_if_frozen(prev)?;
+                node.stop_web(prev)?;
+                node.retire(prev)?;
+            }
             Ok(Outcome::Done(()))
         })?;
     }
@@ -1311,6 +1419,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 .record(&prev)?
                 .map(|r| r.exposed_services)
                 .unwrap_or_default();
+            node.thaw_if_frozen(&prev)?;
             let previous_work = if node.running(&prev)? {
                 let work = node.capture_work(&prev)?;
                 let to_stop = non_exposed_units(&work, &prev_exposed);
@@ -1350,6 +1459,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                     .record(&current_live)?
                     .map(|r| r.exposed_services)
                     .unwrap_or_default();
+                node.thaw_if_frozen(&current_live)?;
                 if node.running(&current_live)? {
                     let work = node.capture_work(&current_live)?;
                     let to_stop = non_exposed_units(&work, &live_exposed);
@@ -1387,6 +1497,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 p.exposed_services.clone()
             };
 
+            node.resume(&p.commit)?;
             let active_units: Vec<String> = units
                 .iter()
                 .filter(|u| u.running)
@@ -1401,12 +1512,25 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             }
             node.set_autostart(&p.commit, true)?;
 
-            let previous = p.previous.clone().or(inventory.live.clone());
-            let previous_old = inventory.old.clone();
-            node.save_inventory(&Inventory {
+            let (previous, previous_old) =
+                activate_candidate_targets(&inventory, &p.commit, p.previous.as_deref());
+
+            // Discard any superseded `previous_old` before updating `inventory.json` so a
+            // redelivery after a `retire(prev)` failure cannot lose track of it.
+            if let Some(discard_sha) = &previous_old
+                && discard_sha != &p.commit
+                && Some(discard_sha) != previous.as_ref()
+            {
+                node.discard(discard_sha)?;
+            }
+
+            let target_inventory = Inventory {
                 live: Some(p.commit.clone()),
                 old: previous.clone(),
-            })?;
+            };
+            if inventory != target_inventory {
+                node.save_inventory(&target_inventory)?;
+            }
             node.set_live_link(Some(&p.commit))?;
 
             if let Some(prev) = &previous
@@ -1416,23 +1540,20 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                     .record(prev)?
                     .map(|r| r.exposed_services)
                     .unwrap_or_default();
-                if node.running(prev)? {
-                    let remaining = node.capture_work(prev)?;
-                    let all_names: Vec<String> = remaining.into_iter().map(|u| u.name).collect();
-                    if !all_names.is_empty() {
-                        node.stop_work(prev, &all_names)?;
+                if !node.parked(prev)? {
+                    node.thaw_if_frozen(prev)?;
+                    if node.running(prev)? {
+                        let remaining = node.capture_work(prev)?;
+                        let all_names: Vec<String> =
+                            remaining.into_iter().map(|u| u.name).collect();
+                        if !all_names.is_empty() {
+                            node.stop_work(prev, &all_names)?;
+                        }
                     }
+                    node.retire(prev)?;
                 }
-                node.retire(prev)?;
                 remove_exposed_proxy_devices(node.project_name(), &node.name(prev))?;
                 remove_exposed_firewall_rules(&node, &prev_exposed, &candidate_exposed)?;
-            }
-
-            if let Some(discard_sha) = &previous_old
-                && discard_sha != &p.commit
-                && Some(discard_sha) != previous.as_ref()
-            {
-                node.discard(discard_sha)?;
             }
 
             Ok(json!({
@@ -1452,9 +1573,11 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             };
             if let Some(prev) = &previous
                 && !p.previous_work.is_empty()
-                && node.running(prev)?
             {
-                node.restore_work(prev, &p.previous_work)?;
+                node.thaw_if_frozen(prev)?;
+                if node.running(prev)? {
+                    node.restore_work(prev, &p.previous_work)?;
+                }
             }
 
             let candidate_exposed = if p.exposed_services.is_empty() {
@@ -1481,6 +1604,7 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
             if is_retained_old {
                 let _ = remove_exposed_proxy_devices(node.project_name(), &node.name(&p.commit));
                 if !node.parked(&p.commit)? {
+                    node.thaw_if_frozen(&p.commit)?;
                     node.retire(&p.commit)?;
                 }
             } else if inventory.live.as_deref() != Some(p.commit.as_str()) {
@@ -1693,6 +1817,181 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dst.join("index.php")).unwrap(),
             "<?php echo 'v2-updated';\n"
+        );
+    }
+
+    #[test]
+    fn web_post_switch_redelivery_detection_handles_deploy_and_rollback_safely() {
+        let c1 = "1111111111111111111111111111111111111111";
+        let c2 = "2222222222222222222222222222222222222222";
+        let c3 = "3333333333333333333333333333333333333333";
+
+        // Deploy redelivery between route_switch and save_inventory.
+        assert!(is_web_post_switch_redelivery(
+            SplitWebAction::Deploy,
+            "op-2",
+            c2,
+            Some(c1),
+            &Inventory {
+                live: Some(c1.into()),
+                old: None,
+            },
+            Some(short(c2)),
+            Some("op-2"),
+        ));
+
+        // Deploy redelivery after save_inventory (e.g. during retire_previous or after_steps).
+        assert!(is_web_post_switch_redelivery(
+            SplitWebAction::Deploy,
+            "op-2",
+            c2,
+            Some(c1),
+            &Inventory {
+                live: Some(c2.into()),
+                old: Some(c1.into()),
+            },
+            Some(short(c2)),
+            Some("op-2"),
+        ));
+
+        // First deploy (expected_live = None) redelivery after save_inventory.
+        assert!(is_web_post_switch_redelivery(
+            SplitWebAction::Deploy,
+            "op-1",
+            c1,
+            None,
+            &Inventory {
+                live: Some(c1.into()),
+                old: None,
+            },
+            Some(short(c1)),
+            Some("op-1"),
+        ));
+
+        // Different operation must NOT be mistaken for a redelivery.
+        assert!(!is_web_post_switch_redelivery(
+            SplitWebAction::Deploy,
+            "op-999",
+            c2,
+            Some(c1),
+            &Inventory {
+                live: Some(c2.into()),
+                old: Some(c1.into()),
+            },
+            Some(short(c2)),
+            Some("op-2"),
+        ));
+
+        // Unrelated commit must NOT match.
+        assert!(!is_web_post_switch_redelivery(
+            SplitWebAction::Deploy,
+            "op-3",
+            c3,
+            Some(c1),
+            &Inventory {
+                live: Some(c2.into()),
+                old: Some(c1.into()),
+            },
+            Some(short(c2)),
+            Some("op-3"),
+        ));
+
+        // Rollback redelivery both before and after save_inventory.
+        assert!(is_web_post_switch_redelivery(
+            SplitWebAction::Rollback,
+            "op-rb",
+            c1,
+            Some(c2),
+            &Inventory {
+                live: Some(c2.into()),
+                old: Some(c1.into()),
+            },
+            Some(short(c1)),
+            Some("op-1"),
+        ));
+        assert!(is_web_post_switch_redelivery(
+            SplitWebAction::Rollback,
+            "op-rb",
+            c1,
+            Some(c2),
+            &Inventory {
+                live: Some(c1.into()),
+                old: Some(c2.into()),
+            },
+            Some(short(c1)),
+            Some("op-1"),
+        ));
+
+        // Bogus rollback targeting already-live commit with expected_live == commit must fail.
+        assert!(!is_web_post_switch_redelivery(
+            SplitWebAction::Rollback,
+            "op-rb2",
+            c1,
+            Some(c1),
+            &Inventory {
+                live: Some(c1.into()),
+                old: Some(c2.into()),
+            },
+            Some(short(c1)),
+            Some("op-1"),
+        ));
+    }
+
+    #[test]
+    fn activate_candidate_targets_is_idempotent_and_preserves_retained_old() {
+        let c0 = "0000000000000000000000000000000000000000";
+        let c1 = "1111111111111111111111111111111111111111";
+        let c2 = "2222222222222222222222222222222222222222";
+
+        // Fresh deploy C1 -> C2 with C0 retained as old.
+        assert_eq!(
+            activate_candidate_targets(
+                &Inventory {
+                    live: Some(c1.into()),
+                    old: Some(c0.into()),
+                },
+                c2,
+                Some(c1),
+            ),
+            (Some(c1.into()), Some(c0.into()))
+        );
+
+        // Redelivery after inventory.json already updated to {live: C2, old: C1}.
+        assert_eq!(
+            activate_candidate_targets(
+                &Inventory {
+                    live: Some(c2.into()),
+                    old: Some(c1.into()),
+                },
+                c2,
+                Some(c1),
+            ),
+            (Some(c1.into()), None)
+        );
+        // Redelivery without requested_previous still resolves previous=C1 and NEVER discards C1.
+        assert_eq!(
+            activate_candidate_targets(
+                &Inventory {
+                    live: Some(c2.into()),
+                    old: Some(c1.into()),
+                },
+                c2,
+                None,
+            ),
+            (Some(c1.into()), None)
+        );
+
+        // Fresh rollback C2 -> C1 must never mark C1 as previous_old to discard.
+        assert_eq!(
+            activate_candidate_targets(
+                &Inventory {
+                    live: Some(c2.into()),
+                    old: Some(c1.into()),
+                },
+                c1,
+                Some(c2),
+            ),
+            (Some(c2.into()), None)
         );
     }
 }

@@ -752,6 +752,15 @@ impl<'a> Node<'a> {
         &self.project
     }
 
+    /// Thaws `sha` through [`Releases::resume`] when it is `Frozen` (sleeping), leaving `Running`,
+    /// `Stopped`, and absent containers untouched.
+    pub(super) fn thaw_if_frozen(&mut self, sha: &str) -> Result<(), ActionError> {
+        if is_frozen_status(self.status(&self.name(sha))?.as_deref()) {
+            self.resume(sha)?;
+        }
+        Ok(())
+    }
+
     fn plan(&self) -> Result<&'a ReleaseParams, ActionError> {
         self.plan
             .ok_or_else(|| "this action has no release plan".into())
@@ -2229,13 +2238,12 @@ impl Releases for Node<'_> {
     }
 
     fn running(&mut self, sha: &str) -> Result<bool, ActionError> {
-        Ok(self
-            .status(&self.name(sha))?
-            .is_some_and(|s| s != "Stopped"))
+        Ok(is_running_status(self.status(&self.name(sha))?.as_deref()))
     }
 
     fn retire(&mut self, sha: &str) -> Result<(), ActionError> {
         let name = self.name(sha);
+        self.thaw_if_frozen(sha)?;
         self.set_autostart(sha, false)?;
         if self.status(&name)?.as_deref() == Some("Running") {
             let pattern = format!("{}-schedule-*.service", self.s().prefix);
@@ -2316,6 +2324,14 @@ impl Releases for Node<'_> {
                 )
             })
     }
+}
+
+fn is_running_status(status: Option<&str>) -> bool {
+    status == Some("Running")
+}
+
+fn is_frozen_status(status: Option<&str>) -> bool {
+    status == Some("Frozen")
 }
 
 /// Probes preparation's `.git` state so `checkout` can skip bundling when `sha` is already present
@@ -4678,5 +4694,18 @@ mod tests {
         assert!(shared.join("storage/framework/sessions").is_dir());
         assert!(shared.join("storage/framework/views").is_dir());
         assert!(shared.join("storage/logs").is_dir());
+    }
+
+    #[test]
+    fn running_status_treats_only_running_as_running_and_distinguishes_frozen() {
+        assert!(is_running_status(Some("Running")));
+        assert!(!is_running_status(Some("Frozen")));
+        assert!(!is_running_status(Some("Stopped")));
+        assert!(!is_running_status(None));
+
+        assert!(is_frozen_status(Some("Frozen")));
+        assert!(!is_frozen_status(Some("Running")));
+        assert!(!is_frozen_status(Some("Stopped")));
+        assert!(!is_frozen_status(None));
     }
 }

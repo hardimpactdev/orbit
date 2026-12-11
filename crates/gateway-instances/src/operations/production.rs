@@ -347,7 +347,7 @@ pub async fn deploy(
         let released =
             release_split(state, i, p, worker_node, peers, &operation, &commit, routes).await;
         cdb::free(&operation).await.map_err(db_err)?;
-        let (prepared, res) = released?;
+        let (prepared, settled) = released?;
         return finish(
             state,
             ReleaseFinish {
@@ -357,8 +357,10 @@ pub async fn deploy(
                 started,
                 capacity_secs: Some(capacity_secs),
                 is_rollback: false,
+                prefetched_read: settled.prefetched_read,
+                worker_activated: settled.worker_activated,
             },
-            res,
+            settled.result,
         )
         .await;
     }
@@ -378,6 +380,8 @@ pub async fn deploy(
             started,
             capacity_secs: Some(capacity_secs),
             is_rollback: false,
+            prefetched_read: None,
+            worker_activated: None,
         },
         res,
     )
@@ -533,6 +537,184 @@ fn started_processes(prepared: &jobs::InstancePlan) -> Value {
         .collect()
 }
 
+struct SplitPostWeb<'a> {
+    action: SplitWebAction,
+    instance: &'a Instance,
+    worker_node: &'a str,
+    operation: &'a str,
+    commit: &'a str,
+    exposed_services: &'a [ExposedService],
+    previous_work: &'a Value,
+    units: &'a Value,
+    activate_step: &'a str,
+    abort_step: &'a str,
+}
+
+struct SplitSettled {
+    result: JobResult,
+    prefetched_read: Option<JobResult>,
+    worker_activated: Option<bool>,
+}
+
+impl SplitSettled {
+    fn failed(err: JobError) -> Self {
+        Self {
+            result: Err(err),
+            prefetched_read: None,
+            worker_activated: Some(false),
+        }
+    }
+}
+
+/// Settles `worker_node` after `web-deploy` or `web-rollback` finishes, inside
+/// [`super::cancel::settling`] so cancellation cannot interrupt cutover or abort mid-flight.
+///
+/// When web returns `Err`, reads web's actual live state first:
+/// - If web already switched to `commit`, rolls forward with `ActivateCandidate` (never aborts)
+///   while still surfacing `web_err` (annotated if activation also failed).
+/// - If web did not switch, safely runs `AbortCandidate` to restore quiesced worker units.
+/// - If web readback itself fails, refuses to abort blindly and annotates `web_err` with
+///   `deployment.selection_unconfirmed` and the readback error.
+async fn settle_split_worker_after_web(
+    state: &AppState,
+    ctx: SplitPostWeb<'_>,
+    web_res: JobResult,
+    on_success: impl FnOnce(Value) -> Value,
+) -> SplitSettled {
+    let activate = || {
+        super::cancel::settling(send_step(
+            state,
+            ctx.worker_node,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            ctx.activate_step,
+            json!({
+                "phase": SplitCutoverPhase::ActivateCandidate,
+                "instance_id": ctx.instance.id,
+                "commit": ctx.commit,
+                "previous": ctx.instance.release_live,
+                "operation": ctx.operation,
+                "exposed_services": ctx.exposed_services,
+                "units": ctx.units,
+            }),
+        ))
+    };
+
+    match web_res {
+        Ok(web_out) => match activate().await {
+            Ok(_) => SplitSettled {
+                result: Ok(on_success(web_out)),
+                prefetched_read: None,
+                worker_activated: Some(true),
+            },
+            Err(activate_err) => SplitSettled {
+                result: Err(activate_err.map_message(|text| {
+                    format!(
+                        "web switched to {} but worker activation failed (worker diverged): {text}",
+                        ctx.commit
+                    )
+                })),
+                prefetched_read: None,
+                worker_activated: Some(false),
+            },
+        },
+        Err(web_err) => {
+            let web_read = super::cancel::settling(send_action(
+                state,
+                &ctx.instance.node,
+                action::INSTANCE_RELEASE_READ,
+                json!({"instance_id": ctx.instance.id}),
+            ))
+            .await;
+
+            match &web_read {
+                Ok(read_val) if read_val["live"].as_str() == Some(ctx.commit) => {
+                    // Web already committed to `commit`: roll worker forward instead of aborting.
+                    match activate().await {
+                        Ok(_) => SplitSettled {
+                            result: Err(web_err),
+                            prefetched_read: Some(web_read),
+                            worker_activated: Some(true),
+                        },
+                        Err(activate_err) => {
+                            let combined = web_err.map_message(|text| {
+                                format!(
+                                    "{text}; web switched to {} but worker activation failed too (worker diverged): {activate_err}",
+                                    ctx.commit
+                                )
+                            });
+                            SplitSettled {
+                                result: Err(combined),
+                                prefetched_read: Some(web_read),
+                                worker_activated: Some(false),
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    // Web readback confirmed web did not switch: safely abort worker candidate.
+                    let abort_res = super::cancel::settling(send_step(
+                        state,
+                        ctx.worker_node,
+                        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                        ctx.abort_step,
+                        json!({
+                            "phase": SplitCutoverPhase::AbortCandidate,
+                            "instance_id": ctx.instance.id,
+                            "commit": ctx.commit,
+                            "previous": ctx.instance.release_live,
+                            "operation": ctx.operation,
+                            "action": ctx.action,
+                            "exposed_services": ctx.exposed_services,
+                            "previous_work": ctx.previous_work,
+                        }),
+                    ))
+                    .await;
+                    let combined = match abort_res {
+                        Ok(_) => web_err,
+                        Err(abort_err) => {
+                            let label = match ctx.action {
+                                SplitWebAction::Deploy => "candidate",
+                                SplitWebAction::Rollback => "rollback",
+                            };
+                            web_err.map_message(|text| {
+                                format!("{text}; worker {label} abort failed too: {abort_err}")
+                            })
+                        }
+                    };
+                    SplitSettled {
+                        result: Err(combined),
+                        prefetched_read: Some(web_read),
+                        worker_activated: Some(false),
+                    }
+                }
+                Err(read_err) => {
+                    // Web state is unknown: refuse to abort worker blindly to avoid split-brain.
+                    let code = if web_err.code() == orbit_proto::rpc::CANCELLED
+                        || web_err.code() == orbit_proto::ACTION_FAILED
+                    {
+                        "deployment.selection_unconfirmed"
+                    } else {
+                        web_err.code()
+                    }
+                    .to_owned();
+                    let combined = web_err
+                        .map_message(|text| {
+                            format!(
+                                "{text}; deployment.selection_unconfirmed: web readback failed, refusing blind worker abort: {read_err}"
+                            )
+                        })
+                        .with_code(code);
+                    SplitSettled {
+                        result: Err(combined),
+                        prefetched_read: Some(web_read),
+                        worker_activated: Some(false),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Executes a 4-stage split deploy across `worker_node` and web `i.node`.
 #[expect(
     clippy::too_many_arguments,
@@ -547,7 +729,7 @@ async fn release_split(
     operation: &str,
     commit: &str,
     routes: Vec<Value>,
-) -> Result<(jobs::InstancePlan, JobResult), JobError> {
+) -> Result<(jobs::InstancePlan, SplitSettled), JobError> {
     crate::operations::ensure_runtimes(state, worker_node).await?;
     crate::operations::ensure_runtimes(state, &i.node).await?;
 
@@ -696,7 +878,7 @@ async fn release_split(
     .await
     {
         Ok(out) => out,
-        Err(e) => return Ok((prepared, Err(e))),
+        Err(e) => return Ok((prepared, SplitSettled::failed(e))),
     };
 
     let staging_volume = worker_prep["staging_volume"]
@@ -722,13 +904,14 @@ async fn release_split(
             "instance_id": i.id,
             "commit": commit,
             "previous": i.release_live,
+            "operation": operation,
         }),
     )
     .await
     {
         Ok(out) => out,
         Err(e) => {
-            let _ = send_step(
+            let abort_res = super::cancel::settling(send_step(
                 state,
                 worker_node,
                 action::INSTANCE_SPLIT_WORKER_CUTOVER,
@@ -742,9 +925,15 @@ async fn release_split(
                     "action": SplitWebAction::Deploy,
                     "exposed_services": exposed_services,
                 }),
-            )
+            ))
             .await;
-            return Ok((prepared, Err(e)));
+            let combined = match abort_res {
+                Ok(_) => e,
+                Err(abort_err) => e.map_message(|text| {
+                    format!("{text}; worker candidate abort failed too: {abort_err}")
+                }),
+            };
+            return Ok((prepared, SplitSettled::failed(combined)));
         }
     };
     let previous_work = quiesced["previous_work"].clone();
@@ -772,85 +961,56 @@ async fn release_split(
         "access": web_access,
         "runtime": spec.runtime,
     });
-    let web_out = match send_step(
+    let web_res = send_step(
         state,
         &i.node,
         action::INSTANCE_SPLIT_WEB_DEPLOY,
         "web-deploy",
         web_params,
     )
-    .await
-    {
-        Ok(out) => out,
-        Err(web_err) => {
-            let abort_res = send_step(
-                state,
-                worker_node,
-                action::INSTANCE_SPLIT_WORKER_CUTOVER,
-                "worker-abort",
-                json!({
-                    "phase": SplitCutoverPhase::AbortCandidate,
-                    "instance_id": i.id,
-                    "commit": commit,
-                    "previous": i.release_live,
-                    "operation": operation,
-                    "action": SplitWebAction::Deploy,
-                    "exposed_services": exposed_services,
-                    "previous_work": previous_work,
-                }),
-            )
-            .await;
-            let combined = match abort_res {
-                Ok(_) => web_err,
-                Err(abort_err) => web_err.map_message(|text| {
-                    format!("{text}; worker candidate abort failed too: {abort_err}")
-                }),
-            };
-            return Ok((prepared, Err(combined)));
-        }
-    };
+    .await;
 
-    // Stage 4: activate candidate worker's full Processes & Schedules and retire old worker.
-    let worker_active = send_step(
+    // Stage 4: settle worker cutover (activate if web committed, abort only if web did not switch).
+    let settled = settle_split_worker_after_web(
         state,
-        worker_node,
-        action::INSTANCE_SPLIT_WORKER_CUTOVER,
-        "worker-activate",
-        json!({
-            "phase": SplitCutoverPhase::ActivateCandidate,
-            "instance_id": i.id,
-            "commit": commit,
-            "previous": i.release_live,
-            "exposed_services": exposed_services,
-            "units": worker_units,
-        }),
+        SplitPostWeb {
+            action: SplitWebAction::Deploy,
+            instance: i,
+            worker_node,
+            operation,
+            commit,
+            exposed_services: &exposed_services,
+            previous_work: &previous_work,
+            units: &worker_units,
+            activate_step: "worker-activate",
+            abort_step: "worker-abort",
+        },
+        web_res,
+        |web_out| {
+            let mut best_effort: Vec<Value> = worker_prep["best_effort_failed"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(web_failed) = web_out["best_effort_failed"].as_array() {
+                best_effort.extend(web_failed.iter().cloned());
+            }
+            json!({
+                "action": "deploy",
+                "commit": commit,
+                "artifact": web_out["artifact"],
+                "address": web_out["address"],
+                "previous": i.release_live,
+                "started": started_processes(&prepared),
+                "best_effort_failed": best_effort,
+                "phases": {
+                    "worker": worker_prep["phases"],
+                    "web": web_out["phases"],
+                },
+            })
+        },
     )
     .await;
-    if let Err(e) = worker_active {
-        return Ok((prepared, Err(e)));
-    }
-
-    let mut best_effort: Vec<Value> = worker_prep["best_effort_failed"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if let Some(web_failed) = web_out["best_effort_failed"].as_array() {
-        best_effort.extend(web_failed.iter().cloned());
-    }
-    let out = json!({
-        "action": "deploy",
-        "commit": commit,
-        "artifact": web_out["artifact"],
-        "address": web_out["address"],
-        "previous": i.release_live,
-        "started": started_processes(&prepared),
-        "best_effort_failed": best_effort,
-        "phases": {
-            "worker": worker_prep["phases"],
-            "web": web_out["phases"],
-        },
-    });
-    Ok((prepared, Ok(out)))
+    Ok((prepared, settled))
 }
 
 /// The deploy's release on the node, once its capacity is reserved.
@@ -979,6 +1139,8 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
             started,
             capacity_secs: None,
             is_rollback: true,
+            prefetched_read: None,
+            worker_activated: None,
         },
         res,
     )
@@ -1000,8 +1162,17 @@ async fn roll_back_split(
         .to_string();
     let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
-    let spec = match split_release_spec(i, p).await {
-        Ok(spec) => spec,
+    let (spec, web_base_access) = match async {
+        let spec = split_release_spec(i, p).await?;
+        let web_base_access =
+            super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
+                .await
+                .map_err(db_err)?;
+        Ok::<_, JobError>((spec, web_base_access))
+    }
+    .await
+    {
+        Ok(v) => v,
         Err(e) => {
             jobs::abandon_instance_plan(&prepared).await?;
             return Err(e);
@@ -1020,12 +1191,34 @@ async fn roll_back_split(
             "instance_id": i.id,
             "commit": old,
             "previous": i.release_live,
+            "operation": operation,
         }),
     )
     .await
     {
         Ok(out) => out,
         Err(e) => {
+            let abort_res = super::cancel::settling(send_step(
+                state,
+                worker_node,
+                action::INSTANCE_SPLIT_WORKER_CUTOVER,
+                "worker-rollback-abort",
+                json!({
+                    "phase": SplitCutoverPhase::AbortCandidate,
+                    "instance_id": i.id,
+                    "commit": old,
+                    "previous": i.release_live,
+                    "operation": operation,
+                    "action": SplitWebAction::Rollback,
+                }),
+            ))
+            .await;
+            let combined = match abort_res {
+                Ok(_) => e,
+                Err(abort_err) => e.map_message(|text| {
+                    format!("{text}; worker rollback abort failed too: {abort_err}")
+                }),
+            };
             return finish(
                 state,
                 ReleaseFinish {
@@ -1035,8 +1228,10 @@ async fn roll_back_split(
                     started,
                     capacity_secs: None,
                     is_rollback: true,
+                    prefetched_read: None,
+                    worker_activated: Some(false),
                 },
-                Err(e),
+                Err(combined),
             )
             .await;
         }
@@ -1055,9 +1250,6 @@ async fn roll_back_split(
     let previous_work = worker_prep["previous_work"].clone();
     let old_units = worker_prep["units"].clone();
 
-    let web_base_access = super::attach::current_access_for_node(i, &i.node, &state.domain_suffix)
-        .await
-        .map_err(db_err)?;
     let web_access = split_services::merge_web_access(
         web_base_access,
         i.id,
@@ -1101,63 +1293,36 @@ async fn roll_back_split(
     )
     .await;
 
-    let res = match web_res {
-        Err(web_err) => {
-            let abort_res = send_step(
-                state,
-                worker_node,
-                action::INSTANCE_SPLIT_WORKER_CUTOVER,
-                "worker-rollback-abort",
-                json!({
-                    "phase": SplitCutoverPhase::AbortCandidate,
-                    "instance_id": i.id,
-                    "commit": old,
-                    "previous": i.release_live,
-                    "action": SplitWebAction::Rollback,
-                    "exposed_services": old_exposed,
-                    "previous_work": previous_work,
-                }),
-            )
-            .await;
-            Err(match abort_res {
-                Ok(_) => web_err,
-                Err(abort_err) => web_err.map_message(|text| {
-                    format!("{text}; worker rollback abort failed too: {abort_err}")
-                }),
+    // Stage 3: settle worker rollback cutover (activate if web committed, abort only if web did not switch).
+    let settled = settle_split_worker_after_web(
+        state,
+        SplitPostWeb {
+            action: SplitWebAction::Rollback,
+            instance: i,
+            worker_node,
+            operation: &operation,
+            commit: old,
+            exposed_services: &old_exposed,
+            previous_work: &previous_work,
+            units: &old_units,
+            activate_step: "worker-rollback-activate",
+            abort_step: "worker-rollback-abort",
+        },
+        web_res,
+        |web_out| {
+            json!({
+                "action": "rollback",
+                "commit": old,
+                "artifact": web_out["artifact"],
+                "address": web_out["address"],
+                "previous": i.release_live,
+                "started": started_processes(&prepared),
+                "best_effort_failed": [],
+                "phases": {"web": web_out["phases"]},
             })
-        }
-        Ok(web_out) => {
-            // Stage 3: activate old worker's Processes & Schedules and retire former live worker.
-            match send_step(
-                state,
-                worker_node,
-                action::INSTANCE_SPLIT_WORKER_CUTOVER,
-                "worker-rollback-activate",
-                json!({
-                    "phase": SplitCutoverPhase::ActivateCandidate,
-                    "instance_id": i.id,
-                    "commit": old,
-                    "previous": i.release_live,
-                    "exposed_services": old_exposed,
-                    "units": old_units,
-                }),
-            )
-            .await
-            {
-                Ok(_) => Ok(json!({
-                    "action": "rollback",
-                    "commit": old,
-                    "artifact": web_out["artifact"],
-                    "address": web_out["address"],
-                    "previous": i.release_live,
-                    "started": started_processes(&prepared),
-                    "best_effort_failed": [],
-                    "phases": {"web": web_out["phases"]},
-                })),
-                Err(e) => Err(e),
-            }
-        }
-    };
+        },
+    )
+    .await;
 
     finish(
         state,
@@ -1168,8 +1333,10 @@ async fn roll_back_split(
             started,
             capacity_secs: None,
             is_rollback: true,
+            prefetched_read: settled.prefetched_read,
+            worker_activated: settled.worker_activated,
         },
-        res,
+        settled.result,
     )
     .await
 }
@@ -1184,6 +1351,13 @@ struct ReleaseFinish<'a> {
     started: Instant,
     capacity_secs: Option<f64>,
     is_rollback: bool,
+    /// Pre-fetched web readback from split recovery so `finish` does not repeat a readback
+    /// (or double-wait an unreachable web node) when web was not touched afterwards.
+    prefetched_read: Option<JobResult>,
+    /// For split releases: `Some(true)` once `ActivateCandidate` succeeded on `worker_node`,
+    /// `Some(false)` if worker activation did not succeed (preventing false `Installed` process
+    /// state on worker divergence), and `None` for single-node releases.
+    worker_activated: Option<bool>,
 }
 
 async fn record_readback(
@@ -1210,23 +1384,30 @@ async fn record_readback(
 
 /// Records the readback (after success and failure alike) and the Processes in one transaction.
 async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> JobResult {
-    let read = super::cancel::settling(send_action(
-        state,
-        &ctx.instance.node,
-        action::INSTANCE_RELEASE_READ,
-        json!({"instance_id": ctx.instance.id}),
-    ))
-    .await;
+    let read = match ctx.prefetched_read {
+        Some(read) => read,
+        None => {
+            super::cancel::settling(send_action(
+                state,
+                &ctx.instance.node,
+                action::INSTANCE_RELEASE_READ,
+                json!({"instance_id": ctx.instance.id}),
+            ))
+            .await
+        }
+    };
     let outcome = match &res {
         Ok(out) => jobs::Outcome::Installed(&out["started"]),
         Err(_) => {
             // A failure before the switch leaves the previous release serving with its units; one after it (a
             // required after-activation step, or the cleanup) leaves the new release serving with the units it
-            // checked.
+            // checked. For split releases whose worker activation failed after web switched, Processes live on
+            // `worker_node`, so keep their state `Unchanged` rather than hiding worker divergence.
             let switched = read
                 .as_ref()
                 .is_ok_and(|r| r["live"].as_str() == Some(ctx.commit));
-            if switched {
+            let worker_ok = ctx.worker_activated.unwrap_or(true);
+            if switched && worker_ok {
                 jobs::Outcome::Installed(&Value::Null)
             } else {
                 jobs::Outcome::Unchanged
@@ -1248,6 +1429,7 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         Err(e) => {
             return Err(match read {
                 Ok(_) => e,
+                Err(_) if e.message().contains("deployment.selection_unconfirmed") => e,
                 Err(r) => {
                     let code = if e.code() == orbit_proto::rpc::CANCELLED {
                         "deployment.selection_unconfirmed"
