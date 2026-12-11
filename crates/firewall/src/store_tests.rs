@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use serde_json::json;
 
+use crate::nft::Expr;
 use crate::rules::{IdentityInput, RuleInput};
 
 use super::*;
@@ -42,15 +43,8 @@ impl Netfilter for &Kernel {
             .map_or_default(|t| Live {
                 present: true,
                 comment: Some(t.comment.clone()),
-                rules: t
-                    .rules
-                    .iter()
-                    .map(|r| LiveRule {
-                        chain: r.chain.clone(),
-                        comment: r.comment.clone(),
-                        exprs: r.exprs.clone(),
-                    })
-                    .collect(),
+                chains: t.chains.clone(),
+                rules: t.rules.clone(),
             }))
     }
 }
@@ -195,6 +189,70 @@ fn a_repeat_repairs_a_table_that_was_lost() {
     assert_eq!(out["changed"], true);
     assert_eq!(comments(&kernel, "input").last().unwrap(), "orbit:rule-1");
     let _ = fs::remove_dir_all(fw.dir.parent().unwrap());
+}
+
+#[test]
+fn matches_checks_chain_membership_and_rule_order_within_each_chain() {
+    use crate::nft::{Chain, Hook};
+
+    let kernel = Kernel::default();
+    let wanted =
+        policy::render_with_policy("test", &[], &[], &policy::HostPolicy::enforce()).unwrap();
+    (&kernel).replace(&wanted).unwrap();
+    let mut live = (&kernel).read("test").unwrap();
+    live.chains.reverse();
+    live.rules.sort_by(|a, b| a.chain.cmp(&b.chain)); // Different dump order, same packet order.
+    assert!(matches(&live, &wanted));
+
+    let index = live
+        .chains
+        .iter()
+        .position(|c| c.name == "forward")
+        .unwrap();
+    for base in [
+        None,
+        Some((Hook::INPUT, -1, true)),
+        Some((Hook::FORWARD, 0, true)),
+    ] {
+        let mut changed = live.clone();
+        changed.chains[index].base = base;
+        assert!(!matches(&changed, &wanted));
+    }
+    let mut missing = live.clone();
+    missing.chains.remove(index);
+    assert!(!matches(&missing, &wanted));
+    let mut extra = live.clone();
+    extra.chains.push(Chain {
+        name: "extra".into(),
+        base: None,
+    });
+    assert!(!matches(&extra, &wanted));
+
+    live.rules.swap(0, 1);
+    assert!(!matches(&live, &wanted));
+}
+
+#[test]
+fn sync_repairs_chain_policy_and_rule_drift_without_a_comment_change() {
+    let kernel = Kernel::default();
+    let fw = enforce_firewall(&kernel, policy::HostPolicy::enforce());
+    assert!(fw.sync().unwrap());
+
+    kernel.tables.borrow_mut()[0].chains[1].base = Some((crate::nft::Hook::FORWARD, -1, false));
+    assert!(!fw.list().unwrap().in_sync);
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap());
+
+    {
+        let mut tables = kernel.tables.borrow_mut();
+        let verdict = tables[0].rules[0].exprs.last_mut().unwrap();
+        *verdict = Expr::Verdict(crate::nft::Verdict::Drop);
+    }
+    assert!(!fw.list().unwrap().in_sync);
+    assert!(fw.sync().unwrap());
+    assert!(!fw.sync().unwrap());
+    assert_eq!(kernel.replaces.get(), 3);
+    fs::remove_dir_all(fw.dir.parent().unwrap()).unwrap();
 }
 
 #[test]

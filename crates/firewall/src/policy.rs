@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use crate::nft::{
     Base, Chain, CmpOp, CtKey, Expr, Hook, MetaKey, REG32, Rule as NftRule, Ruleset, Verdict,
 };
+use crate::rules::DOCKER_BRIDGES;
 
 /// The most rules one hook may hold.
 pub const MAX_RULES: usize = 1024;
@@ -555,7 +556,7 @@ fn original(o: &Original) -> Vec<Expr> {
         Expr::Ct {
             dreg: R,
             key: CtKey::PROTOCOL,
-            direction: Some(0),
+            direction: None,
         },
         cmp(CmpOp::EQ, [o.protocol.number()]),
         Expr::Ct {
@@ -631,8 +632,14 @@ const ICMP: [(u8, u8); 3] = [(3, 3), (8, 8), (11, 12)];
 /// / redirect (130-137), `MLDv2` reports (143).
 const ICMPV6: [(u8, u8); 4] = [(1, 4), (128, 128), (130, 137), (143, 143)];
 
-/// Docker bridge interface patterns for forward guardrails.
-const DOCKER_BRIDGES: [&str; 2] = ["docker0", "br-*"];
+const RFC1918: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+
+fn not_from_docker() -> Vec<Expr> {
+    DOCKER_BRIDGES
+        .into_iter()
+        .flat_map(|name| ifname(MetaKey::IIFNAME, name, CmpOp::NEQ))
+        .collect()
+}
 
 /// The minimal coexistence floor of one chain, before operator rules: loopback (input only), then established and
 /// related.
@@ -699,7 +706,7 @@ pub fn floor_before(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, A
     out.push(accept("dhcpv6", dhcp6));
     let ssh_ports: BTreeSet<u16> = host.ssh_ports.iter().copied().collect();
     for p in ssh_ports {
-        let mut ssh = Vec::new();
+        let mut ssh = not_from_docker();
         if let Some(bridge) = &host.incus_bridge {
             ssh.extend(ifname(MetaKey::IIFNAME, bridge, CmpOp::NEQ));
         }
@@ -757,7 +764,8 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 }
             }
             for svc in unique_roles {
-                let mut e = Vec::from(l4(svc.protocol.number()));
+                let mut e = not_from_docker();
+                e.extend(l4(svc.protocol.number()));
                 e.extend(port(&svc.port.to_string(), 2));
                 out.push(accept(format!("role-{}", svc.label), e));
             }
@@ -781,7 +789,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                     out.push(accept("bridge-docker".into(), e));
                 }
                 // The Incus NIC ACL grants each attached destination and TCP port.
-                for net in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+                for net in RFC1918 {
                     let mut e = Vec::from(ifname(MetaKey::IIFNAME, bridge, CmpOp::EQ));
                     e.extend(l4(Protocol::Tcp.number()));
                     e.extend(ip_address(net, Side::Destination));
@@ -805,6 +813,45 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 let mut hub = Vec::from(ifname(MetaKey::IIFNAME, wg, CmpOp::EQ));
                 hub.extend(ifname(MetaKey::OIFNAME, wg, CmpOp::EQ));
                 out.push(accept("wireguard-forward".into(), hub));
+            }
+            for ingress in DOCKER_BRIDGES {
+                let mut docker_rule = |name: &str, matches: Vec<Expr>, action| {
+                    let mut e = Vec::from(ifname(MetaKey::IIFNAME, ingress, CmpOp::EQ));
+                    e.extend(matches);
+                    out.push((format!("floor:docker-{name}"), e, action));
+                };
+                // An explicitly configured trusted interface can itself have a br-* name.
+                for egress in host.wireguard_interface.iter().chain(&host.incus_bridge) {
+                    docker_rule(
+                        "deny-trusted",
+                        Vec::from(ifname(MetaKey::OIFNAME, egress, CmpOp::EQ)),
+                        Action::Drop,
+                    );
+                }
+                for egress in DOCKER_BRIDGES {
+                    docker_rule(
+                        "hairpin",
+                        Vec::from(ifname(MetaKey::OIFNAME, egress, CmpOp::EQ)),
+                        Action::Accept,
+                    );
+                }
+                // Link-local is blocked even for DNS. LAN resolvers need both UDP and TCP.
+                for net in ["169.254.0.0/16", "fe80::/10"] {
+                    docker_rule(
+                        "link-local",
+                        ip_address(net, Side::Destination),
+                        Action::Drop,
+                    );
+                }
+                for protocol in [Protocol::Udp, Protocol::Tcp] {
+                    let mut dns = Vec::from(l4(protocol.number()));
+                    dns.extend(port("53", 2));
+                    docker_rule("dns", dns, Action::Accept);
+                }
+                for net in RFC1918.into_iter().chain(["fc00::/7"]) {
+                    docker_rule("private", ip_address(net, Side::Destination), Action::Drop);
+                }
+                docker_rule("out", Vec::new(), Action::Accept);
             }
             for database in host
                 .lan_databases
@@ -832,24 +879,13 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
             }
             // Public role ports published via Docker DNAT (never database ports: WAN stays locked out of DBs).
             for svc in unique_roles {
-                let mut e = Vec::new();
-                for docker_if in DOCKER_BRIDGES {
-                    e.extend(ifname(MetaKey::IIFNAME, docker_if, CmpOp::NEQ));
-                }
+                let mut e = not_from_docker();
                 e.extend(original(&Original {
                     protocol: svc.protocol,
                     dport: svc.port.to_string(),
                     saddr: None,
                 }));
                 out.push(accept(format!("role-dnat-{}", svc.label), e));
-            }
-            // Docker container outbound (and inter-Docker hairpin); never initiate raw traffic into the Incus bridge.
-            for docker_if in DOCKER_BRIDGES {
-                let mut e = Vec::from(ifname(MetaKey::IIFNAME, docker_if, CmpOp::EQ));
-                if let Some(bridge) = &host.incus_bridge {
-                    e.extend(ifname(MetaKey::OIFNAME, bridge, CmpOp::NEQ));
-                }
-                out.push(accept("docker-out".into(), e));
             }
         }
         _ => {}
@@ -882,7 +918,7 @@ pub fn hash_with_policy(input: &[Rule], forward: &[Rule], host: &HostPolicy) -> 
     hex(&Sha256::digest(bytes))
 }
 
-/// The table's comment: the hash of its rules, which the read-back compares instead of decoding expressions.
+/// The table's comment: the hash of its policy and operator rules.
 #[must_use]
 pub fn table_comment(hash: &str) -> String {
     format!("sha256={hash}")

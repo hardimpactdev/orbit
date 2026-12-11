@@ -417,7 +417,11 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
     // Forward ordering and Docker DNAT guardrails.
     let fwd_comments = comments(&rs, "forward");
     assert_eq!(
-        fwd_comments,
+        fwd_comments
+            .iter()
+            .filter(|name| !name.starts_with("floor:docker-"))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         [
             "floor:established",
             "floor:invalid",
@@ -434,8 +438,6 @@ fn enforce_mode_uses_default_drop_and_docker_dnat_guardrails() {
             "floor:role-dnat-nats",
             "floor:role-dnat-http",
             "floor:role-dnat-https",
-            "floor:docker-out",
-            "floor:docker-out",
         ]
     );
 
@@ -595,4 +597,221 @@ fn lan_peer_input_rule_emits_32_for_private_ipv4_and_ignores_non_private() {
         !exprs.iter().any(|e| matches!(e, Expr::Bitwise { .. })),
         "exact /32 source match should not emit a subnet mask: {exprs:?}"
     );
+}
+
+/// Evaluate the packet fields used by the floor against the rendered expressions, in chain order.
+struct Packet<'a> {
+    ingress: &'a str,
+    egress: &'a str,
+    destination: IpAddr,
+    protocol: Protocol,
+    dport: u16,
+    state: u32,
+    status: u32,
+}
+
+impl Packet<'_> {
+    fn verdict(&self, rs: &Ruleset, chain: &str) -> V {
+        let mut network = [0; 40];
+        let family = match self.destination {
+            IpAddr::V4(ip) => {
+                network[16..20].copy_from_slice(&ip.octets());
+                crate::nft::NFPROTO_IPV4
+            }
+            IpAddr::V6(ip) => {
+                // Bytes at the IPv4 daddr offset must never be treated as an IPv4 destination.
+                network[16..20].copy_from_slice(&[169, 254, 1, 1]);
+                network[24..40].copy_from_slice(&ip.octets());
+                crate::nft::NFPROTO_IPV6
+            }
+        };
+        let mut transport = [0; 4];
+        transport[2..].copy_from_slice(&self.dport.to_be_bytes());
+        for rule in rs.rules.iter().filter(|r| r.chain == chain) {
+            let mut reg = Vec::new();
+            for expr in &rule.exprs {
+                match expr {
+                    Expr::Meta { key, .. } => match *key {
+                        MetaKey::IIFNAME | MetaKey::OIFNAME => {
+                            let name = if *key == MetaKey::IIFNAME {
+                                self.ingress
+                            } else {
+                                self.egress
+                            };
+                            reg = name.as_bytes().to_vec();
+                            reg.resize(16, 0);
+                        }
+                        MetaKey::NFPROTO => reg = vec![family],
+                        MetaKey::L4PROTO => reg = vec![self.protocol.number()],
+                        _ => panic!("unexpected {expr:?}"),
+                    },
+                    Expr::Ct { key, .. } => {
+                        reg = match *key {
+                            CtKey::STATE => self.state,
+                            CtKey::STATUS => self.status,
+                            _ => panic!("unexpected {expr:?}"),
+                        }
+                        .to_ne_bytes()
+                        .to_vec();
+                    }
+                    Expr::Payload {
+                        base, offset, len, ..
+                    } => {
+                        let header = if *base == Base::NETWORK {
+                            network.as_slice()
+                        } else {
+                            transport.as_slice()
+                        };
+                        let start = usize::try_from(*offset).unwrap();
+                        let end = start + usize::try_from(*len).unwrap();
+                        reg = header[start..end].to_vec();
+                    }
+                    Expr::Bitwise { mask, xor, .. } => {
+                        for ((b, mask), xor) in reg.iter_mut().zip(mask).zip(xor) {
+                            *b = (*b & mask) ^ xor;
+                        }
+                    }
+                    Expr::Cmp { op, data, .. } => {
+                        let value = &reg[..data.len()];
+                        if !match *op {
+                            CmpOp::EQ => value == data,
+                            CmpOp::NEQ => value != data,
+                            CmpOp::GTE => value >= data.as_slice(),
+                            CmpOp::LTE => value <= data.as_slice(),
+                            _ => panic!("unexpected {expr:?}"),
+                        } {
+                            break;
+                        }
+                    }
+                    Expr::Counter => {}
+                    Expr::Verdict(v) => return v.clone(),
+                    Expr::Other(_) => panic!("unexpected {expr:?}"),
+                }
+            }
+        }
+        let (_, _, drop) = rs
+            .chains
+            .iter()
+            .find(|c| c.name == chain)
+            .unwrap()
+            .base
+            .unwrap();
+        if drop { V::Drop } else { V::Accept }
+    }
+}
+
+#[test]
+fn docker_bridge_policy_allows_replies_hairpin_dns_and_public_egress() {
+    let mut host = HostPolicy::enforce();
+    host.incus_bridge = Some("incus0".into());
+    host.wireguard_interface = Some("wg0".into());
+    host.role_ports.push(ServicePort {
+        label: "https".into(),
+        protocol: Protocol::Tcp,
+        port: 443,
+    });
+    let rs = render_with_policy("test", &[], &[], &host).unwrap();
+    let mut packet = Packet {
+        ingress: "docker0",
+        egress: "eth0",
+        destination: "192.168.6.1".parse().unwrap(),
+        protocol: Protocol::Tcp,
+        dport: 53,
+        state: 8,
+        status: 0,
+    };
+    for ingress in ["docker0", "br-ci"] {
+        packet.ingress = ingress;
+        for (egress, ip, port, verdict) in [
+            ("wg0", "8.8.8.8", 443, V::Drop),
+            ("wg0", "192.168.6.1", 53, V::Drop),
+            ("incus0", "192.168.6.1", 53, V::Drop),
+            ("docker0", "172.18.0.2", 5432, V::Accept),
+            ("br-ci", "fd00::2", 80, V::Accept),
+            ("eth0", "169.254.169.254", 80, V::Drop),
+            ("eth0", "169.254.169.254", 53, V::Drop),
+            ("eth0", "febf::1", 53, V::Drop),
+            ("eth0", "fe80::1", 80, V::Drop),
+            ("eth0", "192.168.6.10", 80, V::Drop),
+            ("eth0", "10.0.0.5", 5432, V::Drop),
+            ("eth0", "172.31.255.255", 443, V::Drop),
+            ("eth0", "172.32.0.1", 443, V::Accept),
+            ("eth0", "fd00::5", 5432, V::Drop),
+            ("eth0", "192.168.6.1", 53, V::Accept),
+            ("eth0", "fd12::1", 53, V::Accept),
+            ("eth0", "1.1.1.1", 443, V::Accept),
+            ("eth0", "2606:4700:4700::1111", 443, V::Accept),
+        ] {
+            packet.egress = egress;
+            packet.destination = ip.parse().unwrap();
+            packet.dport = port;
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                packet.protocol = protocol;
+                assert_eq!(
+                    packet.verdict(&rs, "forward"),
+                    verdict,
+                    "{ingress} -> {egress} {ip} {protocol:?}/{port}"
+                );
+            }
+        }
+        packet.protocol = Protocol::Tcp;
+        for port in [22, 443] {
+            packet.dport = port;
+            assert_eq!(
+                packet.verdict(&rs, "input"),
+                V::Drop,
+                "{ingress} -> host:{port}"
+            );
+        }
+    }
+
+    packet.ingress = "eth0";
+    for port in [22, 443] {
+        packet.dport = port;
+        assert_eq!(packet.verdict(&rs, "input"), V::Accept);
+    }
+    packet.egress = "br-db";
+    packet.ingress = "incus0";
+    packet.dport = 5432;
+    assert_eq!(packet.verdict(&rs, "forward"), V::Accept);
+    packet.ingress = "wg0";
+    assert_eq!(packet.verdict(&rs, "forward"), V::Drop);
+    packet.status = 1 << 5; // IPS_DST_NAT
+    assert_eq!(packet.verdict(&rs, "forward"), V::Accept);
+    packet.ingress = "br-db";
+    for egress in ["wg0", "incus0", "eth0"] {
+        packet.egress = egress;
+        packet.destination = "192.168.6.10".parse().unwrap();
+        for state in [2, 4] {
+            // established, related
+            packet.state = state;
+            assert_eq!(packet.verdict(&rs, "forward"), V::Accept);
+        }
+    }
+}
+
+#[test]
+fn configured_trusted_interfaces_take_precedence_over_the_docker_name_pattern() {
+    let mut host = HostPolicy::enforce();
+    host.incus_bridge = Some("br-incus".into());
+    host.wireguard_interface = Some("br-vpn".into());
+    let rs = render_with_policy("test", &[], &[], &host).unwrap();
+    let mut packet = Packet {
+        ingress: "br-ci",
+        egress: "br-vpn",
+        destination: "192.168.6.1".parse().unwrap(),
+        protocol: Protocol::Udp,
+        dport: 53,
+        state: 8,
+        status: 0,
+    };
+    for egress in ["br-vpn", "br-incus"] {
+        packet.egress = egress;
+        assert_eq!(packet.verdict(&rs, "forward"), V::Drop);
+    }
+    packet.egress = "br-vpn";
+    for ingress in ["br-incus", "br-vpn"] {
+        packet.ingress = ingress;
+        assert_eq!(packet.verdict(&rs, "forward"), V::Accept);
+    }
 }
