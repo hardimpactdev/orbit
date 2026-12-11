@@ -133,7 +133,7 @@ async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostRe
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .args(HardenedGit::options(&["transfer.fsckObjects=true"]));
-    let protocol = match remote {
+    let (allow_protocol, protocol) = match remote {
         Some(Remote::GitHub { token, .. }) => {
             let password = Zeroizing::new(format!("x-access-token:{token}"));
             let basic = Zeroizing::new(STANDARD.encode(password.as_bytes()));
@@ -142,13 +142,17 @@ async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostRe
                 .env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
                 .env("GIT_CONFIG_VALUE_0", header.as_str());
-            "protocol.https.allow=always"
+            ("https", "protocol.https.allow=always")
         }
-        _ => "protocol.file.allow=always",
+        _ => ("file", "protocol.file.allow=always"),
     };
     let result = tokio::time::timeout(
         Duration::from_secs(120),
-        command.args(["-c", protocol]).args(args).output(),
+        command
+            .env("GIT_ALLOW_PROTOCOL", allow_protocol)
+            .args(["-c", protocol])
+            .args(args)
+            .output(),
     )
     .await;
     match result {

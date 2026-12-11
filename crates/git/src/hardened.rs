@@ -2,9 +2,11 @@
 //! task or preparation container's `/srv/workspace`, or a folder a GitHub push reads.
 //!
 //! The repository's own configuration, hooks and replace refs are content the guest controls. Each call therefore runs with
-//! no global or system configuration, no home, no prompt, no replace objects, and with fixed `-c` settings that override
+//! no global or system configuration, no home, no prompt, no replace objects, `GIT_ALLOW_PROTOCOL=` (empty) so repository
+//! `protocol.<name>.allow=always` entries cannot override `-c protocol.allow=never`, and fixed `-c` settings that override
 //! every repository setting able to start a program or reach a transport. A caller that needs one transport (an HTTPS push,
-//! a bundle fetch) adds its own `protocol.<name>.allow=always` after [`HardenedGit::FIXED_CONFIG`].
+//! a bundle fetch) sets `GIT_ALLOW_PROTOCOL=<name>` in the environment and adds `protocol.<name>.allow=always` after
+//! [`HardenedGit::FIXED_CONFIG`].
 
 /// The isolation recipe: environment, global options, fixed settings and a shell function for guest scripts.
 #[derive(Debug, Clone, Copy)]
@@ -15,8 +17,10 @@ impl HardenedGit {
     pub const BINARY: &'static str = "/usr/bin/git";
 
     /// The whole environment of a call. `HOME` and both configuration variables keep every global and system file out;
-    /// `GIT_NO_REPLACE_OBJECTS` keeps a planted `refs/replace/*` from rewriting what an object id means.
-    pub const ENV: [(&'static str, &'static str); 8] = [
+    /// `GIT_NO_REPLACE_OBJECTS` keeps a planted `refs/replace/*` from rewriting what an object id means;
+    /// `GIT_ALLOW_PROTOCOL=` disables every transport at the environment layer so `.git/config` `[protocol "<name>"]
+    /// allow = always` cannot bypass `-c protocol.allow=never`.
+    pub const ENV: [(&'static str, &'static str); 9] = [
         ("PATH", "/usr/bin:/bin"),
         ("HOME", "/nonexistent"),
         ("LC_ALL", "C"),
@@ -25,15 +29,17 @@ impl HardenedGit {
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ASKPASS", "/bin/false"),
         ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ("GIT_ALLOW_PROTOCOL", ""),
     ];
 
     /// Options before the subcommand: a read never takes or writes an optional lock, and replace refs are ignored.
     pub const GLOBAL_OPTIONS: [&'static str; 2] = ["--no-optional-locks", "--no-replace-objects"];
 
     /// Settings every call takes, each as one `-c` value: no hook, no filesystem monitor, no program Git could start for a
-    /// credential, diff, pager or SSH, no untracked cache to write, no submodule recursion and no remote protocol. A
-    /// caller adds the one protocol it needs after these.
-    pub const FIXED_CONFIG: [&'static str; 12] = [
+    /// credential, diff, pager, proxy, alternate refs or SSH, no untracked cache to write, no bundle URI, no submodule
+    /// recursion and no remote protocol. A caller that needs one transport sets `GIT_ALLOW_PROTOCOL=<name>` and adds
+    /// `protocol.<name>.allow=always` after these.
+    pub const FIXED_CONFIG: [&'static str; 16] = [
         "core.hooksPath=/dev/null",
         "core.fsmonitor=false",
         "core.untrackedCache=false",
@@ -46,6 +52,10 @@ impl HardenedGit {
         "http.followRedirects=false",
         "submodule.recurse=false",
         "fetch.recurseSubmodules=false",
+        "fetch.bundleURI=",
+        "transfer.bundleURI=false",
+        "core.alternateRefsCommand=",
+        "core.gitProxy=",
     ];
 
     /// The argument list of one call: [`Self::BINARY`], [`Self::GLOBAL_OPTIONS`], each [`Self::FIXED_CONFIG`] and then each
@@ -81,19 +91,33 @@ impl HardenedGit {
             .collect()
     }
 
-    /// A POSIX shell function for guest scripts: `orbit_git <args>` runs [`Self::BINARY`] in exactly [`Self::ENV`] with
-    /// [`Self::GLOBAL_OPTIONS`] and [`Self::FIXED_CONFIG`], on the repository at `$PWD/.git` with `$PWD` as its work tree,
-    /// so a repository's `core.worktree` cannot point the call at another folder. Arguments may start with more `-c`
-    /// settings (a transport the script needs), which come after the fixed ones. Prepend it to a script; [`Self::script`]
-    /// does that.
-    pub const SHELL_PREAMBLE: &'static str = r#"orbit_git() {
+    /// POSIX shell helpers for guest scripts:
+    /// - `orbit_git <args>` runs [`Self::BINARY`] in exactly [`Self::ENV`] (`GIT_ALLOW_PROTOCOL=`) with
+    ///   [`Self::GLOBAL_OPTIONS`] and [`Self::FIXED_CONFIG`], on the repository at `$PWD/.git` with `$PWD` as its work
+    ///   tree, so a repository's `core.worktree` cannot point the call at another folder.
+    /// - `orbit_git_with_protocol <proto> <args>` enables only `<proto>` via both `GIT_ALLOW_PROTOCOL=<proto>` and
+    ///   `-c protocol.<proto>.allow=always`.
+    ///
+    /// Prepend it to a script; [`Self::script`] does that.
+    pub const SHELL_PREAMBLE: &'static str = r#"_orbit_git_exec() {
+  _orbit_proto=$1
+  shift
   /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent LC_ALL=C GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_NO_REPLACE_OBJECTS=1 \
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_NO_REPLACE_OBJECTS=1 "GIT_ALLOW_PROTOCOL=$_orbit_proto" \
     /usr/bin/git --no-optional-locks --no-replace-objects \
     -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.untrackedCache=false \
     -c core.pager=cat -c core.sshCommand=/bin/false -c core.askPass=/bin/false -c diff.external= -c credential.helper= \
     -c protocol.allow=never -c http.followRedirects=false -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c fetch.bundleURI= -c transfer.bundleURI=false -c core.alternateRefsCommand= -c core.gitProxy= \
     --git-dir="$PWD/.git" --work-tree="$PWD" "$@"
+}
+orbit_git() {
+  _orbit_git_exec "" "$@"
+}
+orbit_git_with_protocol() {
+  _orbit_proto=$1
+  shift
+  _orbit_git_exec "$_orbit_proto" -c "protocol.${_orbit_proto}.allow=always" "$@"
 }
 "#;
 
@@ -117,7 +141,13 @@ mod tests {
             .position(|word| *word == "/usr/bin/env")
             .expect("the preamble runs env");
         let mut expected = vec!["/usr/bin/env".to_owned(), "-i".to_owned()];
-        expected.extend(HardenedGit::env_assignments());
+        expected.extend(HardenedGit::env_assignments().into_iter().map(|entry| {
+            if entry == "GIT_ALLOW_PROTOCOL=" {
+                "\"GIT_ALLOW_PROTOCOL=$_orbit_proto\"".to_owned()
+            } else {
+                entry
+            }
+        }));
         expected.extend(HardenedGit::argv(&[], &[]));
         expected.extend(
             ["--git-dir=\"$PWD/.git\"", "--work-tree=\"$PWD\"", "\"$@\""].map(str::to_owned),
@@ -143,5 +173,85 @@ mod tests {
             );
         }
         assert!(HardenedGit::ENV.contains(&("GIT_NO_REPLACE_OBJECTS", "1")));
+        assert!(HardenedGit::ENV.contains(&("GIT_ALLOW_PROTOCOL", "")));
+        for setting in [
+            "fetch.bundleURI=",
+            "transfer.bundleURI=false",
+            "core.alternateRefsCommand=",
+            "core.gitProxy=",
+        ] {
+            assert!(
+                HardenedGit::FIXED_CONFIG.contains(&setting),
+                "missing fixed setting {setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_allow_protocol_blocks_ext_protocol_override_in_repo_config() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let marker = dir.path().join("ext-ran");
+        let bundle = dir.path().join("r.bundle");
+        std::fs::create_dir(&src).expect("src");
+        std::fs::create_dir(&dst).expect("dst");
+
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = Command::new(HardenedGit::BINARY)
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("a"), "hi\n").expect("write");
+        git(&src, &["add", "a"]);
+        git(
+            &src,
+            &[
+                "-c",
+                "user.name=Orbit",
+                "-c",
+                "user.email=test@orbit.test",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        git(
+            &src,
+            &[
+                "bundle",
+                "create",
+                "-q",
+                bundle.to_str().expect("bundle path"),
+                "HEAD",
+            ],
+        );
+        git(&dst, &["init", "-q"]);
+        git(&dst, &["config", "protocol.ext.allow", "always"]);
+        let ext_key = format!("url.ext::touch {} #.insteadOf", marker.display());
+        git(
+            &dst,
+            &["config", &ext_key, bundle.to_str().expect("bundle")],
+        );
+
+        // Even with `orbit_git_with_protocol file`, GIT_ALLOW_PROTOCOL=file blocks `.git/config` `protocol.ext.allow=always`.
+        let script = HardenedGit::script("orbit_git_with_protocol file fetch -q \"$1\" HEAD");
+        let out = Command::new("/bin/sh")
+            .current_dir(&dst)
+            .args(["-ec", &script, "sh", bundle.to_str().expect("bundle")])
+            .output()
+            .expect("run fetch");
+        assert!(!out.status.success(), "ext protocol override must fail");
+        assert!(!marker.exists(), "ext protocol command executed!");
     }
 }

@@ -2662,9 +2662,17 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
         &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
         "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()}),
     );
-    for (system, transport) in [
-        (&bundle, "protocol.file.allow=always"),
-        (&url, "protocol.https.allow=always"),
+    for (system, transport, allow_env) in [
+        (
+            &bundle,
+            "protocol.file.allow=always",
+            "GIT_ALLOW_PROTOCOL=file",
+        ),
+        (
+            &url,
+            "protocol.https.allow=always",
+            "GIT_ALLOW_PROTOCOL=https",
+        ),
     ] {
         let gits: Vec<Vec<String>> = calls(system)
             .into_iter()
@@ -2676,13 +2684,21 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
                 .iter()
                 .any(|part| part == "list-heads" || part == "ls-remote")
                 || argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]);
-            // A fetch's calls also turn every bundle URI off.
             let expected = if remote {
-                trusted(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
+                trusted(&[transport])
             } else {
                 trusted(&[])
             };
             assert_eq!(settings_of(argv), expected, "{argv:?}");
+            let expected_env = if remote {
+                allow_env
+            } else {
+                "GIT_ALLOW_PROTOCOL="
+            };
+            assert!(
+                argv.iter().any(|part| part == expected_env),
+                "expected {expected_env} in {argv:?}"
+            );
         }
         assert!(
             gits.iter()
@@ -2941,8 +2957,6 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
     assert_eq!(
         settings_of(fetch_call),
         trusted(&[
-            "transfer.bundleURI=false",
-            "fetch.bundleURI=",
             "protocol.file.allow=always",
             "gc.auto=0",
             "maintenance.auto=false"
@@ -3126,11 +3140,7 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
     assert!(verify.ends_with(&["--".to_owned(), "/var/tmp/b.bundle".to_owned()]));
     assert_eq!(
         settings_of(verify),
-        trusted(&[
-            "transfer.bundleURI=false",
-            "fetch.bundleURI=",
-            "protocol.file.allow=always"
-        ])
+        trusted(&["protocol.file.allow=always"])
     );
     assert!(
         !recorded.iter().any(|argv| argv

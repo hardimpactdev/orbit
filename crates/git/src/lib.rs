@@ -360,7 +360,7 @@ impl At {
 }
 
 /// Settings every call takes, from [`HardenedGit::FIXED_CONFIG`]; a fetch adds the one protocol its order names.
-const FIXED: [&str; 12] = HardenedGit::FIXED_CONFIG;
+const FIXED: [&str; 16] = HardenedGit::FIXED_CONFIG;
 
 /// What a path holds, without following a final link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,13 +629,15 @@ impl NodeSystem {
         }
     }
 
-    /// Runs Git on one folder with the fixed settings, a cleared environment and a time limit. `secret` holds environment
-    /// entries that carry a credential, never in the argument list that other users can read. Answers the exit
-    /// code (`None` for a signal), standard output as bytes and standard error.
+    /// Runs Git on one folder with the fixed settings, a cleared environment and a time limit. `allow_protocol` names
+    /// the single Git transport protocol (e.g. `"https"` or `"file"`) set in `GIT_ALLOW_PROTOCOL`, or `None` for empty
+    /// (no protocol allowed). `secret` holds environment entries that carry a credential, never in the argument list
+    /// that other users can read. Answers the exit code (`None` for a signal), standard output as bytes and standard error.
     pub(crate) fn run(
         &self,
         seconds: u32,
         at: &Path,
+        allow_protocol: Option<&str>,
         settings: &[String],
         secret: &[(String, String)],
         args: &[&str],
@@ -656,8 +658,9 @@ impl NodeSystem {
         // command line, never `*`.
         let trusted = (self.guest.is_some() || self.identity.is_some())
             .then(|| format!("safe.directory={directory}"));
-        // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
-        // as a checkout that would fetch a promisor's missing objects, reaches any transport.
+        // Every call has `GIT_ALLOW_PROTOCOL=` and `protocol.allow=never`; only a fetch allows the one transport its
+        // order names, so no other call, such as a checkout that would fetch a promisor's missing objects, reaches any
+        // transport.
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
@@ -671,8 +674,16 @@ impl NodeSystem {
         git.push("-C".to_owned());
         git.push(directory);
         git.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let allow_protocol = allow_protocol.unwrap_or("");
         let env: Vec<(&str, &str)> = HardenedGit::ENV
             .into_iter()
+            .map(|(key, value)| {
+                if key == "GIT_ALLOW_PROTOCOL" {
+                    (key, allow_protocol)
+                } else {
+                    (key, value)
+                }
+            })
             .chain([("GIT_CEILING_DIRECTORIES", ceiling.as_str())])
             .collect();
         let Some(guest) = &self.guest else {
@@ -1054,7 +1065,7 @@ impl NodeSystem {
 
     /// Runs Git with no extra settings.
     pub(crate) fn git(&self, seconds: u32, at: &Path, args: &[&str]) -> Result<Ran, Failure> {
-        self.run(seconds, at, &[], &[], args)
+        self.run(seconds, at, None, &[], &[], args)
     }
 
     /// Runs Git and answers its standard output as bytes, failing with `code` on any exit but 0.

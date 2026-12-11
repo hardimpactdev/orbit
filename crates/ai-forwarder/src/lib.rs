@@ -15,7 +15,7 @@ use hyper::{Method, Uri};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-pub use files::{MODEL_ENV, model_files};
+pub use files::{LEGACY_MODEL_ENV, MODEL_ENV, model_files};
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;

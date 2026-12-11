@@ -303,12 +303,34 @@ pub fn push_file_changed(
     mode: &str,
     content: &[u8],
 ) -> Result<bool, String> {
-    let client = Local::default();
+    push_file_changed_with(
+        &Local::default(),
+        project,
+        name,
+        path,
+        uid,
+        gid,
+        mode,
+        content,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_file_changed_with(
+    client: &Local,
+    project: &str,
+    name: &str,
+    path: &str,
+    uid: u32,
+    gid: u32,
+    mode: &str,
+    content: &[u8],
+) -> Result<bool, String> {
     let file = FilePath::new(project, name, path).map_err(incus_error)?;
     let owner = file_owner(uid, gid, mode)?;
     let deadline = after(300);
-    ensure_parents(&client, project, name, path, deadline)?;
-    ensure_file(&client, file, owner, content, deadline)
+    ensure_parents(client, project, name, path, deadline)?;
+    ensure_file(client, file, owner, content, deadline)
 }
 
 /// Copies the node's plain file `source` to an existing directory in the container.
