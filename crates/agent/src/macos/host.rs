@@ -1,9 +1,10 @@
 //! macOS Homebrew & `brew services` observers, resource metrics, and maintenance executors.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::process::{Command, Output};
 use std::ptr;
 
@@ -29,43 +30,73 @@ pub fn console_uid() -> Option<u32> {
     std::fs::metadata("/dev/console").ok().map(|m| m.uid())
 }
 
-/// The `(uid, gid)` of the local account `name`, or `None` when the Mac has none.
-pub fn user_ids(name: &str) -> Option<(u32, u32)> {
-    let name = CString::new(name).ok()?;
-    let mut record = MaybeUninit::<libc::passwd>::uninit();
-    let mut buffer: Vec<libc::c_char> = vec![0; 4096];
-    let mut found: *mut libc::passwd = ptr::null_mut();
-    // SAFETY: every pointer is valid for the call, and the length passed is the length of `buffer`.
-    let status = unsafe {
-        libc::getpwnam_r(
-            name.as_ptr(),
-            record.as_mut_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &raw mut found,
-        )
-    };
-    if status != 0 || found.is_null() {
-        return None;
+pub struct UnprivilegedUser {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    home: String,
+}
+
+pub fn resolve_unprivileged_user(name: &str) -> Result<UnprivilegedUser, String> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("invalid primary_user name".into());
     }
-    // SAFETY: a non-null `found` points at `record`, which `getpwnam_r` filled.
-    Some(unsafe { ((*found).pw_uid, (*found).pw_gid) })
+    let login = CString::new(name).map_err(|_| "invalid primary_user name")?;
+    let mut buffer = vec![0; 4096];
+    loop {
+        let mut record = MaybeUninit::<libc::passwd>::uninit();
+        let mut found = ptr::null_mut();
+        // SAFETY: all pointers are valid for the call and buffer has the given length.
+        let status = unsafe {
+            libc::getpwnam_r(
+                login.as_ptr(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        if status == libc::ERANGE {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() {
+            return Err(format!("cannot resolve primary_user {name}"));
+        }
+        // SAFETY: getpwnam_r initialized record and its strings live in buffer.
+        let record = unsafe { record.assume_init() };
+        if record.pw_uid == 0 {
+            return Err("primary_user must be an unprivileged account".into());
+        }
+        if record.pw_dir.is_null() {
+            return Err("primary_user has no home directory".into());
+        }
+        // SAFETY: pw_dir is a non-null NUL-terminated string in the live buffer.
+        let home = unsafe { CStr::from_ptr(record.pw_dir) }
+            .to_str()
+            .map_err(|_| "invalid home directory")?;
+        if !Path::new(home).is_absolute() || home.contains(':') {
+            return Err("invalid primary_user home directory".into());
+        }
+        return Ok(UnprivilegedUser {
+            name: name.into(),
+            uid: record.pw_uid,
+            gid: record.pw_gid,
+            home: home.into(),
+        });
+    }
 }
 
-/// The uid of the local account `name`, or `None` when the Mac has none.
-pub fn user_uid(name: &str) -> Option<u32> {
-    user_ids(name).map(|(uid, _)| uid)
+pub fn primary_account(primary_user: Option<&str>) -> Result<UnprivilegedUser, String> {
+    resolve_unprivileged_user(primary_user.ok_or("root daemon requires primary_user")?)
 }
 
-/// Resolves a user's `PATH`, placing user-level package manager bin dirs ahead of `BREW_PATH`.
-fn user_path(primary_user: Option<&str>) -> String {
-    let home = if is_root() {
-        primary_user
-            .filter(|u| !u.is_empty() && !u.contains('/'))
-            .map(|u| format!("/Users/{u}"))
-    } else {
-        std::env::var("HOME").ok().filter(|h| !h.is_empty())
-    };
+fn user_path(home: Option<&str>) -> String {
     match home {
         Some(h) => format!(
             "{h}/.vite-plus/bin:{h}/.local/bin:{h}/.cargo/bin:{h}/.bun/bin:{h}/Library/pnpm:{BREW_PATH}"
@@ -75,20 +106,50 @@ fn user_path(primary_user: Option<&str>) -> String {
 }
 
 /// Runs `program` as `primary_user` when running as root, or directly in non-root dev mode.
-pub fn user_command(primary_user: Option<&str>, program: &str, args: &[&str]) -> Command {
-    let path = user_path(primary_user);
-    if is_root()
-        && let Some(user) = primary_user.filter(|u| !u.is_empty())
-    {
-        let mut cmd = Command::new("sudo");
-        cmd.args(["-H", "-u", user, "env", &format!("PATH={path}"), program]);
-        cmd.args(args);
-        return cmd;
-    }
-    let mut cmd = Command::new(program);
-    cmd.env("PATH", path);
+pub fn user_command(
+    primary_user: Option<&str>,
+    program: &str,
+    args: &[&str],
+) -> Result<Command, String> {
+    command_for_identity(is_root(), primary_user, program, args)
+}
+
+fn command_for_identity(
+    root: bool,
+    primary_user: Option<&str>,
+    program: &str,
+    args: &[&str],
+) -> Result<Command, String> {
+    let mut cmd = if root {
+        let account = primary_account(primary_user)?;
+        let path = user_path(Some(&account.home));
+        let mut cmd = Command::new("/usr/bin/sudo");
+        cmd.args([
+            "-n",
+            "-H",
+            "-u",
+            &format!("#{}", account.uid),
+            "--",
+            "/usr/bin/env",
+            &format!("PATH={path}"),
+            program,
+        ]);
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        cmd.env(
+            "PATH",
+            user_path(
+                std::env::var("HOME")
+                    .ok()
+                    .as_deref()
+                    .filter(|h| !h.is_empty()),
+            ),
+        );
+        cmd
+    };
     cmd.args(args);
-    cmd
+    Ok(cmd)
 }
 
 /// Runs `cmd` and returns stdout even when the command exits non-zero (e.g. `outdated` checks).
@@ -197,12 +258,19 @@ pub fn valid_cargo_package(pkg: &str) -> bool {
 
 /// Finds `program` in the user's package manager `PATH` and returns its full path.
 pub fn find_program_for_user(primary_user: Option<&str>, program: &str) -> Option<String> {
-    user_path(primary_user).split(':').find_map(|dir| {
-        let candidate = std::path::Path::new(dir).join(program);
-        candidate
-            .is_file()
-            .then(|| candidate.to_string_lossy().into_owned())
-    })
+    let home = if is_root() {
+        Some(primary_account(primary_user).ok()?.home)
+    } else {
+        std::env::var("HOME").ok()
+    };
+    user_path(home.as_deref().filter(|h| !h.is_empty()))
+        .split(':')
+        .find_map(|dir| {
+            let candidate = std::path::Path::new(dir).join(program);
+            candidate
+                .is_file()
+                .then(|| candidate.to_string_lossy().into_owned())
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,12 +499,12 @@ pub fn scan_brew_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, Stri
         primary_user,
         "brew",
         &["info", "--installed", "--json=v2"],
-    ))?;
+    )?)?;
     let outdated_json = run_output(user_command(
         primary_user,
         "brew",
         &["outdated", "--greedy", "--json=v2"],
-    ))?;
+    )?)?;
     parse_brew_tools(&installed_json, &outdated_json)
 }
 
@@ -445,9 +513,9 @@ pub fn scan_mas_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>
     if find_program_for_user(primary_user, "mas").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "mas", &["list"]))?;
+    let list_out = run_output(user_command(primary_user, "mas", &["list"])?)?;
     let outdated_out =
-        run_output(user_command(primary_user, "mas", &["outdated"])).unwrap_or_default();
+        run_output(user_command(primary_user, "mas", &["outdated"])?).unwrap_or_default();
     Ok(Some(parse_mas_tools(&list_out, &outdated_out)))
 }
 
@@ -460,12 +528,12 @@ pub fn scan_composer_tools(primary_user: Option<&str>) -> Result<Option<Vec<Tool
         primary_user,
         "composer",
         &["global", "show", "--direct", "--format=json"],
-    ))?;
+    )?)?;
     let outdated_json = run_stdout_lossy(user_command(
         primary_user,
         "composer",
         &["global", "outdated", "--direct", "--format=json"],
-    ));
+    )?);
     Ok(Some(parse_composer_tools(&show_json, &outdated_json)?))
 }
 
@@ -474,8 +542,8 @@ pub fn scan_bun_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>
     if find_program_for_user(primary_user, "bun").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "bun", &["pm", "ls", "-g"]))?;
-    let outdated_out = run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"]));
+    let list_out = run_output(user_command(primary_user, "bun", &["pm", "ls", "-g"])?)?;
+    let outdated_out = run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"])?);
     Ok(Some(parse_bun_tools(&list_out, &outdated_out)))
 }
 
@@ -487,9 +555,9 @@ pub fn scan_vp_tools(
     if find_program_for_user(primary_user, "vp").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "vp", &["ls", "-g"]))?;
+    let list_out = run_output(user_command(primary_user, "vp", &["ls", "-g"])?)?;
     let outdated_out = if check_outdated {
-        run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"]))
+        run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"])?)
     } else {
         String::new()
     };
@@ -508,7 +576,7 @@ pub fn scan_uv_tools(
         primary_user,
         "uv",
         &["tool", "list", "--show-paths"],
-    ))?;
+    )?)?;
     let entries = parse_uv_tool_entries(&list_out);
     let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
     if check_outdated {
@@ -535,7 +603,7 @@ pub fn scan_uv_tools(
                     "--format",
                     "json",
                 ],
-            ));
+            )?);
             if let Some(latest) = parse_uv_outdated_latest(&entry.name, &outdated_json) {
                 latest_by_norm.insert(normalize_pep503(&entry.name), latest);
             }
@@ -552,7 +620,7 @@ pub fn scan_cargo_tools(
     if find_program_for_user(primary_user, "cargo").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "cargo", &["install", "--list"]))?;
+    let list_out = run_output(user_command(primary_user, "cargo", &["install", "--list"])?)?;
     let entries = parse_cargo_entries(&list_out);
     let mut latest_by_crate: BTreeMap<String, String> = BTreeMap::new();
     if check_outdated {
@@ -564,7 +632,7 @@ pub fn scan_cargo_tools(
                 primary_user,
                 "cargo",
                 &["search", "--limit", "5", &entry.name],
-            ));
+            )?);
             if let Some(latest) = parse_cargo_search_version(&entry.name, &search_out) {
                 latest_by_crate.insert(entry.name.clone(), latest);
             }
@@ -585,13 +653,13 @@ pub fn scan_pnpm_tools(
         primary_user,
         "pnpm",
         &["ls", "-g", "--depth=0", "--json"],
-    ))?;
+    )?)?;
     let outdated_json = if check_outdated {
         run_stdout_lossy(user_command(
             primary_user,
             "pnpm",
             &["outdated", "-g", "--format", "json"],
-        ))
+        )?)
     } else {
         String::new()
     };
@@ -611,7 +679,7 @@ pub fn scan_npm_tools(
         primary_user,
         "npm",
         &["ls", "-g", "--depth=0", "--json"],
-    ));
+    )?);
     if list_json.trim().is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -620,7 +688,7 @@ pub fn scan_npm_tools(
             primary_user,
             "npm",
             &["outdated", "-g", "--json"],
-        ))
+        )?)
     } else {
         String::new()
     };
@@ -1391,7 +1459,7 @@ pub fn resolve_managed_process<'a>(
 }
 
 pub fn scan_processes(primary_user: Option<&str>) -> Result<Vec<ProcessItem>, String> {
-    let out = run_output(user_command(primary_user, "brew", &["services", "list"]))?;
+    let out = run_output(user_command(primary_user, "brew", &["services", "list"])?)?;
     Ok(parse_brew_services(&out))
 }
 
@@ -1480,7 +1548,7 @@ pub fn upgrade_tool(
                 primary_user,
                 "brew",
                 &["upgrade", "--formula", package],
-            ))
+            )?)
         }
         "brew-cask" => {
             if !valid_brew_token(package) {
@@ -1490,13 +1558,13 @@ pub fn upgrade_tool(
                 primary_user,
                 "brew",
                 &["upgrade", "--cask", "--greedy", package],
-            ))
+            )?)
         }
         "mas" => {
             if !valid_mas_id(package) {
                 return Err(format!("invalid mas app id: {package}"));
             }
-            run_output(user_command(primary_user, "mas", &["upgrade", package]))
+            run_output(user_command(primary_user, "mas", &["upgrade", package])?)
         }
         "composer" => {
             if !valid_composer_package(package) {
@@ -1506,7 +1574,7 @@ pub fn upgrade_tool(
                 primary_user,
                 "composer",
                 &["global", "update", package],
-            ))
+            )?)
         }
         "bun" => {
             if !valid_bun_package(package) {
@@ -1516,7 +1584,7 @@ pub fn upgrade_tool(
                 primary_user,
                 "bun",
                 &["update", "-g", "--latest", package],
-            ))
+            )?)
         }
         "vp" => {
             if !valid_npm_package(package) {
@@ -1526,7 +1594,7 @@ pub fn upgrade_tool(
                 primary_user,
                 "vp",
                 &["update", "-g", "--latest", package],
-            ))
+            )?)
         }
         "uv" => {
             if !valid_uv_package(package) {
@@ -1536,13 +1604,13 @@ pub fn upgrade_tool(
                 primary_user,
                 "uv",
                 &["tool", "upgrade", package],
-            ))
+            )?)
         }
         "cargo" => {
             if !valid_cargo_package(package) {
                 return Err(format!("invalid cargo crate: {package}"));
             }
-            run_output(user_command(primary_user, "cargo", &["install", package]))
+            run_output(user_command(primary_user, "cargo", &["install", package])?)
         }
         "pnpm" => {
             if !valid_npm_package(package) {
@@ -1552,14 +1620,18 @@ pub fn upgrade_tool(
                 primary_user,
                 "pnpm",
                 &["update", "-g", "--latest", package],
-            ))
+            )?)
         }
         "npm" => {
             if !valid_npm_package(package) {
                 return Err(format!("invalid npm package: {package}"));
             }
             let spec = format!("{package}@latest");
-            run_output(user_command(primary_user, "npm", &["install", "-g", &spec]))
+            run_output(user_command(
+                primary_user,
+                "npm",
+                &["install", "-g", &spec],
+            )?)
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -1579,7 +1651,7 @@ pub fn install_tool(
                 primary_user,
                 "brew",
                 &["install", "--formula", package],
-            ))
+            )?)
         }
         "brew-cask" => {
             if !valid_brew_token(package) {
@@ -1589,13 +1661,13 @@ pub fn install_tool(
                 primary_user,
                 "brew",
                 &["install", "--cask", "--adopt", package],
-            ))
+            )?)
         }
         "mas" => {
             if !valid_mas_id(package) {
                 return Err(format!("invalid mas app id: {package}"));
             }
-            run_output(user_command(primary_user, "mas", &["install", package]))
+            run_output(user_command(primary_user, "mas", &["install", package])?)
         }
         "composer" => {
             if !valid_composer_package(package) {
@@ -1605,19 +1677,19 @@ pub fn install_tool(
                 primary_user,
                 "composer",
                 &["global", "require", package],
-            ))
+            )?)
         }
         "bun" => {
             if !valid_bun_package(package) {
                 return Err(format!("invalid bun package: {package}"));
             }
-            run_output(user_command(primary_user, "bun", &["add", "-g", package]))
+            run_output(user_command(primary_user, "bun", &["add", "-g", package])?)
         }
         "vp" => {
             if !valid_npm_package(package) {
                 return Err(format!("invalid vp package: {package}"));
             }
-            run_output(user_command(primary_user, "vp", &["add", "-g", package]))
+            run_output(user_command(primary_user, "vp", &["add", "-g", package])?)
         }
         "uv" => {
             if !valid_uv_package(package) {
@@ -1627,19 +1699,19 @@ pub fn install_tool(
                 primary_user,
                 "uv",
                 &["tool", "install", package],
-            ))
+            )?)
         }
         "cargo" => {
             if !valid_cargo_package(package) {
                 return Err(format!("invalid cargo crate: {package}"));
             }
-            run_output(user_command(primary_user, "cargo", &["install", package]))
+            run_output(user_command(primary_user, "cargo", &["install", package])?)
         }
         "pnpm" => {
             if !valid_npm_package(package) {
                 return Err(format!("invalid pnpm package: {package}"));
             }
-            run_output(user_command(primary_user, "pnpm", &["add", "-g", package]))
+            run_output(user_command(primary_user, "pnpm", &["add", "-g", package])?)
         }
         "npm" => {
             if !valid_npm_package(package) {
@@ -1649,7 +1721,7 @@ pub fn install_tool(
                 primary_user,
                 "npm",
                 &["install", "-g", package],
-            ))
+            )?)
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -1669,9 +1741,9 @@ pub fn remove_tool(
                 primary_user,
                 "brew",
                 &["uninstall", "--formula", package],
-            ))?;
+            )?)?;
             // Clean up any transitive library dependencies no longer needed by other formulae.
-            let _ = run_output(user_command(primary_user, "brew", &["autoremove"]));
+            let _ = run_output(user_command(primary_user, "brew", &["autoremove"])?);
             Ok(out)
         }
         "brew-cask" => {
@@ -1682,23 +1754,13 @@ pub fn remove_tool(
                 primary_user,
                 "brew",
                 &["uninstall", "--cask", package],
-            ))
+            )?)
         }
         "mas" => {
             if !valid_mas_id(package) {
                 return Err(format!("invalid mas app id: {package}"));
             }
-            // `mas uninstall` requires root when moving App Store bundles out of /Applications.
-            let mut cmd = if is_root() {
-                let mut c = Command::new("mas");
-                c.env("PATH", BREW_PATH);
-                c.args(["uninstall", package]);
-                c
-            } else {
-                user_command(primary_user, "mas", &["uninstall", package])
-            };
-            let _ = &mut cmd;
-            run_output(cmd)
+            run_output(user_command(primary_user, "mas", &["uninstall", package])?)
         }
         "composer" => {
             if !valid_composer_package(package) {
@@ -1708,7 +1770,7 @@ pub fn remove_tool(
                 primary_user,
                 "composer",
                 &["global", "remove", package],
-            ))
+            )?)
         }
         "bun" => {
             if !valid_bun_package(package) {
@@ -1718,13 +1780,17 @@ pub fn remove_tool(
                 primary_user,
                 "bun",
                 &["remove", "-g", package],
-            ))
+            )?)
         }
         "vp" => {
             if !valid_npm_package(package) {
                 return Err(format!("invalid vp package: {package}"));
             }
-            run_output(user_command(primary_user, "vp", &["remove", "-g", package]))
+            run_output(user_command(
+                primary_user,
+                "vp",
+                &["remove", "-g", package],
+            )?)
         }
         "uv" => {
             if !valid_uv_package(package) {
@@ -1734,13 +1800,17 @@ pub fn remove_tool(
                 primary_user,
                 "uv",
                 &["tool", "uninstall", package],
-            ))
+            )?)
         }
         "cargo" => {
             if !valid_cargo_package(package) {
                 return Err(format!("invalid cargo crate: {package}"));
             }
-            run_output(user_command(primary_user, "cargo", &["uninstall", package]))
+            run_output(user_command(
+                primary_user,
+                "cargo",
+                &["uninstall", package],
+            )?)
         }
         "pnpm" => {
             if !valid_npm_package(package) {
@@ -1750,7 +1820,7 @@ pub fn remove_tool(
                 primary_user,
                 "pnpm",
                 &["remove", "-g", package],
-            ))
+            )?)
         }
         "npm" => {
             if !valid_npm_package(package) {
@@ -1760,7 +1830,7 @@ pub fn remove_tool(
                 primary_user,
                 "npm",
                 &["uninstall", "-g", package],
-            ))
+            )?)
         }
         other => Err(format!("unsupported macOS tool manager: {other}")),
     }
@@ -1779,7 +1849,7 @@ pub fn control_process(
         primary_user,
         "brew",
         &["services", verb, name],
-    ))
+    )?)
 }
 
 /// Finds the IPv4 address of the interface that routes to `gateway.orbit` (e.g. `utun9` -> `10.44.0.6`).
@@ -1821,7 +1891,54 @@ pub fn local_hostname() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_df_k;
+    use super::*;
+
+    #[test]
+    fn privileged_commands_require_an_unprivileged_account() {
+        for name in [
+            None,
+            Some("root"),
+            Some("#0"),
+            Some(""),
+            Some("-u"),
+            Some("a/b"),
+            Some("a b"),
+            Some("é"),
+            Some("orbit-no-such-account"),
+        ] {
+            assert!(
+                command_for_identity(true, name, "mas", &["list"]).is_err(),
+                "{name:?}"
+            );
+        }
+        let account = resolve_unprivileged_user("daemon").unwrap();
+        let command = command_for_identity(true, Some("daemon"), "mas", &["list"]).unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/sudo");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-n",
+                "-H",
+                "-u",
+                &format!("#{}", account.uid),
+                "--",
+                "/usr/bin/env",
+                &format!("PATH={}", user_path(Some(&account.home))),
+                "mas",
+                "list"
+            ]
+        );
+        assert_eq!(
+            command_for_identity(false, None, "mas", &["list"])
+                .unwrap()
+                .get_program(),
+            "mas"
+        );
+    }
 
     #[test]
     fn parses_root_disk_usage() {

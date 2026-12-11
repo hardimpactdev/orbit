@@ -39,7 +39,7 @@ struct OnboardingView: View {
                     HStack(spacing: 2) {
                         ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, item in
                             let chosen = step == item.0
-                            let canBack = item.0.rawValue < step.rawValue && step != .done
+                            let canBack = !busy && item.0.rawValue < step.rawValue && step != .done
                             Button {
                                 if canBack {
                                     withAnimation(Kit.Motion.base) { step = item.0 }
@@ -278,7 +278,10 @@ struct OnboardingView: View {
         switch step {
         case .join:
             if let file = importedFile {
-                secondaryButton("Cancel") { importedFile = nil }
+                secondaryButton("Cancel", disabled: busy) {
+                    importedFile = nil
+                    actionError = nil
+                }
                 primaryButton("Save and Connect", disabled: connectionName.trimmingCharacters(in: .whitespaces).isEmpty || busy) {
                     let slug = connectionName
                         .lowercased()
@@ -289,6 +292,7 @@ struct OnboardingView: View {
                         busy = true
                         defer { busy = false }
                         do {
+                            _ = try await state.readyDaemon()
                             try await state.importAndConnectNetwork(id: id, name: connectionName, config: file.content)
                             actionError = nil
                             await probeGateway()
@@ -319,7 +323,7 @@ struct OnboardingView: View {
             }
 
         case .allow:
-            secondaryButton("Back") {
+            secondaryButton("Back", disabled: busy) {
                 withAnimation(Kit.Motion.base) { step = .check }
             }
             primaryButton("Allow", disabled: busy) {

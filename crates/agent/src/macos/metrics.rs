@@ -34,12 +34,6 @@ const BOOTSTRAP_ATTEMPTS: usize = 5;
 const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
 static EXPORTER: Mutex<()> = Mutex::new(());
 
-struct ServiceUser {
-    name: String,
-    uid: u32,
-    gid: u32,
-}
-
 pub(super) fn converge(ctx: &MacContext, params: &Value) -> Result<Value, ActionError> {
     let input = ExporterConverge::deserialize(params).map_err(invalid)?;
     if input.port == 0 || input.wireguard_ip.is_unspecified() {
@@ -52,7 +46,7 @@ pub(super) fn converge(ctx: &MacContext, params: &Value) -> Result<Value, Action
     let service = Service::local()?;
     let primary_user = ctx.primary_user.as_deref();
     let user = if host::is_root() {
-        Some(service_user(primary_user)?)
+        Some(host::primary_account(primary_user).map_err(invalid)?)
     } else {
         None
     };
@@ -66,7 +60,7 @@ pub(super) fn converge(ctx: &MacContext, params: &Value) -> Result<Value, Action
                 .ok_or_else(|| failed(format!("{FORMULA} binary missing after Homebrew install")))?
         }
     };
-    let primary_uid = primary_user.and_then(host::user_uid).filter(|&uid| uid > 0);
+    let primary_uid = user.as_ref().map(|account| account.uid);
     stop_homebrew_service(primary_user, primary_uid)?;
 
     // launchd drops privileges to UserName before opening StandardOutPath/StandardErrorPath on
@@ -112,7 +106,7 @@ fn failed(error: impl std::fmt::Display) -> ActionError {
 }
 
 fn find_exporter(primary_user: Option<&str>) -> Option<String> {
-    host::run_output(host::user_command(primary_user, "brew", &["--prefix"]))
+    host::run_output(host::user_command(primary_user, "brew", &["--prefix"]).ok()?)
         .ok()
         .map(|prefix| Path::new(prefix.trim()).join("opt/node_exporter/bin/node_exporter"))
         .filter(|path| path.is_absolute() && path.is_file())
@@ -144,11 +138,10 @@ fn stop_homebrew_service(
     primary_uid: Option<u32>,
 ) -> Result<(), ActionError> {
     // Let Homebrew remove its LaunchAgent/LaunchDaemon plist so it does not return on reboot.
-    let _ = host::run_output(host::user_command(
-        primary_user,
-        "brew",
-        &["services", "stop", FORMULA],
-    ));
+    let _ = host::run_output(
+        host::user_command(primary_user, "brew", &["services", "stop", FORMULA])
+            .map_err(invalid)?,
+    );
     for target in homebrew_service_targets(host::is_root(), host::effective_uid(), primary_uid) {
         if !launchd_loaded(&target) {
             continue;
@@ -161,39 +154,6 @@ fn stop_homebrew_service(
         }
     }
     Ok(())
-}
-
-fn service_user(primary_user: Option<&str>) -> Result<ServiceUser, ActionError> {
-    let lookup = |user: &str| host::user_ids(user).filter(|&(uid, _)| uid > 0);
-    if let Some(user) = primary_user {
-        // Restrict sudo and launchd to an existing, unprivileged local username.
-        let mut bytes = user.bytes();
-        let safe = bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
-        let Some((uid, gid)) = safe.then(|| lookup(user)).flatten() else {
-            return Err(invalid(
-                "the exporter requires an unprivileged primary user",
-            ));
-        };
-        return Ok(ServiceUser {
-            name: user.into(),
-            uid,
-            gid,
-        });
-    }
-    // Darwin usually names the nobody account without a leading underscore.
-    ["_nobody", "nobody"]
-        .into_iter()
-        .find_map(|user| {
-            lookup(user).map(|(uid, gid)| ServiceUser {
-                name: user.to_owned(),
-                uid,
-                gid,
-            })
-        })
-        .ok_or_else(|| failed("no unprivileged nobody account found for the exporter"))
 }
 
 fn prepare_log_dir(logs: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {

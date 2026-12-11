@@ -1,0 +1,45 @@
+name: macOS IPC
+
+on:
+  pull_request:
+    paths:
+      - 'apps/macos/**'
+      - '.github/workflows/macos-ipc.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    name: Swift IPC and onboarding state
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test OrbitCore and compile the onboarding state
+        working-directory: apps/macos
+        run: |
+          set -eu
+          # The full app links a private DesignKit checkout. These targets use only the macOS SDK.
+          package="$RUNNER_TEMP/OrbitIPCTests"
+          mkdir -p "$package/Sources/OrbitApp"
+          cp -R Sources/OrbitCore "$package/Sources"
+          cp Sources/OrbitApp/{OrbitMark,OrbitState}.swift "$package/Sources/OrbitApp"
+          cp -R Tests "$package"
+          cat > "$package/Package.swift" <<'SWIFT'
+          // swift-tools-version: 6.2
+          import PackageDescription
+          let package = Package(
+              name: "OrbitIPCTests",
+              platforms: [.macOS(.v26)],
+              targets: [
+                  .target(name: "OrbitCore"),
+                  .target(name: "OrbitApp", dependencies: ["OrbitCore"]),
+                  .testTarget(name: "OrbitCoreTests", dependencies: ["OrbitCore"]),
+                  .testTarget(name: "OrbitAppTests", dependencies: ["OrbitApp"]),
+              ]
+          )
+          SWIFT
+          swift test --package-path "$package"

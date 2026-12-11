@@ -3,7 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -46,11 +46,15 @@ pub fn nats_key_path(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("nats.nkey")
 }
 
-pub fn load(state_dir: &str) -> SavedConfig {
-    let Ok(bytes) = fs::read(config_path(state_dir)) else {
-        return SavedConfig::default();
+pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
+    use anyhow::Context as _;
+    let path = config_path(state_dir);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SavedConfig::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).with_context(|| format!("decode {}", path.display()))
 }
 
 pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
@@ -59,8 +63,12 @@ pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let body = serde_json::to_vec_pretty(cfg).map_err(|e| format!("encode config: {e}"))?;
-    fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
-    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+    let mut temp = tempfile::NamedTempFile::new_in(state_dir)
+        .map_err(|e| format!("create temporary config: {e}"))?;
+    temp.write_all(&body)
+        .map_err(|e| format!("write {}: {e}", p.display()))?;
+    temp.persist(&p)
+        .map_err(|e| format!("replace {}: {e}", p.display()))?;
     Ok(())
 }
 
@@ -90,4 +98,18 @@ pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
     file.sync_all()
         .map_err(|e| format!("sync {}: {e}", p.display()))?;
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_config_starts_unenrolled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+        assert_eq!(load(state_dir).unwrap(), SavedConfig::default());
+        fs::write(config_path(state_dir), b"{").unwrap();
+        assert!(load(state_dir).is_err());
+    }
 }

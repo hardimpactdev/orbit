@@ -116,7 +116,8 @@ impl PeerPolicy {
                 .saved_clone()
                 .primary_user
                 .as_deref()
-                .and_then(host::user_uid),
+                .and_then(|name| host::resolve_unprivileged_user(name).ok())
+                .map(|user| user.uid),
         }
     }
 
@@ -427,24 +428,25 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
                 .ok_or("params.nats_seed is required")?;
             let user = req.params["primary_user"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-
-            config::write_nats_seed(&state.state_dir, nats_seed)?;
+                .ok_or("params.primary_user is required")?;
+            let account = host::resolve_unprivileged_user(user)?;
             let updated = {
-                let mut saved = state
-                    .saved
-                    .lock()
-                    .map_err(|_| "config lock poisoned".to_owned())?;
-                saved.node = Some(node.clone());
-                saved.nats_url = Some(nats_url);
-                saved.subject_prefix = Some(subject_prefix);
-                if user.is_some() {
-                    saved.primary_user = user;
+                let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
+                if saved.node.is_some() {
+                    return Err("daemon is already enrolled".into());
                 }
-                saved.clone()
+                let updated = SavedConfig {
+                    node: Some(node.clone()),
+                    nats_url: Some(nats_url),
+                    subject_prefix: Some(subject_prefix),
+                    primary_user: Some(account.name),
+                    auto_maintain: saved.auto_maintain,
+                };
+                config::write_nats_seed(&state.state_dir, nats_seed)?;
+                config::save(&state.state_dir, &updated)?;
+                *saved = updated.clone();
+                updated
             };
-            config::save(&state.state_dir, &updated)?;
             let _ = state.enroll_tx.send(Some(updated));
             state.record_activity("enroll", format!("Enrolled as {node}"), None, "ok");
             Ok(json!({ "enrolled": true, "node": node }))
@@ -453,15 +455,13 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let enabled = req.params["enabled"]
                 .as_bool()
                 .ok_or("params.enabled must be a boolean")?;
-            let updated = {
-                let mut saved = state
-                    .saved
-                    .lock()
-                    .map_err(|_| "config lock poisoned".to_owned())?;
-                saved.auto_maintain = enabled;
-                saved.clone()
+            let mut saved = state.saved.lock().map_err(|_| "config lock poisoned")?;
+            let updated = SavedConfig {
+                auto_maintain: enabled,
+                ..saved.clone()
             };
             config::save(&state.state_dir, &updated)?;
+            *saved = updated;
             Ok(json!({ "auto_maintain": enabled }))
         }
         "networks.list" => Ok(json!({ "networks": state.wireguard.list() })),
@@ -521,6 +521,50 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_valid_enrollment_can_store_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let enrolled = state.enroll_tx.subscribe();
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let mut req = IpcRequest {
+            method: "enroll".into(),
+            params: json!({"node": "mac", "nats_url": "nats://gateway.orbit", "nats_seed": seed}),
+        };
+        let key = config::nats_key_path(&state.state_dir);
+        for user in [
+            Value::Null,
+            json!("root"),
+            json!("#0"),
+            json!("orbit-no-such-account"),
+        ] {
+            req.params["primary_user"] = user;
+            assert!(handle_sync(&state, &req).is_err());
+            assert!(!key.exists());
+            assert!(!config::config_path(&state.state_dir).exists());
+            assert!(enrolled.borrow().is_none());
+        }
+
+        req.params["primary_user"] = json!("daemon");
+        handle_sync(&state, &req).unwrap();
+        let original = config::load(&state.state_dir).unwrap();
+        assert_eq!(original.primary_user.as_deref(), Some("daemon"));
+        assert_eq!(original.node.as_deref(), Some("mac"));
+        assert_eq!(*enrolled.borrow(), Some(original.clone()));
+
+        req.params["node"] = json!("another-mac");
+        req.params["primary_user"] = json!("nobody");
+        req.params["nats_seed"] = json!(nkeys::KeyPair::new_user().seed().unwrap());
+        assert_eq!(
+            handle_sync(&state, &req).unwrap_err(),
+            "daemon is already enrolled"
+        );
+        assert_eq!(state.saved_clone(), original);
+        assert_eq!(config::load(&state.state_dir).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(key).unwrap().trim(), seed);
+        assert_eq!(*enrolled.borrow(), Some(original));
+    }
+
+    #[test]
     fn only_root_the_daemon_the_console_user_and_the_owner_may_connect() {
         let policy = PeerPolicy {
             daemon: 0,
@@ -539,10 +583,6 @@ mod tests {
         };
         assert!(dev.allows(501));
         assert!(!dev.allows(502));
-
-        // The owner's uid comes from the account database; an unknown owner authorizes nobody.
-        assert_eq!(host::user_uid("root"), Some(0));
-        assert_eq!(host::user_uid("orbit-no-such-account"), None);
     }
 
     #[tokio::test]
