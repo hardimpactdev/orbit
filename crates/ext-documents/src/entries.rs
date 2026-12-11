@@ -156,12 +156,12 @@ pub(super) struct NewEntry {
     pub parent_id: Option<i64>,
 }
 
-pub(super) struct NewVersion<'a> {
-    pub media_type: &'a str,
+pub(super) struct NewVersion {
+    pub media_type: String,
     pub size_bytes: usize,
-    pub sha256: &'a str,
-    pub storage_key: &'a str,
-    pub author: Option<&'a str>,
+    pub sha256: String,
+    pub storage_key: String,
+    pub author: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -470,21 +470,10 @@ fn decode_cursor<T: serde::de::DeserializeOwned>(cursor: &str) -> HostResult<T> 
     serde_json::from_slice(&bytes).map_err(|_| invalid_cursor())
 }
 
-pub(super) async fn transaction<T>(
-    db: &Connection,
-    work: impl AsyncFnOnce() -> HostResult<T>,
+pub(super) async fn transaction<T: Send>(
+    work: impl Future<Output = HostResult<T>> + Send,
 ) -> HostResult<T> {
-    let mut refusal = None;
-    let result = db
-        .transaction(async |_| match work().await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                refusal = Some(error);
-                Err(laravel::Error::msg("Document request refused"))
-            }
-        })
-        .await;
-    refusal.map_or_else(|| result.map_err(database_error), Err)
+    orbit_extension::transaction(database_error, work).await
 }
 
 pub(super) async fn check_create(
@@ -500,7 +489,7 @@ pub(super) async fn insert(
     db: &Connection,
     project: i64,
     input: NewEntry,
-    version: Option<NewVersion<'_>>,
+    version: Option<NewVersion>,
 ) -> HostResult<Entry> {
     check_create(db, project, &input).await?;
     let now = timestamp();
@@ -524,7 +513,7 @@ async fn insert_version(
     db: &Connection,
     entry: i64,
     number: i64,
-    version: NewVersion<'_>,
+    version: NewVersion,
     now: &str,
 ) -> HostResult<i64> {
     let size = i64::try_from(version.size_bytes).map_err(|_| internal())?;
@@ -541,7 +530,7 @@ pub(super) async fn publish_content(
     db: &Connection,
     entry: &Entry,
     precondition: Precondition,
-    version: Option<NewVersion<'_>>,
+    version: Option<NewVersion>,
 ) -> HostResult<Entry> {
     let fresh = show(db, entry.project_id, entry.id).await?;
     let current = fresh.check_content_change(precondition)?;

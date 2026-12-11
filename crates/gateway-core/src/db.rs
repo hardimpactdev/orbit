@@ -40,7 +40,8 @@ pub type Result<T> = laravel::Result<T>;
 
 /// Runs `callback` in a transaction on the default connection, marked as open for the lock map: a lock wait inside it
 /// panics ([`crate::locks`]), since the transaction holds the Gateway's only database connection. Every transaction
-/// goes through here (`clippy.toml` refuses `laravel::db::transaction`).
+/// goes through here, extension transactions included (`orbit_extension::transaction`), and `clippy.toml` refuses the
+/// untracked `laravel::db` transaction functions and `Connection` methods.
 #[allow(clippy::disallowed_methods)]
 pub async fn transaction<T, F>(callback: F) -> Result<T>
 where

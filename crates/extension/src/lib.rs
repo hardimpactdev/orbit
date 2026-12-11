@@ -20,6 +20,7 @@ pub use orbit_proto::metrics::{
 };
 pub mod live;
 mod rotation;
+mod transaction;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -46,9 +47,12 @@ pub use host::{
     DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
     HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput, OperationStatus,
     PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate,
-    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest,
+    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
+#[cfg(feature = "testing")]
+pub use transaction::testing;
+pub use transaction::transaction;
 
 /// The peer identity established by the Gateway for the current request.
 #[derive(Debug, Clone, PartialEq, Eq)]

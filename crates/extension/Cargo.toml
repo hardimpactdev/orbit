@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# `testing::TestTransactions` for extension tests that run without a Gateway Host.
+testing = []
+
 [dependencies]
 async-nats.workspace = true
 axum.workspace = true

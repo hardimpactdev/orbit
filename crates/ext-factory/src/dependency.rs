@@ -52,8 +52,8 @@ pub(super) async fn group(project: i64, task: i64) -> HostResult<Vec<i64>> {
 pub(super) async fn register(project: i64, group: &[i64]) -> HostResult<()> {
     let first = *group.first().ok_or_else(invalid_group)?;
     let db = default_connection().map_err(database_error)?;
-    db.transaction(async |tx| {
-        let existing = tx
+    orbit_extension::transaction(database_error, async {
+        let existing = db
             .query(
                 "SELECT task_id FROM factory_dependency_merges
              WHERE project_id = ?1 AND group_id = ?2 ORDER BY position",
@@ -61,34 +61,29 @@ pub(super) async fn register(project: i64, group: &[i64]) -> HostResult<()> {
             .bind(project)
             .bind(first)
             .select()
-            .await?
+            .await
+            .map_err(database_error)?
             .iter()
             .map(|row| row.try_get::<i64>(0))
-            .collect::<laravel::Result<Vec<_>>>()?;
+            .collect::<laravel::Result<Vec<_>>>()
+            .map_err(database_error)?;
         if existing == group {
             return Ok(());
         }
-        let invalid = || laravel::Error::new(409, invalid_group());
         if !existing.is_empty() {
-            return Err(invalid());
+            return Err(invalid_group());
         }
         for (task, position) in group.iter().zip(0_i64..) {
-            if tx.query(
+            if db.query(
                 "INSERT INTO factory_dependency_merges (project_id, task_id, group_id, position)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING RETURNING task_id",
             )
             .bind(project).bind(*task).bind(first).bind(position)
-            .scalar::<i64>().await?.is_none() {
-                return Err(invalid());
+            .scalar::<i64>().await.map_err(database_error)?.is_none() {
+                return Err(invalid_group());
             }
         }
         Ok(())
     })
     .await
-    .map_err(|error| {
-        error
-            .downcast_ref::<Refusal>()
-            .cloned()
-            .unwrap_or_else(|| database_error(error))
-    })
 }

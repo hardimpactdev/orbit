@@ -147,7 +147,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         return Ok(());
     }
     let result = publish(host, task, review).await;
-    tasks::transaction(async || {
+    tasks::transaction(async {
         workflow::record_publish(task, None).await?;
         match &result {
             Ok(pull) => {

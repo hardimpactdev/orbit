@@ -13,7 +13,7 @@ use orbit_extension::{
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
     Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput,
     OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
-    RouteCreate, RouteFacts, Secret, StartProcess, live::PendingEvent,
+    RouteCreate, RouteFacts, Secret, StartProcess, Transactions, live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
 use uuid::Uuid;
@@ -204,6 +204,29 @@ pub trait Resources: Send + Sync + 'static {
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
 
     fn route_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
+}
+
+/// Extension transactions through [`db::transaction`], so the lock map and [`outside_transaction`] see them. The
+/// Gateway binds it as `dyn Transactions` for `orbit_extension::transaction`, offline commands included.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GatewayTransactions;
+
+impl Transactions for GatewayTransactions {
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(db::transaction(async move |_| work.await))
+    }
+}
+
+impl<S: Resources> Transactions for GatewayHost<S> {
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        GatewayTransactions.transaction(work)
+    }
 }
 
 impl<S: Resources> Host for GatewayHost<S> {

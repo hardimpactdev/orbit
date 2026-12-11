@@ -104,7 +104,7 @@ pub(crate) async fn start(
 }
 
 async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> HostResult<i64> {
-    let (project, binding) = tasks::transaction(async || {
+    let (project, binding) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
@@ -150,7 +150,7 @@ async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> Host
         None => TaskPolicy::new(default_models(), None)?,
     };
     policy.apply(host, instance).await?;
-    tasks::transaction(async || {
+    tasks::transaction(async {
         store::provisioned(id, instance, Utc::now()).await?;
         workflow::changed(id).await
     })
@@ -233,7 +233,7 @@ pub(crate) async fn end(
                     }
                 }
             }
-            tasks::transaction(async || {
+            tasks::transaction(async {
                 store::end(id, end.status(), Utc::now()).await?;
                 workflow::stop(id).await?;
                 workflow::changed(id).await

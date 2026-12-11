@@ -29,22 +29,10 @@ pub(crate) const PAGE_DEFAULT: usize = 50;
 pub(crate) const PAGE_MAX: usize = 200;
 
 /// Runs `work` in one database transaction; any refusal rolls its writes back.
-pub(crate) async fn transaction<T>(
-    work: impl AsyncFnOnce() -> Result<T, Refusal>,
+pub(crate) async fn transaction<T: Send>(
+    work: impl Future<Output = Result<T, Refusal>> + Send,
 ) -> Result<T, Refusal> {
-    let db = laravel::db::default_connection().map_err(crate::database_error)?;
-    db.transaction(async |_| {
-        work()
-            .await
-            .map_err(|error| laravel::Error::new(error.status, error))
-    })
-    .await
-    .map_err(|error| {
-        error
-            .downcast_ref::<Refusal>()
-            .cloned()
-            .unwrap_or_else(|| crate::database_error(error))
-    })
+    orbit_extension::transaction(crate::database_error, work).await
 }
 
 pub(crate) const CREATED: &str = "task.created";
@@ -494,7 +482,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
     else {
         unreachable!("every missing field added an error");
     };
-    transaction(async || {
+    transaction(async {
         let id = create_group(NewTaskGroup {
             project_id,
             title,
@@ -703,7 +691,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
         unreachable!("every missing field added an error");
     };
 
-    transaction(async || {
+    transaction(async {
         let mut parent = store::get(parent_id)
             .await?
             .filter(|p| p.parent_id.is_none())
@@ -869,7 +857,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
 /// brief, position and deliverables. Answers the updated record.
 pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
     let map = object(body)?;
-    transaction(async || {
+    transaction(async {
         let row = find(id).await?;
         let changes = parse_changes(map, row.parent_id)?;
         let task = row.parent_id.unwrap_or(row.id);
@@ -1029,7 +1017,7 @@ async fn update_subtask(task: Row, mut subtask: Row, c: Changes) -> Result<Value
 /// `task:destroy`: deletes a subtask while its task is in `backlog`; the later subtasks move up. Answers the deleted
 /// subtask.
 pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
-    transaction(async || {
+    transaction(async {
         let subtask = find(id).await?;
         let Some(parent) = subtask.parent_id else {
             return Err(Refusal::conflict(

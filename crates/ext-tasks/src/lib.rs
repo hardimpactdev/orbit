@@ -213,7 +213,7 @@ pub async fn flag_attention(
     reason: AttentionReason,
     message: Option<&str>,
 ) -> HostResult<bool> {
-    tasks::transaction(async || {
+    tasks::transaction(async {
         let changed = store::flag(task, reason, message, Utc::now()).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
@@ -229,7 +229,7 @@ pub async fn flag_attention(
 ///
 /// A database failure.
 pub async fn clear_attention(task: i64) -> HostResult<bool> {
-    tasks::transaction(async || {
+    tasks::transaction(async {
         let changed = store::clear(task, Utc::now()).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
@@ -353,6 +353,7 @@ mod tests {
                 config.database.default = "tasks".into();
             })
             .with_migrations(migrations)
+            .with_services(orbit_extension::testing::register)
             .refresh_database()
             .create()
     }

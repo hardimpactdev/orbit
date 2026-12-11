@@ -60,6 +60,13 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                 let state = app.resolve::<AppState>().await?;
                 Ok(Arc::new(crate::extension_host::host(state)) as Arc<dyn orbit_extension::Host>)
             });
+            // `orbit_extension::transaction` opens extension transactions through `db::transaction`.
+            services.singleton_as(|_| async {
+                Ok(
+                    Arc::new(orbit_gateway_core::extension_host::GatewayTransactions)
+                        as Arc<dyn orbit_extension::Transactions>,
+                )
+            });
         })
         .with_routing(|routing, _| {
             routing.routes(api::routes);

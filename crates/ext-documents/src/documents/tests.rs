@@ -31,6 +31,7 @@ async fn fixture(test: impl AsyncFnOnce(Connection, MockS3)) {
             config.database.add_connection("primary", database);
             config.database.default = "primary".into();
         })
+        .with_services(orbit_extension::testing::register)
         .create();
     app.scope(async || {
         let db = db::default_connection().unwrap();
@@ -65,7 +66,7 @@ async fn fixture(test: impl AsyncFnOnce(Connection, MockS3)) {
 }
 
 async fn folder(db: &Connection, project: i64, name: &str, parent_id: Option<i64>) -> Entry {
-    transaction(db, async || {
+    transaction(async {
         entries::insert(
             db,
             project,
@@ -268,7 +269,7 @@ async fn create_test_file(db: &Connection, mock: &MockS3) -> Entry {
         },
         text("original"),
         None,
-        async || Ok(()),
+        || async { Ok(()) },
     )
     .await
     .unwrap()
@@ -304,7 +305,7 @@ async fn fts_ranks_names_and_scopes_paths_and_current_text_to_one_project() {
             },
             text("comet"),
             None,
-            async || Ok(()),
+            || async { Ok(()) },
         )
         .await
         .unwrap();
@@ -330,11 +331,9 @@ async fn fts_ranks_names_and_scopes_paths_and_current_text_to_one_project() {
 
         let changes =
             serde_json::from_value(json!({"expected_revision":1,"name":"almanac"})).unwrap();
-        transaction(&db, async || {
-            entries::update(&db, 1, parent.id, changes).await
-        })
-        .await
-        .unwrap();
+        transaction(async { entries::update(&db, 1, parent.id, changes).await })
+            .await
+            .unwrap();
         let by_path = search_entries(&db, 1, json!({"q":"almanac/log", "kind":"file"}))
             .await
             .0;
@@ -417,7 +416,7 @@ async fn reindex_verifies_and_indexes_text_from_before_the_search_migration() {
             .put(key, body.bytes.clone())
             .await
             .unwrap();
-        let entry = transaction(&db, async || {
+        let entry = transaction(async {
             entries::insert(
                 &db,
                 1,
@@ -427,10 +426,10 @@ async fn reindex_verifies_and_indexes_text_from_before_the_search_migration() {
                     parent_id: Some(parent.id),
                 },
                 Some(NewVersion {
-                    media_type: &body.media_type,
+                    media_type: body.media_type.clone(),
                     size_bytes: body.bytes.len(),
-                    sha256: &body.sha256,
-                    storage_key: key,
+                    sha256: body.sha256.clone(),
+                    storage_key: key.to_owned(),
                     author: None,
                 }),
             )
@@ -489,7 +488,7 @@ async fn destroy_queues_each_version_of_an_archived_descendant_and_retries_s3() 
             },
             text("first"),
             None,
-            async || Ok(()),
+            || async { Ok(()) },
         )
         .await
         .unwrap();
@@ -503,7 +502,7 @@ async fn destroy_queues_each_version_of_an_archived_descendant_and_retries_s3() 
         )
         .await
         .unwrap();
-        transaction(&db, async || {
+        transaction(async {
             entries::set_archive(
                 &db,
                 1,
@@ -516,7 +515,7 @@ async fn destroy_queues_each_version_of_an_archived_descendant_and_retries_s3() 
         .await
         .unwrap();
         let retained = folder(&db, 2, "plans", None).await;
-        let keys = transaction(&db, async || {
+        let keys = transaction(async {
             let input =
                 serde_json::from_value(json!({"expected_revision":1,"recursive":true})).unwrap();
             entries::destroy(&db, 1, root.id, input).await
@@ -565,7 +564,7 @@ async fn nested_file_round_trip_and_project_cleanup() {
         let other = folder(&db, 2, "private", None).await;
         let (entry, content) = serde_json::from_value::<Create>(json!({"kind":"file", "name":"café.txt", "parent_id":nested.id, "content_text":"winter plan"}))
             .unwrap().into_entry().unwrap();
-        let saved = create_file(&db, &mock.client, 1, entry, content.unwrap(), Some("operator"), async || Ok(())).await.unwrap();
+        let saved = create_file(&db, &mock.client, 1, entry, content.unwrap(), Some("operator"), || async { Ok(()) }).await.unwrap();
         let version = saved.current_version.as_ref().unwrap();
         let storage_key = version.storage_key.clone();
         let version_id = version.id;
@@ -614,14 +613,14 @@ async fn nested_file_round_trip_and_project_cleanup() {
         *mock.state.lock().unwrap().objects.get_mut(&object_path).unwrap() = original;
 
         let changes = serde_json::from_value(json!({"expected_revision":1,"name":"plan.txt","parent_id":null})).unwrap();
-        let moved = transaction(&db, async || entries::update(&db, 1, saved.id, changes).await).await.unwrap();
+        let moved = transaction(async { entries::update(&db, 1, saved.id, changes).await }).await.unwrap();
         let moved = serde_json::to_value(moved).unwrap();
         assert_eq!(moved["path"], "plan.txt");
         assert_eq!(moved["revision"], 2);
         assert_eq!(moved["current_version"]["id"], version_id);
 
         // The hook can run while disabled and rolls back together with the Project.
-        let rolled_back: HostResult<()> = transaction(&db, async || {
+        let rolled_back: HostResult<()> = transaction(async {
             Documents.destroying_project(1).await?;
             Err(invalid("fixture", "Roll back"))
         }).await;
@@ -629,9 +628,9 @@ async fn nested_file_round_trip_and_project_cleanup() {
         assert!(entries::show(&db, 1, saved.id).await.is_ok());
         assert_eq!(db.query("SELECT count(*) FROM project_document_cleanup").scalar::<i64>().await.unwrap(), Some(0));
 
-        db.transaction(async |tx| {
+        transaction(async {
             Documents.destroying_project(1).await.unwrap();
-            tx.query("DELETE FROM projects WHERE id = 1").delete().await?;
+            db.query("DELETE FROM projects WHERE id = 1").delete().await.map_err(entries::database_error)?;
             assert_eq!(mock.state.lock().unwrap().objects.len(), 1);
             Ok(())
         }).await.unwrap();
@@ -669,7 +668,7 @@ async fn refuses_collisions_cycles_stale_updates_and_aborts_unpublished_upload()
             ),
         ] {
             let changes = serde_json::from_value(changes).unwrap();
-            let refusal = transaction(&db, async || entries::update(&db, 1, a.id, changes).await)
+            let refusal = transaction(async { entries::update(&db, 1, a.id, changes).await })
                 .await
                 .err()
                 .unwrap();
@@ -701,7 +700,7 @@ async fn refuses_collisions_cycles_stale_updates_and_aborts_unpublished_upload()
             new_file("b"),
             content(),
             None,
-            async || Ok(()),
+            || async { Ok(()) },
         )
         .await
         .err()
@@ -716,7 +715,7 @@ async fn refuses_collisions_cycles_stale_updates_and_aborts_unpublished_upload()
             new_file("new"),
             content(),
             None,
-            async || Err(project_not_found()),
+            || async { Err(project_not_found()) },
         )
         .await
         .err()

@@ -21,5 +21,8 @@ tokio = { workspace = true, features = ["sync"] }
 url = "2"
 uuid.workspace = true
 
+[dev-dependencies]
+orbit-extension = { path = "../extension", features = ["testing"] }
+
 [lints]
 workspace = true

@@ -9,8 +9,15 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 
-# The Gateway opens every database transaction through `crate::db::transaction`, which marks it open for the lock map
-# (`crates/gateway/src/locks.rs`): a lock wait inside a transaction would hold the only database connection.
+# The Gateway opens every database transaction through `orbit_gateway_core::db::transaction`, which marks it open for
+# the lock map (`crates/gateway-core/src/locks.rs`): a lock wait inside a transaction would hold the only database
+# connection, and the Host's `outside_transaction` checks would miss it. Extensions call `orbit_extension::transaction`,
+# which runs through the same function.
 disallowed-methods = [
-    { path = "laravel::db::transaction", reason = "use crate::db::transaction, which marks the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::transaction", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::transaction_with_attempts", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::begin", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::Connection::transaction", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::Connection::transaction_with_attempts", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
+    { path = "laravel::db::Connection::begin", reason = "use crate::db::transaction in the Gateway or orbit_extension::transaction in an extension; both mark the open transaction for the lock map", allow-invalid = true },
 ]

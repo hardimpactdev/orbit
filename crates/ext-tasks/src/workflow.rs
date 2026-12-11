@@ -541,7 +541,7 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
 
 pub(crate) async fn start(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // The provisioning Operation owns the task lock until this handoff finishes.
-    tasks::transaction(async || {
+    tasks::transaction(async {
         if prepare_start(task).await? {
             changed(task).await?;
         }
@@ -595,7 +595,7 @@ pub(crate) async fn start_merge_round(
         round.base.as_str(),
         round.head.as_str(),
     );
-    tasks::transaction(async || {
+    tasks::transaction(async {
         let mut next = queue(
             &group,
             &group,
@@ -642,7 +642,7 @@ pub(crate) async fn record_feedback(
             FeedbackAdmission::Pending
         });
     }
-    tasks::transaction(async || {
+    tasks::transaction(async {
         let work = feedback::append(&group, &input).await?;
         if let Step::Approved(commit) = current.step {
             let mut next = queue_fixup(&group, &work, current.orchestration, commit).await?;
@@ -725,7 +725,7 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
             terminal: false,
         };
     }
-    tasks::transaction(async || {
+    tasks::transaction(async {
         match accepted {
             Ok(accepted) => {
                 store::accept(agent_id, &accepted).await?;
@@ -784,7 +784,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
                 .await?;
             }
         }
-        tasks::transaction(async || {
+        tasks::transaction(async {
             advance(task, observation, turn).await?;
             changed(task).await
         })
@@ -1188,7 +1188,7 @@ pub(crate) async fn check_finished(
             "Tasks is disabled.",
         ));
     }
-    let failure = tasks::transaction(async || {
+    let failure = tasks::transaction(async {
         let workflow = checking(task, handoff, &commit).await?;
         let failure = match result {
             Ok(Checked { exit_code: 0, .. }) => {

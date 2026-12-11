@@ -100,37 +100,42 @@ pub(super) async fn record_sync(
     mappings: Mappings,
     targets: Option<BTreeSet<String>>,
 ) -> HostResult<()> {
-    db.transaction(async |tx| {
+    orbit_extension::transaction(database_error, async {
         let full = targets.is_none();
         if let Some(targets) = targets {
             for source in targets {
-                tx.query("DELETE FROM vault_items WHERE source = ?1")
+                db.query("DELETE FROM vault_items WHERE source = ?1")
                     .bind(source)
                     .statement()
-                    .await?;
+                    .await
+                    .map_err(database_error)?;
             }
         } else {
-            tx.query("DELETE FROM vault_items").statement().await?;
+            db.query("DELETE FROM vault_items")
+                .statement()
+                .await
+                .map_err(database_error)?;
         }
         for (source, id) in mappings {
-            tx.query("INSERT INTO vault_items (source, item_id) VALUES (?1, ?2)")
+            db.query("INSERT INTO vault_items (source, item_id) VALUES (?1, ?2)")
                 .bind(source)
                 .bind(id.to_string())
                 .statement()
-                .await?;
+                .await
+                .map_err(database_error)?;
         }
         // A targeted success does not resolve a failure for another source. Full sync repairs the collection.
-        tx.query(
+        db.query(
             "UPDATE vault_setups SET last_synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                   last_error = CASE WHEN ?1 THEN NULL ELSE last_error END WHERE id = 1",
         )
         .bind(full)
         .statement()
-        .await?;
+        .await
+        .map_err(database_error)?;
         Ok(())
     })
     .await
-    .map_err(database_error)
 }
 
 pub(super) async fn record_error(db: &Connection, code: &'static str) -> HostResult<()> {

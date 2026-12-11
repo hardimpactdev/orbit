@@ -507,13 +507,28 @@ pub struct TaskPullRequest {
     pub commit: orbit_proto::instance_check::Commit,
 }
 
+/// Opens the Gateway's SQLite transactions. The Gateway database has one connection, so the Host marks each open
+/// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
+/// connection. Extensions call [`crate::transaction`], which resolves this from the container.
+pub trait Transactions: Send + Sync + 'static {
+    /// Runs `work` in a transaction on the default connection, marked open for the Host's transaction checks. The
+    /// transaction commits when `work` returns `Ok` and rolls back when it returns an error. Inside an open
+    /// transaction, `work` runs in a savepoint.
+    fn transaction<'a>(
+        &'a self,
+        work: BoxFuture<'a, laravel::Result<()>>,
+    ) -> BoxFuture<'a, laravel::Result<()>>;
+}
+
 /// The Gateway services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
-/// Run mutations and NATS I/O outside SQLite transactions. Use [`crate::live::publish`]
-/// within a transaction to enqueue a client event for its commit.
-pub trait Host: Send + Sync + 'static {
-    /// The Gateway database, joining the caller's transaction. Query only extension-owned tables.
+/// Run mutations and NATS I/O outside SQLite transactions. Open a transaction with
+/// [`crate::transaction`] so these calls can tell. Use [`crate::live::publish`] within a
+/// transaction to enqueue a client event for its commit.
+pub trait Host: Transactions {
+    /// The Gateway database, joining the caller's transaction. Query only extension-owned tables. Open
+    /// transactions with [`crate::transaction`], never on this connection.
     ///
     /// # Errors
     ///

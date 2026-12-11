@@ -258,22 +258,23 @@ pub(super) async fn promote_password(db: &Connection, username: &Secret) -> Host
     let username = FillValue::<Encrypted<String>>::fill(username.expose().to_owned())
         .await
         .map_err(|_| storage_error())?;
-    db.transaction(async |tx| {
-        tx.query(
+    orbit_extension::transaction(|_| storage_error(), async {
+        db.query(
             "INSERT INTO metrics_credentials (id, username, password)
-             SELECT id, ?1, password FROM metrics_pending_password WHERE id = 1
-             ON CONFLICT (id) DO UPDATE SET password = excluded.password",
+                 SELECT id, ?1, password FROM metrics_pending_password WHERE id = 1
+                 ON CONFLICT (id) DO UPDATE SET password = excluded.password",
         )
         .bind(username)
         .statement()
-        .await?;
-        tx.query("DELETE FROM metrics_pending_password WHERE id = 1")
+        .await
+        .map_err(|_| storage_error())?;
+        db.query("DELETE FROM metrics_pending_password WHERE id = 1")
             .statement()
-            .await?;
+            .await
+            .map_err(|_| storage_error())?;
         Ok(())
     })
     .await
-    .map_err(|_| storage_error())
 }
 
 fn secret(row: &laravel::db::Row, index: usize) -> HostResult<Secret> {

@@ -26,7 +26,7 @@ pub(super) async fn search(
 ) -> HostResult<Response> {
     let filters = query(filters)?;
     let db = host.database()?;
-    let (data, next_cursor) = transaction(&db, async || {
+    let (data, next_cursor) = transaction(async {
         entries::search(&db, project_id(&*host, &slug).await?, filters).await
     })
     .await?;
@@ -71,7 +71,7 @@ async fn set_archive(
         serde_json::from_slice(body).map_err(|_| invalid("body", "Supply expected_revision."))?;
     positive("expected_revision", expected_revision)?;
     let db = host.database()?;
-    let data = transaction(&db, async || {
+    let data = transaction(async {
         entries::set_archive(
             &db,
             project_id(host, &slug).await?,
@@ -104,7 +104,7 @@ pub(super) async fn destroy(
     positive("expected_revision", input.expected_revision)?;
     let db = host.database()?;
     let _lock = host.lock(crate::SLUG, LOCK_KEY).await?;
-    let keys = transaction(&db, async || {
+    let keys = transaction(async {
         entries::destroy(&db, project_id(&*host, &slug).await?, id, input).await
     })
     .await?;
