@@ -142,9 +142,9 @@ sub vcl_backend_fetch {
 sub vcl_backend_response {
     unset beresp.http.Alt-Svc;
 
-    # Only cache explicit public 200 responses with positive TTL and no Set-Cookie.
+    # Only cache explicit public responses (200, 301, 308, 404) with positive TTL and no Set-Cookie.
     if (
-        beresp.status == 200
+        (beresp.status == 200 || beresp.status == 301 || beresp.status == 308 || beresp.status == 404)
         && beresp.http.Cache-Control ~ "public"
         && beresp.ttl > 0s
         && !beresp.http.Set-Cookie
@@ -153,8 +153,9 @@ sub vcl_backend_response {
         set beresp.grace = 24h;
         set beresp.keep = 1h;
 
-        # Scope every backend xkey tag to this host and always tag the host's __site key.
+        # Scope every backend xkey tag to this host and always tag path:<path> and __site.
         if (bereq.http.X-Orbit-Cache-Host) {
+            set beresp.http.X-Orbit-Path-Key = bereq.http.X-Orbit-Cache-Host + ":path:" + regsub(bereq.url, "\?.*$", "");
             if (beresp.http.xkey) {
                 set beresp.http.xkey = regsuball(
                     " " + beresp.http.xkey,
@@ -162,13 +163,20 @@ sub vcl_backend_response {
                     " " + bereq.http.X-Orbit-Cache-Host + ":\1"
                 );
                 set beresp.http.xkey = regsub(beresp.http.xkey, "^[[:space:]]+", "")
+                    + " " + beresp.http.X-Orbit-Path-Key
                     + " " + bereq.http.X-Orbit-Cache-Host + ":__site";
             } else {
-                set beresp.http.xkey = bereq.http.X-Orbit-Cache-Host + ":__site";
+                set beresp.http.xkey = beresp.http.X-Orbit-Path-Key
+                    + " " + bereq.http.X-Orbit-Cache-Host + ":__site";
             }
+            unset beresp.http.X-Orbit-Path-Key;
         }
 
-        if (beresp.http.Content-Type ~ "(text/html|application/json|application/xml|text/plain)") {
+        if (
+            beresp.status == 301
+            || beresp.status == 308
+            || beresp.http.Content-Type ~ "(?i)(text/(html|plain|xml)|application/([^;]*\+)?(json|xml))"
+        ) {
             set beresp.http.X-Orbit-Edge-Cached = "1";
         }
         return (deliver);

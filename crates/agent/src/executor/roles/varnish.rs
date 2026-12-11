@@ -257,6 +257,11 @@ mod tests {
         assert!(!default_vcl.contains("livewire"));
         assert!(!default_vcl.contains("page=[0-9]+"));
         assert!(default_vcl.contains("std.querysort(req.url)"));
+        assert!(
+            default_vcl
+                .contains("beresp.status == 301 || beresp.status == 308 || beresp.status == 404")
+        );
+        assert!(default_vcl.contains(":path:"));
 
         // Custom list escapes dots and translates trailing `*` wildcards.
         s.varnish_ignore_cookies = vec!["cookie.consent".into(), "_pk_*".into()];
