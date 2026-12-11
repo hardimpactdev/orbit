@@ -219,8 +219,7 @@ async fn purge_at(
     keys: &[String],
     soft: bool,
 ) -> Result<Value, orbit_proto::ActionError> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(10))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| orbit_proto::ActionError::coded("route.cache_purge_failed", e.to_string()))?;
