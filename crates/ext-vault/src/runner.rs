@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use orbit_command::BoundedCommand;
 use orbit_redact::REDACTED;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use subprocess::{Exec, InputData, Redirection};
 use tempfile::TempDir;
 use url::Url;
 use uuid::Uuid;
@@ -292,20 +292,21 @@ impl BwRunner {
         }
     }
 
-    fn command(&self, directory: &Path, operation: &str) -> Exec {
-        let mut command = Exec::cmd(&self.binary)
+    fn command(&self, directory: &Path, operation: &str, timeout: Duration) -> BoundedCommand {
+        let mut command = BoundedCommand::new(&self.binary, timeout);
+        command
             .env_clear()
             .env("BITWARDENCLI_APPDATA_DIR", directory)
             .env("HOME", directory)
             .env("TMPDIR", directory)
             .env("XDG_RUNTIME_DIR", directory);
         if let Some(ca_certs) = &self.extra_ca_certs {
-            command = command.env("NODE_EXTRA_CA_CERTS", ca_certs);
+            command.env("NODE_EXTRA_CA_CERTS", ca_certs);
         }
         command
-            .cwd(directory)
-            .args(["--nointeraction", "--raw", operation])
-            .stdin(Redirection::Null)
+            .current_dir(directory)
+            .args(["--nointeraction", "--raw", operation]);
+        command
     }
 }
 
@@ -321,7 +322,7 @@ impl Session<'_> {
         operation: &'static str,
         args: &[&str],
         env: &[(&str, &str)],
-        input: Option<InputData>,
+        input: Option<&[u8]>,
         limit: usize,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         self.runner.verify_binary()?;
@@ -331,20 +332,19 @@ impl Session<'_> {
             .expect("only a live session can invoke a command");
         let mut command = self
             .runner
-            .command(directory.path(), operation)
-            .args(args)
-            .env_extend(env.iter().copied());
+            .command(directory.path(), operation, COMMAND_TIMEOUT);
+        command.args(args).envs(env.iter().copied());
         if let Some(input) = input {
-            command = command.stdin(input);
+            command.stdin(input);
         }
-        process::run(command, COMMAND_TIMEOUT, limit).map_err(|err| command_error(operation, err))
+        process::run(command, limit).map_err(|err| command_error(operation, err))
     }
 
     fn unlocked(
         &self,
         operation: &'static str,
         args: &[&str],
-        input: Option<InputData>,
+        input: Option<&[u8]>,
         limit: usize,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let key = self.key.as_deref().ok_or(Error::Locked)?;
@@ -368,12 +368,7 @@ impl Session<'_> {
         let json = item_json(organization_id, collection_id, item).map_err(|_| Error::Encode)?;
         let mut encoded = Zeroizing::new(String::new());
         STANDARD.encode_string(&json, &mut encoded);
-        let result = self.unlocked(
-            operation,
-            args,
-            Some(InputData::from_bytes(encoded)),
-            MAX_OUTPUT,
-        )?;
+        let result = self.unlocked(operation, args, Some(encoded.as_bytes()), MAX_OUTPUT)?;
         decode::<ItemResponse>(&result, operation).map(Item::from)
     }
 
@@ -383,8 +378,10 @@ impl Session<'_> {
         };
         self.key = None;
         let logout = self.runner.verify_binary().and_then(|()| {
-            let command = self.runner.command(directory.path(), "logout");
-            process::run(command, LOGOUT_TIMEOUT, 0)
+            let command = self
+                .runner
+                .command(directory.path(), "logout", LOGOUT_TIMEOUT);
+            process::run(command, 0)
                 .map(|_| ())
                 .map_err(|error| command_error("logout", error))
         });

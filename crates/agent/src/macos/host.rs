@@ -184,15 +184,43 @@ fn command_with_path(
     Ok(cmd)
 }
 
+/// The bound on one tool command: an install, such as `cargo install`, can build for many minutes.
+const TOOL_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// The bound on one read-only check, such as an `outdated` or search query.
+const CHECK_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The most output kept from one command: `brew info --json=v2 --installed` grows with each package. Past it the command
+/// is killed and fails, so a cut JSON answer is never parsed.
+const COMMAND_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Runs `cmd` through `orbit-command`: in a process group of its own that is killed whole at `limit`, with capped output.
+fn run_bounded(cmd: Command, limit: std::time::Duration) -> Result<Output, String> {
+    let mut command = orbit_command::BoundedCommand::from_std(cmd, limit);
+    command
+        .output_limit(COMMAND_OUTPUT_LIMIT)
+        .on_overflow(orbit_command::Overflow::Kill);
+    match command.run() {
+        Ok(out) => Ok(Output {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }),
+        Err(orbit_command::Error::Spawn(e)) => Err(format!("spawn failed: {e}")),
+        Err(orbit_command::Error::TimedOut(_)) => {
+            Err(format!("timed out after {}s", limit.as_secs()))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Runs `cmd` and returns stdout even when the command exits non-zero (e.g. `outdated` checks).
-fn run_stdout_lossy(mut cmd: Command) -> String {
-    cmd.output()
+fn run_stdout_lossy(cmd: Command) -> String {
+    run_bounded(cmd, CHECK_COMMAND_LIMIT)
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
 }
 
-pub fn run_output(mut cmd: Command) -> Result<String, String> {
-    let out: Output = cmd.output().map_err(|e| format!("spawn failed: {e}"))?;
+pub fn run_output(cmd: Command) -> Result<String, String> {
+    let out = run_bounded(cmd, TOOL_COMMAND_LIMIT)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

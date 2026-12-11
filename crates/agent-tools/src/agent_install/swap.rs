@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -26,7 +26,7 @@ pub const HEALTH_WAIT: Duration = Duration::from_secs(30);
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
 /// How long one `systemctl` command may take.
-const COMMAND_SECS: &str = "90";
+const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
 /// What the swap needs; the agent Tool's write leaves it next to the agent's state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,27 +274,20 @@ struct System {
 }
 
 fn quiet(program: &str, args: &[&str]) -> bool {
-    Command::new("timeout")
-        .args(["--kill-after=10", COMMAND_SECS, program])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
+    command.args(args).discard_stdout().discard_stderr();
+    command.run().is_ok_and(|out| out.success())
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new("timeout")
-        .args(["--kill-after=10", COMMAND_SECS, program])
+    let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
+    command
         .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .discard_stderr()
+        .stdout_limit(64 * 1024)
+        .on_overflow(orbit_command::Overflow::Kill);
+    let out = command.run().ok()?;
+    out.success().then(|| out.stdout_lossy())
 }
 
 impl Host for System {

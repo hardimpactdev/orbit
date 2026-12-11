@@ -9,7 +9,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use orbit_host::{FileEnsure, UnitEnsure, UnitState};
@@ -376,10 +375,12 @@ fn require_active(proxy_unit: &str) -> Result<(), String> {
 }
 
 fn require_active_with(systemctl: &str, proxy_unit: &str) -> Result<(), String> {
-    let out = Command::new(systemctl)
+    let mut command = orbit_command::BoundedCommand::new(systemctl, Duration::from_secs(30));
+    command
         .args(["is-active", proxy_unit])
-        .stdin(Stdio::null())
-        .output()
+        .output_limit(64 * 1024);
+    let out = command
+        .run()
         .map_err(|e| format!("systemctl is-active: {e}"))?;
     let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if state != "active" {

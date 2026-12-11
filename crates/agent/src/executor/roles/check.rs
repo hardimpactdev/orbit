@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use orbit_agent_database::server as database_server;
 use sha2::{Digest, Sha256};
@@ -311,13 +310,14 @@ fn read_units(units: &[&str]) -> BTreeMap<String, Unit> {
     if units.is_empty() {
         return BTreeMap::new();
     }
-    let out = Command::new("systemctl")
+    let mut command =
+        orbit_command::BoundedCommand::new("systemctl", std::time::Duration::from_secs(30));
+    command
         .args(["show", SHOW, "--"])
         .args(units)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    match out {
+        .discard_stderr()
+        .on_overflow(orbit_command::Overflow::Kill);
+    match command.run() {
         Ok(out) => parse_show(&String::from_utf8_lossy(&out.stdout)),
         Err(_) => BTreeMap::new(),
     }

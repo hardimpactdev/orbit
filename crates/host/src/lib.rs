@@ -38,7 +38,6 @@ mod tests;
 mod unit_tests;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -59,7 +58,6 @@ pub use publish::{file_publish, FileMode};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure, ManagerEnsure, UnitEnsure, UnitState};
 
-const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
 const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -121,16 +119,7 @@ pub trait System {
     ///
     /// The command's standard error when it fails or cannot start.
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
-        let output = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-        }
+        run_bounded(secs(seconds), argv, Env::Inherit, None)?.text()
     }
 
     /// Runs a command with a time limit, a clean environment that holds only a fixed `PATH` (no `HOME`, `CURL_HOME` or proxy
@@ -146,28 +135,8 @@ pub trait System {
         argv: &[String],
         stdin: Option<&[u8]>,
     ) -> Result<(Option<i32>, Vec<u8>), String> {
-        use std::io::Write as _;
-        let mut command = Command::new(TIMEOUT);
-        command.arg(seconds.to_string()).args(argv);
-        clean(&mut command);
-        let mut child = command
-            .stdin(if stdin.is_some() {
-                std::process::Stdio::piped()
-            } else {
-                std::process::Stdio::null()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        if let (Some(mut input), Some(stdin)) = (child.stdin.take(), stdin) {
-            // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
-            let _ = input.write_all(stdin);
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
-        Ok((output.status.code(), output.stdout))
+        let exit = run_bounded(secs(seconds), argv, Env::Path, stdin)?;
+        Ok((exit.code, exit.stdout))
     }
 
     /// Runs a command that changes the host, with a time limit and a clean environment that holds only a fixed `PATH`, and
@@ -179,7 +148,7 @@ pub trait System {
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
 
     /// Runs a command as [`System::run`] does, with an empty environment, so nothing the executor inherited reaches it, and a
-    /// time limit in milliseconds. A zero limit is the caller's to refuse: `timeout 0` would wait forever.
+    /// time limit in milliseconds. A zero limit ends the call before the command starts.
     ///
     /// # Errors
     ///
@@ -187,24 +156,14 @@ pub trait System {
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String>;
 
     /// Runs a command as [`System::run`] does, in the executor's own environment, with a time limit in milliseconds, and
-    /// returns how `timeout` exited, so a caller tells a timeout from an answer by the exit status alone. A zero limit is the
-    /// caller's to refuse: `timeout 0` would wait forever.
+    /// returns how it exited, so a caller tells a timeout from an answer by the exit status alone: a run stopped at its limit
+    /// answers [`TIMED_OUT`] (124), as `timeout` did. A zero limit ends the call before the command starts.
     ///
     /// # Errors
     ///
     /// A message when the command cannot start.
     fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
-        let millis = limit.as_millis();
-        let output = Command::new(TIMEOUT)
-            .arg(format!("{}.{:03}", millis / 1000, millis % 1000))
-            .args(argv)
-            .output()
-            .map_err(|error| error.to_string())?;
-        Ok(Exit {
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+        run_bounded(limit, argv, Env::Inherit, None)
     }
 
     /// Runs a command with a time limit, an environment that holds only a fixed `PATH`, and `stdin` on its standard input,
@@ -214,29 +173,12 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn exec(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
-        use std::io::Write as _;
-        let mut child = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .env_clear()
-            .env("PATH", CLEAN_PATH)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| error.to_string())?;
-        if let Some(mut input) = child.stdin.take() {
-            // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
-            let _ = input.write_all(stdin.unwrap_or_default());
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| error.to_string())?;
-        Ok(Exit {
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
+        run_bounded(
+            secs(seconds),
+            argv,
+            Env::Path,
+            Some(stdin.unwrap_or_default()),
+        )
     }
 
     /// Downloads a file to a new path using the Node's egress settings.
@@ -300,9 +242,79 @@ pub trait System {
     }
 }
 
-/// Clears a command's environment but for the fixed `PATH`.
-pub(crate) fn clean(command: &mut Command) -> &mut Command {
-    command.env_clear().env("PATH", CLEAN_PATH)
+/// The exit code of a command stopped at its time limit, as `timeout` answered it.
+pub const TIMED_OUT: i32 = 124;
+/// The exit code of a command that exists but cannot run, as `timeout` answered it.
+pub const CANNOT_RUN: i32 = 126;
+/// The exit code of a command that does not exist, as `timeout` answered it.
+pub const NOT_FOUND: i32 = 127;
+/// The most bytes kept of each of a command's standard output and standard error. Past this the command is killed and the
+/// call fails: a cut answer is never parsed as a whole one.
+pub const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// The environment a command starts with.
+#[derive(Debug, Clone, Copy)]
+enum Env {
+    /// The executor's own.
+    Inherit,
+    /// Only the fixed `PATH`.
+    Path,
+    /// Nothing.
+    Empty,
+}
+
+fn secs(seconds: u32) -> Duration {
+    Duration::from_secs(u64::from(seconds))
+}
+
+/// Runs `argv` with a time limit in a process group of its own, killed whole at the limit, with capped output. Keeps the
+/// exit codes `timeout` answered: [`TIMED_OUT`] at the limit, [`NOT_FOUND`] and [`CANNOT_RUN`] when the command cannot start.
+fn run_bounded(
+    limit: Duration,
+    argv: &[String],
+    env: Env,
+    stdin: Option<&[u8]>,
+) -> Result<Exit, String> {
+    let mut command = orbit_command::BoundedCommand::from_argv(argv, limit).ok_or("no command")?;
+    match env {
+        Env::Inherit => {}
+        Env::Path => {
+            command.env_clear().env("PATH", CLEAN_PATH);
+        }
+        Env::Empty => {
+            command.env_clear();
+        }
+    }
+    if let Some(stdin) = stdin {
+        command.stdin(stdin);
+    }
+    command
+        .output_limit(OUTPUT_LIMIT)
+        .on_overflow(orbit_command::Overflow::Kill);
+    match command.run() {
+        Ok(output) => Ok(Exit {
+            code: output.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }),
+        Err(orbit_command::Error::TimedOut(partial)) => Ok(Exit {
+            code: Some(TIMED_OUT),
+            stdout: partial.stdout,
+            stderr: partial.stderr,
+        }),
+        Err(orbit_command::Error::Spawn(error)) => {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => NOT_FOUND,
+                _ => CANNOT_RUN,
+            };
+            Ok(Exit {
+                code: Some(code),
+                stdout: Vec::new(),
+                stderr: format!("cannot run {}: {error}", argv[0]).into_bytes(),
+            })
+        }
+        Err(error) => Err(format!("{}: {error}", argv[0])),
+    }
 }
 
 /// The Node's real filesystem and commands.
@@ -318,34 +330,11 @@ impl NodeSystem {
 
 impl System for NodeSystem {
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
-        let output = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .env_clear()
-            .env("PATH", CLEAN_PATH)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-        }
+        run_bounded(secs(seconds), argv, Env::Path, None)?.text()
     }
 
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
-        let millis = limit.as_millis();
-        let limit = format!("{}.{:03}", millis / 1000, millis % 1000);
-        let output = Command::new(TIMEOUT)
-            .env_clear()
-            .arg(limit)
-            .args(argv)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-        }
+        run_bounded(limit, argv, Env::Empty, None)?.text()
     }
 }
 
@@ -374,6 +363,22 @@ impl Exit {
     /// Its standard error as text, trimmed.
     pub fn stderr(&self) -> String {
         String::from_utf8_lossy(&self.stderr).trim().to_owned()
+    }
+
+    /// Its standard output on exit 0; otherwise its standard error, or the exit when it printed none.
+    fn text(self) -> Result<String, String> {
+        if self.success() {
+            return Ok(self.stdout());
+        }
+        let stderr = self.stderr();
+        if !stderr.is_empty() {
+            return Err(stderr);
+        }
+        Err(match self.code {
+            Some(TIMED_OUT) => "timed out".to_owned(),
+            Some(code) => format!("exit {code}"),
+            None => "ended by a signal".to_owned(),
+        })
     }
 }
 

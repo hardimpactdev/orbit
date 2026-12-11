@@ -18,7 +18,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use orbit_command::BoundedCommand;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,7 +35,7 @@ use super::{Context, tools};
 pub const FINISH_ARG: &str = "node-remove-finish";
 
 /// How long one `systemctl` command in the removal unit may take.
-const COMMAND_SECS: &str = "90";
+const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
 /// What the transient removal unit needs after the `node.remove` receipt is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,13 +107,7 @@ pub fn node_remove(ctx: &Context, _params: &Value) -> Result<Value, String> {
 
 fn swap_active(ctx: &Context) -> bool {
     let swap_unit = tools::install_node(ctx).swap_unit;
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", "--", &swap_unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    quiet("systemctl", &["is-active", "--quiet", "--", &swap_unit])
 }
 
 /// The host boundary for stopping the agent unit and reloading systemd. Tests use a fake.
@@ -130,14 +127,9 @@ pub trait Host {
 struct System;
 
 fn quiet(program: &str, args: &[&str]) -> bool {
-    Command::new("timeout")
-        .args(["--kill-after=10", COMMAND_SECS, program])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut command = BoundedCommand::new(program, COMMAND_LIMIT);
+    command.args(args).discard_stdout().discard_stderr();
+    command.run().is_ok_and(|out| out.success())
 }
 
 impl Host for System {
@@ -146,21 +138,12 @@ impl Host for System {
     }
 
     fn is_active(&mut self, unit: &str) -> bool {
-        let Ok(out) = Command::new("timeout")
-            .args([
-                "--kill-after=10",
-                COMMAND_SECS,
-                "systemctl",
-                "show",
-                "--property=ActiveState",
-                "--value",
-                "--",
-                unit,
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
+        let mut command = BoundedCommand::new("systemctl", COMMAND_LIMIT);
+        command
+            .args(["show", "--property=ActiveState", "--value", "--", unit])
+            .discard_stderr()
+            .stdout_limit(4096);
+        let Ok(out) = command.run() else {
             // Fail safe: if systemd cannot be queried, assume the agent may still be running.
             return true;
         };
@@ -248,13 +231,13 @@ fn stop_self_with(
 
 fn launch_transient(remove_unit: &str, binary: &str, plan_file: &Path) -> io::Result<bool> {
     // A previous failed transient unit stays loaded until reset; clear it so retries start cleanly.
-    let _ = Command::new("systemctl")
-        .args(["reset-failed", "--", &format!("{remove_unit}.service")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let status = Command::new("systemd-run")
+    quiet(
+        "systemctl",
+        &["reset-failed", "--", &format!("{remove_unit}.service")],
+    );
+    // systemd starts the finish step in its own unit, outside this process group: `systemd-run` returns once it started.
+    let mut command = BoundedCommand::new("systemd-run", COMMAND_LIMIT);
+    command
         .arg(format!("--unit={remove_unit}"))
         .args([
             "--collect",
@@ -265,11 +248,13 @@ fn launch_transient(remove_unit: &str, binary: &str, plan_file: &Path) -> io::Re
         .arg(binary)
         .arg(FINISH_ARG)
         .arg(plan_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(status.success())
+        .discard_stdout()
+        .discard_stderr();
+    match command.run() {
+        Ok(out) => Ok(out.success()),
+        Err(orbit_command::Error::Spawn(err) | orbit_command::Error::Wait(err)) => Err(err),
+        Err(err) => Err(io::Error::other(format!("systemd-run {err}"))),
+    }
 }
 
 /// Entry point of `orbit-agent node-remove-finish <plan>` in its transient unit.

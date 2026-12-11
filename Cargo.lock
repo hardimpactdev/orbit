@@ -3212,6 +3212,7 @@ dependencies = [
  "orbit-ai-forwarder",
  "orbit-atomic-file",
  "orbit-caddy",
+ "orbit-command",
  "orbit-core-yaml",
  "orbit-docker",
  "orbit-firewall",
@@ -3278,6 +3279,7 @@ dependencies = [
  "chrono",
  "libc",
  "orbit-atomic-file",
+ "orbit-command",
  "orbit-host",
  "orbit-proto",
  "orbit-redact",
@@ -3359,6 +3361,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "orbit-command"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -3563,6 +3572,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "laravel-rust",
+ "orbit-command",
  "orbit-extension",
  "orbit-redact",
  "plist",
@@ -3570,7 +3580,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "subprocess",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3603,6 +3612,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-atomic-file",
+ "orbit-command",
  "orbit-proto",
  "serde",
  "serde_json",
@@ -3695,8 +3705,10 @@ dependencies = [
  "ipnet",
  "laravel-rust",
  "laravel-rust-database",
+ "libc",
  "nkeys",
  "orbit-ai-forwarder",
+ "orbit-command",
  "orbit-extension",
  "orbit-http",
  "orbit-proto",
@@ -3938,6 +3950,7 @@ name = "orbit-git"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "orbit-command",
  "orbit-host",
  "orbit-incus",
  "serde",
@@ -3954,6 +3967,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-atomic-file",
+ "orbit-command",
  "orbit-incus",
  "regex",
  "reqwest",
@@ -5171,16 +5185,6 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
-
-[[package]]
-name = "subprocess"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357bfac1d7af31600c3d45744ac453a4a25fc0f8b2ebe22db07d147745711cff"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "subtle"

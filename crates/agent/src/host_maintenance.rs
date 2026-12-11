@@ -52,12 +52,14 @@ pub(crate) fn converge_unattended_upgrades() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Result<(bool, String), String> {
-    let result = std::process::Command::new("systemctl")
-        .args(args)
-        .output()
+    let mut command =
+        orbit_command::BoundedCommand::new("systemctl", std::time::Duration::from_secs(120));
+    command.args(args);
+    let result = command
+        .run()
         .map_err(|error| format!("could not run systemctl: {error}"))?;
     Ok((
-        result.status.success(),
+        result.success(),
         String::from_utf8_lossy(&result.stdout).trim().into(),
     ))
 }

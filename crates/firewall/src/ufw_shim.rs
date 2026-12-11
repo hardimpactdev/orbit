@@ -1,15 +1,29 @@
 //! The only UFW integration. It adds or removes two static Instance bridge rules on shared hosts.
 
-use std::{io, process::Command};
+use std::{io, time::Duration};
+
+use orbit_command::{BoundedCommand, Error};
 
 use crate::policy;
 
 const UFW: &str = "ufw";
+/// One `ufw` call's bound. It edits a few rules; a call that takes longer is stuck, and its process group is killed.
+const UFW_LIMIT: Duration = Duration::from_secs(60);
+/// The most output kept from one `ufw` call; `show added` lists a host's rules.
+const UFW_OUTPUT: usize = 1024 * 1024;
 
 fn run(ufw: &str, args: &[&str]) -> io::Result<Option<String>> {
-    let output = match Command::new(ufw).env("LC_ALL", "C").args(args).output() {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
+    let mut command = BoundedCommand::new(ufw, UFW_LIMIT);
+    command
+        .env("LC_ALL", "C")
+        .args(args)
+        .output_limit(UFW_OUTPUT)
+        .on_overflow(orbit_command::Overflow::Kill);
+    let output = match command.run() {
+        Ok(output) => output,
+        Err(Error::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(Error::Spawn(err) | Error::Wait(err)) => return Err(err),
+        Err(err) => return Err(io::Error::other(format!("ufw {err}"))),
     };
     let status = output.status;
     if !status.success() {

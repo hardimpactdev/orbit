@@ -50,7 +50,6 @@ fn is_ram_backed(directory: &File) -> Result<bool, Error> {
     use std::time::Duration;
 
     use serde::Deserialize;
-    use subprocess::{Exec, Redirection};
 
     #[derive(Deserialize)]
     struct Images {
@@ -88,12 +87,10 @@ fn is_ram_backed(directory: &File) -> Result<bool, Error> {
 
     // The filesystem type on a macOS RAM disk is usually HFS or APFS.
     // Check that the exact mounted device comes from a shadow-free ram:// image.
-    let command = Exec::cmd("/usr/bin/hdiutil")
-        .args(["info", "-plist"])
-        .env_clear()
-        .stdin(Redirection::Null);
-    let output = crate::process::run(command, Duration::from_secs(5), 1024 * 1024)
-        .map_err(|_| Error::RamInspection)?;
+    let mut command =
+        orbit_command::BoundedCommand::new("/usr/bin/hdiutil", Duration::from_secs(5));
+    command.args(["info", "-plist"]).env_clear();
+    let output = crate::process::run(command, 1024 * 1024).map_err(|_| Error::RamInspection)?;
     let images: Images = plist::from_bytes(&output).map_err(|_| Error::RamInspection)?;
     Ok(images.images.iter().any(|image| {
         image.shadow_path.is_none()

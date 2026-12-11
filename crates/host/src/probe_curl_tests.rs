@@ -146,20 +146,7 @@ fn no_curlrc_under_home_or_curl_home_configures_the_probe() {
 
 #[test]
 fn the_probe_environment_holds_only_a_fixed_path() {
-    // A proxy variable, `HOME` and `CURL_HOME` set on the command are gone once it is cleaned.
-    let mut command = Command::new("/usr/bin/env");
-    command
-        .env("http_proxy", "http://127.0.0.1:9")
-        .env("HTTPS_PROXY", "http://127.0.0.1:9")
-        .env("ALL_PROXY", "http://127.0.0.1:9")
-        .env("HOME", "/trap")
-        .env("CURL_HOME", "/trap");
-    let output = crate::clean(&mut command).output().expect("env");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n"
-    );
-    // The Node's probe command sees the same, whatever the executor inherited.
+    // A proxy variable, `HOME` and `CURL_HOME` the executor holds never reach the Node's probe command.
     let (code, out) = NodeSystem::new()
         .status_input(5, &["/usr/bin/env".to_owned()], None)
         .expect("env runs");

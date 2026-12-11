@@ -36,9 +36,6 @@ mod tests;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -66,8 +63,11 @@ const LOCAL_SECONDS: u32 = 60;
 /// What a capped read says when standard output passes its limit. Callers map it to their own code.
 pub(crate) const OUTPUT_LIMIT: &str = "output exceeds the scan limit";
 const REMOTE_SECONDS: u32 = 120;
-/// Bounds the in-memory Incus streams when a Git caller gives no smaller limit.
+/// Bounds each output stream of a call, on the Node or in an instance, when a Git caller gives no smaller limit.
 const MAX_GUEST_OUTPUT: usize = 16 * 1024 * 1024;
+/// The Node's own bound on one call, 30 s past the longest `timeout` a call's argument list carries ([`REMOTE_SECONDS`]), in case that `timeout` does
+/// not end it. An order's budget stops it sooner.
+const OUTER_LIMIT: Duration = Duration::from_secs(150);
 
 /// A typed failure: the code goes to the Gateway, the detail only to the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -971,8 +971,8 @@ impl NodeSystem {
         Ok(Some(held))
     }
 
-    /// Runs one fixed argument list with a cleared environment plus `env`, in a
-    /// process group of its own. At the order's deadline the whole group is killed: `git.read_timeout`.
+    /// Runs one fixed argument list with a cleared environment plus `env`, through `orbit-command`: in a process group of
+    /// its own, with capped output. At the order's deadline the whole group is killed: `git.read_timeout`.
     fn exec(
         &self,
         argv: &[String],
@@ -996,7 +996,6 @@ impl NodeSystem {
         env: &[(String, String)],
         inherited: Option<&OwnedFd>,
     ) -> Result<Ran, Failure> {
-        use std::os::unix::process::CommandExt as _;
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1006,7 +1005,7 @@ impl NodeSystem {
                 "the order's budget is spent",
             ));
         }
-        let mut command = Command::new(program);
+        let mut command = orbit_command::BoundedCommand::new(program, OUTER_LIMIT);
         command
             .env_clear()
             .envs(
@@ -1014,10 +1013,12 @@ impl NodeSystem {
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
             .args(arguments)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout_limit(self.stdout_limit.unwrap_or(MAX_GUEST_OUTPUT))
+            .stderr_limit(self.stderr_limit.unwrap_or(MAX_GUEST_OUTPUT))
+            .on_overflow(orbit_command::Overflow::Kill);
+        if let Some(deadline) = self.deadline {
+            command.deadline(deadline);
+        }
         let identity = self.identity;
         let inherited = inherited.map(AsRawFd::as_raw_fd);
         if inherited.is_some() || identity.is_some() {
@@ -1034,65 +1035,21 @@ impl NodeSystem {
                 });
             }
         }
-        let mut child = command
-            .spawn()
-            .map_err(|error| Failure::new("git.run_failed", error.to_string()))?;
-        let exceeded = Arc::new(AtomicBool::new(false));
-        let stderr_hit = Arc::new(AtomicBool::new(false));
-        let stdout = drain(
-            child.stdout.take(),
-            self.stdout_limit,
-            Arc::clone(&exceeded),
-        );
-        let stderr = drain(
-            child.stderr.take(),
-            self.stderr_limit,
-            Arc::clone(&stderr_hit),
-        );
-        let status = loop {
-            if exceeded.load(Ordering::Relaxed) || stderr_hit.load(Ordering::Relaxed) {
-                if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                    // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
-                    unsafe { libc::kill(-group, libc::SIGKILL) };
-                }
-                let _ = child.wait();
-                let _ = stdout.join();
-                let _ = stderr.join();
-                return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+        match command.run() {
+            Ok(output) => Ok(Ran {
+                code: output.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                stdout: output.stdout,
+            }),
+            Err(orbit_command::Error::OutputLimit(_)) => {
+                Err(Failure::new("git.read_failed", OUTPUT_LIMIT))
             }
-            match child
-                .try_wait()
-                .map_err(|error| Failure::new("git.run_failed", error.to_string()))?
-            {
-                Some(status) => break status,
-                None if self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline) =>
-                {
-                    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-                        // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
-                        unsafe { libc::kill(-group, libc::SIGKILL) };
-                    }
-                    let _ = child.wait();
-                    return Err(Failure::new(
-                        "git.read_timeout",
-                        "stopped at the order's budget",
-                    ));
-                }
-                None => std::thread::sleep(Duration::from_millis(2)),
-            }
-        };
-        // `try_wait` can reap the child before the reader has judged its last bytes.
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned();
-        if exceeded.load(Ordering::Relaxed) || stderr_hit.load(Ordering::Relaxed) {
-            return Err(Failure::new("git.read_failed", OUTPUT_LIMIT));
+            Err(orbit_command::Error::TimedOut(_)) => Err(Failure::new(
+                "git.read_timeout",
+                "stopped at the order's budget",
+            )),
+            Err(error) => Err(Failure::new("git.run_failed", error.to_string())),
         }
-        Ok(Ran {
-            code: status.code(),
-            stdout,
-            stderr,
-        })
     }
 
     /// Runs Git with no extra settings.
@@ -1136,33 +1093,6 @@ fn guest_failure(error: &orbit_incus::Failure) -> Failure {
         "git.instance_unreachable"
     };
     Failure::new(code, error.to_string())
-}
-
-fn drain(
-    pipe: Option<impl std::io::Read + Send + 'static>,
-    limit: Option<usize>,
-    exceeded: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let Some(mut pipe) = pipe else {
-            return bytes;
-        };
-        let mut buf = [0_u8; 8192];
-        loop {
-            let read = std::io::Read::read(&mut pipe, &mut buf);
-            let count = match read {
-                Ok(0) | Err(_) => break,
-                Ok(count) => count,
-            };
-            if limit.is_some_and(|limit| bytes.len().saturating_add(count) > limit) {
-                exceeded.store(true, Ordering::Relaxed);
-                break;
-            }
-            bytes.extend_from_slice(&buf[..count]);
-        }
-        bytes
-    })
 }
 
 /// Opens `path` as a directory, refusing a symbolic link on any component.

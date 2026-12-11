@@ -6,6 +6,7 @@ license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-atomic-file = { path = "../atomic-file" }
+orbit-command = { path = "../command" }
 chrono.workspace = true
 libc.workspace = true
 orbit-host = { path = "../host" }
