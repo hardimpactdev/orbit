@@ -95,29 +95,59 @@ fn caller_node(caller: Option<&RequestExtension<Caller>>) -> Result<&str, Refusa
         })
 }
 
+/// The calling node and whether it holds Gateway authority.
+async fn viewer<'c>(
+    host: &dyn Host,
+    caller: Option<&'c RequestExtension<Caller>>,
+) -> Result<profiles::Viewer<'c>, Refusal> {
+    let node = caller_node(caller)?;
+    let admin = match caller {
+        Some(RequestExtension(caller)) => host.gateway_access(caller).await?,
+        None => false,
+    };
+    Ok(profiles::Viewer { node, admin })
+}
+
 async fn me(caller: Option<RequestExtension<Caller>>) -> Result<Json<Value>, Refusal> {
     profiles::me(caller_node(caller.as_ref())?).await.map(Json)
 }
 
 async fn bind(
+    host: Inject<dyn Host>,
     caller: Option<RequestExtension<Caller>>,
     body: Bytes,
 ) -> Result<Json<Value>, Refusal> {
-    let node = caller_node(caller.as_ref())?;
-    profiles::bind(node, &json_body(&body)?).await.map(Json)
+    let viewer = viewer(&*host, caller.as_ref()).await?;
+    profiles::bind(&*host, viewer, &json_body(&body)?)
+        .await
+        .map(Json)
 }
 
-async fn list() -> Result<Json<Value>, Refusal> {
-    profiles::list().await.map(Json)
+async fn list(
+    host: Inject<dyn Host>,
+    caller: Option<RequestExtension<Caller>>,
+) -> Result<Json<Value>, Refusal> {
+    let viewer = viewer(&*host, caller.as_ref()).await?;
+    profiles::list(viewer).await.map(Json)
 }
 
-async fn create(body: Bytes) -> Result<(StatusCode, Json<Value>), Refusal> {
-    let profile = profiles::create(&json_body(&body)?).await?;
+async fn create(
+    host: Inject<dyn Host>,
+    caller: Option<RequestExtension<Caller>>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let viewer = viewer(&*host, caller.as_ref()).await?;
+    let profile = profiles::create(viewer, &json_body(&body)?).await?;
     Ok((StatusCode::CREATED, Json(profile)))
 }
 
-async fn show(host: Inject<dyn Host>, Path(profile): Path<String>) -> Result<Json<Value>, Refusal> {
-    profiles::show(&*host, &profile).await.map(Json)
+async fn show(
+    host: Inject<dyn Host>,
+    caller: Option<RequestExtension<Caller>>,
+    Path(profile): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let viewer = viewer(&*host, caller.as_ref()).await?;
+    profiles::show(&*host, viewer, &profile).await.map(Json)
 }
 
 async fn patch(
@@ -126,8 +156,8 @@ async fn patch(
     Path(profile): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, Refusal> {
-    let node = caller_node(caller.as_ref())?;
-    profiles::patch(&*host, node, &profile, &json_body(&body)?)
+    let viewer = viewer(&*host, caller.as_ref()).await?;
+    profiles::patch(&*host, viewer, &profile, &json_body(&body)?)
         .await
         .map(Json)
 }

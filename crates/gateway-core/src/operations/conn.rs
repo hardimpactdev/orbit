@@ -464,6 +464,24 @@ pub async fn revoke_node_sessions_locked(
     }
 }
 
+/// Revokes one session just minted on `env`'s server that no row tracks any more: by its id, or else by its unique
+/// label. A server that lists no session under the label has none to revoke.
+pub async fn revoke_minted_host_session(
+    env: &cdb::NodeEnvironment,
+    session_id: Option<&str>,
+    label: &str,
+) -> Result<(), String> {
+    let client = host_http_client()?;
+    let sid = match session_id {
+        Some(sid) => Some(sid.to_owned()),
+        None => lookup_host_session_id(&client, &env.url, &env.admin_session, label).await?,
+    };
+    match sid {
+        Some(sid) => revoke_host_session_id(&client, &env.url, &env.admin_session, &sid).await,
+        None => Ok(()),
+    }
+}
+
 /// Claims the per-edge lock and revokes any `revoking` host-node held sessions for `(consumer, serving)`.
 pub async fn revoke_node_edge(
     state: &AppState,
@@ -869,7 +887,7 @@ impl AccessRemovalHook for AccessRemoval {
         Box::pin(async move {
             let edges = match change {
                 Revocation::Grant { serving } => vec![(node.to_owned(), serving.to_owned())],
-                Revocation::Identity => {
+                Revocation::Identity | Revocation::Removal { .. } => {
                     db::transaction(async |_| {
                         let edges = cdb::identity_session_edges(node).await?;
                         for (consumer, serving) in &edges {
@@ -879,6 +897,16 @@ impl AccessRemovalHook for AccessRemoval {
                     })
                     .await?
                 }
+            };
+            // An offline removal cannot reach the node's own Conn Server. Its sessions there are marked revoking, so
+            // the Gateway never hands their tokens out again, and their rows go with the node. The node's sessions on
+            // other, live servers are still revoked there.
+            let edges: Vec<_> = match change {
+                Revocation::Removal { offline: true } => edges
+                    .into_iter()
+                    .filter(|(_, serving)| serving != node)
+                    .collect(),
+                _ => edges,
             };
             let results = join_all(
                 edges

@@ -591,6 +591,18 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
         scope(&Method::GET, "/api/v1/instances/{instance}", &[]),
         Scope::Gateway
     );
+    // Listing and creating Conn profiles is fleet administration; a device reaches its own through the extension.
+    for method in [Method::GET, Method::POST] {
+        assert_eq!(scope(&method, "/api/v1/conn/profiles", &[]), Scope::Gateway);
+    }
+    for (method, route) in [
+        (Method::GET, "/api/v1/conn/me"),
+        (Method::PUT, "/api/v1/conn/me/profile"),
+        (Method::GET, "/api/v1/conn/profiles/{profile}/settings"),
+        (Method::PATCH, "/api/v1/conn/profiles/{profile}/settings"),
+    ] {
+        assert_eq!(scope(&method, route, &[]), Scope::Collection, "{route}");
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -832,7 +844,8 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
             Some("10.44.0.37")
         );
     }
-    assert!(db::node_removal::claimed("nick").await.unwrap());
+    // The failed removal released its claim, so the node takes records again until a repeat claims it.
+    assert!(!db::node_removal::claimed("nick").await.unwrap());
     SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
     let (status, body) = call(
         &s,
@@ -1217,4 +1230,95 @@ async fn agent_enrollment_uses_the_explicit_wireguard_address(app: Application) 
     grant(&app, SERVING_NODE, "dev").await;
     let (status, body) = from(&app, [10, 44, 0, 36], Method::GET, "/api/v1/nodes").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn only_gateway_authority_renames_a_node_or_changes_its_platform(app: Application) {
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    operator(&app, "pad", "10.44.0.17", "linux").await;
+    // nick reaches pad, and itself, but not the Gateway.
+    grant(&app, "pad", "nick").await;
+    for (uri, body) in [
+        ("/api/v1/nodes/pad", json!({"platform": "macos"})),
+        ("/api/v1/nodes/pad", json!({"name": "pad-2"})),
+        ("/api/v1/nodes/nick", json!({"name": "nick-2"})),
+        ("/api/v1/nodes/nick", json!({"platform": "linux"})),
+    ] {
+        let response = app
+            .request(Method::PATCH, uri)
+            .with_ip(IpAddr::V4(MAC))
+            .json(body.clone())
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri} {body}");
+        assert_eq!(response.json()["error"]["code"], "node_access.required");
+    }
+    let pad = db::get_node("pad").await.unwrap().unwrap();
+    assert_eq!(pad.platform, "linux");
+    assert!(db::get_node("pad-2").await.unwrap().is_none());
+    // Sending the stored value is no change, so a grant is enough.
+    let response = app
+        .request(Method::PATCH, "/api/v1/nodes/pad")
+        .with_ip(IpAddr::V4(MAC))
+        .json(json!({"platform": "linux", "name": "pad"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+    // Gateway authority still changes both.
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/pad",
+        Some(json!({"platform": "macos"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["platform"], "macos");
+}
+
+#[laravel::test(app = hooked)]
+async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
+    *SEEN.lock().unwrap() = Some(Seen::default());
+    let s = state(&app).await;
+    operator(&app, "nick", "10.44.0.6", "macos").await;
+    let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    // A failed revocation keeps the old key.
+    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+    let body = json!({"wireguard_public_key": key});
+    let (status, refused) = call(&s, Method::PATCH, "/api/v1/nodes/nick", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{refused}");
+    assert_eq!(refused["error"]["code"], "node_access.revoke_failed");
+    assert_ne!(
+        db::get_node("nick")
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_public_key
+            .as_deref(),
+        Some(key)
+    );
+
+    SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
+    let (status, body) = call(&s, Method::PATCH, "/api/v1/nodes/nick", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        db::get_node("nick")
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_public_key
+            .as_deref(),
+        Some(key)
+    );
+    // The same key again is no change and revokes nothing more.
+    let (status, _) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/nick",
+        Some(json!({"wireguard_public_key": key})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let seen = SEEN.lock().unwrap().take().unwrap();
+    assert_eq!(seen.revoked_identities, ["nick", "nick"]);
 }

@@ -217,7 +217,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
         orbit_proto::conn::inventory_changed(prefix),
-        orbit_ai_forwarder::guard_subject(prefix, ">"),
+        orbit_ai_forwarder::guard_subject(prefix, node),
         orbit_ai_forwarder::activation_changed(prefix),
     ];
     if websocket {
@@ -636,17 +636,51 @@ async fn claim_realtime_admission(state: &AppState) -> crate::locks::Claim {
         .expect("an untimed realtime claim waits until free")
 }
 
-async fn disconnect_realtime(state: &AppState, node: &str) -> anyhow::Result<()> {
+/// The NATS users a revocation disconnects: always the node's realtime (Conn) connections, and for an identity change
+/// or removal also its agent connections, whose JWTs would otherwise live out their lifetime.
+fn revoked_users(node: &str, change: access::Revocation<'_>) -> Vec<String> {
+    let mut users = vec![realtime_user(node)];
+    if !matches!(change, access::Revocation::Grant { .. }) {
+        users.push(node_user(node));
+    }
+    users
+}
+
+fn node_user(node: &str) -> String {
+    format!("node-{node}")
+}
+
+/// Ends every NATS connection of `node`, its agent's and its realtime ones, after its NATS key was rotated. The
+/// auth callout already refuses the old key, so a kicked connection cannot come back with it.
+pub async fn disconnect_node(state: &AppState, node: &str) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        disconnect(state, &[realtime_user(node), node_user(node)]),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("NATS disconnect timed out"))?
+}
+
+async fn disconnect(state: &AppState, users: &[String]) -> anyhow::Result<()> {
     // Let in-flight auth replies reach the server before asking for its connections. New
     // replies for this node are denied by the node access claim held by the caller.
     drop(claim_realtime_admission(state).await);
+    let mut errors = Vec::new();
+    for user in users {
+        if let Err(error) = disconnect_user(state, user).await {
+            errors.push(format!("{user}: {error}"));
+        }
+    }
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
+}
+
+async fn disconnect_user(state: &AppState, username: &str) -> anyhow::Result<()> {
     let server = state.nats.server_info().server_id;
     let server_subject = format!("{SERVER_REQUEST}.{server}");
-    let username = realtime_user(node);
     kick_connections(
         |limit| {
             let subject = format!("{server_subject}.CONNZ");
-            let username = &username;
             async move {
                 let query = ConnectionQuery {
                     acc: ACCOUNT,
@@ -722,7 +756,8 @@ where
     Ok(())
 }
 
-/// Ends the node's realtime connections when its identity or an access edge changes.
+/// Ends the node's realtime connections when an access edge changes, and its agent connections too when its identity
+/// changes or it is removed.
 pub struct AccessRemoval;
 
 impl access::AccessRemovalHook for AccessRemoval {
@@ -734,12 +769,12 @@ impl access::AccessRemovalHook for AccessRemoval {
         &'a self,
         state: &'a AppState,
         node: &'a str,
-        _change: access::Revocation<'a>,
+        change: access::Revocation<'a>,
     ) -> access::HookFuture<'a> {
         Box::pin(async move {
             tokio::time::timeout(
                 std::time::Duration::from_secs(60),
-                disconnect_realtime(state, node),
+                disconnect(state, &revoked_users(node, change)),
             )
             .await
             .map_err(|_| laravel::Error::msg("NATS revocation timed out"))?
@@ -815,6 +850,25 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) -> any
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn identity_changes_and_removals_disconnect_the_agent_too() {
+        assert_eq!(
+            revoked_users("a", access::Revocation::Grant { serving: "b" }),
+            ["realtime-a"]
+        );
+        for change in [
+            access::Revocation::Identity,
+            access::Revocation::Removal { offline: false },
+            access::Revocation::Removal { offline: true },
+        ] {
+            assert_eq!(
+                revoked_users("a", change),
+                ["realtime-a", "node-a"],
+                "{change:?}"
+            );
+        }
+    }
     pub(super) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     pub fn keys() -> Keys {
@@ -1615,7 +1669,7 @@ mod unit_tests {
                 json!("_INBOX.a.>"),
                 json!("omega.agent.a.rpc"),
                 json!("omega.conn.inventory_changed"),
-                json!("$KV.omega_ai_router_guards.>"),
+                json!("$KV.omega_ai_router_guards.a"),
                 json!("omega.model_forwarding.changed")
             ]
         );

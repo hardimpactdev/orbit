@@ -99,6 +99,7 @@ fn normalize_host_url(raw: &str, node: &db::Node) -> Result<String, ApiError> {
 }
 
 async fn register(
+    state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
     crate::api::SecretJson(body): crate::api::SecretJson<RegisterBody>,
 ) -> ApiResult {
@@ -131,6 +132,19 @@ async fn register(
         )
     })?;
     let url = normalize_host_url(&body.url, &node)?;
+    // Any peer may register its own Conn Server, but the primary agent is a fleet-wide choice: making a server the
+    // primary agent takes the role from every other node.
+    let current = cdb::node_env(&caller.node).await?;
+    if body.is_primary_agent == Some(true)
+        && !current.as_ref().is_some_and(|env| env.is_primary_agent)
+    {
+        require_gateway_authority(
+            &state,
+            &caller.node,
+            "Making a Conn Server the primary agent",
+        )
+        .await?;
+    }
 
     // Reject an environment_id already registered to an Instance or another Node before contacting the host.
     if cdb::by_environment(environment_id).await?.is_some() {
@@ -169,6 +183,25 @@ async fn register(
             ApiError::new(status, code, err.message().to_owned())
         })?;
 
+    // A new environment_id replaces the server and every session held on the old one. Grant changes, identity
+    // revocation and unregistration of this node wait, and so do new sessions on it.
+    let _access_claim = state.locks.claim_revoking([caller.node.as_str()]).await?;
+    let replaced = match cdb::node_env(&caller.node).await? {
+        Some(old) if old.environment_id != environment_id => Some(old),
+        _ => None,
+    };
+    if let Some(old) = &replaced {
+        revoke_all_node_sessions(&state, old).await.map_err(|error| {
+            tracing::warn!(node = %old.node, %error, "conn: revoking the replaced server's held sessions failed");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "conn.revoke_failed",
+                "Revoking the sessions held on the replaced Conn Server failed. Repeat the request, or unregister \
+                 the old environment with force (Gateway authority) when that server is gone.",
+            )
+        })?;
+    }
+
     let saved = super::transaction(async || {
         if cdb::by_environment(environment_id).await?.is_some() {
             return Err(ApiError::conflict(
@@ -201,6 +234,9 @@ async fn register(
     })
     .await?;
 
+    if let Some(old) = &replaced {
+        ops::logout_host_admin_session(&old.url, &old.admin_session).await;
+    }
     ops::revoke_prior_gateway_sessions(
         &saved.url,
         &saved.admin_session,
@@ -218,39 +254,63 @@ async fn register(
     })))
 }
 
-async fn unregister(
-    state: Inject<AppState>,
-    Extension(caller): Extension<Caller>,
-    Path(environment): Path<String>,
-) -> ApiResult {
-    if cdb::by_environment(&environment).await?.is_some() {
-        return Err(ApiError::conflict(
-            "conn.environment_is_instance",
-            "Instance Conn environments are removed by destroying the Instance.",
-        ));
+/// What an unregistration asks for: `force` (Gateway authority only) drops the record and its held sessions without
+/// contacting the server, for a Conn Server that is gone.
+fn unregister_force(body: &[u8]) -> Result<bool, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(false);
     }
-    let Some(env) = cdb::node_env_by_environment(&environment).await? else {
-        return Ok(data(json!({ "removed": false })));
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| ApiError::validation("body", e.to_string()))?;
+    let Some(fields) = value.as_object() else {
+        return Err(ApiError::validation("body", "must be a JSON object"));
     };
-    let allowed =
-        caller.node == env.node || access::has_gateway_authority(&state, &caller.node).await?;
-    if !allowed {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "node_access.required",
-            "Node access is required.",
-        )
-        .with_details(json!({
-            "consumer_node": {"name": caller.node},
-            "serving_node": {"name": env.node},
-        })));
+    if fields.keys().any(|key| key != "force") {
+        return Err(ApiError::validation("body", "only force is supported"));
     }
-    let marked = super::transaction(async || {
+    match fields.get("force") {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(force)) => Ok(*force),
+        Some(_) => Err(ApiError::validation("force", "must be true or false")),
+    }
+}
+
+fn access_required(consumer: &str, serving: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "node_access.required",
+        "Node access is required.",
+    )
+    .with_details(json!({
+        "consumer_node": {"name": consumer},
+        "serving_node": {"name": serving},
+    }))
+}
+
+async fn require_gateway_authority(state: &AppState, caller: &str, what: &str) -> ApiResult<()> {
+    if access::has_gateway_authority(state, caller).await? {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "node_access.required",
+        format!("{what} requires Gateway authority."),
+    )
+    .with_details(json!({"consumer_node": {"name": caller}})))
+}
+
+/// Marks every session held on `env`'s server `revoking` and revokes them on the server, holding each consumer's
+/// session lock so an issue in flight settles first. Rows the server did not confirm gone stay for a repeat.
+async fn revoke_all_node_sessions(
+    state: &AppState,
+    env: &cdb::NodeEnvironment,
+) -> Result<(), String> {
+    let marked = db::transaction(async |_| {
         cdb::mark_all_node_sessions_revoking(&env.node, Utc::now()).await?;
-        Ok(cdb::all_node_sessions_for_serving(&env.node).await?)
+        cdb::all_node_sessions_for_serving(&env.node).await
     })
-    .await?;
-    // An issue in flight settles before its session is revoked: each consumer's session lock is held until the end.
+    .await
+    .map_err(|error| error.to_string())?;
     let _session_claims = state
         .locks
         .claim(
@@ -261,15 +321,64 @@ async fn unregister(
         )
         .await
         .expect("an untimed node session claim waits until free");
-    let rows = cdb::all_node_sessions_for_serving(&env.node).await?;
+    let rows = cdb::all_node_sessions_for_serving(&env.node)
+        .await
+        .map_err(|error| error.to_string())?;
+    ops::revoke_node_sessions_locked(env, &rows).await
+}
+
+async fn unregister(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(environment): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let force = unregister_force(&body)?;
+    if cdb::by_environment(&environment).await?.is_some() {
+        return Err(ApiError::conflict(
+            "conn.environment_is_instance",
+            "Instance Conn environments are removed by destroying the Instance.",
+        ));
+    }
+    let Some(env) = cdb::node_env_by_environment(&environment).await? else {
+        return Ok(data(json!({ "removed": false })));
+    };
+    let admin = access::has_gateway_authority(&state, &caller.node).await?;
+    if !(caller.node == env.node || admin) {
+        return Err(access_required(&caller.node, &env.node));
+    }
+    if force && !admin {
+        require_gateway_authority(&state, &caller.node, "Forcing an unregistration").await?;
+    }
+    // A registration replacing this server, grant changes and identity revocation of the node wait for this one.
+    let _access_claim = state.locks.claim_revoking([env.node.as_str()]).await?;
+    let Some(env) = cdb::node_env_by_environment(&environment).await? else {
+        return Ok(data(json!({ "removed": false })));
+    };
+    if force {
+        // The server is gone, so its sessions died with it: drop their rows and the record without contacting it.
+        let removed = super::transaction(async || {
+            cdb::mark_all_node_sessions_revoking(&env.node, Utc::now()).await?;
+            let ids: Vec<i64> = cdb::all_node_sessions_for_serving(&env.node)
+                .await?
+                .iter()
+                .map(|row| row.id)
+                .collect();
+            cdb::delete_node_held(&ids).await?;
+            Ok(cdb::delete_node_env(&env.node, &env.environment_id).await?)
+        })
+        .await?;
+        return Ok(data(json!({ "removed": removed })));
+    }
     // The record holds the only way to revoke these sessions. It stays, with every session the server has not
     // confirmed gone, until a repeat of this request finishes the revocation.
-    if let Err(error) = ops::revoke_node_sessions_locked(&env, &rows).await {
+    if let Err(error) = revoke_all_node_sessions(&state, &env).await {
         tracing::warn!(node = %env.node, %error, "conn: revoking held sessions before unregistering failed");
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "conn.revoke_failed",
-            "Revoking the held Conn sessions failed. Repeat the request to finish revocation.",
+            "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway \
+             authority) when the server is gone.",
         ));
     }
     let removed = super::transaction(async || {
@@ -283,7 +392,7 @@ async fn unregister(
                 "A Conn session was issued during the unregistration. Repeat the request.",
             ));
         }
-        Ok(cdb::delete_node_env(&env.node).await?)
+        Ok(cdb::delete_node_env(&env.node, &env.environment_id).await?)
     })
     .await?;
     ops::logout_host_admin_session(&env.url, &env.admin_session).await;
@@ -416,17 +525,18 @@ async fn node_session(
                         cdb::set_node_held(held_id, session_id.as_deref(), &token, Utc::now())
                             .await?;
                     if !stored {
+                        // Access ended while the session was issued. The new session never reaches the caller, and
+                        // its row may already be gone, so revoke it on the server directly: an `until-revoked`
+                        // bearer must not outlive this request.
+                        if let Err(error) =
+                            ops::revoke_minted_host_session(&env, session_id.as_deref(), &label)
+                                .await
+                        {
+                            tracing::warn!(node = %env.node, consumer, %error, "conn: revoking a refused session failed");
+                        }
                         let revoking = cdb::revoking_node_sessions(consumer, &env.node).await?;
                         let _ = ops::revoke_node_sessions_locked(&env, &revoking).await;
-                        return Err(ApiError::new(
-                            StatusCode::FORBIDDEN,
-                            "node_access.required",
-                            "Node access is required.",
-                        )
-                        .with_details(json!({
-                            "consumer_node": {"name": consumer},
-                            "serving_node": {"name": env.node},
-                        })));
+                        return Err(access_required(consumer, &env.node));
                     }
                     Ok(no_store_session_response(
                         &env.environment_id,

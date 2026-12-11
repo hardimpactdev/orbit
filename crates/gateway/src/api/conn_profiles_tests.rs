@@ -316,8 +316,14 @@ async fn conn_settings_check_registered_environments_and_direct_access(app: Appl
     sections.get_mut("attachedThreads").unwrap()["version"] = json!(1);
     let (status, body) = call(&s, Method::PATCH, PATCH, Some(carry)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The caller has no edge grant, so its own view leaves the carried thread out; the phone still sees it.
     assert_eq!(
-        body["data"]["settings"]["attachedThreads"]["threads"]
+        body["data"]["settings"]["attachedThreads"]["threads"],
+        json!([])
+    );
+    let shown = app.get(PATCH).with_ip(PHONE_IP).await.json();
+    assert_eq!(
+        shown["data"]["settings"]["attachedThreads"]["threads"]
             .as_array()
             .unwrap()
             .len(),
@@ -335,4 +341,220 @@ async fn conn_settings_check_registered_environments_and_direct_access(app: Appl
         shown["data"]["settings"]["attachedThreads"]["threads"],
         json!([])
     );
+}
+
+const LAPTOP_IP: [u8; 4] = [10, 44, 0, 13];
+
+async fn as_laptop(
+    app: &Application,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = app.request(method, path).with_ip(LAPTOP_IP);
+    let response = match body {
+        Some(body) => request.json(body).await,
+        None => request.await,
+    };
+    (response.status(), response.json())
+}
+
+async fn as_phone(
+    app: &Application,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let request = app.request(method, path).with_ip(PHONE_IP);
+    let response = match body {
+        Some(body) => request.json(body).await,
+        None => request.await,
+    };
+    (response.status(), response.json())
+}
+
+/// A Conn environment `environment` served by a new node `node`.
+async fn environment(node: &str, address: &str, project: &str, environment: &str) {
+    let now = Utc::now();
+    db::insert_node(node, address, &[], now).await.unwrap();
+    let id = orbit_gateway_test_support::instance_on(node, project, "laravel-app", "active").await;
+    let ip = format!("10.44.0.{}", 20 + id);
+    conn::reserve(id, node, &ip, (3800, 3999), now)
+        .await
+        .unwrap()
+        .unwrap();
+    conn::set_environment_id(id, environment, now)
+        .await
+        .unwrap();
+}
+
+fn thread_ids(body: &Value) -> Vec<String> {
+    body["data"]["settings"]["attachedThreads"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            format!(
+                "{}/{}",
+                t["environmentId"].as_str().unwrap(),
+                t["threadId"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_restricted_device_uses_only_its_own_profile_and_sees_only_threads_it_may_open(
+    app: Application,
+) {
+    let s = state(&app).await;
+    enable(&s).await;
+    environment("edge", "192.168.6.10", "shop", "env-edge").await;
+    environment("far", "192.168.6.11", "blog", "env-far").await;
+    // The phone is a Gateway admin with grants to both servers; the laptop reaches only edge.
+    peer("phone", "10.44.0.12", SERVING_NODE).await;
+    let now = Utc::now();
+    db::access::add_grant("phone", "edge", now).await.unwrap();
+    db::access::add_grant("phone", "far", now).await.unwrap();
+    peer("laptop", "10.44.0.13", "edge").await;
+
+    let (status, home) =
+        as_phone(&app, Method::POST, PROFILES, Some(json!({"name": "home"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{home}");
+    let home = home["data"]["id"].as_i64().unwrap();
+    let (status, work) =
+        as_phone(&app, Method::POST, PROFILES, Some(json!({"name": "work"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{work}");
+    let work = work["data"]["id"].as_i64().unwrap();
+
+    // The laptop can neither list, create nor bind itself to a profile.
+    for (method, path, body) in [
+        (Method::GET, PROFILES, None),
+        (Method::POST, PROFILES, Some(json!({"name": "mine"}))),
+        (
+            Method::PUT,
+            "/api/v1/conn/me/profile",
+            Some(json!({"profile_id": home})),
+        ),
+    ] {
+        let (status, body) = as_laptop(&app, method.clone(), path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["error"]["code"], "node_access.required", "{body}");
+    }
+
+    // The admin binds the laptop and itself to home.
+    let (status, bound) = as_phone(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": home, "node": "laptop"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert_eq!(bound["data"]["name"], "laptop");
+    assert_eq!(bound["data"]["profile"]["id"], home);
+    let (status, body) = as_phone(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": home, "node": "ghost"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = as_phone(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": home})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The laptop confirms its binding but cannot move itself or another node to another profile.
+    let (status, me) = as_laptop(&app, Method::GET, "/api/v1/conn/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["data"]["profile"]["id"], home);
+    let (status, body) = as_laptop(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": home})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for body in [
+        json!({"profile_id": work}),
+        json!({"profile_id": home, "node": "phone"}),
+    ] {
+        let (status, refused) =
+            as_laptop(&app, Method::PUT, "/api/v1/conn/me/profile", Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["error"]["code"], "node_access.required");
+    }
+
+    // The laptop cannot read or patch a profile it is not bound to, nor learn whether one exists.
+    let appearance = json!({"sections": {"appearance": {"version": 0, "value": {"schema": 1, "mode": "dark", "contrast": 100}}}});
+    for key in [work.to_string(), "work".to_owned(), "missing".to_owned()] {
+        let path = format!("{PROFILES}/{key}/settings");
+        for (method, body) in [
+            (Method::GET, None),
+            (Method::PATCH, Some(appearance.clone())),
+        ] {
+            let (status, refused) = as_laptop(&app, method.clone(), &path, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+            assert_eq!(refused["error"]["code"], "node_access.required");
+        }
+    }
+
+    // The admin attaches threads on both servers to the shared profile.
+    let both = json!({"sections": {"attachedThreads": {"version": 0, "value": {"schema": 1, "threads": [
+        {"environmentId": "env-edge", "threadId": "t-edge"},
+        {"environmentId": "env-far", "threadId": "t-far"}
+    ]}}}});
+    let (status, shown) = as_phone(&app, Method::PATCH, PATCH, Some(both)).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(thread_ids(&shown), ["env-edge/t-edge", "env-far/t-far"]);
+
+    // The laptop sees only the thread on edge, by name or by id.
+    for key in ["home".to_owned(), home.to_string()] {
+        let (status, shown) = as_laptop(
+            &app,
+            Method::GET,
+            &format!("{PROFILES}/{key}/settings"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{shown}");
+        assert_eq!(thread_ids(&shown), ["env-edge/t-edge"]);
+    }
+
+    // Saving its view keeps the thread it could not see, and it cannot add one on far.
+    let (status, refused) = as_laptop(&app, Method::PATCH, PATCH, Some(json!({"sections": {"attachedThreads": {"version": 1, "value": {"schema": 1, "threads": [
+        {"environmentId": "env-far", "threadId": "t-new"}
+    ]}}}}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (status, saved) = as_laptop(&app, Method::PATCH, PATCH, Some(json!({"sections": {"attachedThreads": {"version": 1, "value": {"schema": 1, "threads": [
+        {"environmentId": "env-edge", "threadId": "t-edge"},
+        {"environmentId": "env-edge", "threadId": "t-edge-2"}
+    ]}}}}))).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(thread_ids(&saved), ["env-edge/t-edge", "env-edge/t-edge-2"]);
+    let (_, shown) = as_phone(&app, Method::GET, PATCH, None).await;
+    assert_eq!(
+        thread_ids(&shown),
+        ["env-edge/t-edge", "env-edge/t-edge-2", "env-far/t-far"]
+    );
+
+    // The admin still lists every profile and reads any of them.
+    let (status, list) = as_phone(&app, Method::GET, PROFILES, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    let (status, _) = as_phone(
+        &app,
+        Method::GET,
+        &format!("{PROFILES}/work/settings"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }

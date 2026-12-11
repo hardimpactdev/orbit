@@ -605,12 +605,19 @@ pub async fn upsert_node_env(
     let encrypted = encrypt(admin_session.to_owned()).await?;
     let primary_int = i64::from(primary);
     if let Some(current) = &existing {
-        // If the host reinstalled with a new environment_id, drop stale held sessions for the old server.
-        if current.environment_id != environment_id {
-            sql("DELETE FROM conn_node_held_sessions WHERE node = ?1")?
+        // A new environment_id is a new server. The caller revoked the old server's sessions first; a row left is one
+        // the old server never confirmed gone, so the replacement refuses rather than forget it.
+        if current.environment_id != environment_id
+            && sql("SELECT EXISTS (SELECT 1 FROM conn_node_held_sessions WHERE node = ?1)")?
                 .bind(node)
-                .delete()
-                .await?;
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0)
+                > 0
+        {
+            return Err(laravel::Error::msg(
+                "the replaced Conn Server still has held sessions to revoke",
+            ));
         }
         sql("UPDATE conn_node_environments
              SET environment_id = ?2, label = ?3, url = ?4, admin_session = ?5,
@@ -647,11 +654,15 @@ pub async fn upsert_node_env(
         .ok_or_else(|| laravel::Error::msg("upserted conn_node_environments row missing"))
 }
 
-pub async fn delete_node_env(node: &str) -> Result<bool> {
-    let deleted = sql("DELETE FROM conn_node_environments WHERE node = ?1")?
-        .bind(node)
-        .delete()
-        .await?;
+/// Deletes `node`'s Conn Server record only while it is still `environment_id`, so a request that read an older
+/// registration never deletes a newer one.
+pub async fn delete_node_env(node: &str, environment_id: &str) -> Result<bool> {
+    let deleted =
+        sql("DELETE FROM conn_node_environments WHERE node = ?1 AND environment_id = ?2")?
+            .bind(node)
+            .bind(environment_id)
+            .delete()
+            .await?;
     Ok(deleted > 0)
 }
 
