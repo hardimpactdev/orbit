@@ -128,14 +128,36 @@ impl PeerPolicy {
     }
 }
 
+/// Exclusive single-instance advisory lock for the local IPC socket.
+#[derive(Debug)]
+pub struct IpcLock {
+    file: File,
+}
+
+impl Drop for IpcLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent `fork()`+`exec()` in another thread
+        // cannot transiently extend the `flock` past this guard's drop.
+        let _ = self.file.unlock();
+    }
+}
+
 /// Bound local IPC socket paired with its exclusive advisory lock file.
 ///
-/// Keeping `_lock` open for the life of the listener prevents a second `orbit-agent` from unlinking
+/// Keeping `lock` open for the life of the listener prevents a second `orbit-agent` from unlinking
 /// or taking over a live socket; the kernel releases the lock automatically if the daemon exits.
 #[derive(Debug)]
 pub struct IpcListener {
     listener: UnixListener,
-    _lock: File,
+    lock: IpcLock,
+}
+
+impl IpcListener {
+    /// Splits the bound socket from its exclusive lock file so the daemon can keep the lock held
+    /// while tearing down its WireGuard tunnel after stopping IPC acceptance.
+    pub fn into_parts(self) -> (UnixListener, IpcLock) {
+        (self.listener, self.lock)
+    }
 }
 
 fn lock_path(socket_path: &Path) -> PathBuf {
@@ -211,7 +233,7 @@ pub fn bind(socket_path: &Path) -> anyhow::Result<IpcListener> {
     tracing::info!(path = %socket_path.display(), "local IPC listening");
     Ok(IpcListener {
         listener,
-        _lock: lock,
+        lock: IpcLock { file: lock },
     })
 }
 
@@ -229,18 +251,32 @@ fn restrict_socket(socket_path: &Path, root_daemon: bool) -> anyhow::Result<()> 
         .with_context(|| format!("set permissions of {}", socket_path.display()))
 }
 
+#[cfg(test)]
 pub async fn serve(ipc: IpcListener, state: Arc<IpcState>) -> anyhow::Result<()> {
     serve_with(ipc, state, PeerPolicy::current).await
 }
 
+pub async fn serve_listener(listener: UnixListener, state: Arc<IpcState>) -> anyhow::Result<()> {
+    serve_listener_with(listener, state, PeerPolicy::current).await
+}
+
+#[cfg(test)]
 async fn serve_with(
     ipc: IpcListener,
     state: Arc<IpcState>,
     policy: fn(&IpcState) -> PeerPolicy,
 ) -> anyhow::Result<()> {
-    let _lock = ipc._lock;
+    let (listener, _lock) = ipc.into_parts();
+    serve_listener_with(listener, state, policy).await
+}
+
+async fn serve_listener_with(
+    listener: UnixListener,
+    state: Arc<IpcState>,
+    policy: fn(&IpcState) -> PeerPolicy,
+) -> anyhow::Result<()> {
     loop {
-        let (stream, _) = ipc.listener.accept().await?;
+        let (stream, _) = listener.accept().await?;
         let state = state.clone();
         tokio::spawn(async move {
             let policy = {
@@ -725,7 +761,21 @@ mod tests {
         let _ = task.await;
         assert!(socket.exists(), "stale socket path remains on disk");
 
-        let rebound = bind(&socket).expect("daemon rebinds after prior instance exits");
+        // On macOS, `socket()` and `FIOCLEX` are separate syscalls, so a sibling test's short-lived
+        // subprocess (`scutil`/`sysctl`/`sh`) can transiently inherit the listening fd until it exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let rebound = loop {
+            match bind(&socket) {
+                Ok(rebound) => break rebound,
+                Err(err)
+                    if err.to_string().contains("already listening")
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("daemon rebinds after prior instance exits: {err}"),
+            }
+        };
         drop(rebound);
     }
 

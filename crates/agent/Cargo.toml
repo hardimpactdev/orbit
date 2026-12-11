@@ -8,6 +8,7 @@ license.workspace = true
 orbit-proto = { path = "../proto" }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-command = { path = "../command" }
+orbit-redact = { path = "../redact" }
 anyhow.workspace = true
 async-nats.workspace = true
 base64.workspace = true
@@ -44,7 +45,6 @@ orbit-http1-server = { path = "../http1-server" }
 orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 orbit-proxy = { path = "../proxy" }
-orbit-redact = { path = "../redact" }
 hmac.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
