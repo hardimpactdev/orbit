@@ -463,3 +463,60 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         }
     }
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn varnish_role_settings_validate_update_and_clear(app: Application) {
+    let s = state(&app).await;
+    node("edge", &["ingress"]).await;
+
+    let (st, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/edge/settings",
+        Some(json!({
+            "varnish_port": 16181,
+            "varnish_admin_port": 16182,
+            "varnish_origin_port": 16183,
+            "varnish_memory_mb": 256,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"]["varnish_port"], 16181);
+    assert_eq!(reply["data"]["settings"]["varnish_admin_port"], 16182);
+    assert_eq!(reply["data"]["settings"]["varnish_origin_port"], 16183);
+    assert_eq!(reply["data"]["settings"]["varnish_memory_mb"], 256);
+
+    // Colliding Varnish ports and out-of-range memory are rejected with 422.
+    for bad in [
+        json!({"varnish_port": 16182}),
+        json!({"varnish_origin_port": 16181}),
+        json!({"varnish_memory_mb": 8}),
+        json!({"varnish_memory_mb": 8192}),
+    ] {
+        let (st, reply) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/edge/settings",
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {reply}");
+    }
+
+    // Passing null clears the overrides back to defaults.
+    let (st, reply) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/nodes/edge/settings",
+        Some(json!({
+            "varnish_port": null,
+            "varnish_admin_port": null,
+            "varnish_origin_port": null,
+            "varnish_memory_mb": null,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["settings"], json!({}));
+}

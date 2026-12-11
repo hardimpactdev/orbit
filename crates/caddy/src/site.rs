@@ -24,6 +24,9 @@ pub struct Site {
     /// A proxy that exposes only selected paths of a fleet HTTPS service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted_proxy: Option<orbit_proto::ingress::RestrictedProxy>,
+    /// Varnish HTTP edge caching in front of a public proxy Route on an ingress node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_cache: Option<orbit_proto::ingress::EdgeCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +225,23 @@ impl Site {
         {
             return Err(format!("site {domain}: invalid restricted proxy"));
         }
+        if let Some(edge_cache) = &self.edge_cache {
+            let token = &edge_cache.purge_token;
+            if self.publication != Publication::Public
+                || self.domain.starts_with("*.")
+                || self.instance().is_some()
+                || self.upstream.is_none()
+                || self.authorization.is_some()
+                || self.restricted_proxy.is_some()
+                || token.len() < 16
+                || token.len() > 256
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(format!("site {domain}: invalid edge cache configuration"));
+            }
+        }
         if let Some(id) = self.instance_id {
             if id == 0 || self.release.is_some() {
                 return Err(format!(
@@ -307,6 +327,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dev.instance(), Some(7));
+        let cached = site(json!({
+            "id": 10, "domain": "shop.example", "publication": "public",
+            "upstream": "https://shop.prod",
+            "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"}
+        }))
+        .unwrap();
+        assert!(cached.edge_cache.is_some());
         for bad in [
             json!({"id": 1, "domain": "a.orbit", "publication": "open", "upstream": "http://x"}),
             json!({"id": 1, "domain": "A.orbit", "publication": "private", "upstream": "http://x"}),
@@ -320,6 +347,16 @@ mod tests {
                 "instance_id": 0}),
             json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "https://x",
                 "instance_id": 7}),
+            json!({"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "https://x",
+                "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"}}),
+            json!({"id": 1, "domain": "*.example.com", "publication": "public", "upstream": "https://x",
+                "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"}}),
+            json!({"id": 1, "domain": "shop.example", "publication": "public", "release": 5,
+                "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"}}),
+            json!({"id": 1, "domain": "shop.example", "publication": "public", "upstream": "https://x",
+                "edge_cache": {"purge_token": "short"}}),
+            json!({"id": 1, "domain": "shop.example", "publication": "public", "upstream": "https://x",
+                "edge_cache": {"purge_token": "0123456789abcdef*"}}),
         ] {
             assert!(site(bad.clone()).is_err(), "{bad}");
         }

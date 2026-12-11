@@ -86,7 +86,32 @@ const SETTINGS_KEYS: &[&str] = &[
     "release_pool_size",
     "mailpit_smtp_port",
     "mailpit_ui_port",
+    "varnish_port",
+    "varnish_admin_port",
+    "varnish_origin_port",
+    "varnish_memory_mb",
 ];
+
+fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(|v| Some(Some(v)))
+            .ok_or_else(|| {
+                ApiError::validation(
+                    key,
+                    format!("The {key} field must be a non-negative integer."),
+                )
+            }),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be an integer or null."),
+        )),
+    }
+}
 
 fn opt_u16(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u16>>> {
     match map.get(key) {
@@ -187,6 +212,18 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_u16(map, "mailpit_ui_port")? {
         next.mailpit_ui_port = v;
+    }
+    if let Some(v) = opt_u16(map, "varnish_port")? {
+        next.varnish_port = v;
+    }
+    if let Some(v) = opt_u16(map, "varnish_admin_port")? {
+        next.varnish_admin_port = v;
+    }
+    if let Some(v) = opt_u16(map, "varnish_origin_port")? {
+        next.varnish_origin_port = v;
+    }
+    if let Some(v) = opt_u32(map, "varnish_memory_mb")? {
+        next.varnish_memory_mb = v;
     }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));

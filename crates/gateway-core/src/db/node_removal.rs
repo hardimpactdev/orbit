@@ -196,6 +196,23 @@ pub async fn role_refusal(node: &str, role: &str) -> Result<Option<Refusal>> {
             )));
         }
     }
+    if role == "ingress"
+        && sql("SELECT EXISTS (
+                SELECT 1 FROM routes r
+                JOIN route_edge_caches ec ON ec.route_id = r.id
+                WHERE r.node = ?1
+            )")?
+        .bind(node)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0)
+            > 0
+    {
+        return Ok(Some(refusal(
+            "node.has_routes",
+            "The ingress role serves edge-cached Routes. Disable edge caching or remove them first.",
+        )));
+    }
     Ok(None)
 }
 

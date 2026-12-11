@@ -19,8 +19,8 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
-    http::StatusCode,
-    response::Response,
+    http::{StatusCode, header},
+    response::{IntoResponse as _, Response},
 };
 use chrono::Utc;
 use laravel::container::Inject;
@@ -61,11 +61,35 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.patch("route:update", "/routes/{route}", update);
     route.delete("route:destroy", "/routes/{route}", destroy);
     route.put("route:target:set", "/routes/{route}/target", target_set);
+    route.post(
+        "route:cache:purge",
+        "/routes/{route}/cache/purge",
+        cache_purge,
+    );
+    route.get(
+        "route:cache:token",
+        "/routes/{route}/cache/token",
+        cache_token,
+    );
+    route.http_only("route:cache:token");
+    route.post(
+        "route:cache:token:rotate",
+        "/routes/{route}/cache/token/rotate",
+        cache_token_rotate,
+    );
 }
 
 fn view(r: Route) -> Value {
+    let purge_url = r.edge_cache.then(|| {
+        format!(
+            "https://{}{}",
+            r.domain,
+            orbit_proto::ingress::EDGE_CACHE_PURGE_PATH
+        )
+    });
     let mut v = json!(r);
     v["targets"] = json!(r.instance_id.into_iter().collect::<Vec<_>>());
+    v["edge_cache_purge_url"] = json!(purge_url);
     v
 }
 
@@ -146,15 +170,51 @@ fn same_route_kind(existing: &Route, new: &NewRoute) -> bool {
 }
 
 /// Whether `new` repeats `existing`'s create intent verbatim (same domain, publication, serving
-/// node, target Instance, web root, and upstream), matching Orbit's
+/// node, target Instance, web root, upstream, and edge cache settings), matching Orbit's
 /// `CreateRouteAction::assertIdenticalRetry` and `assertIdenticalCustomProxyRetry`.
-fn same_create_intent(existing: &Route, new: &NewRoute) -> bool {
+fn same_create_intent(
+    existing: &Route,
+    new: &NewRoute,
+    edge_cache: bool,
+    purge_on_deploy: bool,
+) -> bool {
     existing.domain == new.domain
         && existing.publication == new.publication
         && existing.node == new.node
         && existing.instance_id == new.instance_id
         && existing.web_root == new.web_root
         && existing.upstream == new.upstream
+        && existing.edge_cache == edge_cache
+        && existing.edge_cache_purge_on_deploy == purge_on_deploy
+}
+
+fn require_active_ingress(node: &db::Node) -> ApiResult<()> {
+    if node
+        .roles
+        .iter()
+        .any(|r| r.role == "ingress" && r.status == "active")
+    {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "route.executor_unavailable",
+        format!(
+            "node {} has no active ingress role for edge caching",
+            node.name
+        ),
+    ))
+}
+
+async fn mint_edge_cache_token() -> ApiResult<db::Encrypted<String>> {
+    let token = crate::secret::random_hex(32).map_err(|err| {
+        tracing::error!(%err, "generating edge cache purge token");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "could not generate edge cache purge token",
+        )
+    })?;
+    Ok(db::encrypt(token).await?)
 }
 
 /// One Route per Instance (Orbit's `RouteAssociationGuard::assertTargetAssignable` and
@@ -325,11 +385,15 @@ struct CreateBody {
     upstream: Option<String>,
     process_id: Option<i64>,
     ingress_node_id: Option<i64>,
+    #[serde(default)]
+    edge_cache: Option<bool>,
+    #[serde(default)]
+    edge_cache_purge_on_deploy: Option<bool>,
 }
 
-/// Checks the body's shape and returns the Route to record. An app Route's node comes from
+/// Checks the body's shape and returns the Route to record and its edge-cache settings. An app Route's node comes from
 /// its Instance, which the caller resolves.
-fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
+fn validate_create(b: &CreateBody) -> ApiResult<(NewRoute, bool, bool)> {
     let domain = normalize_domain(&b.domain).ok_or_else(|| {
         ApiError::validation(
             "domain",
@@ -349,6 +413,17 @@ fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
             "process_id and ingress_node_id are not supported: Routes to a Process come with the process family",
         ));
     }
+    let edge_cache = b.edge_cache.unwrap_or(false);
+    let purge_on_deploy = if edge_cache {
+        b.edge_cache_purge_on_deploy.unwrap_or(true)
+    } else if b.edge_cache_purge_on_deploy.is_some() {
+        return Err(ApiError::validation(
+            "edge_cache_purge_on_deploy",
+            "edge_cache_purge_on_deploy requires edge_cache to be enabled",
+        ));
+    } else {
+        false
+    };
     let route = |node: String, instance_id, web_root, upstream| NewRoute {
         domain: domain.clone(),
         publication: publication.into(),
@@ -373,6 +448,12 @@ fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
                     "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
                 ));
             }
+            if edge_cache {
+                return Err(ApiError::validation(
+                    "edge_cache",
+                    "edge_cache is only supported on public custom proxy Routes",
+                ));
+            }
             route(String::new(), Some(id), None, None)
         }
         (Some(_), _, _) => {
@@ -386,6 +467,12 @@ fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
                 return Err(ApiError::validation(
                     "web_root",
                     "web_root requires instance_id",
+                ));
+            }
+            if edge_cache && publication != "public" {
+                return Err(ApiError::validation(
+                    "edge_cache",
+                    "edge_cache is only supported on public custom proxy Routes",
                 ));
             }
             let upstream = normalize_upstream(upstream).ok_or_else(|| {
@@ -414,7 +501,7 @@ fn validate_create(b: &CreateBody) -> ApiResult<NewRoute> {
             ));
         }
     };
-    Ok(new)
+    Ok((new, edge_cache, purge_on_deploy))
 }
 
 async fn create(
@@ -455,6 +542,8 @@ pub async fn create_for_extension(
             web_root: None,
             process_id: None,
             ingress_node_id: None,
+            edge_cache: None,
+            edge_cache_purge_on_deploy: None,
         },
         owner,
         policy,
@@ -475,7 +564,13 @@ async fn create_operation(
     owner: RouteOwner<'_>,
     policy: Option<orbit_proto::ingress::RestrictedProxy>,
 ) -> ApiResult<(i64, db::Operation)> {
-    let mut new = validate_create(&body)?;
+    let (mut new, edge_cache, purge_on_deploy) = validate_create(&body)?;
+    if edge_cache && (owner != RouteOwner::Standard || policy.is_some()) {
+        return Err(ApiError::validation(
+            "edge_cache",
+            "edge_cache is only supported on standard public custom proxy Routes",
+        ));
+    }
     if let RouteOwner::Extension(slug) = owner {
         let label = new
             .domain
@@ -501,6 +596,11 @@ async fn create_operation(
         servable(&target)?;
         new.node = target.node;
     }
+    let encrypted_token = if edge_cache {
+        Some(mint_edge_cache_token().await?)
+    } else {
+        None
+    };
     let (route, routed, op) = super::transaction(async || {
         if new.publication == "private" {
             require_private_domain(&new.domain, &state.domain_suffix, &new.node).await?;
@@ -508,6 +608,9 @@ async fn create_operation(
         let serving = serving_node(state, &new.node).await?;
         if owner == RouteOwner::GitHubWebhook {
             github_webhook::require_ingress(&serving)?;
+        }
+        if edge_cache {
+            require_active_ingress(&serving)?;
         }
         guard_ingress_route_addition(&new.node, &new.publication).await?;
         let routed = new.publication == "private" && guard_private_routing(&new.node).await?;
@@ -533,7 +636,7 @@ async fn create_operation(
                 {
                     return Err(domain_conflict(&new.domain));
                 }
-                if !same_create_intent(&existing, &new) {
+                if !same_create_intent(&existing, &new, edge_cache, purge_on_deploy) {
                     return Err(retry_conflict(&new.domain));
                 }
                 if let Some(instance) = new.instance_id {
@@ -556,12 +659,19 @@ async fn create_operation(
                 if owner == RouteOwner::GitHubWebhook {
                     rdb::mark_github_webhook(id).await?;
                 }
+                if let Some(token) = &encrypted_token {
+                    rdb::set_edge_cache(id, purge_on_deploy, token).await?;
+                }
                 id
             }
         };
         ensure_route_free(state, id)?;
-        let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
+        let mut input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
             "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
+        if edge_cache {
+            input["edge_cache"] = json!(true);
+            input["edge_cache_purge_on_deploy"] = json!(purge_on_deploy);
+        }
         let op = operations::record(&new.node, kind::CREATE, input).await?;
         let route = rdb::get(id)
             .await?
@@ -778,10 +888,18 @@ async fn destroy_job(state: AppState, route: Route, previous: String, contact: b
 
 // ---- update ----
 
-const UPDATE_KEYS: [&str; 4] = ["domain", "publication", "web_root", "upstream"];
+const UPDATE_KEYS: [&str; 6] = [
+    "domain",
+    "publication",
+    "web_root",
+    "upstream",
+    "edge_cache",
+    "edge_cache_purge_on_deploy",
+];
 
-/// route:update (Orbit's `UpdateRouteRequest`): a new domain or publication, then the node's Caddy renders it again.
-/// `web_root` is accepted only as null: a Route serves its Instance's own root or its upstream, as on create.
+/// route:update (Orbit's `UpdateRouteRequest`): a new domain, publication, upstream, or edge cache setting, then the
+/// node's Caddy renders it again. `web_root` is accepted only as null: a Route serves its Instance's own root or its
+/// upstream, as on create.
 async fn update(
     state: Inject<AppState>,
     Path(id): Path<String>,
@@ -837,7 +955,35 @@ async fn update(
             })
         })
         .transpose()?;
-    let op = start_update(&state, route, domain, publication, upstream).await?;
+    let edge_cache = body
+        .get("edge_cache")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| ApiError::validation("edge_cache", "edge_cache must be a boolean"))
+        })
+        .transpose()?;
+    let edge_cache_purge_on_deploy = body
+        .get("edge_cache_purge_on_deploy")
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                ApiError::validation(
+                    "edge_cache_purge_on_deploy",
+                    "edge_cache_purge_on_deploy must be a boolean",
+                )
+            })
+        })
+        .transpose()?;
+    let op = start_update_with_cache(
+        &state,
+        route,
+        domain,
+        publication,
+        upstream,
+        edge_cache,
+        edge_cache_purge_on_deploy,
+    )
+    .await?;
     Ok(accepted(op))
 }
 
@@ -849,10 +995,22 @@ pub async fn start_update(
     publication: String,
     upstream: Option<String>,
 ) -> ApiResult<db::Operation> {
+    start_update_with_cache(state, route, domain, publication, upstream, None, None).await
+}
+
+async fn start_update_with_cache(
+    state: &AppState,
+    route: Route,
+    domain: String,
+    publication: String,
+    upstream: Option<String>,
+    edge_cache: Option<bool>,
+    edge_cache_purge_on_deploy: Option<bool>,
+) -> ApiResult<db::Operation> {
     assert_user_managed(&route)?;
     assert_domain_available(&domain, &state.domain_suffix)?;
     require_active(&route)?;
-    let (route, routed, op) = super::transaction(async || {
+    let (route, next_edge_cache, next_purge_on_deploy, routed, op) = super::transaction(async || {
         let route = rdb::get(route.id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("route {} not found", route.id)))?;
@@ -864,10 +1022,36 @@ pub async fn start_update(
                 "Only a custom proxy Route can change its upstream.",
             ));
         }
+        let next_edge_cache = edge_cache.unwrap_or(route.edge_cache);
+        let next_purge_on_deploy = if next_edge_cache {
+            edge_cache_purge_on_deploy.unwrap_or(if route.edge_cache {
+                route.edge_cache_purge_on_deploy
+            } else {
+                true
+            })
+        } else if edge_cache_purge_on_deploy == Some(true) {
+            return Err(ApiError::validation(
+                "edge_cache_purge_on_deploy",
+                "edge_cache_purge_on_deploy requires edge_cache to be enabled",
+            ));
+        } else {
+            false
+        };
+        if next_edge_cache
+            && (publication != "public" || route.instance_id.is_some() || route.upstream.is_none())
+        {
+            return Err(ApiError::validation(
+                "edge_cache",
+                "edge_cache is only supported on public custom proxy Routes",
+            ));
+        }
         if publication == "private" {
             require_private_domain(&domain, &state.domain_suffix, &route.node).await?;
         }
-        serving_node(state, &route.node).await?;
+        let serving = serving_node(state, &route.node).await?;
+        if next_edge_cache {
+            require_active_ingress(&serving)?;
+        }
         let routed = (route.publication == "private" || publication == "private")
             && (route.domain != domain || route.publication != publication)
             && guard_private_routing(&route.node).await?;
@@ -885,16 +1069,36 @@ pub async fn start_update(
         if let Some(upstream) = &upstream {
             input["upstream"] = json!(upstream);
         }
+        if edge_cache.is_some() || edge_cache_purge_on_deploy.is_some() {
+            input["edge_cache"] = json!(next_edge_cache);
+            input["edge_cache_purge_on_deploy"] = json!(next_purge_on_deploy);
+        }
         let op = operations::record(&route.node, kind::UPDATE, input).await?;
-        Ok((route, routed, op))
+        Ok((route, next_edge_cache, next_purge_on_deploy, routed, op))
     })
     .await?;
-    let switch = route.domain == domain && route.publication == publication && upstream.is_some();
+    let switch = route.domain == domain
+        && route.publication == publication
+        && route.edge_cache == next_edge_cache
+        && route.edge_cache_purge_on_deploy == next_purge_on_deploy
+        && upstream.is_some();
+    let new_token = if next_edge_cache && route.edge_cache_purge_token.is_none() {
+        Some(mint_edge_cache_token().await?)
+    } else {
+        None
+    };
     let mut candidate = route;
     let previous_domain = std::mem::replace(&mut candidate.domain, domain);
     candidate.publication = publication;
     if upstream.is_some() {
         candidate.upstream = upstream;
+    }
+    candidate.edge_cache = next_edge_cache;
+    candidate.edge_cache_purge_on_deploy = next_purge_on_deploy;
+    if !next_edge_cache {
+        candidate.edge_cache_purge_token = None;
+    } else if let Some(token) = new_token {
+        candidate.edge_cache_purge_token = Some(token);
     }
     candidate.web_root = None;
     Change::Update {
@@ -1324,6 +1528,167 @@ async fn restore_app_url(
     Ok(())
 }
 
+// ---- edge cache ----
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CachePurgeBody {
+    #[serde(default)]
+    keys: Vec<String>,
+    #[serde(default)]
+    soft: bool,
+}
+
+async fn cache_purge(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let body: CachePurgeBody = optional_json(&body)?;
+    if body.keys.len() > 100 {
+        return Err(ApiError::validation(
+            "keys",
+            "at most 100 cache keys may be purged in one request",
+        ));
+    }
+    let mut keys = Vec::with_capacity(body.keys.len());
+    for raw in body.keys {
+        let key = raw.trim();
+        if key.is_empty()
+            || key.len() > 256
+            || key
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(ApiError::validation(
+                "keys",
+                "each cache key must be 1 to 256 non-whitespace printable characters",
+            ));
+        }
+        keys.push(key.to_owned());
+    }
+    let route = find(&id).await?;
+    require_active(&route)?;
+    if !route.edge_cache {
+        return Err(ApiError::conflict(
+            "route.edge_cache_disabled",
+            format!("edge caching is not enabled on route {}", route.id),
+        ));
+    }
+    let serving = serving_node(&state, &route.node).await?;
+    require_active_ingress(&serving)?;
+    let input = json!({
+        "route_id": route.id,
+        "domain": route.domain,
+        "keys": keys,
+        "soft": body.soft,
+    });
+    let op = operations::record(&route.node, kind::CACHE_PURGE, input).await?;
+    let route_id = route.id;
+    let node = route.node;
+    let domain = route.domain;
+    let soft = body.soft;
+    operations::run(&state, op.clone(), move |s| async move {
+        let order = orbit_proto::ingress::CachePurge {
+            domain: domain.clone(),
+            keys: keys.clone(),
+            soft,
+        };
+        let out =
+            operations::send_action(&s, &node, action::ROUTE_CACHE_PURGE, json!(order)).await?;
+        Ok(json!({
+            "route_id": route_id,
+            "domain": domain,
+            "purged": out["purged"],
+            "soft": soft,
+            "keys": keys,
+        }))
+    });
+    Ok(accepted(op))
+}
+
+async fn cache_token(Path(id): Path<String>) -> ApiResult<Response> {
+    let route = find(&id).await?;
+    let token = route
+        .edge_cache_purge_token
+        .as_ref()
+        .filter(|_| route.edge_cache)
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "route.edge_cache_disabled",
+                format!("edge caching is not enabled on route {}", route.id),
+            )
+        })?;
+    let body = json!({
+        "route_id": route.id,
+        "domain": route.domain,
+        "url": format!(
+            "https://{}{}",
+            route.domain,
+            orbit_proto::ingress::EDGE_CACHE_PURGE_PATH
+        ),
+        "method": "POST",
+        "header": orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER,
+        "token": token.as_ref(),
+    });
+    Ok(([(header::CACHE_CONTROL, "no-store")], data(body)).into_response())
+}
+
+async fn cache_token_rotate(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let route = find(&id).await?;
+    assert_user_managed(&route)?;
+    require_active(&route)?;
+    if !route.edge_cache {
+        return Err(ApiError::conflict(
+            "route.edge_cache_disabled",
+            format!("edge caching is not enabled on route {}", route.id),
+        ));
+    }
+    let serving = serving_node(&state, &route.node).await?;
+    require_active_ingress(&serving)?;
+    let (route, op) = super::transaction(async || {
+        let route = find(&id).await?;
+        assert_user_managed(&route)?;
+        require_active(&route)?;
+        if !route.edge_cache {
+            return Err(ApiError::conflict(
+                "route.edge_cache_disabled",
+                format!("edge caching is not enabled on route {}", route.id),
+            ));
+        }
+        ensure_route_free(&state, route.id)?;
+        let input = json!({"route_id": route.id, "domain": route.domain});
+        let op = operations::record(&route.node, kind::CACHE_TOKEN_ROTATE, input).await?;
+        Ok((route, op))
+    })
+    .await?;
+    let encrypted = mint_edge_cache_token().await?;
+    operations::run_committing(
+        &state,
+        op.clone(),
+        move |s| async move {
+            let mut candidate = route.clone();
+            candidate.edge_cache_purge_token = Some(encrypted.clone());
+            let caddy =
+                converge_step(&s, &candidate.node, &[], Some(&candidate), "forward").await?;
+            Ok((candidate.id, candidate.domain, encrypted, caddy))
+        },
+        |(route_id, domain, encrypted, caddy)| async move {
+            rdb::set_edge_cache_token(route_id, &encrypted, Utc::now()).await?;
+            Ok(json!({
+                "route_id": route_id,
+                "domain": domain,
+                "rotated": true,
+                "caddy": caddy,
+            }))
+        },
+    );
+    Ok(accepted(op))
+}
+
 // ---- converge ----
 
 #[derive(Deserialize)]
@@ -1388,6 +1753,15 @@ pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Va
     }
     if let Some(policy) = &r.restricted_proxy {
         site["restricted_proxy"] = json!(policy);
+    }
+    if r.edge_cache {
+        let token = r
+            .edge_cache_purge_token
+            .as_ref()
+            .ok_or_else(|| format!("route {} is missing its edge cache purge token", r.id))?;
+        site["edge_cache"] = json!(orbit_proto::ingress::EdgeCache {
+            purge_token: token.as_ref().to_owned(),
+        });
     }
     Ok(Some(site))
 }
@@ -1890,6 +2264,9 @@ mod tests {
             mailpit: false,
             restricted_proxy: None,
             github_webhook: false,
+            edge_cache: false,
+            edge_cache_purge_on_deploy: false,
+            edge_cache_purge_token: None,
         };
         let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
         let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
@@ -2121,6 +2498,9 @@ mod tests {
             mailpit: false,
             restricted_proxy: None,
             github_webhook: false,
+            edge_cache: false,
+            edge_cache_purge_on_deploy: false,
+            edge_cache_purge_token: None,
         };
         assert_eq!(
             site(&r, None).unwrap(),

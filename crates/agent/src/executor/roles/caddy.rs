@@ -84,6 +84,8 @@ pub fn base(s: &Settings) -> Base {
         storage: format!("{}/caddy", s.lib()),
         http_port: s.http_port,
         https_port: s.https_port,
+        varnish_port: s.varnish_port,
+        varnish_origin_port: s.varnish_origin_port,
         authority: authority(&s),
         root_sha256: s.pki.as_ref().map(orbit_proto::pki::NodePki::root_sha256),
     }

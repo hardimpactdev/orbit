@@ -367,6 +367,8 @@ pub mod action {
     pub const ROUTE_CADDY_CHANGE: &str = "route.caddy_change";
     pub const ROUTE_CADDY_SWITCH: &str = "route.caddy_switch";
     pub const ROUTE_INGRESS_WATCH: &str = "route.ingress_watch";
+    /// Purges cached Varnish objects for one Route domain on an ingress node.
+    pub const ROUTE_CACHE_PURGE: &str = "route.cache_purge";
     /// Installs managed Caddy on a candidate and applies its sealed Fleet PKI.
     pub const CLUSTER_ROUTER_PREPARE: &str = "cluster.router_prepare";
     /// Applies Cluster routing and source rules to managed Caddy.
@@ -614,6 +616,7 @@ pub mod action {
         ROUTE_CADDY_CHANGE,
         ROUTE_CADDY_SWITCH,
         ROUTE_INGRESS_WATCH,
+        ROUTE_CACHE_PURGE,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,
         DATABASE_REGISTER,

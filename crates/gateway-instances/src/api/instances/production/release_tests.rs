@@ -905,3 +905,110 @@ async fn env_update_before_the_first_release_reaches_that_release(app: Applicati
         "the first release's .env lacks the key"
     );
 }
+
+#[laravel::test(app = release_agent)]
+async fn production_deploy_and_rollback_auto_purge_edge_cached_routes(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+
+    let now = Utc::now();
+    db::insert_node("edge", "10.0.0.8", &[], now).await.unwrap();
+    db::set_role("edge", "ingress", "active", now)
+        .await
+        .unwrap();
+    db::record_seal_key("edge", &agent.seal_key("edge"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("edge", "0.1.0", now)
+        .await
+        .unwrap();
+
+    let id = production(true).await;
+    // Also record retained old commit so rollback can run.
+    let old_sha = "0".repeat(40);
+    let live_sha = "1".repeat(40);
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-1-111111111111"),
+            address: Some("10.253.0.9"),
+            live: Some(&live_sha),
+            old: Some(&old_sha),
+            artifact: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Two active edge-cached public routes fronting `https://shop.orbit`: one auto-purges on deploy, one opts out.
+    let tok = db::encrypt("0123456789abcdef0123456789abcdef".to_owned())
+        .await
+        .unwrap();
+    for (domain, purge_on_deploy) in [("auto.example", true), ("manual.example", false)] {
+        let rid = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: domain.into(),
+                publication: "public".into(),
+                node: "edge".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("https://shop.orbit".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_edge_cache(rid, purge_on_deploy, &tok)
+            .await
+            .unwrap();
+        db::routes::set_status(rid, "active", now).await.unwrap();
+    }
+
+    // Deploy: only `auto.example` is soft-purged.
+    let done = deploy(&s, id, &"2".repeat(40)).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let deploy_purges = of(&agent.runs(), action::ROUTE_CACHE_PURGE);
+    assert_eq!(
+        deploy_purges,
+        vec![json!({"domain": "auto.example", "soft": true})]
+    );
+
+    // Seed old commit again so rollback runs (release_agent readback set old = null).
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-1-222222222222"),
+            address: Some("10.253.0.9"),
+            live: Some(&"2".repeat(40)),
+            old: Some(&live_sha),
+            artifact: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    // Rollback: BOTH `auto.example` and `manual.example` are soft-purged.
+    let before_rollback = agent.runs().len();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let rollback_purges = of(&agent.runs()[before_rollback..], action::ROUTE_CACHE_PURGE);
+    assert_eq!(
+        rollback_purges,
+        vec![
+            json!({"domain": "auto.example", "soft": true}),
+            json!({"domain": "manual.example", "soft": true}),
+        ]
+    );
+}

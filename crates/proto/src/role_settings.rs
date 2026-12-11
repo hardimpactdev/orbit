@@ -24,6 +24,16 @@ pub const DEFAULT_CADDY_HTTPS_PORT: u16 = 443;
 pub const DEFAULT_MAILPIT_SMTP_PORT: u16 = 1025;
 pub const DEFAULT_MAILPIT_UI_PORT: u16 = 8025;
 
+/// Default Varnish HTTP, admin, and Caddy origin loopback ports on an ingress node.
+pub const DEFAULT_VARNISH_PORT: u16 = 16081;
+pub const DEFAULT_VARNISH_ADMIN_PORT: u16 = 16082;
+pub const DEFAULT_VARNISH_ORIGIN_PORT: u16 = 16083;
+
+/// Bounds and default for Varnish's in-memory (`malloc`) cache size in MiB.
+pub const MIN_VARNISH_MEMORY_MB: u32 = 16;
+pub const MAX_VARNISH_MEMORY_MB: u32 = 4096;
+pub const DEFAULT_VARNISH_MEMORY_MB: u32 = 128;
+
 /// Per-node role settings stored by the Gateway and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +70,18 @@ pub struct RoleSettings {
     /// Mailpit's web UI port on loopback (default 8025).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_ui_port: Option<u16>,
+    /// Varnish's loopback HTTP port on an ingress node (default 16081).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_port: Option<u16>,
+    /// Varnish's loopback management/admin port on an ingress node (default 16082).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_admin_port: Option<u16>,
+    /// Caddy's loopback origin bridge port behind Varnish on an ingress node (default 16083).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_origin_port: Option<u16>,
+    /// Varnish's in-memory (`malloc`) cache size in MiB (default 128, range 16..=4096).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_memory_mb: Option<u32>,
 }
 
 /// A validation error naming the offending field and why it was refused.
@@ -201,6 +223,37 @@ impl RoleSettings {
                 "mailpit_smtp_port and mailpit_ui_port must be two different ports".to_owned(),
             ));
         }
+        for (field, value) in [
+            ("varnish_port", self.varnish_port),
+            ("varnish_admin_port", self.varnish_admin_port),
+            ("varnish_origin_port", self.varnish_origin_port),
+        ] {
+            if value == Some(0) {
+                return Err(err(field, "must be a port from 1 to 65535".to_owned()));
+            }
+        }
+        let v_http = self.varnish_port.unwrap_or(DEFAULT_VARNISH_PORT);
+        let v_admin = self
+            .varnish_admin_port
+            .unwrap_or(DEFAULT_VARNISH_ADMIN_PORT);
+        let v_origin = self
+            .varnish_origin_port
+            .unwrap_or(DEFAULT_VARNISH_ORIGIN_PORT);
+        if v_http == v_admin || v_http == v_origin || v_admin == v_origin {
+            return Err(err(
+                "varnish_port",
+                "varnish_port, varnish_admin_port and varnish_origin_port must be three different ports"
+                    .to_owned(),
+            ));
+        }
+        if let Some(mb) = self.varnish_memory_mb
+            && !(MIN_VARNISH_MEMORY_MB..=MAX_VARNISH_MEMORY_MB).contains(&mb)
+        {
+            return Err(err(
+                "varnish_memory_mb",
+                format!("must be between {MIN_VARNISH_MEMORY_MB} and {MAX_VARNISH_MEMORY_MB} MiB"),
+            ));
+        }
         Ok(())
     }
 
@@ -229,6 +282,7 @@ mod tests {
             release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
+            ..Default::default()
         };
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_empty());

@@ -356,6 +356,7 @@ pub async fn deploy(
                 prepared: &prepared,
                 started,
                 capacity_secs: Some(capacity_secs),
+                is_rollback: false,
             },
             res,
         )
@@ -376,6 +377,7 @@ pub async fn deploy(
             prepared: &prepared,
             started,
             capacity_secs: Some(capacity_secs),
+            is_rollback: false,
         },
         res,
     )
@@ -976,6 +978,7 @@ async fn roll_back(state: &AppState, i: &Instance, p: &Project) -> JobResult {
             prepared: &prepared,
             started,
             capacity_secs: None,
+            is_rollback: true,
         },
         res,
     )
@@ -1031,6 +1034,7 @@ async fn roll_back_split(
                     prepared: &prepared,
                     started,
                     capacity_secs: None,
+                    is_rollback: true,
                 },
                 Err(e),
             )
@@ -1163,6 +1167,7 @@ async fn roll_back_split(
             prepared: &prepared,
             started,
             capacity_secs: None,
+            is_rollback: true,
         },
         res,
     )
@@ -1178,6 +1183,7 @@ struct ReleaseFinish<'a> {
     prepared: &'a jobs::InstancePlan,
     started: Instant,
     capacity_secs: Option<f64>,
+    is_rollback: bool,
 }
 
 async fn record_readback(
@@ -1261,6 +1267,7 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
     };
     let read =
         read.map_err(|e| JobError::coded("deployment.selection_unconfirmed", format_args!("{e}")))?;
+    purge_edge_caches(state, ctx.instance, ctx.is_rollback).await;
     let mut phases = out["phases"].clone();
     if let Some(s) = ctx.capacity_secs {
         phases["capacity"] = json!({"state": "done", "seconds": s});
@@ -1278,6 +1285,72 @@ async fn finish(state: &AppState, ctx: ReleaseFinish<'_>, res: JobResult) -> Job
         "phases": phases,
         "seconds": secs(ctx.started),
     }))
+}
+
+/// Best-effort Varnish soft-purge for active edge-cached ingress Routes fronting this production Instance.
+/// Runs on every rollback, and on deploys whose Route keeps `edge_cache_purge_on_deploy` enabled.
+async fn purge_edge_caches(state: &AppState, instance: &Instance, is_rollback: bool) {
+    let mut domains = Vec::new();
+    if let Some(domain) = &instance.domain {
+        domains.push(domain.clone());
+    }
+    if let Ok(instance_routes) = rdb::for_instance(instance.id).await {
+        for route in instance_routes {
+            if route.status == "active" && !domains.contains(&route.domain) {
+                domains.push(route.domain);
+            }
+        }
+    }
+    let upstreams: Vec<String> = domains
+        .iter()
+        .flat_map(|d| [format!("https://{d}"), format!("https://{d}:443")])
+        .collect();
+    let routes = match rdb::edge_cached_for_upstreams(&upstreams).await {
+        Ok(routes) => routes,
+        Err(error) => {
+            tracing::warn!(instance = instance.id, %error, "reading edge-cached routes after release failed");
+            return;
+        }
+    };
+    for route in routes {
+        if !is_rollback && !route.edge_cache_purge_on_deploy {
+            continue;
+        }
+        if super::online(state, &route.node).await.ok().flatten() != Some(true) {
+            tracing::warn!(
+                instance = instance.id,
+                route = route.id,
+                node = %route.node,
+                domain = %route.domain,
+                "skipping automatic edge-cache purge: ingress node is offline"
+            );
+            continue;
+        }
+        let step = format!("edge-cache-purge-{}", route.id);
+        let order = orbit_proto::ingress::CachePurge {
+            domain: route.domain.clone(),
+            keys: Vec::new(),
+            soft: true,
+        };
+        if let Err(error) = super::cancel::settling(send_step(
+            state,
+            &route.node,
+            action::ROUTE_CACHE_PURGE,
+            &step,
+            json!(order),
+        ))
+        .await
+        {
+            tracing::warn!(
+                instance = instance.id,
+                route = route.id,
+                node = %route.node,
+                domain = %route.domain,
+                %error,
+                "best-effort edge-cache purge failed after release"
+            );
+        }
+    }
 }
 
 /// Counts a container's non-cache resident charge and its swap. MemAvailable already includes reclaimable file

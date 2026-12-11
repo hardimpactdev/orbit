@@ -100,13 +100,15 @@ pub mod routes {
     /// The Route kinds that hold the Instances named by their input's `instance_id` and `previous_instance_id` while they
     /// run: a deploy, rollback or another Instance change waits for them or is refused, as each Route change rewrites the
     /// Instance's domain, `APP_URL`, `.env` and dev-server units, and converges its node's Caddy.
-    pub const HOLDING_KINDS: [&str; 4] = [CREATE, UPDATE, TARGET_SET, DESTROY];
+    pub const HOLDING_KINDS: [&str; 5] = [CREATE, UPDATE, TARGET_SET, DESTROY, CACHE_TOKEN_ROTATE];
 
     pub const CREATE: &str = "route.create";
     pub const DESTROY: &str = "route.destroy";
     pub const TARGET_SET: &str = "route.target_set";
     pub const CADDY_CONVERGE: &str = "route.caddy_converge";
     pub const UPDATE: &str = "route.update";
+    pub const CACHE_PURGE: &str = "route.cache_purge";
+    pub const CACHE_TOKEN_ROTATE: &str = "route.cache_token_rotate";
 }
 pub mod schedules {
     use orbit_proto::action;

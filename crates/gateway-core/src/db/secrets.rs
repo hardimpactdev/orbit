@@ -34,6 +34,7 @@ const CORE_TABLES: &[EncryptedTable] = &[
     EncryptedTable::new("apt_repositories", &[Json("auth")]),
     EncryptedTable::new("processes", &[Json("spec")]),
     EncryptedTable::new("project_processes", &[Json("spec")]),
+    EncryptedTable::new("route_edge_caches", &[Text("purge_token")]),
 ];
 
 /// Rewrites values encrypted with previous keys, including data owned by disabled extensions.
