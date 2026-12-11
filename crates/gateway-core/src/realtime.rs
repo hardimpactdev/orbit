@@ -51,6 +51,9 @@ pub const EVENT_TYPES: &[&str] = &[
     "schedule.created",
     "schedule.updated",
     "schedule.deleted",
+    "tool.created",
+    "tool.updated",
+    "tool.deleted",
     "operation.created",
     "operation.updated",
     "activity.created",
@@ -67,6 +70,9 @@ enum EventData {
     Core {
         record_id: String,
         snapshot: String,
+        /// Whether this committed change should also emit a node-scoped
+        /// `orbit.agent.<node>.managed.changed` notice when it affects managed policy.
+        notify_managed: bool,
     },
     Extension {
         id: RecordId,
@@ -128,6 +134,7 @@ pub enum Record<'a> {
     Route(i64),
     Process(i64),
     Schedule(&'a str),
+    Tool(i64),
     Operation(Uuid),
     Activity(i64),
 }
@@ -140,6 +147,7 @@ impl Record<'_> {
             Self::Route(_) => "route",
             Self::Process(_) => "process",
             Self::Schedule(_) => "schedule",
+            Self::Tool(_) => "tool",
             Self::Operation(_) => "operation",
             Self::Activity(_) => "activity",
         }
@@ -148,9 +156,11 @@ impl Record<'_> {
     fn id(self) -> String {
         match self {
             Self::Node(name) | Self::Schedule(name) => name.to_owned(),
-            Self::Instance(id) | Self::Route(id) | Self::Process(id) | Self::Activity(id) => {
-                id.to_string()
-            }
+            Self::Instance(id)
+            | Self::Route(id)
+            | Self::Process(id)
+            | Self::Tool(id)
+            | Self::Activity(id) => id.to_string(),
             Self::Operation(id) => id.to_string(),
         }
     }
@@ -163,6 +173,7 @@ impl Record<'_> {
             Self::Route(_) => ROUTE_SNAPSHOT,
             Self::Process(_) => PROCESS_SNAPSHOT,
             Self::Schedule(_) => SCHEDULE_SNAPSHOT,
+            Self::Tool(_) => TOOL_SNAPSHOT,
             Self::Operation(_) => OPERATION_SNAPSHOT,
             Self::Activity(_) => ACTIVITY_SNAPSHOT,
         }
@@ -187,6 +198,10 @@ impl Record<'_> {
                 "SELECT json_object('id', s.id, 'name', s.name, 'node', COALESCE(s.node, i.worker_node, i.node), 'instance_id', s.instance_id)
                  FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1"
             }
+            Self::Tool(_) => {
+                "SELECT json_object('id', id, 'node', node, 'manager', manager, 'package', package)
+                 FROM tools WHERE id = ?1"
+            }
             Self::Operation(_) | Self::Activity(_) => return None,
         })
     }
@@ -195,9 +210,11 @@ impl Record<'_> {
         let query = db::sql(statement)?;
         let query = match self {
             Self::Node(name) | Self::Schedule(name) => query.bind(name.to_owned()),
-            Self::Instance(id) | Self::Route(id) | Self::Process(id) | Self::Activity(id) => {
-                query.bind(id)
-            }
+            Self::Instance(id)
+            | Self::Route(id)
+            | Self::Process(id)
+            | Self::Tool(id)
+            | Self::Activity(id) => query.bind(id),
             Self::Operation(id) => query.bind(id.to_string()),
         };
         query.scalar::<String>().await
@@ -248,6 +265,18 @@ const SCHEDULE_SNAPSHOT: &str = "SELECT json_object(
     'last_run_exit_code', s.last_run_exit_code, 'timer_state', s.timer_state,
     'created_at', s.created_at, 'updated_at', s.updated_at)
     FROM schedules s LEFT JOIN instances i ON i.id = s.instance_id WHERE s.id = ?1";
+
+const TOOL_SNAPSHOT: &str = "SELECT json_object(
+    'id', t.id, 'node', t.node, 'manager', t.manager, 'package', t.package,
+    'display_name', t.display_name, 'status', t.status,
+    'installed_version', t.installed_version, 'available_version', t.available_version,
+    'needs_quit', t.needs_quit, 'updates_checked_at', t.updates_checked_at,
+    'failed_operation', t.failed_operation, 'error_code', t.error_code,
+    'repository', r.name, 'desired_version', t.desired_version,
+    'version_constraint', t.version_constraint, 'owned', t.owned,
+    'core', CASE WHEN t.manager = 'agent' THEN 1 ELSE 0 END, 'pinned', t.pinned,
+    'created_at', t.created_at, 'updated_at', t.updated_at)
+    FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id WHERE t.id = ?1";
 
 const OPERATION_SNAPSHOT: &str = "SELECT json_object(
     'id', o.id, 'node', o.node, 'kind', o.kind, 'status', o.status, 'error', o.error,
@@ -311,15 +340,21 @@ pub async fn publish_extension(event: PendingEvent) -> HostResult<()> {
 
 /// `<record>.created`, with the snapshot read now. Call it after the insert, in the same transaction.
 pub async fn created(record: Record<'_>) -> db::Result<()> {
-    changed(record, "created").await
+    changed(record, "created", true).await
 }
 
 /// `<record>.updated`, with the snapshot read now. Call it after the change, in the same transaction.
 pub async fn updated(record: Record<'_>) -> db::Result<()> {
-    changed(record, "updated").await
+    changed(record, "updated", true).await
 }
 
-async fn changed(record: Record<'_>, change: &str) -> db::Result<()> {
+/// `<record>.updated` triggered by observed `NodeState` reconciliation: broadcasts to live clients
+/// without echoing `managed.changed` back to the reporting node.
+pub async fn updated_observed(record: Record<'_>) -> db::Result<()> {
+    changed(record, "updated", false).await
+}
+
+async fn changed(record: Record<'_>, change: &str, notify_managed: bool) -> db::Result<()> {
     let Some(snapshot) = record.read(record.snapshot_sql()).await? else {
         return Ok(());
     };
@@ -328,6 +363,7 @@ async fn changed(record: Record<'_>, change: &str) -> db::Result<()> {
         EventData::Core {
             record_id: record.id(),
             snapshot,
+            notify_managed,
         },
     )
     .await
@@ -358,6 +394,7 @@ pub async fn cluster_changed(
         EventData::Core {
             record_id: cluster.id.to_string(),
             snapshot: snapshot.to_string(),
+            notify_managed: false,
         },
     )
     .await
@@ -376,6 +413,7 @@ pub async fn deleted(record: Record<'_>) -> db::Result<()> {
         EventData::Core {
             record_id: record.id(),
             snapshot,
+            notify_managed: true,
         },
     )
     .await
@@ -399,6 +437,7 @@ pub async fn processes_deleted_rows(rows: &[laravel::db::Row]) -> db::Result<usi
             EventData::Core {
                 record_id: id.to_string(),
                 snapshot: r.try_get(1)?,
+                notify_managed: true,
             },
         )
         .await?;
@@ -498,6 +537,34 @@ struct StoredProcess {
     desired_state: String,
     status: String,
     runtime_status: Option<String>,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct StoredTool {
+    id: i64,
+    node: String,
+    manager: String,
+    package: String,
+    display_name: Option<String>,
+    status: String,
+    installed_version: Option<String>,
+    available_version: Option<String>,
+    #[serde(default)]
+    needs_quit: i64,
+    updates_checked_at: Option<String>,
+    failed_operation: Option<String>,
+    error_code: Option<String>,
+    repository: Option<String>,
+    desired_version: Option<String>,
+    version_constraint: Option<String>,
+    #[serde(default)]
+    owned: i64,
+    #[serde(default)]
+    core: i64,
+    #[serde(default)]
+    pinned: i64,
+    created_at: String,
     updated_at: String,
 }
 
@@ -684,6 +751,31 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             }
             Some(s)
         }
+        "tool.created" | "tool.updated" => {
+            let t: StoredTool = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": t.id,
+                "node": t.node,
+                "manager": t.manager,
+                "package": t.package,
+                "display_name": t.display_name,
+                "status": t.status,
+                "installed_version": t.installed_version,
+                "available_version": t.available_version,
+                "needs_quit": t.needs_quit != 0,
+                "updates_checked_at": parse_opt_ts(t.updates_checked_at.as_deref()),
+                "failed_operation": t.failed_operation,
+                "error_code": t.error_code,
+                "repository": t.repository,
+                "desired_version": t.desired_version,
+                "version_constraint": t.version_constraint,
+                "owned": t.owned != 0,
+                "core": t.core != 0,
+                "pinned": t.pinned != 0,
+                "created_at": parse_ts(&t.created_at)?,
+                "updated_at": parse_ts(&t.updated_at)?,
+            }))
+        }
         "operation.created" | "operation.updated" => {
             let o: StoredOperation = serde_json::from_str(snapshot).ok()?;
             Some(json!({
@@ -725,6 +817,7 @@ fn envelope(state: &AppState, event: &Pending) -> Option<Value> {
         EventData::Core {
             record_id,
             snapshot,
+            ..
         } => (envelope_id(record_id), {
             let mut data = decode_snapshot(state, event.kind, snapshot)?;
             redact_strings(&mut data);
@@ -809,6 +902,24 @@ pub async fn run(state: AppState) {
         {
             tracing::warn!(%error, "Conn inventory notification failed");
         }
+        let mut managed_nodes = std::collections::BTreeSet::new();
+        for event in &batch {
+            if let Some(node) = managed_changed_node(event) {
+                managed_nodes.insert(node);
+            }
+        }
+        for node in managed_nodes {
+            if let Err(error) = state
+                .nats
+                .publish(
+                    orbit_proto::managed::changed_subject(&state.subject_prefix, &node),
+                    Default::default(),
+                )
+                .await
+            {
+                tracing::warn!(%error, %node, "managed inventory notification failed");
+            }
+        }
         for event in &batch {
             let Some(envelope) = envelope(&state, event) else {
                 continue;
@@ -822,5 +933,96 @@ pub async fn run(state: AppState) {
                 tracing::warn!(%err, kind = event.kind, "store record event");
             }
         }
+    }
+}
+
+/// Returns the target node name when a committed event changes a node's managed Tools or
+/// node-scoped Processes policy, and `None` for observed-only refreshes or unrelated records.
+fn managed_changed_node(event: &Pending) -> Option<String> {
+    let EventData::Core {
+        snapshot,
+        notify_managed: true,
+        ..
+    } = &event.data
+    else {
+        return None;
+    };
+    let value: Value = serde_json::from_str(snapshot).ok()?;
+    match event.kind {
+        "tool.created" | "tool.updated" | "tool.deleted" => {
+            if value["manager"].as_str() == Some(db::tools::AGENT_MANAGER) {
+                return None;
+            }
+            value["node"]
+                .as_str()
+                .filter(|n| orbit_proto::is_subject_token(n))
+                .map(str::to_owned)
+        }
+        "process.created" | "process.updated" | "process.deleted" => {
+            if !value["instance_id"].is_null() {
+                return None;
+            }
+            value["node"]
+                .as_str()
+                .filter(|n| orbit_proto::is_subject_token(n))
+                .map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core_event(kind: &'static str, snapshot: Value, notify_managed: bool) -> Pending {
+        Pending {
+            kind,
+            data: EventData::Core {
+                record_id: "1".into(),
+                snapshot: snapshot.to_string(),
+                notify_managed,
+            },
+            at: "2026-12-11T01:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn managed_changed_fires_only_for_policy_tool_and_node_process_changes() {
+        let tool = json!({"id": 1, "node": "nick", "manager": "brew", "package": "ripgrep"});
+        assert_eq!(
+            managed_changed_node(&core_event("tool.created", tool.clone(), true)).as_deref(),
+            Some("nick")
+        );
+        assert_eq!(
+            managed_changed_node(&core_event("tool.updated", tool.clone(), true)).as_deref(),
+            Some("nick")
+        );
+        assert_eq!(
+            managed_changed_node(&core_event("tool.deleted", tool.clone(), true)).as_deref(),
+            Some("nick")
+        );
+        // Observed NodeState refreshes set notify_managed = false so they never bounce back.
+        assert_eq!(
+            managed_changed_node(&core_event("tool.updated", tool, false)),
+            None
+        );
+        // Core agent Tool is excluded from managed inventory.
+        let core = json!({"id": 2, "node": "nick", "manager": "agent", "package": "orbit-agent"});
+        assert_eq!(
+            managed_changed_node(&core_event("tool.updated", core, true)),
+            None
+        );
+        // Node-scoped Processes notify; Instance-scoped Processes do not.
+        let node_proc = json!({"id": 3, "node": "nick", "instance_id": null, "name": "caddy"});
+        let inst_proc = json!({"id": 4, "node": "nick", "instance_id": 9, "name": "worker"});
+        assert_eq!(
+            managed_changed_node(&core_event("process.created", node_proc, true)).as_deref(),
+            Some("nick")
+        );
+        assert_eq!(
+            managed_changed_node(&core_event("process.created", inst_proc, true)),
+            None
+        );
     }
 }

@@ -365,6 +365,8 @@ async fn report(state: &TestState, installed: &[&str]) {
             node: "n".into(),
             observed_at: Utc::now(),
             tool_names: Default::default(),
+            tool_updates: Default::default(),
+            tool_updates_checked_at: None,
             roles: ["app-dev", "database", "websocket", "vpn"]
                 .map(|r| (r.to_owned(), in_sync.clone()))
                 .into(),

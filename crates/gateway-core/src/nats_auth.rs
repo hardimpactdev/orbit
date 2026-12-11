@@ -216,6 +216,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
         subject::rpc(prefix, node),
+        orbit_proto::managed::changed_subject(prefix, node),
         orbit_proto::conn::inventory_changed(prefix),
         orbit_ai_forwarder::guard_subject(prefix, node),
         orbit_ai_forwarder::activation_changed(prefix),
@@ -1669,6 +1670,7 @@ mod unit_tests {
             &vec![
                 json!("_INBOX.a.>"),
                 json!("omega.agent.a.rpc"),
+                json!("omega.agent.a.managed.changed"),
                 json!("omega.conn.inventory_changed"),
                 json!("$KV.omega_ai_router_guards.a"),
                 json!("omega.model_forwarding.changed")
@@ -1726,6 +1728,9 @@ mod unit_tests {
                 .all(|s| s.contains(".OMEGA_ORDERS.node-a")),
             "{publish:?}"
         );
+        // Managed inventory: node may request its own managed list and receive its own policy notices only.
+        assert!(publish.contains(&"omega.agent.a.managed".to_owned()));
+        assert!(subscribe.contains(&"omega.agent.a.managed.changed".to_owned()));
         // Objects: write into its own out-bucket and ask the relay; no JetStream read API on any bucket.
         assert!(publish.contains(&"$O.omega-out-a.>".to_owned()));
         assert!(publish.contains(&"omega.agent.a.object".to_owned()));

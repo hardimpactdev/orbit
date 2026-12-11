@@ -44,6 +44,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             roles: BTreeMap::new(),
             tools: map,
             tool_names: BTreeMap::new(),
+            tool_updates: BTreeMap::new(),
+            tool_updates_checked_at: None,
             settings: "s".into(),
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
@@ -1692,16 +1694,124 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
         "mas".to_owned(),
         BTreeMap::from([("1663047912".to_owned(), "Screens 5".to_owned())]),
     )]);
+    let checked_at = Utc::now();
+    let updates = BTreeMap::from([
+        ("brew".to_owned(), BTreeMap::new()),
+        (
+            "mas".to_owned(),
+            BTreeMap::from([(
+                "1663047912".to_owned(),
+                orbit_proto::state::ToolUpdateState {
+                    available_version: Some("5.11.0".to_owned()),
+                    needs_quit: true,
+                },
+            )]),
+        ),
+    ]);
     assert!(
-        tdb::refresh_macos_observed("mac1", &observed, &names, Utc::now())
-            .await
-            .unwrap()
+        tdb::refresh_macos_observed(
+            "mac1",
+            &observed,
+            &names,
+            &updates,
+            Some(checked_at),
+            Utc::now()
+        )
+        .await
+        .unwrap()
     );
     let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
     let rows = list["data"].as_array().unwrap();
     let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
     assert_eq!(screens["display_name"], "Screens 5");
     assert_eq!(screens["installed_version"], "5.10.8");
+    assert_eq!(screens["available_version"], "5.11.0");
+    assert_eq!(screens["needs_quit"], true);
+    assert!(screens["updates_checked_at"].is_string());
+    let pg = rows
+        .iter()
+        .find(|r| r["package"] == "postgresql@17")
+        .unwrap();
+    assert!(pg["available_version"].is_null());
+    assert_eq!(pg["needs_quit"], false);
+    assert!(pg["updates_checked_at"].is_string());
+
+    // A no-op periodic check advances updates_checked_at without reporting a visible change.
+    let later = checked_at + chrono::Duration::minutes(30);
+    assert!(
+        !tdb::refresh_macos_observed("mac1", &observed, &names, &updates, Some(later), later)
+            .await
+            .unwrap()
+    );
+
+    // Omitting a manager (`mas`) from tool_updates preserves its last-known update availability.
+    let brew_only = BTreeMap::from([("brew".to_owned(), BTreeMap::new())]);
+    assert!(
+        !tdb::refresh_macos_observed(
+            "mac1",
+            &observed,
+            &names,
+            &brew_only,
+            Some(later + chrono::Duration::minutes(5)),
+            later + chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+    );
+    let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
+    let rows = list["data"].as_array().unwrap();
+    let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
+    assert_eq!(screens["available_version"], "5.11.0");
+    assert_eq!(screens["needs_quit"], true);
+
+    // Clearing the update when `mas` checks clean resets available_version and needs_quit.
+    let all_clean = BTreeMap::from([
+        ("brew".to_owned(), BTreeMap::new()),
+        ("mas".to_owned(), BTreeMap::new()),
+    ]);
+    assert!(
+        tdb::refresh_macos_observed(
+            "mac1",
+            &observed,
+            &names,
+            &all_clean,
+            Some(later + chrono::Duration::minutes(10)),
+            later + chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap()
+    );
+    let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
+    let rows = list["data"].as_array().unwrap();
+    let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
+    assert!(screens["available_version"].is_null());
+    assert_eq!(screens["needs_quit"], false);
+
+    // If a package is upgraded externally to the cached available_version before the next upstream
+    // check, available_version and needs_quit clear immediately even with the stale updates map.
+    let mut upgraded_observed = observed.clone();
+    upgraded_observed
+        .get_mut("mas")
+        .unwrap()
+        .insert("1663047912".to_owned(), "5.11.0".to_owned());
+    assert!(
+        tdb::refresh_macos_observed(
+            "mac1",
+            &upgraded_observed,
+            &names,
+            &updates,
+            Some(later + chrono::Duration::minutes(12)),
+            later + chrono::Duration::minutes(12),
+        )
+        .await
+        .unwrap()
+    );
+    let (_, list) = call(&state, Method::GET, "/api/v1/tools?node=mac1", None).await;
+    let rows = list["data"].as_array().unwrap();
+    let screens = rows.iter().find(|r| r["package"] == "1663047912").unwrap();
+    assert_eq!(screens["installed_version"], "5.11.0");
+    assert!(screens["available_version"].is_null());
+    assert_eq!(screens["needs_quit"], false);
     // Unadopted `gh` must stay out of managed tools.
     assert!(!rows.iter().any(|r| r["package"] == "gh"));
     // Failed install of 1091189122 is unowned and stays excluded from managed inventory.
