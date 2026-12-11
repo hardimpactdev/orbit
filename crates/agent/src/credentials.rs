@@ -4,8 +4,8 @@
 //! be readable by nobody else; the agent refuses to start otherwise. Neither ever reaches a log, an
 //! error or a command line.
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -68,19 +68,14 @@ pub fn seal_key(path: &Path) -> anyhow::Result<SealKey> {
             .with_context(|| format!("{} holds no seal key", path.display()))?;
         return Ok(SealKey::from_bytes(bytes));
     }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
     let key = SealKey::generate();
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+    let text = zeroize::Zeroizing::new(format!("{}\n", STANDARD.encode(key.to_bytes())));
+    // Whole or absent after a crash, and never over a key another start made meanwhile.
+    orbit_atomic_file::Publish::new(0o600)
+        .create_parent(0o700)
+        .no_replace()
+        .write(path, text.as_bytes())
         .with_context(|| format!("create {}", path.display()))?;
-    file.write_all(format!("{}\n", STANDARD.encode(key.to_bytes())).as_bytes())?;
-    file.sync_all()?;
     tracing::info!(path = %path.display(), "made the node's seal key");
     Ok(key)
 }
@@ -88,6 +83,7 @@ pub fn seal_key(path: &Path) -> anyhow::Result<SealKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     fn dir() -> PathBuf {
@@ -134,6 +130,16 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // The state folder it makes holds the key, so nobody else may list it.
+        assert_eq!(
+            fs::metadata(dir.join("state"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read_dir(dir.join("state")).unwrap().count(), 1);
         assert_eq!(seal_key(&path).unwrap().public(), first.public());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(seal_key(&path).is_err());

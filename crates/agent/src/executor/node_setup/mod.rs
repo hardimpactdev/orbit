@@ -27,9 +27,7 @@ mod packages;
 mod sshd;
 
 use std::{
-    fmt, fs,
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::LazyLock,
@@ -147,8 +145,7 @@ impl Files {
         self.root.join(absolute.trim_start_matches('/'))
     }
 
-    /// Atomically publishes `content` to `dest` via an `O_NOFOLLOW` temp file, `fchown`,
-    /// `set_permissions`, `sync_all`, and `rename`.
+    /// Atomically publishes `content` to `dest` with `mode` and owner ([`orbit_atomic_file`]).
     pub fn publish(
         &self,
         dest: &Path,
@@ -157,36 +154,9 @@ impl Files {
         uid: u32,
         gid: u32,
     ) -> io::Result<()> {
-        let name = dest
-            .file_name()
-            .ok_or_else(|| io::Error::other("destination has no file name"))?;
-        let candidate = dest.with_file_name(format!(
-            ".{}.orbit-{}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&candidate);
-        let written = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&candidate)?;
-            file.write_all(content)?;
-            rustix::fs::fchown(
-                &file,
-                Some(rustix::fs::Uid::from_raw(uid)),
-                Some(rustix::fs::Gid::from_raw(gid)),
-            )?;
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-            file.sync_all()?;
-            fs::rename(&candidate, dest)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&candidate);
-        }
-        written
+        orbit_atomic_file::Publish::new(mode)
+            .owner(uid, gid)
+            .write(dest, content)
     }
 }
 

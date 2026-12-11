@@ -3120,6 +3120,7 @@ dependencies = [
  "orbit-agent-tools",
  "orbit-agent-vpn",
  "orbit-ai-forwarder",
+ "orbit-atomic-file",
  "orbit-caddy",
  "orbit-core-yaml",
  "orbit-docker",
@@ -3161,6 +3162,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "nkeys",
+ "orbit-atomic-file",
  "orbit-docker",
  "orbit-host",
  "orbit-proto",
@@ -3184,6 +3186,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
+ "orbit-atomic-file",
  "orbit-host",
  "orbit-proto",
  "orbit-redact",
@@ -3201,6 +3204,7 @@ dependencies = [
  "async-trait",
  "hickory-server",
  "libc",
+ "orbit-atomic-file",
  "orbit-firewall",
  "orbit-host",
  "orbit-proto",
@@ -3231,6 +3235,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "orbit-atomic-file"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -3496,6 +3508,7 @@ name = "orbit-firewall"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "orbit-atomic-file",
  "orbit-proto",
  "serde",
  "serde_json",
@@ -3523,6 +3536,7 @@ dependencies = [
  "nkeys",
  "orbit-agent",
  "orbit-ai-forwarder",
+ "orbit-atomic-file",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",
  "orbit-ext-conn",
@@ -3845,6 +3859,7 @@ name = "orbit-host"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "orbit-atomic-file",
  "orbit-incus",
  "regex",
  "reqwest",

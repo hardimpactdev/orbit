@@ -12,9 +12,8 @@
 //! Ported from the old Orbit agent, `apps/agent/src/commands/processes.rs` (systemd part).
 
 use std::{
-    fmt, fs,
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fmt, fs, io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -406,7 +405,8 @@ impl Files for Local {
     }
 
     fn write_root(&mut self, path: &Path, content: &str, mode: u32) -> io::Result<()> {
-        write_root_file(path, content, mode)
+        // A new file replaces the old whole: an `.env` is never readable before its mode is set.
+        orbit_atomic_file::Publish::new(mode).write(path, content.as_bytes())
     }
 
     fn make_dir(&mut self, path: &Path, mode: u32) -> io::Result<()> {
@@ -688,19 +688,6 @@ pub(super) fn candidate_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
 
 pub(super) fn backup_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(format!(".{unit}.backup"))
-}
-
-/// Writes a root-owned file with `mode` and syncs it.
-pub fn write_root_file(path: &Path, content: &str, mode: u32) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 /// Writes a candidate unit that `systemd-analyze verify` accepts, unless the Process's unit

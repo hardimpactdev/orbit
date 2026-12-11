@@ -1,14 +1,6 @@
 //! Materializes the Gateway's live websocket registry for the Reverb container.
 
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write as _,
-    os::unix::fs::OpenOptionsExt as _,
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, ensure};
 use async_nats::{Client, Event, Message};
@@ -93,27 +85,8 @@ impl Registry {
                 })
                 .collect(),
         };
-        let next = dir.join("apps.json.tmp");
         let body = Zeroizing::new(serde_json::to_vec(&snapshot)?);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&next)
-            .or_else(|err| {
-                if err.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(err);
-                }
-                // A restart may leave the temporary file from an interrupted write.
-                fs::remove_file(&next)?;
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&next)
-            })?;
-        file.write_all(&body)?;
-        fs::rename(next, dir.join("apps.json"))?;
+        orbit_atomic_file::Publish::new(0o600).write(&dir.join("apps.json"), &body)?;
         Ok(())
     }
 
@@ -393,7 +366,7 @@ async fn run_enabled<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read as _, time::Duration};
+    use std::{fs, io::Read as _, time::Duration};
 
     fn app(key: &str) -> wire::App {
         wire::App {

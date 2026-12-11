@@ -1,8 +1,6 @@
 //! WireGuard profile store and tunnel controller for macOS nodes (max 1 active Orbit network).
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,18 +46,13 @@ impl WireGuardManager {
             return Err("network id must be 1-32 lowercase letters, digits or hyphens".into());
         }
         validate_config(config_text)?;
-        fs::create_dir_all(&self.dir).map_err(|e| format!("create wireguard dir: {e}"))?;
         let path = self.conf_path(id);
-        let mut temp = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o600))
-            .tempfile_in(&self.dir)
-            .map_err(|e| format!("create temporary WireGuard config: {e}"))?;
-        temp.write_all(config_text.as_bytes())
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        temp.persist(&path)
+        orbit_atomic_file::publish_file(&path, config_text.as_bytes(), 0o600)
             .map_err(|e| format!("replace {}: {e}", path.display()))?;
         if let Some(display) = name.map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = fs::write(self.meta_path(id), display);
+            let meta = self.meta_path(id);
+            orbit_atomic_file::publish_file(&meta, display.as_bytes(), 0o600)
+                .map_err(|e| format!("replace {}: {e}", meta.display()))?;
         }
         Ok(())
     }
@@ -134,7 +127,8 @@ impl WireGuardManager {
         cmd.env("PATH", BREW_PATH)
             .args(["up", &path.to_string_lossy()]);
         run_output(cmd)?;
-        fs::write(self.active_file(), id).map_err(|e| format!("record active network: {e}"))?;
+        orbit_atomic_file::publish_file(&self.active_file(), id.as_bytes(), 0o600)
+            .map_err(|e| format!("record active network: {e}"))?;
         Ok(())
     }
 
@@ -239,6 +233,7 @@ pub fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     const SAFE: &str = "[Interface]\nPrivateKey = x\nAddress = 10.44.0.6/32\nDNS = 10.44.0.1\nMTU = 1380\n\
         # PostUp = a comment is not a directive\n[Peer]\nPublicKey = y\nAllowedIPs = 10.44.0.0/24\n";
