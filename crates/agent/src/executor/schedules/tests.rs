@@ -207,7 +207,18 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$1" in
-  calendar) [ "$2" != invalid ] ;;
+  calendar)
+    # As systemd-analyze's getopt: before `--`, `--help` succeeds and any other `-` word is an option.
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        --help|-h) exit 0 ;;
+        -*) exit 1 ;;
+        *) break ;;
+      esac
+    done
+    [ $# -eq 1 ] && case "$1" in -*|invalid) false ;; esac ;;
   verify) [ ! -f '{state}/fail-verify' ] ;;
   *) exit 1 ;;
 esac
@@ -489,8 +500,22 @@ fn a_stub_open_for_writing_still_runs() {
         .append(true)
         .open(fixture.root().join("bin/systemd-analyze"))
         .unwrap();
-    assert!(fixture.t.guest.analyze(&["calendar", "daily"]));
-    assert!(!fixture.t.guest.analyze(&["calendar", "invalid"]));
+    assert!(fixture.t.guest.analyze(&["calendar", "--", "daily"]));
+    assert!(!fixture.t.guest.analyze(&["calendar", "--", "invalid"]));
+}
+
+#[test]
+fn a_calendar_that_reads_as_an_option_is_refused_before_mutation() {
+    for injected in ["--help", "-h"] {
+        let mut fixture = Fixture::new();
+        fixture.input.calendar = injected.into();
+        assert_eq!(
+            fixture.install(),
+            Err(ScheduleError::CalendarInvalid {}),
+            "{injected}"
+        );
+        assert!(!fixture.exists("/etc/orbit"), "{injected}");
+    }
 }
 
 #[test]

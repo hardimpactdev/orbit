@@ -5,6 +5,7 @@ use std::{
     time::Instant,
 };
 
+use orbit_git::HardenedGit;
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
@@ -21,11 +22,12 @@ const VERIFIED: u8 = 1;
 // The command travels over stdin. The prefix byte comes from this launcher, before the Project command runs.
 // Keep the checked-out branch and refuse any mismatch so the check can reuse the Instance's prepared dependencies.
 // The launcher keeps stdout open until the command exits, even if the command closes its output.
-const LAUNCH: &str = r#"
-export GIT_NO_REPLACE_OBJECTS=1
-candidate=$(/usr/bin/git rev-parse --verify "$1^{commit}")
-head=$(/usr/bin/git rev-parse --verify HEAD)
-status=$(/usr/bin/git status --porcelain --untracked-files=normal --ignore-submodules=none)
+// Git runs through `orbit_git` ([`HardenedGit::SHELL_PREAMBLE`]): the workspace's own configuration cannot start a program
+// (`core.fsmonitor`, hooks) before the prefix byte, nor hide changes behind `core.worktree` or `core.excludesFile`.
+const LAUNCH_BODY: &str = r#"
+candidate=$(orbit_git rev-parse --verify "$1^{commit}")
+head=$(orbit_git rev-parse --verify HEAD)
+status=$(orbit_git -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal --ignore-submodules=none)
 [[ "$candidate" == "$1" && "$head" == "$1" && -z "$status" ]]
 cd -- "$2"
 IFS= read -r -d '' script || :
@@ -34,6 +36,11 @@ code=0
 /bin/bash -e /dev/fd/3 3< <(printf '%s' "$script") 2>&1 || code=$?
 exit "$code"
 "#;
+
+/// The launcher script: [`HardenedGit::SHELL_PREAMBLE`], then [`LAUNCH_BODY`].
+fn launch_script() -> String {
+    HardenedGit::script(LAUNCH_BODY)
+}
 
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: Check = parse(params)?;
@@ -64,13 +71,14 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             }));
         }
     }
+    let launch = launch_script();
     let argv = [
         "/usr/bin/env",
         "HOME=/home/agent",
         "USER=agent",
         "/bin/bash",
         "-ec",
-        LAUNCH,
+        &launch,
         "orbit-check",
         order.candidate_commit.as_str(),
         &order.application,
@@ -139,7 +147,7 @@ mod tests {
         process::{Command, Output, Stdio},
     };
 
-    use super::{LAUNCH, VERIFIED};
+    use super::{VERIFIED, launch_script};
 
     fn git(folder: &Path, args: &[&str]) -> String {
         let done = Command::new("/usr/bin/git")
@@ -157,7 +165,7 @@ mod tests {
 
     fn launch(folder: &Path, commit: &str, script: &[u8]) -> Output {
         let mut child = Command::new("/bin/bash")
-            .args(["-ec", LAUNCH, "orbit-check", commit, "app"])
+            .args(["-ec", &launch_script(), "orbit-check", commit, "app"])
             .current_dir(folder)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -216,5 +224,76 @@ mod tests {
         );
         let stale = launch(folder, &first, b"echo check should not run");
         assert!(!stale.status.success() && stale.stdout.is_empty());
+    }
+
+    #[test]
+    fn the_workspace_configuration_cannot_run_a_program_or_hide_changes_before_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("workspace");
+        std::fs::create_dir_all(folder.join("app")).unwrap();
+        git(&folder, &["init", "-q"]);
+        std::fs::write(folder.join("app/version"), "first").unwrap();
+        git(&folder, &["add", "app/version"]);
+        git(
+            &folder,
+            &[
+                "-c",
+                "user.name=Orbit",
+                "-c",
+                "user.email=test@orbit.test",
+                "commit",
+                "-qm",
+                "first",
+            ],
+        );
+        let first = git(&folder, &["rev-parse", "HEAD"]);
+
+        // A filesystem monitor and hooks the guest planted would run before the prefix byte.
+        let marker = dir.path().join("ran");
+        let program = dir.path().join("monitor");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let program = program.display().to_string();
+        git(&folder, &["config", "core.fsmonitor", &program]);
+        git(
+            &folder,
+            &["config", "core.hooksPath", dir.path().to_str().unwrap()],
+        );
+        let clean = launch(&folder, &first, b"cat version");
+        assert!(clean.status.success(), "{clean:?}");
+        assert!(!marker.exists(), "the workspace's monitor ran");
+
+        // An excludes file outside the repository would hide an untracked file.
+        let excludes = dir.path().join("excludes");
+        std::fs::write(&excludes, "*\n").unwrap();
+        git(
+            &folder,
+            &["config", "core.excludesFile", excludes.to_str().unwrap()],
+        );
+        std::fs::write(folder.join("app/planted"), "x").unwrap();
+        let hidden = launch(&folder, &first, b"echo check should not run");
+        assert!(!hidden.status.success() && hidden.stdout.is_empty());
+        std::fs::remove_file(folder.join("app/planted")).unwrap();
+
+        // A work tree elsewhere would answer clean for a changed workspace.
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir_all(decoy.join("app")).unwrap();
+        std::fs::write(decoy.join("app/version"), "first").unwrap();
+        git(
+            &folder,
+            &["config", "core.worktree", decoy.to_str().unwrap()],
+        );
+        std::fs::write(folder.join("app/version"), "changed").unwrap();
+        let moved = launch(&folder, &first, b"echo check should not run");
+        assert!(!moved.status.success() && moved.stdout.is_empty());
+        assert!(!marker.exists(), "the workspace's monitor ran");
     }
 }

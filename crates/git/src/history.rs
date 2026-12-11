@@ -393,6 +393,56 @@ mod tests {
     }
 
     #[test]
+    fn a_planted_replace_ref_cannot_make_a_stranger_an_ancestor() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let repo = dir.path();
+        git(repo, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.join("f"), "1\n").expect("write");
+        git(repo, &["add", "f"]);
+        git(repo, &["commit", "--quiet", "-m", "c1"]);
+        std::fs::write(repo.join("f"), "2\n").expect("write");
+        git(repo, &["commit", "--quiet", "-am", "candidate"]);
+        let candidate = git(repo, &["rev-parse", "HEAD"]);
+        let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+        // A commit on no branch of main's history, and a forged twin of the candidate whose parent is that commit.
+        let stranger = git(repo, &["commit-tree", "-m", "stranger", &tree]);
+        let forged = git(
+            repo,
+            &["commit-tree", "-p", &stranger, "-m", "forged", &tree],
+        );
+        git(repo, &["replace", &candidate, &forged]);
+        assert!(repo.join(".git/refs/replace").join(&candidate).is_file());
+        // Plain Git follows the replace ref, so the guest's spoof works against an unprotected call.
+        let spoofed = std::process::Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(repo)
+            .args(["merge-base", "--is-ancestor", &stranger, &candidate])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("run git");
+        assert!(spoofed.success(), "the fixture's replace ref takes effect");
+
+        let out = git_fixture!(
+            history_read,
+            &NodeSystem::new(),
+            &json!({
+                "repository": repo,
+                "budget_ms": 5000,
+                "queries": [
+                    {"is_ancestor": [stranger, candidate]},
+                    {"holds": [candidate]},
+                    {"count": {"from": stranger, "to": candidate}},
+                ],
+            }),
+        )
+        .expect("history read");
+        assert_eq!(out.answers[0], Answer::Bool(false));
+        assert_eq!(out.answers[1], Answer::Commits(vec![candidate]));
+        assert_ne!(out.answers[2], Answer::Count(1), "{:?}", out.answers);
+    }
+
+    #[test]
     fn history_read_refuses_symbolic_ref_and_dangerous_repo_config() {
         let dir = tempfile::tempdir().expect("scratch");
         let repo = dir.path();

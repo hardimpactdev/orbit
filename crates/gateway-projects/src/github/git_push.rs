@@ -8,6 +8,17 @@ use orbit_proto::{instance_check::Commit, instance_publish::TaskCheckout};
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
+// The one isolation recipe for Git on untrusted repositories lives in `orbit-git`. That crate needs the Node's Incus, so the
+// Gateway compiles the same dependency-free file instead of depending on it.
+#[path = "../../../git/src/hardened.rs"]
+#[allow(
+    dead_code,
+    unreachable_pub,
+    reason = "the shared file also serves guest scripts, which the Gateway has none of"
+)]
+mod hardened;
+use hardened::HardenedGit;
+
 #[derive(Clone, Copy)]
 pub enum Remote<'a> {
     GitHub {
@@ -113,31 +124,15 @@ pub async fn push(
 }
 
 async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostResult<Vec<u8>> {
-    let mut command = Command::new("/usr/bin/git");
+    let mut command = Command::new(HardenedGit::BINARY);
     command
         .current_dir(folder)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .envs(HardenedGit::ENV)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "credential.helper=",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "transfer.fsckObjects=true",
-        ]);
+        .args(HardenedGit::options(&["transfer.fsckObjects=true"]));
     let protocol = match remote {
         Some(Remote::GitHub { token, .. }) => {
             let password = Zeroizing::new(format!("x-access-token:{token}"));

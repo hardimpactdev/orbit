@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::attach::refresh_on;
-use super::incus::exec_private;
 use super::{AGENT_UID, APP_GID, Context, container_name, in_workspace, project};
 use crate::executor::roles::Settings;
 use orbit_host::{
@@ -322,7 +321,7 @@ pub(super) fn apply_websocket(
     }
 }
 
-/// Stage privately because Incus sets a new file's mode after transferring its contents.
+/// Publishes the application `.env` with [`Local::publish_file`].
 fn publish(
     client: &Local,
     project: &str,
@@ -333,45 +332,10 @@ fn publish(
 ) -> Result<(), String> {
     let failed =
         |reason| format!("env.write_failed: cannot publish the application .env ({reason})");
-    let directory = format!("{file}.orbit-new-{}", uuid::Uuid::new_v4());
-    let staged = format!("{directory}/content");
-    let directory_path =
-        FilePath::new(project, name, &directory).map_err(|error| failed(error.code))?;
-    let staged_path = FilePath::new(project, name, &staged).map_err(|error| failed(error.code))?;
-    let private = FileOwner {
-        uid: 0,
-        gid: 0,
-        mode: 0o700,
-    };
+    let target = FilePath::new(project, name, file).map_err(|error| failed(error.code))?;
     client
-        .make_dir(directory_path, private, deadline())
-        .map_err(|error| failed(error.code))?;
-    let result = client
-        .put_file(
-            staged_path,
-            owner,
-            content.len() as u64,
-            content,
-            deadline(),
-        )
+        .publish_file(target, owner, content, deadline())
         .map_err(|error| failed(error.code))
-        .and_then(|()| {
-            exec_private(
-                client,
-                project,
-                name,
-                "/",
-                30,
-                &["mv", "-f", "-T", "--", &staged, file],
-            )
-            .map(drop)
-            .map_err(|error| format!("env.write_failed: {error}"))
-        });
-    if result.is_err() {
-        let _ = client.delete_file(staged_path, deadline());
-    }
-    let _ = client.delete_file(directory_path, deadline());
-    result
 }
 
 #[cfg(test)]
@@ -535,6 +499,15 @@ mod tests {
             assert!(head.starts_with("GET /1.0/instances/instance-7/files?project="));
             respond(stream, "200 OK", "X-Incus-type: file\r\nX-Incus-uid: 1000\r\nX-Incus-gid: 33\r\nX-Incus-mode: 0640\r\n", "APP_URL=old\nKEEP=hand\n");
 
+            // The destination must still be a regular file, and the guest must run for the rename.
+            let (stream, head, _) = request(&listener);
+            assert!(head.starts_with("HEAD /1.0/instances/instance-7/files?project="));
+            assert!(head.contains("&path=%2Fsrv%2Fworkspace%2F.env HTTP/1.0"));
+            respond(stream, "200 OK", "X-Incus-type: file\r\nX-Incus-uid: 1000\r\nX-Incus-gid: 33\r\nX-Incus-mode: 0640\r\n", "");
+            let (stream, head, _) = request(&listener);
+            assert!(head.starts_with("GET /1.0/instances/instance-7?project="));
+            respond(stream, "200 OK", "", r#"{"type":"sync","metadata":{"status":"Running"}}"#);
+
             let (stream, head, _) = request(&listener);
             assert!(head.starts_with("POST /1.0/instances/instance-7/files?project="));
             assert!(head.contains("&path=%2Fsrv%2Fworkspace%2F.env.orbit-new-"));
@@ -553,6 +526,12 @@ mod tests {
             assert!(head.contains("x-incus-mode: 0640\r\n"));
             assert_eq!(body, format!("APP_URL={SECRET}\nKEEP=hand\n").into_bytes());
             respond(stream, "200 OK", "", "");
+
+            // The staged copy's kind, owner and mode are read back before it is published.
+            let (stream, head, _) = request(&listener);
+            assert!(head.starts_with("HEAD /1.0/instances/instance-7/files?project="));
+            assert!(head.contains(&format!("&path={staged}%2Fcontent HTTP/1.0")));
+            respond(stream, "200 OK", "X-Incus-type: file\r\nX-Incus-uid: 1000\r\nX-Incus-gid: 33\r\nX-Incus-mode: 0640\r\n", "");
 
             let (stream, head, body) = request(&listener);
             assert!(head.starts_with("POST /1.0/instances/instance-7/exec?project="));

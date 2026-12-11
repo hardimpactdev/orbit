@@ -350,13 +350,7 @@ impl Files for Container {
             ));
         }
         self.client
-            .put_file(
-                path,
-                owner,
-                u64::try_from(content.len()).map_err(io::Error::other)?,
-                content.as_bytes(),
-                deadline,
-            )
+            .publish_file(path, owner, content.as_bytes(), deadline)
             .map_err(file_error)
     }
 

@@ -58,7 +58,7 @@ sequenceDiagram
     %%> - `user` is an account on the node with a nonzero UID (`schedule.target_unavailable`); the command runs as that user with `/bin/sh` on the host
     %%> Checks, both:
     %%> - existing files carry `X-Orbit-Schedule-ID={id}` (`schedule.artifact_conflict`)
-    %%> - `systemd-analyze calendar` accepts the calendar (`schedule.calendar_invalid`)
+    %%> - `systemd-analyze calendar -- {calendar}` accepts the calendar, read after `--` so a leading `-` is never an option (`schedule.calendar_invalid`)
     A->>N: Stage script and candidate units<br/>0750 script · systemd-analyze verify
     %%> What it does:
     %%> - disables any prior timer, writes `/etc/orbit/schedules/{id}.sh` (mode `0750`; `root:www-data` in an Instance container), writes candidate `.service` and `.timer` files, and runs `systemd-analyze verify`

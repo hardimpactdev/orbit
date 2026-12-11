@@ -1156,31 +1156,19 @@ impl Machine for Container<'_> {
                 "-delete",
             ],
         );
-        let repack = as_agent(
-            &self.project,
-            &self.name,
-            WORKSPACE,
-            40,
-            &[],
-            &[
-                "timeout",
-                "30",
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "maintenance.auto=false",
-                "-c",
-                "gc.auto=0",
-                "repack",
-                "-d",
-                "-q",
-                "--geometric=2",
-            ],
-        )
-        .err();
+        let mut repack = vec![
+            "timeout".to_owned(),
+            "30".to_owned(),
+            "/usr/bin/env".to_owned(),
+            "-i".to_owned(),
+        ];
+        repack.extend(orbit_git::HardenedGit::env_assignments());
+        repack.extend(orbit_git::HardenedGit::argv(
+            &["maintenance.auto=false", "gc.auto=0"],
+            &["repack", "-d", "-q", "--geometric=2"],
+        ));
+        let repack: Vec<&str> = repack.iter().map(String::as_str).collect();
+        let repack = as_agent(&self.project, &self.name, WORKSPACE, 40, &[], &repack).err();
         mark_checkout(&self.ctx.roles, &self.project, &self.name, self.id, commit)?;
         Ok(
             json!({"removed_count": removed, "repack": repack.map_or_else(|| "ok".to_owned(), |e| format!("failed: {e}"))}),

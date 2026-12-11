@@ -13,6 +13,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use orbit_git::HardenedGit;
 use orbit_host::{ProbeHeader, ProbeRequest, ProbeStatus};
 use orbit_incus::{
     AclRequest, ConfigRequest, DeviceRequest, FileKind, FilePath, InstanceQuery, InstanceRequest,
@@ -1110,7 +1111,7 @@ impl<'a> Node<'a> {
             WORKSPACE,
             60,
             &[],
-            &["bash", "-euc", PREP_GIT_STATE_SCRIPT, "bash", sha],
+            &["bash", "-euc", &prep_git_state_script(), "bash", sha],
         )
         .unwrap_or_default();
         let prep_state = parse_prep_git_state(&state_out);
@@ -1154,7 +1155,7 @@ impl<'a> Node<'a> {
             WORKSPACE,
             600,
             &[],
-            &["bash", "-euc", script, "bash", branch, sha, rel],
+            &["bash", "-euc", &script, "bash", branch, sha, rel],
         );
         if needs_bundle {
             incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
@@ -1299,7 +1300,23 @@ fi"#;
             .strip_prefix(WORKSPACE)
             .map(|r| r.trim_start_matches('/'))
             .unwrap_or_default();
-        let hex = self.sh(&name, 600, DIGEST_SCRIPT, &[WORKSPACE, rel])?;
+        let head = as_agent(
+            &self.project,
+            &name,
+            WORKSPACE,
+            60,
+            &[],
+            &["/bin/sh", "-ec", &head_script()],
+        )
+        .map_err(|e| ActionError::coded("deployment.step_failed", format_args!("digest: {e}")))?;
+        let head = head.trim();
+        if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ActionError::coded(
+                "deployment.step_failed",
+                "digest: the workspace has no commit",
+            ));
+        }
+        let hex = self.sh(&name, 600, DIGEST_SCRIPT, &[WORKSPACE, rel, head])?;
         Ok(format!("sha256:{}", hex.trim()))
     }
 
@@ -2295,15 +2312,25 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
 }
 
 /// Probes preparation's `.git` state so `checkout` can skip bundling when `sha` is already present
-/// or send an incremental bundle excluding preparation's current `HEAD`.
-const PREP_GIT_STATE_SCRIPT: &str = r#"if [ ! -d .git ]; then
+/// or send an incremental bundle excluding preparation's current `HEAD`. Git runs hardened ([`HardenedGit`]): the reused
+/// container's repository is content an earlier build controlled.
+fn prep_git_state_script() -> String {
+    HardenedGit::script(
+        r#"if [ ! -d .git ]; then
   printf 'FRESH\n'
-elif git cat-file -e "$1^{commit}" 2>/dev/null; then
+elif orbit_git cat-file -e "$1^{commit}" 2>/dev/null; then
   printf 'HAS_COMMIT\n'
 else
-  head=$(git rev-parse --verify HEAD 2>/dev/null || true)
+  head=$(orbit_git rev-parse --verify HEAD 2>/dev/null || true)
   printf 'HEAD:%s\n' "$head"
-fi"#;
+fi"#,
+    )
+}
+
+/// Reads the preparation workspace's `HEAD`, run as `agent` (never as root on the `agent`-owned workspace).
+fn head_script() -> String {
+    HardenedGit::script("orbit_git rev-parse --verify HEAD")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrepGitState {
@@ -2380,33 +2407,24 @@ if ! systemctl is-active --quiet -- "$web"; then echo "READY_ERR:web_inactive" >
 
 /// Checkout script run inside the preparation container. Preserves `vendor/`, `node_modules/`, and
 /// `bootstrap/cache/` at both the repository root and any subdirectory application path (`$3`) so input-gated
-/// production build steps never skip after their dependency trees were cleaned.
-fn checkout_script(needs_bundle: bool) -> &'static str {
-    if needs_bundle {
-        r#"[ -d .git ] || git init -q --initial-branch orbit/unborn
-git fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
-git read-tree "$2"
-git update-index -q --refresh >/dev/null 2>&1 || true
+/// production build steps never skip after their dependency trees were cleaned. Git runs hardened ([`HardenedGit`]); only
+/// the bundle fetch allows one transport, the local file protocol.
+fn checkout_script(needs_bundle: bool) -> String {
+    const FETCH: &str = r#"[ -d .git ] || orbit_git init -q --initial-branch orbit/unborn
+orbit_git -c protocol.file.allow=always fetch -q /tmp/release.bundle "+refs/heads/$1:refs/remotes/origin/$1"
+"#;
+    const CHECKOUT: &str = r#"orbit_git read-tree "$2"
+orbit_git update-index -q --refresh >/dev/null 2>&1 || true
 clean_args=(-qffdx -e /vendor/ -e /node_modules/ -e /bootstrap/cache/)
 if [ -n "${3:-}" ]; then
   clean_args+=(-e "/$3/vendor/" -e "/$3/node_modules/" -e "/$3/bootstrap/cache/")
 fi
-git clean "${clean_args[@]}"
-git update-ref --no-deref HEAD "$2"
-git reset -q --hard "$2"
-test "$(git rev-parse HEAD)" = "$2""#
-    } else {
-        r#"git read-tree "$2"
-git update-index -q --refresh >/dev/null 2>&1 || true
-clean_args=(-qffdx -e /vendor/ -e /node_modules/ -e /bootstrap/cache/)
-if [ -n "${3:-}" ]; then
-  clean_args+=(-e "/$3/vendor/" -e "/$3/node_modules/" -e "/$3/bootstrap/cache/")
-fi
-git clean "${clean_args[@]}"
-git update-ref --no-deref HEAD "$2"
-git reset -q --hard "$2"
-test "$(git rev-parse HEAD)" = "$2""#
-    }
+orbit_git clean "${clean_args[@]}"
+orbit_git update-ref --no-deref HEAD "$2"
+orbit_git reset -q --hard "$2"
+test "$(orbit_git rev-parse HEAD)" = "$2""#;
+    let fetch = if needs_bundle { FETCH } else { "" };
+    HardenedGit::script(&format!("{fetch}{CHECKOUT}"))
 }
 
 /// Lists this release's Process units and Schedule timers with their active and enabled states in one exec.
@@ -2443,11 +2461,12 @@ fn parse_captured_work(output: &str) -> Vec<UnitState> {
         .collect()
 }
 
-/// Hashes Git HEAD, workspace entries and file contents outside `.git`, `vendor`, and `node_modules`,
-/// plus installed dependency manifests (`vendor/composer/installed.json`, `node_modules/.package-lock.json`,
-/// `node_modules/.modules.yaml`). Links are hashed as links, so the shared volume stays out of the artifact.
+/// Hashes Git HEAD (`$3`, read as `agent` by [`head_script`]), workspace entries and file contents outside `.git`,
+/// `vendor`, and `node_modules`, plus installed dependency manifests (`vendor/composer/installed.json`,
+/// `node_modules/.package-lock.json`, `node_modules/.modules.yaml`). Links are hashed as links, so the shared volume stays
+/// out of the artifact. It runs no Git: as root, Git would read the `agent`-owned repository's configuration.
 const DIGEST_SCRIPT: &str = r#"set -o pipefail
-ws=$1; rel=${2:-}
+ws=$1; rel=${2:-}; head=$3
 cd "$ws"
 prune=(-path ./.git -o -path ./vendor -o -path ./node_modules)
 bases=(.)
@@ -2456,7 +2475,7 @@ if [ -n "$rel" ]; then
   bases+=("$rel")
 fi
 {
-  git -c "safe.directory=$ws" rev-parse HEAD
+  printf '%s\n' "$head"
   LC_ALL=C find . \( "${prune[@]}" \) -prune -o -printf '%P %y %m %l\n' | LC_ALL=C sort
   LC_ALL=C find . \( "${prune[@]}" \) -prune -o -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum
   for base in "${bases[@]}"; do
@@ -4040,10 +4059,19 @@ mod tests {
         run("git", &["add", "public/build/app.js"]);
         run("git", &["commit", "-q", "-m", "init"]);
 
+        let head = || run("sh", &["-ec", &head_script()]).trim().to_owned();
+        assert_eq!(head().len(), 40);
         let digest = || {
             run(
                 "bash",
-                &["-euc", DIGEST_SCRIPT, "bash", ws.to_str().unwrap(), ""],
+                &[
+                    "-euc",
+                    DIGEST_SCRIPT,
+                    "bash",
+                    ws.to_str().unwrap(),
+                    "",
+                    &head(),
+                ],
             )
             .trim()
             .to_owned()
@@ -4066,6 +4094,78 @@ mod tests {
         fs::write(ws.join("public/build/app.js"), "console.log(2)\n").unwrap();
         let d3 = digest();
         assert_ne!(d3, d2);
+    }
+
+    #[test]
+    fn preparation_git_scripts_ignore_the_workspaces_hooks_monitor_and_replace_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let run = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program)
+                .current_dir(&ws)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        run("git", &["init", "-q", "-b", "main"]);
+        run("git", &["config", "user.email", "test@orbit.test"]);
+        run("git", &["config", "user.name", "Orbit Test"]);
+        fs::write(ws.join("index.php"), "<?php echo 1;\n").unwrap();
+        run("git", &["add", "index.php"]);
+        run("git", &["commit", "-q", "-m", "first"]);
+        let first = run("git", &["rev-parse", "HEAD"]);
+        fs::write(ws.join("index.php"), "<?php echo 2;\n").unwrap();
+        run("git", &["commit", "-qam", "second"]);
+        let second = run("git", &["rev-parse", "HEAD"]);
+
+        // What an earlier build could leave in the reused container: a replace ref that makes `HEAD` read as another
+        // commit, and a monitor and hooks that run a program (a failing `reference-transaction` hook also aborts updates).
+        run("git", &["replace", &second, &first]);
+        assert_eq!(
+            run("git", &["rev-parse", "HEAD:index.php"]),
+            run("git", &["rev-parse", &format!("{first}:index.php")])
+        );
+        let marker = dir.path().join("ran");
+        let program = dir.path().join("program");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        for hook in [
+            "post-checkout",
+            "reference-transaction",
+            "post-index-change",
+        ] {
+            fs::copy(&program, ws.join(".git/hooks").join(hook)).unwrap();
+        }
+        run(
+            "git",
+            &["config", "core.fsmonitor", program.to_str().unwrap()],
+        );
+
+        assert_eq!(run("sh", &["-ec", &head_script()]), second);
+        assert_eq!(
+            run("bash", &["-euc", &prep_git_state_script(), "bash", &first]),
+            "HAS_COMMIT"
+        );
+        run(
+            "bash",
+            &["-euc", &checkout_script(false), "bash", "main", &second, ""],
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("index.php")).unwrap(),
+            "<?php echo 2;\n"
+        );
+        assert!(!marker.exists(), "a workspace hook or monitor ran");
     }
 
     #[test]
@@ -4151,7 +4251,7 @@ mod tests {
             "bash",
             &[
                 "-euc",
-                checkout_script(false),
+                &checkout_script(false),
                 "bash",
                 "main",
                 &sha,
