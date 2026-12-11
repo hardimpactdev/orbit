@@ -272,6 +272,7 @@ mod tests {
     async fn release_redirect_creates_a_fresh_https_request_without_authorization(
         _app: laravel::Application,
     ) {
+        #[expect(clippy::disallowed_methods, reason = "unit test request builder")]
         let client = Client::new();
         let mut headers = header::HeaderMap::new();
         headers.insert(

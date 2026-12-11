@@ -568,6 +568,7 @@ async fn public_site_uses_the_acme_store_and_patches_only_its_route_after_agent_
     #[expect(deprecated, reason = "Use the same provider as the agent")]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let certificate = reqwest::Certificate::from_pem(root.pem().as_bytes()).unwrap();
+    #[expect(clippy::disallowed_methods, reason = "loopback test HTTP client")]
     let client = reqwest::Client::builder()
         .no_proxy()
         .tls_certs_only([certificate])
@@ -1151,6 +1152,7 @@ async fn analytics_tracking_route_serves_only_its_paths_and_is_withdrawn() {
         .unwrap();
     #[expect(deprecated, reason = "Use the same provider as the agent")]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    #[expect(clippy::disallowed_methods, reason = "loopback test HTTP client")]
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let request = |method, path| {
         http.request(method, format!("http://127.0.0.1:{}{path}", live.http))
