@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createMemoryFleetStorage, saveCachedFleet, setFleetCacheStorageForTest } from "@/lib/fleetCache";
+import { createMemoryFleetStorage, normalizeCacheKey, saveCachedFleet, setFleetCacheStorageForTest } from "@/lib/fleetCache";
 import { setFetcherForTest } from "@/lib/hudClient";
+import { nodeHealth } from "@/lib/nodeHealth";
 import { handleToolCall } from "@/bridge";
 import { resetHudStoreInternalsForTest, useHudStore } from "@/store/hudStore";
 import type { HudRealtimeEvent } from "@/types";
@@ -100,6 +101,81 @@ describe("refresh", () => {
   });
 });
 
+test("the selected node uses the latest list through switching, read failure and recovery", async () => {
+  const at = Date.now();
+  const reportedAt = new Date(at).toISOString();
+  const mac = {
+    ...node("mac", true), health: "drifted", platform: "macos",
+    settings: { unrelated: "private" },
+    drift: { reported_at: reportedAt, items: [
+      { family: "tool", resource: "brew/bun", expected: "1.4", observed: "absent", matches: false, unverifiable: false },
+    ] },
+  };
+  const shark = node("shark", true);
+  const storage = createMemoryFleetStorage();
+  const cachedOnce = new Promise<void>((resolve) => {
+    setFleetCacheStorageForTest({
+      ...storage,
+      async put(record) {
+        await storage.put(record);
+        resolve();
+      },
+    });
+  });
+  const calls = gateway({ "/nodes": [mac, shark] });
+  await useHudStore.getState().refresh();
+  await cachedOnce;
+
+  const selected = () => {
+    const { nodes, inspector, nodeReadFailed } = useHudStore.getState();
+    const row = nodes.find((n) => n.name === inspector?.id)!;
+    return nodeHealth(row, at, nodeReadFailed);
+  };
+  const { openInspector, refresh, applyEvent, cacheKey } = useHudStore.getState();
+  const refreshFinished = () => new Promise<void>((resolve) => {
+    const unsubscribe = useHudStore.subscribe((state) => {
+      if (!state.refreshing) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+
+  calls.length = 0;
+  openInspector({ kind: "node", id: "mac" });
+  expect(selected().differences[0]?.label).toBe("Tool · brew/bun");
+  openInspector({ kind: "node", id: "shark" });
+  expect(selected().differences).toEqual([]);
+  await refreshFinished();
+  expect(selected().differences).toEqual([]);
+  expect(calls).toEqual(["/api/v1/nodes?limit=200"]);
+
+  const cached = await storage.get(normalizeCacheKey(cacheKey));
+  expect(cached?.nodes[0]).toMatchObject({ name: "mac" });
+  expect(cached?.nodes[0]).not.toHaveProperty("settings");
+  expect(cached?.nodes[0]).not.toHaveProperty("drift");
+
+  openInspector({ kind: "node", id: "mac" });
+  applyEvent(event("node.updated", "mac", { online: true, health: "drifted" }));
+  await refreshFinished();
+  expect(selected().differences).toEqual([]);
+  expect(selected().reason).toContain("Item details are unavailable");
+
+  await refresh();
+  expect(selected().differences).toHaveLength(1);
+  setFetcherForTest(async (input) => input.startsWith("/api/v1/nodes")
+    ? new Response("", { status: 503 })
+    : Response.json({ data: [] }));
+  await refresh();
+  expect(selected().differences).toEqual([]);
+  expect(selected().reason).toContain("Could not refresh node status");
+  expect(useHudStore.getState().nodes[0]).not.toHaveProperty("drift");
+
+  gateway({ "/nodes": [{ ...mac, health: "healthy", drift: { reported_at: reportedAt, items: [] } }, shark] });
+  await refresh();
+  expect(selected()).toMatchObject({ reason: null, differences: [], report: "0s ago" });
+});
+
 describe("live events", () => {
   test("apply to the store and record the last event", () => {
     useHudStore.setState({ processes: [proc(1, "running") as never] });
@@ -167,7 +243,8 @@ describe("panel tools", () => {
   });
 
   test("orbit_inspect opens a node by name and an unknown one fails", async () => {
-    useHudStore.setState({ nodes: [node("app-dev", true) as never], lastUpdatedAt: 1 });
+    gateway({ "/nodes": [node("app-dev", true)] });
+  useHudStore.setState({ nodes: [node("app-dev", true)], lastUpdatedAt: 1 });
     expect(await handleToolCall("orbit_inspect", { kind: "node", name: "app-dev" })).toMatchObject({ ok: true, kind: "node", id: "app-dev" });
     expect(useHudStore.getState().tab).toBe("nodes");
     await expect(handleToolCall("orbit_inspect", { kind: "node", name: "nope" })).rejects.toThrow("not found");

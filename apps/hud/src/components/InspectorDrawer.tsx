@@ -2,7 +2,8 @@ import { ChevronLeft, FileText, RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
 import { Badge, StatusBadge, toneForStatus } from "@/components/Badges";
 import { OperationProgress, useNow } from "@/components/ResourceViews";
-import { cn, formatRelativeTime, formatSeconds, secondsSince } from "@/lib/format";
+import { cn, formatRelativeTime, formatSeconds } from "@/lib/format";
+import { nodeHealth } from "@/lib/nodeHealth";
 import { SECTION_TITLES, sectionForRecord, type PanelRoute } from "@/lib/panelRoute";
 import { useHudStore } from "@/store/hudStore";
 
@@ -18,6 +19,7 @@ function Field({ label, children, mono = false }: { label: string; children: Rea
 export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) => void }) {
   const inspector = useHudStore((s) => s.inspector);
   const nodes = useHudStore((s) => s.nodes);
+  const nodeReadFailed = useHudStore((s) => s.nodeReadFailed);
   const instances = useHudStore((s) => s.instances);
   const routes = useHudStore((s) => s.routes);
   const processes = useHudStore((s) => s.processes);
@@ -32,6 +34,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
   if (!inspector) return null;
 
   const node = inspector.kind === "node" ? nodes.find((n) => n.name === inspector.id) : undefined;
+  const health = node ? nodeHealth(node, now, nodeReadFailed) : undefined;
   const instance = inspector.kind === "instance" ? instances.find((i) => i.id === inspector.id) : undefined;
   const route = inspector.kind === "route" ? routes.find((r) => r.id === inspector.id) : undefined;
   const process = inspector.kind === "process" ? processes.find((p) => p.id === inspector.id) : undefined;
@@ -46,7 +49,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
     process?.name ??
     op?.kind ??
     `${inspector.kind} ${inspector.id}`;
-  const status = node ? (node.online ? "online" : "offline") : (instance?.status ?? route?.status ?? process?.runtime_status ?? process?.status ?? op?.status);
+  const status = node ? health?.presence : (instance?.status ?? route?.status ?? process?.runtime_status ?? process?.status ?? op?.status);
 
   const nodeLink = (name: string) => (
     <button type="button" className="font-mono text-info-foreground hover:underline" onClick={() => navigate({ tab: "nodes", record: { kind: "node", id: name } })}>
@@ -94,20 +97,22 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
         )}
 
         <dl className="grid grid-cols-2 gap-x-3 gap-y-2 px-4.5 pt-3 text-ui">
-          {node && (
+          {node && health && (
             <>
               <Field label="Host" mono>{node.host}</Field>
               <Field label="Platform">{node.platform}</Field>
-              <Field label="Health">
-                <Badge tone={toneForStatus(node.health)}>{node.health}</Badge>
-                {node.reboot_required && <Badge tone="warning" className="ml-1">Reboot required</Badge>}
-              </Field>
-              <Field label="Last seen">
-                {(() => {
-                  const s = secondsSince(node.last_seen, now);
-                  return s === null ? "never" : `${formatSeconds(s)} ago`;
-                })()}
-              </Field>
+              {!health.agentless && (
+                <>
+                  {node.health && (
+                    <Field label={nodeReadFailed || (health.expired && node.health !== "offline" && node.health !== "unverified") ? "Last known health" : "Health"}>
+                      <Badge tone={toneForStatus(node.health)}>{node.health}</Badge>
+                      {health.showReboot && <Badge tone="warning" className="ml-1">Reboot required</Badge>}
+                    </Field>
+                  )}
+                  <Field label="Last heartbeat">{health.heartbeat}</Field>
+                  <Field label="Last state report">{health.report}</Field>
+                </>
+              )}
               <Field label="Agent version" mono>{node.version}</Field>
               <Field label="Added">{formatRelativeTime(node.created_at)}</Field>
             </>
@@ -152,11 +157,27 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
           )}
         </dl>
 
-        {node && node.roles.length > 0 && (
+        {health && (health.reason || health.differences.length > 0) && (
+          <div className="mx-4.5 mt-3 rounded-md border border-shell-divider bg-card px-3 py-2 text-ui">
+            {health.reason && <p className="m-0 text-muted-foreground">{health.reason}</p>}
+            {health.differences.length > 0 && (
+              <ul aria-label="Verified differences" className={cn("m-0 list-none space-y-2 p-0", health.reason && "mt-2")}>
+                {health.differences.map(({ key, label, detail }) => (
+                  <li key={key} className="break-words">
+                    <div className="font-medium text-foreground">{label}</div>
+                    <div className="text-muted-foreground">{detail}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {node && (node.roles?.length ?? 0) > 0 && (
           <div className="px-4.5 pt-3">
             <div className="text-xs text-muted-foreground">Roles</div>
             <div className="mt-1 flex flex-wrap gap-1">
-              {node.roles.map((r) => (
+              {node.roles?.map((r) => (
                 <Badge key={r.role} mono tone={toneForStatus(r.status)}>
                   {r.role} · {r.status}
                 </Badge>

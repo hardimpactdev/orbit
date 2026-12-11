@@ -1,3 +1,4 @@
+import { nodeSummary } from "@/lib/nodeHealth";
 import type {
   GatewayStatus,
   OrbitActivity,
@@ -191,7 +192,7 @@ export async function loadCachedFleet(
   }
   const ended = typeof performance !== "undefined" ? performance.now() : Date.now();
   return {
-    record,
+    record: { ...record, nodes: record.nodes.map(nodeSummary) },
     durationMs: Math.max(0, ended - started),
   };
 }
@@ -207,7 +208,7 @@ export async function saveCachedFleet(
     schemaVersion: FLEET_CACHE_SCHEMA_VERSION,
     savedAt,
     status: payload.status,
-    nodes: payload.nodes,
+    nodes: payload.nodes.map(nodeSummary),
     instances: payload.instances,
     processes: payload.processes,
     routes: payload.routes,

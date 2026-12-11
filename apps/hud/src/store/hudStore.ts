@@ -6,6 +6,7 @@ import {
   type CachedFleetPayload,
 } from "@/lib/fleetCache";
 import { fetchFleetSnapshot, fetchOperation, fetchProcessLogs } from "@/lib/hudClient";
+import { nodeSummary } from "@/lib/nodeHealth";
 import { sectionForRecord, type PanelRoute } from "@/lib/panelRoute";
 import {
   applyRealtimeEvent,
@@ -40,6 +41,7 @@ export interface HudState extends FleetCollections {
   refreshing: boolean;
   lastUpdatedAt: number | null;
   errors: string[];
+  nodeReadFailed: boolean;
 
   cacheHydrated: boolean;
   cacheReady: boolean;
@@ -75,7 +77,7 @@ export interface HudState extends FleetCollections {
     updateBuildId?: string | null;
   }) => void;
   hydrateFromCache: () => Promise<boolean>;
-  refresh: (silent?: boolean) => Promise<void>;
+  refresh: (silent?: boolean, scope?: "fleet" | "nodes") => Promise<void>;
   applyEvent: (event: HudRealtimeEvent) => void;
   startRealtime: (overrides?: Partial<RealtimeOptions>) => void;
   stopRealtime: () => void;
@@ -158,6 +160,7 @@ export const useHudStore = create<HudState>((set, get) => {
     refreshing: false,
     lastUpdatedAt: null,
     errors: [],
+    nodeReadFailed: false,
 
     cacheHydrated: false,
     cacheReady: false,
@@ -260,31 +263,38 @@ export const useHudStore = create<HudState>((set, get) => {
       return hydration;
     },
 
-    async refresh(silent = false) {
+    async refresh(silent = false, scope = "fleet") {
       const seq = ++refreshSeq;
       pendingEvents = pendingEvents ?? [];
       set({ loading: !silent && get().lastUpdatedAt === null, refreshing: true });
       try {
-        const snap = await fetchFleetSnapshot();
+        const snap = await fetchFleetSnapshot(scope);
         if (seq !== refreshSeq) return;
         const now = Date.now();
         const anyLoaded = snap.nodes !== null || snap.instances !== null || snap.processes !== null;
         set((prev) => ({
           status: snap.status ?? prev.status,
-          nodes: snap.nodes ?? prev.nodes,
+          nodes: snap.nodes ?? prev.nodes.map(nodeSummary),
+          nodeReadFailed: snap.nodes === null,
           instances: snap.instances ?? prev.instances,
           routes: snap.routes ?? prev.routes,
           processes: snap.processes ?? prev.processes,
           operations: snap.operations ?? prev.operations,
           activities: snap.activities ?? prev.activities,
-          errors: snap.errors,
+          errors: scope === "fleet" ? snap.errors : [...prev.errors.filter((error) => !error.startsWith("nodes: ")), ...snap.errors],
           loading: false,
           refreshing: false,
           lastUpdatedAt: anyLoaded ? now : prev.lastUpdatedAt,
         }));
       } catch (err) {
         if (seq !== refreshSeq) return;
-        set({ errors: [err instanceof Error ? err.message : String(err)], loading: false, refreshing: false });
+        set((prev) => ({
+          errors: [err instanceof Error ? err.message : String(err)],
+          nodes: prev.nodes.map(nodeSummary),
+          nodeReadFailed: true,
+          loading: false,
+          refreshing: false,
+        }));
       }
       // Events that arrived while the lists loaded are newer than the lists: apply them on top.
       const queued = pendingEvents ?? [];
@@ -333,6 +343,7 @@ export const useHudStore = create<HudState>((set, get) => {
         logsError: null,
         logsLoading: false,
       });
+      if (target?.kind === "node" && !get().refreshing) void get().refresh(true, "nodes");
       if (target?.kind === "operation") {
         // The list may not carry progress; the show does.
         void fetchOperation(target.id)

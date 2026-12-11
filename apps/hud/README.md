@@ -67,3 +67,9 @@ bun run typecheck && bun test && bun run build
 ```
 
 `proof/` holds screenshots from a run against a fan-out clone's Gateway (`proof/README.md`).
+
+The node inspector shows the Gateway's last heartbeat and last state report separately. It reads
+`GET /api/v1/nodes` when you open a node or refresh. Authorized list responses include item-level
+drift. The HUD keeps that detail in memory and discards it when a node update carries only a summary
+or the list read fails. Report-based differences expire 75 seconds after the Gateway received the
+report.

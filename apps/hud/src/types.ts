@@ -36,6 +36,16 @@ export interface NodeRole {
   created_at: string;
 }
 
+export interface NodeDriftItem {
+  family: string;
+  resource: string;
+  expected: string;
+  observed: string | null;
+  matches: boolean;
+  unverifiable: boolean;
+  drift?: string[];
+}
+
 export interface OrbitNode {
   name: string;
   host: string;
@@ -45,6 +55,8 @@ export interface OrbitNode {
   version: string | null;
   created_at: string;
   health: "healthy" | "drifted" | "unverified" | "offline" | string;
+  agent?: { state: "online" | "offline" | "not_seen" | "agentless" };
+  drift?: { reported_at?: string | null; items?: NodeDriftItem[] };
   reboot_required?: boolean | null;
   platform: string;
 }
