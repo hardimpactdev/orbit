@@ -1,0 +1,12 @@
+[package]
+name = "orbit-command"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One bounded subprocess runner for Unix (Linux and macOS): a mandatory time limit, a process group killed whole, and capped output"
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
