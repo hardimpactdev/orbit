@@ -682,6 +682,96 @@ pub fn parse(kind: u16, payload: &[u8]) -> Result<Option<Dumped>, &'static str> 
     })
 }
 
+/// Maximum attempts when the kernel marks a netfilter dump interrupted (`NLM_F_DUMP_INTR`).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const DUMP_ATTEMPTS: usize = 5;
+
+/// Linux `ENOENT` in netlink error payloads (a missing table is an empty answer).
+#[cfg(any(test, target_os = "linux"))]
+const LINUX_ENOENT: i32 = 2;
+/// Linux `EIO` fallback for truncated error payloads or out-of-range errno values.
+#[cfg(any(test, target_os = "linux"))]
+const LINUX_EIO: i32 = 5;
+
+#[cfg(any(test, target_os = "linux"))]
+fn os_error(code: i32) -> std::io::Error {
+    let raw = i32::try_from(code.unsigned_abs()).unwrap_or(LINUX_EIO);
+    std::io::Error::from_raw_os_error(raw)
+}
+
+/// Reads one netfilter dump, checking `NLMSG_DONE`'s 4-byte errno and retrying up to
+/// [`DUMP_ATTEMPTS`] times when the kernel sets [`nl::F_DUMP_INTR`] on any message.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn collect_dump<R>(
+    mut next_seq: impl FnMut() -> u32,
+    mut start: impl FnMut(u32) -> std::io::Result<R>,
+) -> Result<Vec<Dumped>, crate::Failure>
+where
+    R: FnMut(&mut [u8]) -> std::io::Result<usize>,
+{
+    let read_failed =
+        |e: &dyn std::fmt::Display| crate::Failure::new("firewall.read_failed", e.to_string());
+    let mut recv = vec![0u8; 1 << 17];
+    for attempt in 0..DUMP_ATTEMPTS {
+        let seq = next_seq();
+        let mut read = start(seq).map_err(|e| read_failed(&e))?;
+        let mut out = Vec::new();
+        let mut interrupted = false;
+        loop {
+            let n = read(&mut recv).map_err(|e| read_failed(&e))?;
+            if n == 0 {
+                return Err(read_failed(&"empty netlink datagram"));
+            }
+            if n == recv.len() {
+                return Err(read_failed(&"netlink datagram filled the receive buffer"));
+            }
+            for message in nl::messages(&recv[..n]).map_err(|e| read_failed(&e))? {
+                if message.seq != seq {
+                    continue;
+                }
+                if message.flags & nl::F_DUMP_INTR != 0 {
+                    interrupted = true;
+                    break;
+                }
+                match message.kind {
+                    nl::NLMSG_DONE => {
+                        let errno = nl::done_errno(message.payload);
+                        if errno == 0 {
+                            return Ok(out);
+                        }
+                        return Err(read_failed(&os_error(errno)));
+                    }
+                    nl::NLMSG_ERROR => {
+                        let (code, _) = nl::error(message.payload).unwrap_or((-LINUX_EIO, 0));
+                        if code == 0 {
+                            continue;
+                        }
+                        // A missing table is an empty answer.
+                        if code == -LINUX_ENOENT {
+                            return Ok(out);
+                        }
+                        return Err(read_failed(&os_error(code)));
+                    }
+                    kind => {
+                        if let Some(dumped) =
+                            parse(kind, message.payload).map_err(|e| read_failed(&e))?
+                        {
+                            out.push(dumped);
+                        }
+                    }
+                }
+            }
+            if interrupted {
+                if attempt + 1 < DUMP_ATTEMPTS {
+                    break;
+                }
+                return Err(read_failed(&"interrupted netlink dump"));
+            }
+        }
+    }
+    Err(read_failed(&"interrupted netlink dump"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,5 +936,126 @@ mod tests {
                 exprs: vec![Expr::Counter]
             })
         );
+    }
+
+    fn table_msg(seq: u32, flags: u16, name: &str) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.begin(SUBSYS | MSG_NEWTABLE, flags, seq, &nfgen(FAMILY_INET, 0));
+        w.string(TABLE_NAME, name);
+        w.end();
+        w.finish()
+    }
+
+    fn done_msg(seq: u32, flags: u16, errno: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.begin(nl::NLMSG_DONE, flags, seq, &errno.to_ne_bytes());
+        w.end();
+        w.finish()
+    }
+
+    type DatagramReader = Box<dyn FnMut(&mut [u8]) -> std::io::Result<usize>>;
+
+    fn feed_datagrams(
+        attempts: Vec<Vec<Vec<u8>>>,
+    ) -> (
+        std::rc::Rc<std::cell::Cell<usize>>,
+        impl FnMut(u32) -> std::io::Result<DatagramReader>,
+    ) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let calls_ref = std::rc::Rc::clone(&calls);
+        let mut iter = attempts.into_iter();
+        let start = move |_seq: u32| {
+            calls_ref.set(calls_ref.get() + 1);
+            let mut datagrams = iter.next().unwrap_or_default().into_iter();
+            let reader: DatagramReader = Box::new(move |buf: &mut [u8]| {
+                let bytes = datagrams
+                    .next()
+                    .ok_or_else(|| std::io::Error::other("unexpected extra recv"))?;
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            });
+            Ok(reader)
+        };
+        (calls, start)
+    }
+
+    #[test]
+    fn collect_dump_checks_nlmsg_done_errno() {
+        let mut seq = 10u32;
+        let next = || {
+            seq += 1;
+            seq
+        };
+        let mut ok_datagram = table_msg(11, 0, "orbit_firewall");
+        ok_datagram.extend_from_slice(&done_msg(11, 0, 0));
+        let (_, start) = feed_datagrams(vec![vec![ok_datagram]]);
+        let dumped = collect_dump(next, start).unwrap();
+        assert_eq!(
+            dumped,
+            vec![Dumped::Table {
+                name: "orbit_firewall".into(),
+                comment: None,
+            }]
+        );
+
+        let mut err_datagram = table_msg(12, 0, "orbit_firewall");
+        err_datagram.extend_from_slice(&done_msg(12, 0, -12)); // -ENOMEM
+        let (_, start) = feed_datagrams(vec![vec![err_datagram]]);
+        let err = collect_dump(|| 12, start).unwrap_err();
+        assert_eq!(err.code, "firewall.read_failed");
+        assert!(
+            err.detail.contains("12"),
+            "expected ENOMEM errno in detail: {}",
+            err.detail
+        );
+    }
+
+    #[test]
+    fn collect_dump_retries_on_dump_intr_and_fails_after_bounded_attempts() {
+        // Attempt 1: interrupted on a data message; attempt 2: interrupted on NLMSG_DONE;
+        // attempt 3: clean dump — only attempt 3's table is returned.
+        let mut seq = 100u32;
+        let next = || {
+            seq += 1;
+            seq
+        };
+        let mut attempt_1 = table_msg(101, nl::F_DUMP_INTR, "stale_1");
+        attempt_1.extend_from_slice(&done_msg(101, nl::F_DUMP_INTR, 0));
+
+        let mut attempt_2 = table_msg(102, 0, "stale_2");
+        attempt_2.extend_from_slice(&done_msg(102, nl::F_DUMP_INTR, 0));
+
+        let mut attempt_3 = table_msg(103, 0, "fresh");
+        attempt_3.extend_from_slice(&done_msg(103, 0, 0));
+
+        let (calls, start) =
+            feed_datagrams(vec![vec![attempt_1], vec![attempt_2], vec![attempt_3]]);
+        let dumped = collect_dump(next, start).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(
+            dumped,
+            vec![Dumped::Table {
+                name: "fresh".into(),
+                comment: None,
+            }]
+        );
+
+        // Exhausting all retries returns a bounded read_failed error.
+        let all_interrupted: Vec<Vec<Vec<u8>>> = (1..=u32::try_from(DUMP_ATTEMPTS).unwrap())
+            .map(|s| vec![done_msg(s, nl::F_DUMP_INTR, 0)])
+            .collect();
+        let mut s = 0u32;
+        let (calls, start) = feed_datagrams(all_interrupted);
+        let err = collect_dump(
+            || {
+                s += 1;
+                s
+            },
+            start,
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), DUMP_ATTEMPTS);
+        assert_eq!(err.code, "firewall.read_failed");
+        assert!(err.detail.contains("interrupted"), "{}", err.detail);
     }
 }

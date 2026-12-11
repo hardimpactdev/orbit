@@ -15,6 +15,8 @@ pub const NLMSG_DONE: u16 = 3;
 pub const F_REQUEST: u16 = 0x1;
 /// `NLM_F_ACK`.
 pub const F_ACK: u16 = 0x4;
+/// `NLM_F_DUMP_INTR`: a dump was interrupted by a concurrent kernel change.
+pub const F_DUMP_INTR: u16 = 0x10;
 /// `NLM_F_DUMP` (`NLM_F_ROOT | NLM_F_MATCH`).
 pub const F_DUMP: u16 = 0x300;
 /// `NLM_F_CREATE`.
@@ -190,6 +192,15 @@ pub fn error(payload: &[u8]) -> Option<(i32, u32)> {
     let code = i32::from_ne_bytes(payload.get(0..4)?.try_into().ok()?);
     let seq = u32::from_ne_bytes(payload.get(12..16)?.try_into().ok()?);
     Some((code, seq))
+}
+
+/// The errno of an `NLMSG_DONE` payload (`0` when absent or successful; negative on error).
+#[must_use]
+pub fn done_errno(payload: &[u8]) -> i32 {
+    payload
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, i32::from_ne_bytes)
 }
 
 /// The attributes of a payload, as `(type without flags, value)`.
@@ -468,5 +479,13 @@ mod tests {
         payload.extend_from_slice(&9u32.to_ne_bytes());
         assert_eq!(error(&payload), Some((-17, 9)));
         assert_eq!(error(&[0; 3]), None);
+    }
+
+    #[test]
+    fn done_payload_decodes_trailing_errno_and_defaults_short_payloads_to_zero() {
+        assert_eq!(done_errno(&[]), 0);
+        assert_eq!(done_errno(&[1, 2, 3]), 0);
+        assert_eq!(done_errno(&0i32.to_ne_bytes()), 0);
+        assert_eq!(done_errno(&(-12i32).to_ne_bytes()), -12);
     }
 }

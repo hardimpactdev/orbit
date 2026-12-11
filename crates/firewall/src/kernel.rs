@@ -66,42 +66,16 @@ impl NodeNetfilter {
         Ok(())
     }
 
-    /// Dumps one kind of object and decodes each message.
+    /// Dumps one kind of object and decodes each message, retrying if interrupted by a concurrent change.
     fn dump(kind: u16, family: u8, table: Option<&str>) -> Result<Vec<Dumped>, Failure> {
-        let read_failed = |e: &dyn std::fmt::Display| failed("firewall.read_failed", e);
-        let socket = Socket::open(NETLINK_NETFILTER).map_err(|e| read_failed(&e))?;
-        let s = seq(1);
-        socket
-            .send(&nft::dump_request(kind, family, s, table))
-            .map_err(|e| read_failed(&e))?;
-        let mut out = Vec::new();
-        let mut recv = vec![0u8; 1 << 17];
-        loop {
-            let n = socket.recv(&mut recv).map_err(|e| read_failed(&e))?;
-            for message in nl::messages(&recv[..n]).map_err(|e| read_failed(&e))? {
-                match message.kind {
-                    nl::NLMSG_DONE => return Ok(out),
-                    nl::NLMSG_ERROR => {
-                        let (code, _) = nl::error(message.payload).unwrap_or((-libc::EIO, 0));
-                        if code == 0 {
-                            continue;
-                        }
-                        // A missing table is an empty answer.
-                        if code == -libc::ENOENT {
-                            return Ok(out);
-                        }
-                        return Err(read_failed(&std::io::Error::from_raw_os_error(-code)));
-                    }
-                    kind => {
-                        if let Some(dumped) =
-                            nft::parse(kind, message.payload).map_err(|e| read_failed(&e))?
-                        {
-                            out.push(dumped);
-                        }
-                    }
-                }
-            }
-        }
+        nft::collect_dump(
+            || seq(1),
+            |s| {
+                let socket = Socket::open(NETLINK_NETFILTER)?;
+                socket.send(&nft::dump_request(kind, family, s, table))?;
+                Ok(move |buf: &mut [u8]| socket.recv(buf))
+            },
+        )
     }
 }
 

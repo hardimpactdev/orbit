@@ -4,7 +4,7 @@
 //! that a private name resolves through the link while a public one does not. The agent runs `resolvectl` itself, at
 //! converge and from the marker at boot (`wireguard-up`); no wg-quick hook runs it.
 
-use std::{net::IpAddr, sync::LazyLock};
+use std::{net::IpAddr, sync::LazyLock, time::Duration};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ pub fn usable_uplink(listing: &str, interface: &str, private: &str) -> bool {
 }
 
 pub fn has_uplink(host: &Host, private: &str) -> bool {
-    host.read_bounded(5, 2, "resolvectl", &["dns"])
+    host.read_bounded(Duration::from_secs(5), "resolvectl", &["dns"])
         .is_some_and(|listing| usable_uplink(&listing, &host.interface, private))
 }
 
@@ -197,7 +197,11 @@ pub fn apply(host: &Host, policy: &Policy) -> bool {
 
 /// The link `resolvectl query` names for an answer (`-- link: <name>`), or `None` when the name does not resolve.
 pub fn query_link(host: &Host, name: &str) -> Option<String> {
-    let out = host.read_bounded(20, 5, "resolvectl", &["query", "--cache=no", name])?;
+    let out = host.read_bounded(
+        Duration::from_secs(20),
+        "resolvectl",
+        &["query", "--cache=no", name],
+    )?;
     Some(parse_query_link(&out).unwrap_or_default())
 }
 

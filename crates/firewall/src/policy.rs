@@ -634,6 +634,21 @@ const ICMPV6: [(u8, u8); 4] = [(1, 4), (128, 128), (130, 137), (143, 143)];
 
 const RFC1918: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
 
+/// Non-public destinations blocked for Docker container egress (in addition to link-local):
+/// RFC 1918, CGNAT/Tailscale (`100.64.0.0/10`), loopback (`127.0.0.0/8`, `::1/128`),
+/// unspecified (`0.0.0.0/8`), benchmark (`198.18.0.0/15`), and IPv6 ULA (`fc00::/7`).
+const DOCKER_PRIVATE_DROPS: [&str; 9] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "0.0.0.0/8",
+    "198.18.0.0/15",
+    "fc00::/7",
+    "::1/128",
+];
+
 fn not_from_docker() -> Vec<Expr> {
     DOCKER_BRIDGES
         .into_iter()
@@ -848,7 +863,7 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                     dns.extend(port("53", 2));
                     docker_rule("dns", dns, Action::Accept);
                 }
-                for net in RFC1918.into_iter().chain(["fc00::/7"]) {
+                for net in DOCKER_PRIVATE_DROPS {
                     docker_rule("private", ip_address(net, Side::Destination), Action::Drop);
                 }
                 docker_rule("out", Vec::new(), Action::Accept);

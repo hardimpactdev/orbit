@@ -159,6 +159,31 @@ pub fn apply(
         }
     };
 
+    match apply_on_link(kernel, name, private_key, desired, &link, &mut applied) {
+        Ok(()) => Ok(applied),
+        Err(error) => {
+            if applied.created
+                && let Err(cleanup) = kernel.delete_link(link.index)
+            {
+                tracing::warn!(
+                    %cleanup,
+                    interface = name,
+                    "could not delete newly created WireGuard link after failed setup"
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
+fn apply_on_link(
+    kernel: &dyn KernelWg,
+    name: &str,
+    private_key: &Zeroizing<Key>,
+    desired: &Desired,
+    link: &super::kernel::Link,
+    applied: &mut Applied,
+) -> Result<(), Failure> {
     // The device: the key, the port, then only the peers that differ.
     let device = kernel
         .device(name)
@@ -226,13 +251,24 @@ pub fn apply(
             .map_err(fail("configure_device"))?;
     }
 
-    // Addresses: the stale ones go first, so a primary address never takes a new secondary with it.
+    // Addresses: add new addresses before deleting stale ones so a failed add never leaves the node
+    // without its WireGuard IP. If deleting a stale primary IPv4 address cascade-deletes a newly
+    // added secondary in the same subnet (when `promote_secondaries` is 0), re-add any missing
+    // desired address right away.
     let live: Vec<IpNet> = kernel
         .addresses(link.index)
         .map_err(fail("read_addresses"))?
         .into_iter()
         .filter(|net| !net.is_link_local())
         .collect();
+    for net in &desired.addresses {
+        if !live.contains(net) && !applied.addresses_added.contains(net) {
+            kernel
+                .add_address(link.index, *net)
+                .map_err(fail("add_address"))?;
+            applied.addresses_added.push(*net);
+        }
+    }
     for net in &live {
         if !desired.addresses.contains(net) {
             kernel
@@ -241,12 +277,22 @@ pub fn apply(
             applied.addresses_removed.push(*net);
         }
     }
-    for net in &desired.addresses {
-        if !live.contains(net) {
-            kernel
-                .add_address(link.index, *net)
-                .map_err(fail("add_address"))?;
-            applied.addresses_added.push(*net);
+    if !applied.addresses_removed.is_empty() {
+        let remaining: Vec<IpNet> = kernel
+            .addresses(link.index)
+            .map_err(fail("read_addresses"))?
+            .into_iter()
+            .filter(|net| !net.is_link_local())
+            .collect();
+        for net in &desired.addresses {
+            if !remaining.contains(net) {
+                kernel
+                    .add_address(link.index, *net)
+                    .map_err(fail("add_address"))?;
+                if !applied.addresses_added.contains(net) {
+                    applied.addresses_added.push(*net);
+                }
+            }
         }
     }
 
@@ -302,7 +348,7 @@ pub fn apply(
             detail: format!("{name} does not run the node's key"),
         });
     }
-    Ok(applied)
+    Ok(())
 }
 
 /// Deletes the link, if it is a WireGuard link. Answers whether one was there.

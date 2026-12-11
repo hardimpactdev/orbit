@@ -9,6 +9,7 @@ test-util = ["dep:uuid"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-atomic-file = { path = "../atomic-file" }
+orbit-command = { path = "../command" }
 async-trait = "0.1"
 base64.workspace = true
 curve25519-dalek = "4"

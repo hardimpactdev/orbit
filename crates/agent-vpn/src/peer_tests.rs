@@ -623,4 +623,133 @@ fn wireguard_up_without_a_file_fails_and_changes_nothing() {
     assert!(!f.kernel.exists("orbit"));
 }
 
+#[test]
+fn address_updates_add_before_deleting_and_recover_from_secondary_cascade() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(false)).unwrap();
+
+    // A failed add must never leave the interface without its existing WireGuard IP.
+    f.kernel.fail("add_address");
+    let mut moved = input(false);
+    moved.address = "10.6.0.9/24".parse().unwrap();
+    let err = apply(&f.host, &moved).unwrap_err();
+    assert!(
+        err.starts_with("wireguard.peer_start_failed: add_address"),
+        "{err}"
+    );
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+
+    // On success, the new address is added before the stale one is removed.
+    f.kernel.unfail("add_address");
+    f.clear_log();
+    apply(&f.host, &moved).unwrap();
+    let log = f.kernel.log();
+    let add_at = log
+        .iter()
+        .position(|op| op.starts_with("address add 10.6.0.9/24"))
+        .expect("new address added");
+    let del_at = log
+        .iter()
+        .position(|op| op.starts_with("address del 10.6.0.5/24"))
+        .expect("stale address removed");
+    assert!(add_at < del_at, "add must precede delete: {log:?}");
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.9/24"]);
+
+    // With promote_secondaries=0, deleting the stale primary cascade-deletes the new secondary;
+    // live::apply re-adds it so the desired address still ends up configured.
+    f.kernel.cascade_delete_secondaries(true);
+    apply(&f.host, &input(false)).unwrap();
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+}
+
+#[test]
+fn failed_initial_setup_cleans_up_newly_created_link_but_keeps_existing_link() {
+    let f = Fixture::new("orbit");
+    f.kernel.fail("add_address");
+    let err = apply(&f.host, &input(false)).unwrap_err();
+    assert!(
+        err.starts_with("wireguard.peer_start_failed: add_address"),
+        "{err}"
+    );
+    assert!(
+        !f.kernel.exists("orbit"),
+        "a newly created link must be deleted when initial setup fails"
+    );
+
+    // An already-running interface stays intact when a later update fails.
+    f.kernel.unfail("add_address");
+    apply(&f.host, &input(false)).unwrap();
+    f.kernel.fail("add_address");
+    let mut moved = input(false);
+    moved.address = "10.6.0.9/24".parse().unwrap();
+    assert!(apply(&f.host, &moved).is_err());
+    assert!(f.kernel.exists("orbit"));
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+}
+
+#[test]
+fn observe_returns_none_when_the_link_is_administratively_down() {
+    let f = Fixture::new("orbit");
+    let input = input(true);
+    apply(&f.host, &input).unwrap();
+    assert!(observe(&f.host).is_some());
+
+    f.kernel.set_down("orbit");
+    assert!(
+        observe(&f.host).is_none(),
+        "an interface without IFF_UP must not report as converged"
+    );
+
+    apply(&f.host, &input).unwrap();
+    assert!(f.kernel.is_up("orbit"));
+    assert!(observe(&f.host).is_some());
+}
+
+#[test]
+fn failed_dns_revert_returns_error_and_preserves_marker_for_retry() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    assert!(f.exists("wireguard/orbit.dns-link"));
+
+    f.flag("revert-failure");
+    assert_eq!(
+        apply(&f.host, &input(false)).unwrap_err(),
+        "wireguard.peer_dns_apply_failed"
+    );
+    assert!(
+        f.exists("wireguard/orbit.dns-link"),
+        "marker must remain on disk so the next converge retries resolvectl revert"
+    );
+
+    f.unflag("revert-failure");
+    apply(&f.host, &input(false)).unwrap();
+    assert!(!f.exists("wireguard/orbit.dns-link"));
+}
+
+#[test]
+fn host_commands_enforce_timeout_and_use_clean_environment() {
+    let f = Fixture::new("orbit");
+    f.add_stub(
+        "probe-tool",
+        "#!/bin/bash\nif [ \"$1\" = sleep ]; then sleep 5; else printf '%s|%s\\n' \"${HOME:-unset}\" \"$PATH\"; fi\n",
+    );
+
+    let out = f.host.read("probe-tool", &["env"]).unwrap();
+    assert_eq!(out, "unset|/usr/sbin:/usr/bin:/sbin:/bin");
+
+    let start = std::time::Instant::now();
+    assert_eq!(
+        f.host.read_bounded(
+            std::time::Duration::from_millis(150),
+            "probe-tool",
+            &["sleep"]
+        ),
+        None
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "timed-out tool must be killed promptly"
+    );
+}
+
 use std::os::unix::fs::PermissionsExt;
