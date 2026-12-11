@@ -368,6 +368,12 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("PATCH", "/api/v1/routes/{}", "route.update"),
     endpoint("DELETE", "/api/v1/routes/{}", "route.destroy"),
     endpoint("PUT", "/api/v1/routes/{}/target", "route.target_set"),
+    endpoint("POST", "/api/v1/routes/{}/cache/purge", "route.cache_purge"),
+    endpoint(
+        "POST",
+        "/api/v1/routes/{}/cache/token/rotate",
+        "route.cache_token_rotate",
+    ),
     // Databases
     endpoint("POST", "/api/v1/database-servers", "database_server.create"),
     endpoint(

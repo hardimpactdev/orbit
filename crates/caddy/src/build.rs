@@ -30,6 +30,8 @@ pub const LOOPBACK_HTTP: &str = "orbit_http";
 pub const WEBSOCKET: &str = "websocket";
 /// The scraper-only HTTP listener for Caddy and FrankenPHP.
 pub const METRICS: &str = "orbit_metrics";
+/// Loopback HTTP origin listener that Varnish dials for edge-cached public Routes.
+pub const EDGE_CACHE_ORIGIN: &str = "edge_cache_origin";
 /// The certificate authority of private sites: the node's intermediate under the Fleet Root CA.
 pub const AUTHORITY: &str = "orbit";
 /// One hour in nanoseconds, Caddy's duration unit.
@@ -49,6 +51,10 @@ pub struct Base {
     pub storage: String,
     pub http_port: u16,
     pub https_port: u16,
+    /// Loopback HTTP port where Varnish listens for edge-cached public Routes.
+    pub varnish_port: u16,
+    /// Loopback HTTP port where Caddy's `edge_cache_origin` server accepts Varnish backend fetches.
+    pub varnish_origin_port: u16,
     /// The Fleet Root CA and the node's intermediate, as files Caddy reads. Without them Caddy makes its own
     /// [`AUTHORITY`].
     pub authority: Option<Authority>,
@@ -73,6 +79,11 @@ pub fn http_route_id(id: i64) -> String {
     format!("route-{id}-http")
 }
 
+/// The `@id` of an edge-cached Route's loopback origin twin (dialed by Varnish).
+pub fn origin_route_id(id: i64) -> String {
+    format!("route-{id}-origin")
+}
+
 /// The whole configuration for `state`.
 pub fn config(base: &Base, state: &State) -> Config {
     let mut sites: Vec<&Site> = state.sites.values().collect();
@@ -92,6 +103,7 @@ pub fn config(base: &Base, state: &State) -> Config {
     )]);
     let mut https = Vec::new();
     let mut loopback = Vec::new();
+    let mut edge_origins = Vec::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
     let authority = base.root_sha256.as_ref().map_or_else(
@@ -112,6 +124,9 @@ pub fn config(base: &Base, state: &State) -> Config {
         match site.publication {
             Publication::Private => private.push(site.domain.clone()),
             Publication::Public => public.push(site.domain.clone()),
+        }
+        if site.edge_cache.is_some() {
+            edge_origins.push(edge_cache_origin_route(base, state, site));
         }
         if base.behind_front() && site.publication == Publication::Private {
             let mut routes = vec![Route {
@@ -202,6 +217,21 @@ pub fn config(base: &Base, state: &State) -> Config {
                 routes: loopback,
                 trusted_proxies_strict,
                 trusted_proxies: trusted,
+            },
+        );
+    }
+    if !edge_origins.is_empty() {
+        servers.insert(
+            EDGE_CACHE_ORIGIN.to_owned(),
+            Server {
+                automatic_https: Some(AutomaticHttps { disable: true }),
+                listen: vec![format!("127.0.0.1:{}", base.varnish_origin_port)],
+                routes: edge_origins,
+                trusted_proxies: Some(TrustedProxies {
+                    source: "static",
+                    ranges: vec!["127.0.0.1/32".into(), "::1/128".into()],
+                }),
+                trusted_proxies_strict: None,
             },
         );
     }
@@ -394,9 +424,10 @@ fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
     }
 }
 
-/// The top-level routes of site `id` in `config`, by `@id`: the HTTPS route and its loopback twin when it has one.
+/// The top-level routes of site `id` in `config`, by `@id`: the HTTPS route, its loopback HTTP twin,
+/// and its edge-cache origin twin when present.
 pub fn site_objects(config: &Config, id: i64) -> Vec<(String, Route)> {
-    let wanted = [route_id(id), http_route_id(id)];
+    let wanted = [route_id(id), http_route_id(id), origin_route_id(id)];
     config
         .apps
         .http
@@ -413,7 +444,7 @@ pub fn site_objects(config: &Config, id: i64) -> Vec<(String, Route)> {
 pub fn without_handlers(config: &Config, ids: &[i64]) -> Config {
     let wanted: Vec<String> = ids
         .iter()
-        .flat_map(|id| [route_id(*id), http_route_id(*id)])
+        .flat_map(|id| [route_id(*id), http_route_id(*id), origin_route_id(*id)])
         .collect();
     let mut out = config.clone();
     for server in out.apps.http.servers.values_mut() {
@@ -454,21 +485,47 @@ pub fn ingress_check_path(id: uuid::Uuid) -> String {
 }
 
 fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
-    let application = match upstream(state, site) {
-        Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
-            site,
-            &dial,
-            state,
-            base.authority.as_ref(),
-            site.restricted_proxy.as_ref(),
-        ),
-        _ => Handler::StaticResponse {
-            status_code: Some(503),
-            abort: false,
-            headers: BTreeMap::new(),
-            body: Some(UNAVAILABLE.to_owned()),
-        },
-    };
+    if let Some(edge_cache) = &site.edge_cache {
+        let mut routes = Vec::new();
+        if let Some(check) = state.ingress_checks.get(&site.id) {
+            routes.push(ingress_check_route(*check));
+        }
+        let purge_path = orbit_proto::ingress::EDGE_CACHE_PURGE_PATH;
+        routes.push(Route {
+            matches: vec![Matcher {
+                method: vec!["POST".into()],
+                path: vec![purge_path.into()],
+                header: BTreeMap::from([(
+                    orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER.into(),
+                    vec![edge_cache.purge_token.clone()],
+                )]),
+                ..Matcher::default()
+            }],
+            handle: vec![edge_cache_purge_proxy(base, site)],
+            terminal: true,
+            ..Route::default()
+        });
+        routes.push(Route {
+            matches: vec![Matcher {
+                path: vec![purge_path.into(), format!("{purge_path}/*")],
+                ..Matcher::default()
+            }],
+            handle: vec![Handler::StaticResponse {
+                status_code: Some(404),
+                abort: false,
+                headers: BTreeMap::new(),
+                body: None,
+            }],
+            terminal: true,
+            ..Route::default()
+        });
+        routes.push(Route {
+            handle: vec![edge_cache_varnish_proxy(base, site)],
+            ..Route::default()
+        });
+        return routes;
+    }
+    let application = application_handler(base, state, site);
     let mut routes = Vec::new();
     if site.publication == Publication::Private {
         // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
@@ -497,23 +554,7 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         }
     }
     if let Some(check) = state.ingress_checks.get(&site.id) {
-        routes.push(Route {
-            matches: vec![Matcher {
-                path: vec![format!("{}/*", ingress_check_path(*check))],
-                ..Matcher::default()
-            }],
-            handle: vec![Handler::StaticResponse {
-                status_code: Some(204),
-                abort: false,
-                headers: BTreeMap::from([
-                    ("Cache-Control".into(), vec!["no-store".into()]),
-                    (INGRESS_CHECK_HEADER.into(), vec![check.to_string()]),
-                ]),
-                body: None,
-            }],
-            terminal: true,
-            ..Route::default()
-        });
+        routes.push(ingress_check_route(*check));
     }
     if let Some(auth) = &site.authorization {
         routes.push(Route {
@@ -547,6 +588,116 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         });
     }
     routes
+}
+
+/// The loopback origin route Varnish dials for an edge-cached public Route.
+fn edge_cache_origin_route(base: &Base, state: &State, site: &Site) -> Route {
+    Route {
+        id: Some(origin_route_id(site.id)),
+        matches: vec![host(&site.domain)],
+        handle: vec![application_handler(base, state, site)],
+        terminal: true,
+        ..Route::default()
+    }
+}
+
+fn ingress_check_route(check: uuid::Uuid) -> Route {
+    Route {
+        matches: vec![Matcher {
+            path: vec![format!("{}/*", ingress_check_path(check))],
+            ..Matcher::default()
+        }],
+        handle: vec![Handler::StaticResponse {
+            status_code: Some(204),
+            abort: false,
+            headers: BTreeMap::from([
+                ("Cache-Control".into(), vec!["no-store".into()]),
+                (INGRESS_CHECK_HEADER.into(), vec![check.to_string()]),
+            ]),
+            body: None,
+        }],
+        terminal: true,
+        ..Route::default()
+    }
+}
+
+fn application_handler(base: &Base, state: &State, site: &Site) -> Handler {
+    match upstream(state, site) {
+        Some(dial) if site.restricted_proxy.is_none() || base.authority.is_some() => proxy(
+            site,
+            &dial,
+            state,
+            base.authority.as_ref(),
+            site.restricted_proxy.as_ref(),
+        ),
+        _ => Handler::StaticResponse {
+            status_code: Some(503),
+            abort: false,
+            headers: BTreeMap::new(),
+            body: Some(UNAVAILABLE.to_owned()),
+        },
+    }
+}
+
+/// Forwards an authenticated `POST /_orbit/edge-cache/purge` to loopback Varnish as a domain-scoped `PURGE`.
+fn edge_cache_purge_proxy(base: &Base, site: &Site) -> Handler {
+    let mut transport = transport(false, false);
+    transport.response_header_timeout = Some(10_000_000_000);
+    Handler::ReverseProxy(Box::new(ReverseProxy {
+        upstreams: vec![Upstream {
+            dial: format!("127.0.0.1:{}", base.varnish_port),
+        }],
+        transport: Some(transport),
+        headers: Some(ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([
+                    ("Host".into(), vec![site.domain.clone()]),
+                    (
+                        orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER.into(),
+                        vec!["1".into()],
+                    ),
+                    (
+                        orbit_proto::ingress::EDGE_CACHE_SITE_HEADER.into(),
+                        vec![site.domain.clone()],
+                    ),
+                ]),
+                delete: vec![
+                    orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER.into(),
+                    orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
+                    "X-Orbit-Forwarded-Proto".into(),
+                ],
+            },
+        }),
+        rewrite: Some(ProxyRewrite {
+            method: "PURGE".into(),
+            uri: "/".into(),
+        }),
+        ..ReverseProxy::default()
+    }))
+}
+
+/// Proxies public traffic for an edge-cached Route to loopback Varnish, stripping any internal purge headers.
+fn edge_cache_varnish_proxy(base: &Base, site: &Site) -> Handler {
+    Handler::ReverseProxy(Box::new(ReverseProxy {
+        upstreams: vec![Upstream {
+            dial: format!("127.0.0.1:{}", base.varnish_port),
+        }],
+        transport: Some(transport(false, true)),
+        flush_interval: Some(-1),
+        headers: Some(ProxyHeaders {
+            request: HeaderOperations {
+                set: BTreeMap::from([("Host".into(), vec![site.domain.clone()])]),
+                delete: vec![
+                    orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER.into(),
+                    orbit_proto::ingress::EDGE_CACHE_SITE_HEADER.into(),
+                    orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER.into(),
+                    orbit_proto::ingress::FORWARDED_PEER_HEADER.into(),
+                    "X-Orbit-Forwarded-Proto".into(),
+                ],
+            },
+        }),
+        ..ReverseProxy::default()
+    }))
 }
 
 /// Caddy's forward_auth expansion. Only a successful check continues to the application proxy.
@@ -647,6 +798,24 @@ fn proxy(
             ca: None,
         });
         request.set.insert("Host".into(), vec![site.domain.clone()]);
+    }
+    if site.edge_cache.is_some() {
+        request
+            .set
+            .insert("X-Forwarded-Host".into(), vec![site.domain.clone()]);
+        request
+            .set
+            .insert("X-Forwarded-Proto".into(), vec!["https".into()]);
+        request.delete.extend(
+            [
+                "X-Orbit-Cache-Host",
+                orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER,
+                orbit_proto::ingress::EDGE_CACHE_SITE_HEADER,
+                orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
     }
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream { dial: dial_address }],

@@ -143,6 +143,8 @@ impl Live {
             storage: dir.path().join("storage").display().to_string(),
             http_port: http,
             https_port: free_port(),
+            varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+            varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
             authority: None,
             root_sha256: None,
         };

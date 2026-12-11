@@ -1,0 +1,28 @@
+# Managed by Orbit. role.add rewrites this file.
+# The ingress node's Varnish edge cache: listens on loopback only behind {{prefix}}-caddy.
+[Unit]
+Description=Orbit edge cache: Varnish ({{prefix}})
+Documentation=https://varnish-cache.org/docs/
+After=network-online.target {{caddy_unit}}
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=131072
+LimitMEMLOCK=82000
+ExecStart=/usr/sbin/varnishd \
+  -j unix,user={{user}} \
+  -F \
+  -n {{work_dir}} \
+  -a 127.0.0.1:{{port}} \
+  -T 127.0.0.1:{{admin_port}} \
+  -S /etc/varnish/secret \
+  -f {{vcl}} \
+  -s malloc,{{memory_mb}}m \
+  -p default_grace=86400 \
+  -p default_keep=3600
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

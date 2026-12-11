@@ -112,6 +112,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROUTE_CADDY_CHANGE => route::change(ctx, &req.params).map_err(ActionError::from),
         action::ROUTE_CADDY_SWITCH => route::switch(ctx, &req.params).map_err(ActionError::from),
         action::ROUTE_INGRESS_WATCH => route::watch(&req.params),
+        action::ROUTE_CACHE_PURGE => route::cache_purge(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => {
             database::server_create(ctx, &req.params).map_err(ActionError::from)
         }
@@ -292,6 +293,12 @@ pub(crate) mod tests {
                 postgres_port: 5432,
                 mailpit_smtp_port: 1025,
                 mailpit_ui_port: 8025,
+                varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+                varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
+                varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
+                varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
+                varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(
+                ),
                 state: state.clone(),
                 instance_proxy: None,
                 instance_project: None,

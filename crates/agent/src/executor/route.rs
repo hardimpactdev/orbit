@@ -190,6 +190,83 @@ pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
     })?
 }
 
+/// Purges cached Varnish objects for one Route domain on this ingress node's loopback Varnish.
+pub fn cache_purge(ctx: &Context, p: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let order: orbit_proto::ingress::CachePurge =
+        serde_json::from_value(p.clone()).map_err(|e| {
+            orbit_proto::ActionError::coded("route.input_invalid", format!("params: {e}"))
+        })?;
+    let domain = order.domain.trim().to_ascii_lowercase();
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(orbit_proto::ActionError::coded(
+            "route.input_invalid",
+            "domain must be a valid hostname",
+        ));
+    }
+    let port = ctx.roles.effective().varnish_port;
+    caddy::block_on(purge_at(port, &domain, &order.keys, order.soft))
+        .map_err(|e| orbit_proto::ActionError::coded("route.cache_purge_failed", e))?
+}
+
+async fn purge_at(
+    port: u16,
+    domain: &str,
+    keys: &[String],
+    soft: bool,
+) -> Result<Value, orbit_proto::ActionError> {
+    let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| orbit_proto::ActionError::coded("route.cache_purge_failed", e.to_string()))?;
+    let method = reqwest::Method::from_bytes(b"PURGE")
+        .map_err(|e| orbit_proto::ActionError::coded("route.cache_purge_failed", e.to_string()))?;
+    let mut req = client
+        .request(method, format!("http://127.0.0.1:{port}/"))
+        .header(orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER, "1")
+        .header(orbit_proto::ingress::EDGE_CACHE_SITE_HEADER, domain);
+    let cleaned_keys: Vec<&str> = keys
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .collect();
+    if !cleaned_keys.is_empty() {
+        req = req.header("X-Purge-Keys", cleaned_keys.join(" "));
+    }
+    if soft {
+        req = req.header("X-Purge-Soft", "1");
+    }
+    let resp = req.send().await.map_err(|e| {
+        orbit_proto::ActionError::coded(
+            "route.cache_purge_failed",
+            format!("varnish at 127.0.0.1:{port} unreachable: {e}"),
+        )
+    })?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(orbit_proto::ActionError::coded(
+            "route.cache_purge_failed",
+            format!("varnish returned {status}: {}", body.trim()),
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+    let purged = parsed
+        .get("purged")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    Ok(json!({
+        "domain": domain,
+        "purged": purged,
+        "soft": soft,
+        "keys": cleaned_keys,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +284,43 @@ mod tests {
                 .keep,
             vec![4]
         );
+    }
+
+    #[tokio::test]
+    async fn cache_purge_sends_scoped_internal_purge_headers() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut raw = String::new();
+            while !raw.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut raw).await.unwrap(), 0);
+            }
+            let lower = raw.to_ascii_lowercase();
+            assert!(raw.starts_with("PURGE / HTTP/1.1"), "{raw}");
+            assert!(lower.contains("x-orbit-internal-purge: 1"), "{raw}");
+            assert!(lower.contains("x-orbit-cache-site: nckrtl.com"), "{raw}");
+            assert!(
+                lower.contains("x-purge-keys: entry:/articles overview:articles"),
+                "{raw}"
+            );
+            assert!(lower.contains("x-purge-soft: 1"), "{raw}");
+            let body = r#"{"status":"ok","purged":3,"soft":true,"message":"Purged 3 objects"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let keys = vec!["entry:/articles".into(), "overview:articles".into()];
+        let (result, ()) = tokio::join!(purge_at(port, "nckrtl.com", &keys, true), server);
+        let value = result.unwrap();
+        assert_eq!(value["domain"], "nckrtl.com");
+        assert_eq!(value["purged"], 3);
+        assert_eq!(value["soft"], true);
     }
 }

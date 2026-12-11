@@ -940,6 +940,8 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
             storage: dir.path().join("storage").display().to_string(),
             http_port: 80,
             https_port: 443,
+            varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+            varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
             authority: None,
             root_sha256: None,
         },

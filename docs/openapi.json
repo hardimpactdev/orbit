@@ -6547,6 +6547,16 @@
                     "pattern": "^https?://",
                     "description": "HTTP or HTTPS upstream URL (host and optional port, no path; not `http://` on port 443 or `https://` on port 80) for a custom proxy Route. A trailing `/` is dropped and the host lowercased before it is stored. Requires `node`.",
                     "example": "http://127.0.0.1:8081"
+                  },
+                  "edge_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable Varnish HTTP edge caching on this public custom proxy Route. Requires an active `ingress` role on `node`."
+                  },
+                  "edge_cache_purge_on_deploy": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Soft-purge Varnish automatically after successful production deploys to this Route's upstream (default `true` when `edge_cache` is enabled; rollbacks always soft-purge)."
                   }
                 }
               }
@@ -6811,6 +6821,14 @@
                     "type": "string",
                     "maxLength": 253,
                     "description": "HTTP or HTTPS URL with a host and optional port for a custom proxy Route. An HTTPS .prod upstream uses its hostname and the Fleet Root CA."
+                  },
+                  "edge_cache": {
+                    "type": "boolean",
+                    "description": "Enable or disable Varnish HTTP edge caching on a public custom proxy Route served by an active `ingress` node."
+                  },
+                  "edge_cache_purge_on_deploy": {
+                    "type": "boolean",
+                    "description": "Whether successful production deploys to this Route's upstream soft-purge its Varnish cache (requires `edge_cache` to be enabled)."
                   }
                 }
               }
@@ -21043,6 +21061,216 @@
           }
         }
       }
+    },
+    "/api/v1/routes/{route}/cache/purge": {
+      "post": {
+        "operationId": "route-cache-purge",
+        "summary": "Purge a Route's Varnish edge cache",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.cache_purge` Operation that purges cached Varnish objects for an active edge-cached Route on its ingress node. Omit `keys` (or pass an empty array) to purge the entire site.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "keys": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "description": "Optional xkey tags to purge within this Route's domain namespace. Omit or leave empty to purge the entire site."
+                  },
+                  "soft": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Use Varnish soft purge (`xkey.softpurge`) so grace can serve stale content while revalidating."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.cache_purge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.edge_cache_disabled`, `route.target_conflict`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/routes/{route}/cache/token": {
+      "get": {
+        "operationId": "route-cache-token",
+        "summary": "Read a Route's edge-cache purge token",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Returns the per-Route HTTPS purge URL, header name, and secret token for an edge-cached Route. Marked HTTP-only and returned with `Cache-Control: no-store`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Per-Route edge-cache purge endpoint and secret token.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "route_id",
+                        "domain",
+                        "url",
+                        "method",
+                        "header",
+                        "token"
+                      ],
+                      "properties": {
+                        "route_id": {
+                          "type": "integer"
+                        },
+                        "domain": {
+                          "type": "string"
+                        },
+                        "url": {
+                          "type": "string"
+                        },
+                        "method": {
+                          "type": "string"
+                        },
+                        "header": {
+                          "type": "string"
+                        },
+                        "token": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.edge_cache_disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/routes/{route}/cache/token/rotate": {
+      "post": {
+        "operationId": "route-cache-token-rotate",
+        "summary": "Rotate a Route's edge-cache purge token",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.cache_token_rotate` Operation that mints a fresh per-Route purge token, converges Caddy on the ingress node, and stores the new encrypted token. Read the new token afterwards via `GET /api/v1/routes/{route}/cache/token`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.cache_token_rotate` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.edge_cache_disabled`, `route.target_conflict`, `route.executor_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -24134,7 +24362,10 @@
           "status",
           "created_at",
           "updated_at",
-          "targets"
+          "targets",
+          "edge_cache",
+          "edge_cache_purge_on_deploy",
+          "edge_cache_purge_url"
         ],
         "properties": {
           "id": {
@@ -24204,6 +24435,21 @@
               "type": "integer"
             },
             "description": "Target Instance IDs served by an app Route (`[instance_id]`), or empty for a custom proxy."
+          },
+          "edge_cache": {
+            "type": "boolean",
+            "description": "Whether Varnish HTTP edge caching fronts this public custom proxy Route on its ingress node."
+          },
+          "edge_cache_purge_on_deploy": {
+            "type": "boolean",
+            "description": "Whether a successful production deploy to this Route's upstream soft-purges its Varnish edge cache (rollbacks always soft-purge)."
+          },
+          "edge_cache_purge_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTPS endpoint (`https://<domain>/_orbit/edge-cache/purge`) where the app can purge cached Varnish entries using its per-Route token, or null when `edge_cache` is disabled."
           }
         }
       },
@@ -27084,6 +27330,68 @@
             "maximum": 65535,
             "default": 8025,
             "description": "Mailpit's web UI port on loopback `127.0.0.1` (default `8025`); must differ from effective `mailpit_smtp_port`."
+          },
+          "varnish_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 16081,
+            "description": "Varnish loopback HTTP listener port on `127.0.0.1` (default `16081`, used by the `ingress` role); must differ from `varnish_admin_port` and `varnish_origin_port`."
+          },
+          "varnish_admin_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 16082,
+            "description": "Varnish loopback CLI/admin listener port on `127.0.0.1` (default `16082`, used by the `ingress` role); must differ from `varnish_port` and `varnish_origin_port`."
+          },
+          "varnish_origin_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 65535,
+            "default": 16083,
+            "description": "Caddy loopback origin bridge port on `127.0.0.1` dialed by Varnish for edge-cached public Routes (default `16083`, used by the `ingress` role); must differ from `varnish_port` and `varnish_admin_port`."
+          },
+          "varnish_memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 16,
+            "maximum": 4096,
+            "default": 128,
+            "description": "Varnish in-memory malloc cache size in MiB (default `128`, range `16` to `4096`, used by the `ingress` role)."
+          },
+          "varnish_ignore_cookies": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "default": [
+              "_ga",
+              "_ga_*",
+              "_gid",
+              "_gat",
+              "_gat_*",
+              "__utm*",
+              "__cf_bm"
+            ],
+            "description": "Non-auth cookie names or trailing-`*` prefixes Varnish ignores before deciding whether a request is cookieless (`hash`) or carries app cookies (`pass`, leaving `Cookie` untouched). Pass `[]` to bypass on every cookie, or `null` to restore Orbit's conservative defaults."
           }
         }
       },

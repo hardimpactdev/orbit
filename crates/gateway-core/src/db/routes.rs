@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
 
-use super::{Result, sql, time, ts};
+use super::{Encrypted, Result, sql, time, ts};
 use crate::realtime::{self, Record};
 use serde::Serialize;
 
@@ -35,6 +35,13 @@ pub struct Route {
     /// Owned by the GitHub App webhook lifecycle, including unbound Routes awaiting cleanup.
     #[serde(skip)]
     pub github_webhook: bool,
+    /// Whether Varnish HTTP edge caching fronts this public proxy Route on its ingress node.
+    pub edge_cache: bool,
+    /// Whether a successful production deploy to this Route's upstream soft-purges its edge cache.
+    pub edge_cache_purge_on_deploy: bool,
+    /// Per-Route purge token (encrypted with `APP_KEY`); never shown in Route views.
+    #[serde(skip)]
+    pub edge_cache_purge_token: Option<Encrypted<String>>,
 }
 
 fn row(r: &Row) -> Result<Route> {
@@ -56,6 +63,9 @@ fn row(r: &Row) -> Result<Route> {
             .transpose()
             .map_err(|error| laravel::Error::msg(error.to_string()))?,
         github_webhook: r.try_get::<i64>(12)? != 0,
+        edge_cache: r.try_get::<i64>(13)? != 0,
+        edge_cache_purge_on_deploy: r.try_get::<i64>(14)? != 0,
+        edge_cache_purge_token: r.try_get::<Option<Encrypted<String>>>(15)?,
     })
 }
 
@@ -139,14 +149,87 @@ pub async fn github_webhook_route_ids() -> Result<Vec<i64>> {
         .collect()
 }
 
+/// Enables or updates Varnish edge caching for `id` with its encrypted purge token.
+pub async fn set_edge_cache(
+    id: i64,
+    purge_on_deploy: bool,
+    token: &Encrypted<String>,
+) -> Result<()> {
+    sql(
+        "INSERT INTO route_edge_caches (route_id, purge_on_deploy, purge_token)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT (route_id) DO UPDATE SET
+             purge_on_deploy = excluded.purge_on_deploy,
+             purge_token = excluded.purge_token",
+    )?
+    .bind(id)
+    .bind(i64::from(purge_on_deploy))
+    .bind(token)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Disables Varnish edge caching for `id`, dropping its stored purge token.
+pub async fn clear_edge_cache(id: i64) -> Result<()> {
+    sql("DELETE FROM route_edge_caches WHERE route_id = ?1")?
+        .bind(id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Replaces the encrypted purge token of an edge-cached Route after Caddy applies it.
+pub async fn set_edge_cache_token(
+    id: i64,
+    token: &Encrypted<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE route_edge_caches SET purge_token = ?2 WHERE route_id = ?1")?
+        .bind(id)
+        .bind(token)
+        .update()
+        .await?;
+    sql("UPDATE routes SET updated_at = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(ts(now))
+        .update()
+        .await?;
+    realtime::updated(Record::Route(id)).await
+}
+
 /// Keeps the projections that decode a Route in the same column order.
 macro_rules! select_routes {
     ($tail:literal) => {
         concat!(
-            "SELECT id, domain, publication, node, instance_id, web_root, upstream, status, created_at, updated_at, mailpit, restricted_proxy, github_webhook FROM routes ",
+            "SELECT routes.id, routes.domain, routes.publication, routes.node, routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
             $tail
         )
     };
+}
+
+/// Active edge-cached public proxy Routes whose upstream matches one of `upstreams`.
+pub async fn edge_cached_for_upstreams(upstreams: &[String]) -> Result<Vec<Route>> {
+    if upstreams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sql(select_routes!(
+        "WHERE routes.status = 'active' AND ec.route_id IS NOT NULL ORDER BY routes.id"
+    ))?
+    .select()
+    .await?;
+    let mut matched = Vec::new();
+    for r in &rows {
+        let route = row(r)?;
+        if route
+            .upstream
+            .as_ref()
+            .is_some_and(|u| upstreams.iter().any(|candidate| candidate == u))
+        {
+            matched.push(route);
+        }
+    }
+    Ok(matched)
 }
 
 pub async fn get(id: i64) -> Result<Option<Route>> {
@@ -353,6 +436,14 @@ pub async fn update(route: &Route, now: DateTime<Utc>) -> Result<bool> {
         .bind(ts(now))
         .update()
         .await?;
+    if route.edge_cache {
+        let token = route.edge_cache_purge_token.as_ref().ok_or_else(|| {
+            laravel::Error::msg("edge-cached Route is missing its encrypted purge token")
+        })?;
+        set_edge_cache(*id, route.edge_cache_purge_on_deploy, token).await?;
+    } else {
+        clear_edge_cache(*id).await?;
+    }
     realtime::updated(Record::Route(*id)).await?;
     if let Some(previous) = previous.filter(|r| r.status == "active") {
         if previous.publication == "private" {

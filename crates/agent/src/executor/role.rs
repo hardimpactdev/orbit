@@ -149,6 +149,20 @@ where
         release_pool_size,
         mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", DEFAULT_MAILPIT_SMTP_PORT)?,
         mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", DEFAULT_MAILPIT_UI_PORT)?,
+        varnish_port: port(
+            "ORBIT_VARNISH_PORT",
+            orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+        )?,
+        varnish_admin_port: port(
+            "ORBIT_VARNISH_ADMIN_PORT",
+            orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
+        )?,
+        varnish_origin_port: port(
+            "ORBIT_VARNISH_ORIGIN_PORT",
+            orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
+        )?,
+        varnish_memory_mb: None,
+        varnish_ignore_cookies: None,
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;
@@ -466,6 +480,7 @@ mod tests {
             release_pool_size: None,
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
+            ..Default::default()
         };
         let eff = resolve_settings(&base, Some(rs.clone())).unwrap();
         assert_eq!(eff.http_port, 8480);
@@ -514,6 +529,7 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
             release_pool_size: None,
+            ..Default::default()
         };
         resolve_settings(&base, Some(initial)).unwrap();
 
@@ -529,6 +545,7 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
             release_pool_size: None,
+            ..Default::default()
         };
         let eff = resolve_settings(&base, Some(partial.clone())).unwrap();
         assert_eq!(eff.http_port, 8480);
@@ -597,6 +614,7 @@ mod tests {
             release_pool_size: None,
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
+            ..Default::default()
         };
         beast.save_role_settings(&beast_rs).unwrap();
 

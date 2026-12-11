@@ -770,6 +770,7 @@ mod tests {
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),
+            "DROP TABLE route_edge_caches".to_owned(),
             "DROP TABLE github_webhook_deliveries".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),

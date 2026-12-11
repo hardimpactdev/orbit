@@ -67,6 +67,8 @@ pub async fn ensure(
             web_root: None,
             process_id: None,
             ingress_node_id: None,
+            edge_cache: None,
+            edge_cache_purge_on_deploy: None,
         },
         RouteOwner::GitHubWebhook,
         Some(policy),

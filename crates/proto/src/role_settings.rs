@@ -24,6 +24,49 @@ pub const DEFAULT_CADDY_HTTPS_PORT: u16 = 443;
 pub const DEFAULT_MAILPIT_SMTP_PORT: u16 = 1025;
 pub const DEFAULT_MAILPIT_UI_PORT: u16 = 8025;
 
+/// Default Varnish HTTP, admin, and Caddy origin loopback ports on an ingress node.
+pub const DEFAULT_VARNISH_PORT: u16 = 16081;
+pub const DEFAULT_VARNISH_ADMIN_PORT: u16 = 16082;
+pub const DEFAULT_VARNISH_ORIGIN_PORT: u16 = 16083;
+
+/// Bounds and default for Varnish's in-memory (`malloc`) cache size in MiB.
+pub const MIN_VARNISH_MEMORY_MB: u32 = 16;
+pub const MAX_VARNISH_MEMORY_MB: u32 = 4096;
+pub const DEFAULT_VARNISH_MEMORY_MB: u32 = 128;
+
+/// Conservative default list of non-auth tracking/CDN cookies Varnish ignores before deciding
+/// whether an incoming request is cookieless (cacheable) or carries app cookies (`pass`).
+/// Entries match exact cookie names or prefix wildcards ending in `*`.
+pub const DEFAULT_VARNISH_IGNORE_COOKIES: &[&str] = &[
+    "_ga", "_ga_*", "_gid", "_gat", "_gat_*", "__utm*", "__cf_bm",
+];
+
+/// Maximum number of entries in [`RoleSettings::varnish_ignore_cookies`].
+pub const MAX_VARNISH_IGNORE_COOKIES: usize = 64;
+
+/// Default ignored-cookie patterns as owned strings.
+#[must_use]
+pub fn default_varnish_ignore_cookies() -> Vec<String> {
+    DEFAULT_VARNISH_IGNORE_COOKIES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Whether `pattern` is a valid Varnish ignored-cookie pattern: 1..=64 ASCII characters of
+/// letters, digits, `_`, `-`, or `.` with at most one trailing `*` (never bare `*`).
+#[must_use]
+pub fn is_varnish_cookie_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 64 {
+        return false;
+    }
+    let literal = pattern.strip_suffix('*').unwrap_or(pattern);
+    !literal.is_empty()
+        && literal
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Per-node role settings stored by the Gateway and delivered to the agent on `role.add` and
 /// `node.converge`. Every field is optional; omitted fields keep the node's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +103,23 @@ pub struct RoleSettings {
     /// Mailpit's web UI port on loopback (default 8025).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_ui_port: Option<u16>,
+    /// Varnish's loopback HTTP port on an ingress node (default 16081).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_port: Option<u16>,
+    /// Varnish's loopback management/admin port on an ingress node (default 16082).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_admin_port: Option<u16>,
+    /// Caddy's loopback origin bridge port behind Varnish on an ingress node (default 16083).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_origin_port: Option<u16>,
+    /// Varnish's in-memory (`malloc`) cache size in MiB (default 128, range 16..=4096).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_memory_mb: Option<u32>,
+    /// Non-auth cookie names or trailing-`*` prefixes Varnish ignores before deciding whether a
+    /// request is cookieless (`hash`) or carries app cookies (`pass`). `None` uses
+    /// [`DEFAULT_VARNISH_IGNORE_COOKIES`]; `Some([])` passes on every `Cookie` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varnish_ignore_cookies: Option<Vec<String>>,
 }
 
 /// A validation error naming the offending field and why it was refused.
@@ -201,6 +261,55 @@ impl RoleSettings {
                 "mailpit_smtp_port and mailpit_ui_port must be two different ports".to_owned(),
             ));
         }
+        for (field, value) in [
+            ("varnish_port", self.varnish_port),
+            ("varnish_admin_port", self.varnish_admin_port),
+            ("varnish_origin_port", self.varnish_origin_port),
+        ] {
+            if value == Some(0) {
+                return Err(err(field, "must be a port from 1 to 65535".to_owned()));
+            }
+        }
+        let v_http = self.varnish_port.unwrap_or(DEFAULT_VARNISH_PORT);
+        let v_admin = self
+            .varnish_admin_port
+            .unwrap_or(DEFAULT_VARNISH_ADMIN_PORT);
+        let v_origin = self
+            .varnish_origin_port
+            .unwrap_or(DEFAULT_VARNISH_ORIGIN_PORT);
+        if v_http == v_admin || v_http == v_origin || v_admin == v_origin {
+            return Err(err(
+                "varnish_port",
+                "varnish_port, varnish_admin_port and varnish_origin_port must be three different ports"
+                    .to_owned(),
+            ));
+        }
+        if let Some(mb) = self.varnish_memory_mb
+            && !(MIN_VARNISH_MEMORY_MB..=MAX_VARNISH_MEMORY_MB).contains(&mb)
+        {
+            return Err(err(
+                "varnish_memory_mb",
+                format!("must be between {MIN_VARNISH_MEMORY_MB} and {MAX_VARNISH_MEMORY_MB} MiB"),
+            ));
+        }
+        if let Some(cookies) = &self.varnish_ignore_cookies {
+            if cookies.len() > MAX_VARNISH_IGNORE_COOKIES {
+                return Err(err(
+                    "varnish_ignore_cookies",
+                    format!("must contain at most {MAX_VARNISH_IGNORE_COOKIES} cookie patterns"),
+                ));
+            }
+            for pattern in cookies {
+                if !is_varnish_cookie_pattern(pattern) {
+                    return Err(err(
+                        "varnish_ignore_cookies",
+                        format!(
+                            "invalid cookie pattern {pattern:?}: use 1 to 64 ASCII letters, digits, '_', '-', or '.' with an optional trailing '*'"
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -229,6 +338,7 @@ mod tests {
             release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
+            ..Default::default()
         };
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_empty());
@@ -366,5 +476,69 @@ mod tests {
         assert!(!is_zfs_dataset("fast/.."));
         assert!(!is_zfs_dataset("fast/a b"));
         assert!(!is_zfs_dataset("fast/a;rm"));
+    }
+
+    #[test]
+    fn validates_varnish_ignore_cookies() {
+        let defaults = default_varnish_ignore_cookies();
+        assert!(!defaults.is_empty());
+        assert_eq!(
+            RoleSettings {
+                varnish_ignore_cookies: Some(defaults),
+                ..Default::default()
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            RoleSettings {
+                varnish_ignore_cookies: Some(vec![]),
+                ..Default::default()
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            RoleSettings {
+                varnish_ignore_cookies: Some(vec!["cookie.consent".into(), "_pk_*".into()]),
+                ..Default::default()
+            }
+            .validate(),
+            Ok(())
+        );
+
+        for bad in [
+            "",
+            "*",
+            "a*b",
+            "_ga**",
+            "bad cookie",
+            "foo;bar",
+            "foo=bar",
+            "(evil)",
+        ] {
+            assert!(!is_varnish_cookie_pattern(bad), "pattern {bad:?}");
+            let err = RoleSettings {
+                varnish_ignore_cookies: Some(vec![bad.into()]),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "varnish_ignore_cookies");
+        }
+
+        let too_many: Vec<String> = (0..=MAX_VARNISH_IGNORE_COOKIES)
+            .map(|i| format!("c_{i}"))
+            .collect();
+        assert_eq!(
+            RoleSettings {
+                varnish_ignore_cookies: Some(too_many),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err()
+            .field,
+            "varnish_ignore_cookies"
+        );
     }
 }

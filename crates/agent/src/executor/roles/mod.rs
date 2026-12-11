@@ -19,6 +19,7 @@ pub mod pins;
 mod prerequisites;
 pub(crate) mod runner;
 pub mod runtime;
+pub mod varnish;
 pub mod websocket;
 
 pub use runner::{Run, run};
@@ -47,6 +48,13 @@ pub struct Settings {
     /// (owned by Gateway `RoleSettings`, default 1025 / 8025).
     pub mailpit_smtp_port: u16,
     pub mailpit_ui_port: u16,
+    /// Varnish's loopback HTTP, admin, and Caddy origin ports plus memory cap and ignored cookies
+    /// on an ingress node (owned by Gateway `RoleSettings`).
+    pub varnish_port: u16,
+    pub varnish_admin_port: u16,
+    pub varnish_origin_port: u16,
+    pub varnish_memory_mb: u32,
+    pub varnish_ignore_cookies: Vec<String>,
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
     pub state: String,
     /// The HTTP proxy every process in an Instance container reaches the internet through
@@ -151,7 +159,8 @@ impl Settings {
     pub fn with_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Self {
         use orbit_proto::role_settings::{
             DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
-            DEFAULT_MAILPIT_UI_PORT,
+            DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
+            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
         };
         let mut out = self.clone();
         out.http_port = rs.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
@@ -163,6 +172,16 @@ impl Settings {
         out.release_pool_size = rs.release_pool_size;
         out.mailpit_smtp_port = rs.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
         out.mailpit_ui_port = rs.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
+        out.varnish_port = rs.varnish_port.unwrap_or(DEFAULT_VARNISH_PORT);
+        out.varnish_admin_port = rs.varnish_admin_port.unwrap_or(DEFAULT_VARNISH_ADMIN_PORT);
+        out.varnish_origin_port = rs
+            .varnish_origin_port
+            .unwrap_or(DEFAULT_VARNISH_ORIGIN_PORT);
+        out.varnish_memory_mb = rs.varnish_memory_mb.unwrap_or(DEFAULT_VARNISH_MEMORY_MB);
+        out.varnish_ignore_cookies = rs
+            .varnish_ignore_cookies
+            .clone()
+            .unwrap_or_else(default_varnish_ignore_cookies);
         out.role_settings = Some(rs.clone());
         out
     }
@@ -495,6 +514,8 @@ pub enum Part {
     ModelForwarder,
     /// Mailpit, the development mail catcher.
     Mailpit,
+    /// Varnish, the ingress HTTP edge cache.
+    Varnish,
 }
 
 /// The shared parts each role uses.
@@ -520,8 +541,8 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::RuntimeCache,
         ],
         "websocket" => &[Part::Caddy],
-        // The public edge: Caddy only.
-        "ingress" => &[Part::Caddy],
+        // The public edge: Caddy (TLS/HTTP3) + Varnish (opt-in HTTP edge cache).
+        "ingress" => &[Part::Varnish, Part::Caddy],
         _ => &[],
     }
 }
@@ -534,7 +555,11 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "app-prod" => app_prod::install(s),
         "database" => database::install(s),
         "websocket" => websocket::install(s),
-        "ingress" => caddy::install(s),
+        "ingress" => {
+            let mut steps = caddy::install(s);
+            steps.extend(varnish::install(s));
+            steps
+        }
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
         // WireGuard over netlink, so the role installs no package.
         "vpn" => Vec::new(),
@@ -605,6 +630,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::EgressProxy => egress::uninstall(s),
             Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
             Part::Mailpit => mailpit::uninstall(s),
+            Part::Varnish => varnish::uninstall(s),
         });
     }
     steps
@@ -620,6 +646,7 @@ fn refusal(part: Part, s: &Settings) -> Option<Step> {
         | Part::RuntimeCache
         | Part::EgressProxy
         | Part::Mailpit
+        | Part::Varnish
         | Part::ModelForwarder => None,
     }
 }
@@ -797,6 +824,11 @@ pub(crate) mod tests {
             postgres_port: 5432,
             mailpit_smtp_port: 1025,
             mailpit_ui_port: 8025,
+            varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+            varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
+            varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
+            varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
+            varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(),
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
             instance_project: None,

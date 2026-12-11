@@ -7,6 +7,7 @@ use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use futures::future::join_all;
 use laravel::crypt::{Cipher, Encrypter};
+use laravel::testing::MakesHttpRequests;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
@@ -1447,6 +1448,272 @@ fn different_route_create_after_failed_create_follows_orbit_rules() {
         assert_eq!(
             idb::get(first).await.unwrap().unwrap().domain.as_deref(),
             Some("store.orbit")
+        );
+    }));
+}
+
+#[test]
+fn edge_cache_lifecycle_enables_purges_rotates_token_and_disables() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, params| {
+        if kind == action::ROUTE_CACHE_PURGE {
+            return Ok(json!({
+                "domain": params["domain"],
+                "purged": 4,
+                "soft": params["soft"],
+                "keys": params["keys"],
+            }));
+        }
+        answer(kind, params)
+    });
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        for (name, roles) in [
+            ("edge", &["ingress", "app-dev"][..]),
+            ("web", &["app-dev"][..]),
+        ] {
+            db::insert_node(name, "10.0.0.8", &[], now).await.unwrap();
+            for role in roles {
+                db::set_role(name, role, "active", now).await.unwrap();
+            }
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            crate::presence::test_seen(name, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+
+        // Non-ingress node refuses edge_cache.
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "no-ingress.example",
+                "publication": "public",
+                "node": "web",
+                "upstream": "https://shop.prod",
+                "edge_cache": true,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.executor_unavailable");
+
+        // Private route or purge_on_deploy without edge_cache returns 422.
+        for body in [
+            json!({
+                "domain": "priv.orbit",
+                "publication": "private",
+                "node": "edge",
+                "upstream": "https://shop.prod",
+                "edge_cache": true,
+            }),
+            json!({
+                "domain": "bad.example",
+                "publication": "public",
+                "node": "edge",
+                "upstream": "https://shop.prod",
+                "edge_cache": false,
+                "edge_cache_purge_on_deploy": true,
+            }),
+        ] {
+            let (st, res) = call(&s, Method::POST, "/api/v1/routes", Some(body.clone())).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        }
+
+        // Create an edge-cached public custom proxy Route on `edge`.
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "shop.example",
+                "publication": "public",
+                "node": "edge",
+                "upstream": "https://shop.prod",
+                "edge_cache": true,
+                "edge_cache_purge_on_deploy": false,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let route_id = done["result"]["route"]["id"].as_i64().unwrap();
+
+        // Caddy converge received the 64-char hex token; Route view & Operation never leak it.
+        let converge = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .unwrap();
+        let token_v1 = converge.params["sites"][0]["edge_cache"]["purge_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(token_v1.len(), 64);
+        assert!(token_v1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!done.to_string().contains(&token_v1));
+
+        let (st, shown) = call(&s, Method::GET, &format!("/api/v1/routes/{route_id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["edge_cache"], true);
+        assert_eq!(shown["data"]["edge_cache_purge_on_deploy"], false);
+        assert_eq!(
+            shown["data"]["edge_cache_purge_url"],
+            "https://shop.example/_orbit/edge-cache/purge"
+        );
+        assert!(!shown.to_string().contains(&token_v1));
+
+        // Reading the token returns Cache-Control: no-store and the matching secret.
+        let token_resp = s
+            .app
+            .get(format!("/api/v1/routes/{route_id}/cache/token"))
+            .with_ip(crate::api::tests::SERVING_IP)
+            .await;
+        assert_eq!(token_resp.status(), StatusCode::OK);
+        assert_eq!(token_resp.header("cache-control"), Some("no-store"));
+        let token_body: Value = serde_json::from_str(&token_resp.text()).unwrap();
+        assert_eq!(token_body["data"]["token"], token_v1);
+        assert_eq!(
+            token_body["data"]["url"],
+            "https://shop.example/_orbit/edge-cache/purge"
+        );
+        assert_eq!(
+            token_body["data"]["header"],
+            orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER
+        );
+
+        // Removing the ingress role is refused while an edge-cached Route lives on `edge`,
+        // even though `app-dev` is also active.
+        let refusal = db::node_removal::role_refusal("edge", "ingress")
+            .await
+            .unwrap()
+            .expect("ingress removal must be refused");
+        assert_eq!(refusal.code, "node.has_routes");
+
+        // Purge dispatches ROUTE_CACHE_PURGE to `edge`.
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/routes/{route_id}/cache/purge"),
+            Some(json!({"keys": ["entry:/articles"], "soft": true})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["purged"], 4);
+        let purge_run = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::ROUTE_CACHE_PURGE)
+            .unwrap();
+        assert_eq!(purge_run.node, "edge");
+        assert_eq!(
+            purge_run.params,
+            json!({"domain": "shop.example", "keys": ["entry:/articles"], "soft": true})
+        );
+
+        // Rotating the token converges Caddy with a fresh token and updates DB without leaking it.
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/routes/{route_id}/cache/token/rotate"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converge2 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .unwrap();
+        let token_v2 = converge2.params["sites"][0]["edge_cache"]["purge_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(token_v2, token_v1);
+        assert!(!done.to_string().contains(&token_v2));
+        let (st, read_v2) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/routes/{route_id}/cache/token"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{read_v2}");
+        assert_eq!(read_v2["data"]["token"], token_v2);
+
+        // Upstream-only PATCH while edge_cache stays enabled uses fast route.caddy_switch.
+        let (st, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{route_id}"),
+            Some(json!({"upstream": "https://other.prod"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            agent.runs().last().unwrap().kind,
+            action::ROUTE_CADDY_SWITCH
+        );
+
+        // Disabling edge_cache triggers full converge without edge_cache and clears the token.
+        let (st, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/routes/{route_id}"),
+            Some(json!({"edge_cache": false})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let final_converge = agent.runs().last().unwrap().clone();
+        assert_eq!(final_converge.kind, action::ROUTE_CADDY_CONVERGE);
+        assert!(
+            final_converge.params["sites"][0]
+                .get("edge_cache")
+                .is_none()
+        );
+
+        let (st, err) = call(
+            &s,
+            Method::GET,
+            &format!("/api/v1/routes/{route_id}/cache/token"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "route.edge_cache_disabled");
+
+        let (st, err) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/routes/{route_id}/cache/purge"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{err}");
+        assert_eq!(err["error"]["code"], "route.edge_cache_disabled");
+
+        // Now ingress can be removed since app-dev remains and no edge-cached routes exist.
+        assert!(
+            db::node_removal::role_refusal("edge", "ingress")
+                .await
+                .unwrap()
+                .is_none()
         );
     }));
 }

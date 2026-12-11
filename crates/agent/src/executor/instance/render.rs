@@ -69,10 +69,16 @@ pub fn web_config(web: &Web, proxy: &str, mode: Mode) -> Result<String, String> 
     match (&web.root, mode) {
         (Some(root), _) => {
             let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+            let assets = if mode == Mode::Production {
+                PROD_ASSET_CACHE_HEADERS
+            } else {
+                ""
+            };
             site.push_str(
                 &PHP_SITE
                     .replace("__ORBIT_PROXY__", proxy)
-                    .replace("__ORBIT_ROOT__", &root),
+                    .replace("__ORBIT_ROOT__", &root)
+                    .replace("__ORBIT_ASSET_HEADERS__", assets),
             );
         }
         (None, Mode::Development) => {
@@ -95,9 +101,24 @@ pub fn web_config(web: &Web, proxy: &str, mode: Mode) -> Result<String, String> 
         .replace("__ORBIT_SITE__", &site))
 }
 
+/// Default static-asset cache headers emitted only in production containers, only for files that
+/// exist under the web root, and only when the response does not already carry `Cache-Control`.
+const PROD_ASSET_CACHE_HEADERS: &str = r#"    @vite_assets {
+        path /build/assets/*
+        file
+    }
+    header @vite_assets ?Cache-Control "public, max-age=31536000, immutable"
+    @static_assets {
+        not path /build/assets/*
+        path *.css *.js *.mjs *.ico *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ttf *.otf
+        file
+    }
+    header @static_assets ?Cache-Control "public, max-age=86400"
+"#;
+
 /// The PHP app: HTTPS facts for a request the node's Caddy forwarded, PHP for everything.
 const PHP_SITE: &str = r#"    root * "__ORBIT_ROOT__"
-    @node_https {
+__ORBIT_ASSET_HEADERS__    @node_https {
         remote_ip __ORBIT_PROXY__/32
         header X-Forwarded-Proto https
     }
@@ -194,6 +215,10 @@ mod tests {
         // The dev server path comes before PHP, so Laravel never sees it.
         assert!(c.find("/__orbit/vite*").unwrap() < c.find("php_server").unwrap());
         assert!(!c.contains("__ORBIT_"));
+        assert!(
+            !c.contains("immutable"),
+            "dev mode must not cache assets: {c}"
+        );
         let u = web_unit(&names(), &php());
         assert!(u.contains("ExecStart=/opt/rt/current/php/8.5/bin/frankenphp run --config /etc/orbit-omega/frankenphp.Caddyfile --adapter caddyfile"));
         assert!(u.contains("User=www-data\n"));
@@ -219,6 +244,16 @@ mod tests {
             "{prod}"
         );
         assert!(prod.contains("php_server"));
+        assert!(
+            prod.contains(
+                "header @vite_assets ?Cache-Control \"public, max-age=31536000, immutable\""
+            ),
+            "{prod}"
+        );
+        assert!(
+            prod.contains("header @static_assets ?Cache-Control \"public, max-age=86400\""),
+            "{prod}"
+        );
         assert!(web_config(&frontend(), "10.253.0.1", Mode::Production).is_err());
     }
 

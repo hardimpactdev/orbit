@@ -10,6 +10,8 @@ fn base(http_port: u16, https_port: u16) -> Base {
         storage: "/var/lib/orbit/caddy".into(),
         http_port,
         https_port,
+        varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
+        varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
         authority: None,
         root_sha256: None,
     }
@@ -685,4 +687,172 @@ fn a_node_in_several_clusters_admits_every_clusters_router() {
         json!(["10.0.0.8", "10.44.0.0/24", "10.0.1.8", "127.0.0.0/8", "::1"])
     );
     assert_eq!(routes[0]["handle"][0]["status_code"], 421);
+}
+
+#[test]
+fn edge_cached_public_route_fronts_varnish_and_serves_origin_loopback() {
+    let mut b = fleet_authority();
+    b.varnish_port = 16081;
+    b.varnish_origin_port = 16083;
+    let mut st = state(&[json!({
+        "id": 41,
+        "domain": "nckrtl.com",
+        "publication": "public",
+        "upstream": "https://nckrtl.prod",
+        "edge_cache": {"purge_token": "0123456789abcdef0123456789abcdef"},
+    })]);
+    st.clusters.insert(
+        2,
+        orbit_proto::cluster::Config {
+            router_sources: vec!["10.0.0.8".into()],
+            proxies: vec![orbit_proto::cluster::Proxy {
+                domain: "nckrtl.prod".into(),
+                upstream: "10.0.0.10:8443".into(),
+            }],
+            ..Default::default()
+        },
+    );
+    let check_id = uuid::Uuid::nil();
+    st.ingress_checks.insert(41, check_id);
+
+    let cfg = config(&b, &st);
+    let rendered = json_of(&cfg);
+    let servers = &rendered["apps"]["http"]["servers"];
+
+    // Outer HTTPS route: ingress check -> authenticated purge -> 404 fallback -> Varnish proxy.
+    let outer = &servers["orbit"]["routes"][0];
+    assert_eq!(outer["@id"], "route-41");
+    let sub = outer["handle"][0]["routes"].as_array().unwrap();
+    assert_eq!(sub.len(), 4);
+    assert_eq!(
+        sub[0]["match"][0]["path"],
+        json!([format!("{}/*", ingress_check_path(check_id))])
+    );
+    assert_eq!(sub[0]["handle"][0]["status_code"], 204);
+
+    assert_eq!(sub[1]["match"][0]["method"], json!(["POST"]));
+    assert_eq!(
+        sub[1]["match"][0]["path"],
+        json!([orbit_proto::ingress::EDGE_CACHE_PURGE_PATH])
+    );
+    assert_eq!(
+        sub[1]["match"][0]["header"][orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER],
+        json!(["0123456789abcdef0123456789abcdef"])
+    );
+    assert_eq!(sub[1]["terminal"], true);
+    let purge_proxy = &sub[1]["handle"][0];
+    assert_eq!(
+        purge_proxy["upstreams"],
+        json!([{"dial": "127.0.0.1:16081"}])
+    );
+    assert_eq!(
+        purge_proxy["rewrite"],
+        json!({"method": "PURGE", "uri": "/"})
+    );
+    assert_eq!(
+        purge_proxy["headers"]["request"]["set"]
+            [orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER],
+        json!(["1"])
+    );
+    assert_eq!(
+        purge_proxy["headers"]["request"]["set"][orbit_proto::ingress::EDGE_CACHE_SITE_HEADER],
+        json!(["nckrtl.com"])
+    );
+    assert!(
+        purge_proxy["headers"]["request"]["delete"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER))
+    );
+
+    assert_eq!(sub[2]["handle"][0]["status_code"], 404);
+    assert_eq!(sub[2]["terminal"], true);
+
+    let varnish_proxy = &sub[3]["handle"][0];
+    assert_eq!(
+        varnish_proxy["upstreams"],
+        json!([{"dial": "127.0.0.1:16081"}])
+    );
+    assert_eq!(
+        varnish_proxy["headers"]["request"]["set"]["Host"],
+        json!(["nckrtl.com"])
+    );
+    let deleted = varnish_proxy["headers"]["request"]["delete"]
+        .as_array()
+        .unwrap();
+    assert!(deleted.contains(&json!(
+        orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER
+    )));
+    assert!(deleted.contains(&json!(orbit_proto::ingress::EDGE_CACHE_SITE_HEADER)));
+    assert!(deleted.contains(&json!(orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER)));
+
+    // Loopback origin server: Varnish dials 127.0.0.1:16083, Caddy dials the real upstream with Fleet CA.
+    let origin_server = &servers[EDGE_CACHE_ORIGIN];
+    assert_eq!(origin_server["listen"], json!(["127.0.0.1:16083"]));
+    assert_eq!(origin_server["automatic_https"]["disable"], true);
+    assert_eq!(
+        origin_server["trusted_proxies"],
+        json!({"source": "static", "ranges": ["127.0.0.1/32", "::1/128"]})
+    );
+    let origin_route = &origin_server["routes"][0];
+    assert_eq!(origin_route["@id"], "route-41-origin");
+    assert_eq!(origin_route["match"], json!([{"host": ["nckrtl.com"]}]));
+    let origin_proxy = &origin_route["handle"][0];
+    assert_eq!(
+        origin_proxy["upstreams"],
+        json!([{"dial": "10.0.0.10:8443"}])
+    );
+    assert_eq!(
+        origin_proxy["headers"]["request"]["set"]["Host"],
+        json!(["nckrtl.prod"])
+    );
+    assert_eq!(
+        origin_proxy["headers"]["request"]["set"]["X-Forwarded-Host"],
+        json!(["nckrtl.com"])
+    );
+    assert_eq!(
+        origin_proxy["headers"]["request"]["set"]["X-Forwarded-Proto"],
+        json!(["https"])
+    );
+    assert_eq!(
+        origin_proxy["transport"]["tls"]["server_name"],
+        "nckrtl.prod"
+    );
+    assert_eq!(
+        origin_proxy["transport"]["tls"]["ca"]["pem_files"],
+        json!(["/var/lib/orbit/pki/root.crt"])
+    );
+
+    // Patchability: rotating the token or switching upstream only touches route-41 and route-41-origin handlers.
+    assert_eq!(site_objects(&cfg, 41).len(), 2);
+    let mut rotated = st.clone();
+    rotated.sites.get_mut(&41).unwrap().edge_cache = Some(orbit_proto::ingress::EdgeCache {
+        purge_token: "fedcba9876543210fedcba9876543210".into(),
+    });
+    assert_eq!(
+        without_handlers(&cfg, &[41]),
+        without_handlers(&config(&b, &rotated), &[41])
+    );
+    let mut retargeted = st.clone();
+    retargeted.sites.get_mut(&41).unwrap().upstream = Some("https://other.prod".into());
+    assert_eq!(
+        without_handlers(&cfg, &[41]),
+        without_handlers(&config(&b, &retargeted), &[41])
+    );
+
+    // Disabling edge_cache removes the edge_cache_origin server, forcing a full reload.
+    let mut disabled = st;
+    disabled.sites.get_mut(&41).unwrap().edge_cache = None;
+    let disabled_cfg = config(&b, &disabled);
+    assert!(
+        !disabled_cfg
+            .apps
+            .http
+            .servers
+            .contains_key(EDGE_CACHE_ORIGIN)
+    );
+    assert_ne!(
+        without_handlers(&cfg, &[41]),
+        without_handlers(&disabled_cfg, &[41])
+    );
 }
