@@ -348,6 +348,9 @@ async fn serve() -> anyhow::Result<()> {
     ));
     let session_key = observer::state::SessionKey::new().context("read /dev/urandom")?;
     let changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    // The orders running now; the agent's own restart also waits for the background host changes
+    // that hold it.
+    let running = executor::bus::Running::default();
     tokio::spawn(observer::state::run(
         js,
         orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
@@ -355,6 +358,7 @@ async fn serve() -> anyhow::Result<()> {
         config.node.clone(),
         session_key.clone(),
         changed.clone(),
+        running.clone(),
     ));
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::path::PathBuf::from(
@@ -379,6 +383,7 @@ async fn serve() -> anyhow::Result<()> {
         schedule_runs_queued: runs_queued,
         logs,
         dns,
+        running: running.clone(),
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
@@ -405,7 +410,6 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&ctx),
         connected,
     ));
-    let running = executor::bus::Running::default();
     let calls = {
         let (client, prefix, node, seal, ctx, running, journal) = (
             client.clone(),

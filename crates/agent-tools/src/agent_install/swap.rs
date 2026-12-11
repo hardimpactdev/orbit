@@ -241,8 +241,8 @@ fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
 
 /// The swap's process: reads the plan, runs the swap on this node and exits 0 when the new version
 /// runs, 2 when the previous version runs again, 3 when neither came up.
-pub fn main(plan: &Path) -> ExitCode {
-    let plan: Plan = match std::fs::read(plan)
+pub fn main(plan_file: &Path) -> ExitCode {
+    let plan: Plan = match std::fs::read(plan_file)
         .map_err(|e| e.to_string())
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
     {
@@ -257,6 +257,8 @@ pub fn main(plan: &Path) -> ExitCode {
         proxy_unit: proxy_unit_for(&plan.unit),
     };
     let record = run(&plan, &mut host);
+    // The plan is spent: the record holds the outcome.
+    super::remove_plan(plan_file);
     tracing::info!(outcome = ?record.outcome, error = ?record.error, "agent install ended");
     ExitCode::from(match record.outcome {
         InstallOutcome::Installed => 0,

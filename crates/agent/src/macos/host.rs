@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -111,18 +112,54 @@ pub fn user_command(
     program: &str,
     args: &[&str],
 ) -> Result<Command, String> {
-    command_for_identity(is_root(), primary_user, program, args)
+    command_for_identity(is_root(), primary_user, &[], program, args)
 }
 
+/// Keeps a read-only `brew` command read-only: no automatic `brew update` (which writes the
+/// Homebrew checkout and takes its lock) and no environment hints.
+const BREW_READ_ENV: [(&str, &str); 2] = [
+    ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    ("HOMEBREW_NO_ENV_HINTS", "1"),
+];
+
+/// A read-only `brew` command (`info`, `outdated`, `list`, `services list`, `--prefix`) as
+/// `primary_user`. Periodic scans run it, so it must never start a `brew update`.
+pub fn brew_read_command(primary_user: Option<&str>, args: &[&str]) -> Result<Command, String> {
+    command_for_identity(is_root(), primary_user, &BREW_READ_ENV, "brew", args)
+}
+
+/// The home folder of the account that runs user commands: `primary_user`'s as root, else `HOME`.
+fn user_home(root: bool, primary_user: Option<&str>) -> Result<Option<String>, String> {
+    if root {
+        return Ok(Some(primary_account(primary_user)?.home));
+    }
+    Ok(std::env::var("HOME").ok().filter(|h| !h.is_empty()))
+}
+
+/// `program` with `args` as `primary_user` (as root) or this user, with the user's package
+/// manager `PATH` and `env` set.
 fn command_for_identity(
     root: bool,
     primary_user: Option<&str>,
+    env: &[(&str, &str)],
+    program: &str,
+    args: &[&str],
+) -> Result<Command, String> {
+    let path = user_path(user_home(root, primary_user)?.as_deref());
+    command_with_path(root, primary_user, &path, env, program, args)
+}
+
+/// [`command_for_identity`] with an explicit `PATH`.
+fn command_with_path(
+    root: bool,
+    primary_user: Option<&str>,
+    path: &str,
+    env: &[(&str, &str)],
     program: &str,
     args: &[&str],
 ) -> Result<Command, String> {
     let mut cmd = if root {
         let account = primary_account(primary_user)?;
-        let path = user_path(Some(&account.home));
         let mut cmd = Command::new("/usr/bin/sudo");
         cmd.args([
             "-n",
@@ -132,20 +169,15 @@ fn command_for_identity(
             "--",
             "/usr/bin/env",
             &format!("PATH={path}"),
-            program,
         ]);
+        // sudo resets the environment, so the variables go through `env`.
+        cmd.args(env.iter().map(|(key, value)| format!("{key}={value}")));
+        cmd.arg(program);
         cmd
     } else {
         let mut cmd = Command::new(program);
-        cmd.env(
-            "PATH",
-            user_path(
-                std::env::var("HOME")
-                    .ok()
-                    .as_deref()
-                    .filter(|h| !h.is_empty()),
-            ),
-        );
+        cmd.env("PATH", path);
+        cmd.envs(env.iter().copied());
         cmd
     };
     cmd.args(args);
@@ -177,14 +209,19 @@ pub fn run_output(mut cmd: Command) -> Result<String, String> {
     }
 }
 
+/// A Homebrew formula, cask or service name: `name` or `user/tap/name`. Each segment starts with
+/// a letter or digit and holds only `[A-Za-z0-9._@-]`, never `..` and never a `.rb` ending, so a
+/// local formula file (`/tmp/evil.rb`, `./foo.rb`, `../foo`), a URL or an option is refused.
 pub fn valid_brew_token(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('-')
-        && !name.contains("..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.' | b'/'))
+    let segment_ok = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !s.contains("..")
+            && !s.to_ascii_lowercase().ends_with(".rb")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'.'))
+    };
+    let segments = name.split('/').count();
+    (1..=128).contains(&name.len()) && matches!(segments, 1 | 3) && name.split('/').all(segment_ok)
 }
 
 /// Positive numeric Mac App Store ID (e.g. `1091189122` for Bear); refuses `0` (TestFlight/dev).
@@ -495,14 +532,12 @@ struct BrewOutdatedEntry {
 }
 
 pub fn scan_brew_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
-    let installed_json = run_output(user_command(
+    let installed_json = run_output(brew_read_command(
         primary_user,
-        "brew",
         &["info", "--installed", "--json=v2"],
     )?)?;
-    let outdated_json = run_output(user_command(
+    let outdated_json = run_output(brew_read_command(
         primary_user,
-        "brew",
         &["outdated", "--greedy", "--json=v2"],
     )?)?;
     parse_brew_tools(&installed_json, &outdated_json)
@@ -915,7 +950,8 @@ pub struct UvToolEntry {
     pub venv_path: Option<String>,
 }
 
-fn normalize_pep503(name: &str) -> String {
+/// A PyPI name in PEP 503 normal form: runs of `-`, `_` and `.` become one `-`, ASCII lowercase.
+pub fn normalize_pep503(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_dash = false;
     for c in name.chars() {
@@ -1351,19 +1387,28 @@ pub fn tool_names_for_node_state(items: &[ToolItem]) -> BTreeMap<String, BTreeMa
     out
 }
 
+/// Whether `a` and `b` name the same package of `manager`. PyPI names (`uv`) compare in PEP 503
+/// normal form, so `PyYAML`, `pyyaml` and `py_yaml`-style spellings match.
+pub fn same_package(manager: &str, a: &str, b: &str) -> bool {
+    if manager == "uv" {
+        normalize_pep503(a) == normalize_pep503(b)
+    } else {
+        a == b
+    }
+}
+
 /// Keeps only scanned tools that are explicitly adopted/managed in the Gateway.
 pub fn filter_managed_tools(
     items: Vec<ToolItem>,
     managed: &[orbit_proto::managed::Tool],
 ) -> Vec<ToolItem> {
-    let by_key: std::collections::HashMap<(&str, &str), &orbit_proto::managed::Tool> = managed
-        .iter()
-        .map(|t| ((t.manager.as_str(), t.package.as_str()), t))
-        .collect();
     items
         .into_iter()
         .filter_map(|mut item| {
-            let adopted = by_key.get(&(item.manager(), item.package_key()))?;
+            let manager = item.manager();
+            let adopted = managed.iter().find(|t| {
+                t.manager == manager && same_package(manager, &t.package, item.package_key())
+            })?;
             if let Some(display) = adopted.display_name.as_deref().filter(|s| !s.is_empty())
                 && item.name == item.package_key()
             {
@@ -1422,7 +1467,7 @@ pub fn resolve_managed_upgrades(
             };
             managed
                 .iter()
-                .find(|t| t.manager == manager && t.package == pkg)
+                .find(|t| t.manager == manager && same_package(manager, &t.package, pkg))
                 .ok_or_else(|| format!("tool {raw} is not adopted; adopt it in Orbit first"))?
         } else {
             let mut matches = managed.iter().filter(|t| {
@@ -1459,7 +1504,7 @@ pub fn resolve_managed_process<'a>(
 }
 
 pub fn scan_processes(primary_user: Option<&str>) -> Result<Vec<ProcessItem>, String> {
-    let out = run_output(user_command(primary_user, "brew", &["services", "list"])?)?;
+    let out = run_output(brew_read_command(primary_user, &["services", "list"])?)?;
     Ok(parse_brew_services(&out))
 }
 
@@ -1518,8 +1563,311 @@ pub fn installed_tool_version(
     };
     items
         .into_iter()
-        .find(|item| item.kind == expected_kind && item.package_key() == package)
+        .find(|item| {
+            item.kind == expected_kind && same_package(manager, item.package_key(), package)
+        })
         .map(|item| item.current)
+}
+
+/// How long one `vp` global package's `postinstall` script may run.
+const VP_POSTINSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long a timed-out command has to end after `SIGTERM` before it is killed.
+const TERMINATE_GRACE: Duration = Duration::from_secs(10);
+
+/// The `postinstall` script of a global `vp` package, found in its install folder.
+///
+/// Vite+ (`vp` 0.2.6) skips lifecycle scripts on `vp add -g` and `vp update -g`, even with
+/// `--allow-build`. Packages whose binary their `postinstall` unpacks (`@anthropic-ai/claude-code`'s
+/// `install.cjs`, `@opencode/cli`'s `postinstall.mjs`) are then installed but do not run, so the
+/// agent runs the script itself, as npm would.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpPostinstall {
+    pub package: String,
+    pub version: String,
+    /// The package folder, `<packages>/<package><install id>/lib/node_modules/<package>`.
+    pub dir: PathBuf,
+    pub script: String,
+    /// The Node.js version `vp` installed the package with.
+    pub node: Option<String>,
+}
+
+/// `vp`'s record of one global package: `<packages>/<package>.json`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VpPackageRecord {
+    install_id: String,
+    #[serde(default)]
+    platform: Option<VpPlatform>,
+}
+
+#[derive(Deserialize)]
+struct VpPlatform {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NpmManifest {
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    scripts: BTreeMap<String, serde_json::Value>,
+}
+
+/// The folder that holds `vp`'s global packages for the account at `home`: `$VP_HOME/packages`
+/// in non-root dev mode when set, else `<home>/.vite-plus/packages`.
+fn vp_packages_root(root: bool, home: &str) -> PathBuf {
+    let vp_home = (!root)
+        .then(|| std::env::var("VP_HOME").ok())
+        .flatten()
+        .filter(|h| !h.is_empty())
+        .map_or_else(|| Path::new(home).join(".vite-plus"), PathBuf::from);
+    vp_home.join("packages")
+}
+
+/// `#` and 1-64 of `[A-Za-z0-9-]`, as `vp` names an install.
+fn valid_vp_install_id(id: &str) -> bool {
+    id.strip_prefix('#').is_some_and(|rest| {
+        (1..=64).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn valid_node_version(version: &str) -> bool {
+    (1..=32).contains(&version.len())
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Canonicalizes `path` and checks that it lies inside `inside` (already canonical).
+fn canonical_inside(path: &Path, inside: &Path, what: &str) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("vp {what} {}: {e}", path.display()))?;
+    if canonical == inside || !canonical.starts_with(inside) {
+        return Err(format!(
+            "vp {what} {} lies outside {}",
+            canonical.display(),
+            inside.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Finds the `postinstall` script of global `vp` package `package` under `packages`. `Ok(None)`
+/// when the package has none. The package folder must stay inside its install's `node_modules`
+/// and that inside `packages`, after symlinks; a record or manifest that does not match the
+/// package is refused.
+pub fn find_vp_postinstall(
+    packages: &Path,
+    package: &str,
+) -> Result<Option<VpPostinstall>, String> {
+    if !valid_npm_package(package) {
+        return Err(format!("invalid vp package: {package}"));
+    }
+    let root = packages
+        .canonicalize()
+        .map_err(|e| format!("vp packages folder {}: {e}", packages.display()))?;
+    let record_path = canonical_inside(
+        &packages.join(format!("{package}.json")),
+        &root,
+        "package record",
+    )?;
+    let record: VpPackageRecord = serde_json::from_slice(
+        &std::fs::read(&record_path).map_err(|e| format!("read {}: {e}", record_path.display()))?,
+    )
+    .map_err(|e| format!("parse {}: {e}", record_path.display()))?;
+    if !valid_vp_install_id(&record.install_id) {
+        return Err(format!(
+            "vp package record {} has an invalid install id",
+            record_path.display()
+        ));
+    }
+    let modules = canonical_inside(
+        &packages
+            .join(format!("{package}{}", record.install_id))
+            .join("lib/node_modules"),
+        &root,
+        "node_modules",
+    )?;
+    let dir = canonical_inside(&modules.join(package), &modules, "package folder")?;
+    let manifest_path = canonical_inside(&dir.join("package.json"), &dir, "package.json")?;
+    let manifest: NpmManifest = serde_json::from_slice(
+        &std::fs::read(&manifest_path)
+            .map_err(|e| format!("read {}: {e}", manifest_path.display()))?,
+    )
+    .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    if manifest.name != package {
+        return Err(format!(
+            "{} names {}, not {package}",
+            manifest_path.display(),
+            manifest.name
+        ));
+    }
+    let Some(script) = manifest
+        .scripts
+        .get("postinstall")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let node = record
+        .platform
+        .and_then(|p| p.node)
+        .filter(|v| valid_node_version(v));
+    Ok(Some(VpPostinstall {
+        package: package.to_owned(),
+        version: manifest.version,
+        dir,
+        script: script.to_owned(),
+        node,
+    }))
+}
+
+/// The command that runs `post`'s script with the Node.js version `vp` installed it with.
+fn vp_postinstall_argv(post: &VpPostinstall) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["vp".into(), "env".into(), "exec".into()];
+    if let Some(node) = &post.node {
+        argv.extend(["--node".into(), node.clone()]);
+    }
+    argv.extend(["/bin/sh".into(), "-c".into(), post.script.clone()]);
+    argv
+}
+
+/// Runs `argv` for `post` in its package folder as `primary_user`, with the user's `PATH` behind
+/// the package's own `node_modules/.bin` and npm's lifecycle variables, for at most `timeout`.
+fn run_vp_postinstall(
+    root: bool,
+    primary_user: Option<&str>,
+    post: &VpPostinstall,
+    argv: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
+    let home = user_home(root, primary_user)?;
+    let path = format!(
+        "{}:{}",
+        post.dir.join("node_modules/.bin").display(),
+        user_path(home.as_deref())
+    );
+    let dir = post.dir.to_string_lossy();
+    let env = [
+        ("npm_lifecycle_event", "postinstall"),
+        ("npm_package_name", post.package.as_str()),
+        ("npm_package_version", post.version.as_str()),
+        ("npm_config_global", "true"),
+        ("INIT_CWD", dir.as_ref()),
+    ];
+    let (program, args) = argv.split_first().ok_or("empty postinstall command")?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut cmd = command_with_path(root, primary_user, &path, &env, program, &args)?;
+    cmd.current_dir(&post.dir);
+    run_output_timeout(cmd, timeout)
+        .map_err(|e| format!("{} postinstall ({}) failed: {e}", post.package, post.script))
+}
+
+/// After `vp` installed or updated global `package`, runs its `postinstall` script, which `vp`
+/// skipped. Returns `out` with the script's output appended.
+fn finish_vp_install(
+    primary_user: Option<&str>,
+    package: &str,
+    out: String,
+) -> Result<String, String> {
+    let root = is_root();
+    let home = user_home(root, primary_user)?.ok_or("vp postinstall: no home folder")?;
+    let packages = vp_packages_root(root, &home);
+    let Some(post) = find_vp_postinstall(&packages, package).map_err(|e| {
+        format!("vp installed {package}, but its postinstall could not be checked: {e}")
+    })?
+    else {
+        return Ok(out);
+    };
+    let ran = run_vp_postinstall(
+        root,
+        primary_user,
+        &post,
+        &vp_postinstall_argv(&post),
+        VP_POSTINSTALL_TIMEOUT,
+    )?;
+    Ok(if ran.trim().is_empty() {
+        out
+    } else {
+        format!("{out}\n{ran}")
+    })
+}
+
+/// [`run_output`] that sends `SIGTERM` after `timeout`, then kills the command after
+/// [`TERMINATE_GRACE`].
+fn run_output_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+    use std::io::Read;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            Ok(None) => {
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    // SAFETY: `kill` takes plain integers; `pid` is this command's own child.
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                }
+                let grace = Instant::now();
+                while grace.elapsed() < TERMINATE_GRACE {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                // The pipes may stay open in a grandchild; their readers are left to end on their own.
+                return Err(format!("timed out after {}s", timeout.as_secs()));
+            }
+            Err(e) => return Err(format!("wait failed: {e}")),
+        }
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+    let code = status
+        .code()
+        .map_or_else(|| "signal".into(), |c| c.to_string());
+    if stderr.is_empty() {
+        Err(format!("exited with status {code}"))
+    } else {
+        Err(format!("exited with status {code}: {stderr}"))
+    }
 }
 
 /// Upgrades resolved adopted `(manager, package)` pairs individually.
@@ -1590,11 +1938,12 @@ pub fn upgrade_tool(
             if !valid_npm_package(package) {
                 return Err(format!("invalid vp package: {package}"));
             }
-            run_output(user_command(
+            let out = run_output(user_command(
                 primary_user,
                 "vp",
                 &["update", "-g", "--latest", package],
-            )?)
+            )?)?;
+            finish_vp_install(primary_user, package, out)
         }
         "uv" => {
             if !valid_uv_package(package) {
@@ -1689,7 +2038,8 @@ pub fn install_tool(
             if !valid_npm_package(package) {
                 return Err(format!("invalid vp package: {package}"));
             }
-            run_output(user_command(primary_user, "vp", &["add", "-g", package])?)
+            let out = run_output(user_command(primary_user, "vp", &["add", "-g", package])?)?;
+            finish_vp_install(primary_user, package, out)
         }
         "uv" => {
             if !valid_uv_package(package) {
@@ -1740,7 +2090,11 @@ pub fn install_tool_version(
     }
     let args = pinned_install_args(manager, package, version)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_output(user_command(primary_user, manager, &args)?)
+    let out = run_output(user_command(primary_user, manager, &args)?)?;
+    if manager == "vp" {
+        return finish_vp_install(primary_user, package, out);
+    }
+    Ok(out)
 }
 
 /// The arguments that install `package@version` globally with `manager`.
@@ -1959,12 +2313,12 @@ mod tests {
             Some("orbit-no-such-account"),
         ] {
             assert!(
-                command_for_identity(true, name, "mas", &["list"]).is_err(),
+                command_for_identity(true, name, &[], "mas", &["list"]).is_err(),
                 "{name:?}"
             );
         }
         let account = resolve_unprivileged_user("daemon").unwrap();
-        let command = command_for_identity(true, Some("daemon"), "mas", &["list"]).unwrap();
+        let command = command_for_identity(true, Some("daemon"), &[], "mas", &["list"]).unwrap();
         assert_eq!(command.get_program(), "/usr/bin/sudo");
         let args: Vec<_> = command
             .get_args()
@@ -1985,10 +2339,283 @@ mod tests {
             ]
         );
         assert_eq!(
-            command_for_identity(false, None, "mas", &["list"])
+            command_for_identity(false, None, &[], "mas", &["list"])
                 .unwrap()
                 .get_program(),
             "mas"
+        );
+    }
+
+    /// A fake `vp` packages folder: `<root>/<package>.json` and its install folder.
+    fn fake_vp_package(root: &Path, package: &str, scripts: serde_json::Value) -> PathBuf {
+        let id = "#3a16a75e-58fc-4ee9-80a0-5a4ecf5e8c48";
+        let record = root.join(format!("{package}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            &record,
+            serde_json::json!({"name": package, "version": "1.2.3", "installId": id,
+                "platform": {"node": "24.22.1"}, "bins": ["tool"], "manager": "npm"})
+            .to_string(),
+        )
+        .unwrap();
+        let dir = root
+            .join(format!("{package}{id}"))
+            .join("lib/node_modules")
+            .join(package);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::json!({"name": package, "version": "1.2.3", "scripts": scripts})
+                .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_the_postinstall_of_scoped_and_unscoped_vp_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (package, script) in [
+            ("@anthropic-ai/claude-code", "node install.cjs"),
+            ("plain-tool", "node ./postinstall.mjs"),
+        ] {
+            let dir = fake_vp_package(root, package, serde_json::json!({"postinstall": script}));
+            let post = find_vp_postinstall(root, package).unwrap().unwrap();
+            assert_eq!(post.package, package);
+            assert_eq!(post.version, "1.2.3");
+            assert_eq!(post.script, script);
+            assert_eq!(post.node.as_deref(), Some("24.22.1"));
+            assert_eq!(post.dir, dir.canonicalize().unwrap());
+            assert_eq!(
+                vp_postinstall_argv(&post),
+                [
+                    "vp", "env", "exec", "--node", "24.22.1", "/bin/sh", "-c", script
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_vp_package_without_postinstall_needs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        fake_vp_package(tmp.path(), "quiet", serde_json::json!({"build": "tsc"}));
+        assert_eq!(find_vp_postinstall(tmp.path(), "quiet").unwrap(), None);
+        fake_vp_package(
+            tmp.path(),
+            "@s/blank",
+            serde_json::json!({"postinstall": "  "}),
+        );
+        assert_eq!(find_vp_postinstall(tmp.path(), "@s/blank").unwrap(), None);
+        // A package vp does not know is an error, never a silent success.
+        assert!(find_vp_postinstall(tmp.path(), "missing").is_err());
+    }
+
+    #[test]
+    fn a_vp_postinstall_runs_in_the_package_folder_and_its_failure_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fake_vp_package(
+            tmp.path(),
+            "@scope/ok",
+            serde_json::json!({"postinstall": "echo \"$npm_lifecycle_event $npm_package_name\" > ran.txt; echo done"}),
+        );
+        let post = find_vp_postinstall(tmp.path(), "@scope/ok")
+            .unwrap()
+            .unwrap();
+        let sh =
+            |post: &VpPostinstall| vec!["/bin/sh".to_owned(), "-c".into(), post.script.clone()];
+        let out =
+            run_vp_postinstall(false, None, &post, &sh(&post), Duration::from_secs(30)).unwrap();
+        assert_eq!(out.trim(), "done");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ran.txt")).unwrap().trim(),
+            "postinstall @scope/ok"
+        );
+
+        fake_vp_package(
+            tmp.path(),
+            "broken",
+            serde_json::json!({"postinstall": "echo boom >&2; exit 3"}),
+        );
+        let post = find_vp_postinstall(tmp.path(), "broken").unwrap().unwrap();
+        let err = run_vp_postinstall(false, None, &post, &sh(&post), Duration::from_secs(30))
+            .unwrap_err();
+        assert!(err.contains("broken postinstall"), "{err}");
+        assert!(err.contains("status 3: boom"), "{err}");
+
+        fake_vp_package(
+            tmp.path(),
+            "slow",
+            serde_json::json!({"postinstall": "sleep 30"}),
+        );
+        let post = find_vp_postinstall(tmp.path(), "slow").unwrap().unwrap();
+        let started = Instant::now();
+        let err = run_vp_postinstall(false, None, &post, &sh(&post), Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_vp_package_folder_outside_its_node_modules_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("packages");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(find_vp_postinstall(&root, "../evil").is_err());
+        assert!(find_vp_postinstall(&root, "@scope/../../evil").is_err());
+
+        // The package folder is a symlink out of node_modules.
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"name":"escape","scripts":{"postinstall":"touch pwned"}}"#,
+        )
+        .unwrap();
+        let dir = fake_vp_package(&root, "escape", serde_json::json!({}));
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &dir).unwrap();
+        let err = find_vp_postinstall(&root, "escape").unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+
+        // The install id in the record walks out of the packages folder.
+        let id_escape = root.join("idesc.json");
+        std::fs::write(&id_escape, r##"{"installId":"#/../../outside"}"##).unwrap();
+        assert!(
+            find_vp_postinstall(&root, "idesc")
+                .unwrap_err()
+                .contains("install id")
+        );
+
+        // The manifest names another package.
+        let dir = fake_vp_package(&root, "liar", serde_json::json!({"postinstall": "true"}));
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"other","scripts":{"postinstall":"true"}}"#,
+        )
+        .unwrap();
+        assert!(
+            find_vp_postinstall(&root, "liar")
+                .unwrap_err()
+                .contains("not liar")
+        );
+    }
+
+    #[test]
+    fn brew_tokens_are_formula_or_tap_names_only() {
+        for ok in [
+            "git",
+            "python@3.12",
+            "node_exporter",
+            "hashicorp/tap/terraform",
+            "homebrew/cask/ghostty",
+            "a",
+        ] {
+            assert!(valid_brew_token(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/tmp/evil.rb",
+            "./foo.rb",
+            "../foo",
+            "foo.rb",
+            "Foo.RB",
+            "user/tap/evil.rb",
+            "http://example.com/evil.rb",
+            "https://example.com/x",
+            "-v",
+            "--force",
+            "a/b",
+            "a/b/c/d",
+            "user//name",
+            "user/tap/",
+            "a..b",
+            ".hidden",
+            "a b",
+            "a;b",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_brew_token(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_brew_commands_never_update_homebrew() {
+        let has = |cmd: &Command, key: &str| {
+            cmd.get_envs()
+                .any(|(k, v)| k == key && v.is_some_and(|v| v == "1"))
+        };
+        let cmd = command_for_identity(false, None, &BREW_READ_ENV, "brew", &["outdated"]).unwrap();
+        assert!(has(&cmd, "HOMEBREW_NO_AUTO_UPDATE"));
+        assert!(has(&cmd, "HOMEBREW_NO_ENV_HINTS"));
+        if !is_root() {
+            let cmd = brew_read_command(None, &["info", "--installed", "--json=v2"]).unwrap();
+            assert!(has(&cmd, "HOMEBREW_NO_AUTO_UPDATE"));
+        }
+
+        // As root, sudo resets the environment, so the variables go through `env`.
+        let cmd =
+            command_for_identity(true, Some("daemon"), &BREW_READ_ENV, "brew", &["list"]).unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let program = args.iter().position(|a| *a == "brew").unwrap();
+        assert!(args[..program].contains(&"HOMEBREW_NO_AUTO_UPDATE=1"));
+        assert!(args[..program].contains(&"HOMEBREW_NO_ENV_HINTS=1"));
+        assert_eq!(&args[program..], ["brew", "list"]);
+
+        // A mutating command keeps Homebrew's own behavior.
+        let cmd = command_for_identity(false, None, &[], "brew", &["upgrade"]).unwrap();
+        assert!(!has(&cmd, "HOMEBREW_NO_AUTO_UPDATE"));
+    }
+
+    #[test]
+    fn uv_names_match_in_pep503_form() {
+        assert_eq!(normalize_pep503("PyYAML"), "pyyaml");
+        assert_eq!(normalize_pep503("Foo__Bar.-baz"), "foo-bar-baz");
+        assert_eq!(normalize_pep503("ansible_core"), "ansible-core");
+
+        let outdated = r#"[{"name":"ansible-core","version":"2.20.0","latest_version":"2.22.0"},
+            {"name":"pyyaml","version":"6.0","latest_version":"6.1"}]"#;
+        assert_eq!(
+            parse_uv_outdated_latest("Ansible_Core", outdated).as_deref(),
+            Some("2.22.0")
+        );
+        assert_eq!(
+            parse_uv_outdated_latest("PyYAML", outdated).as_deref(),
+            Some("6.1")
+        );
+        assert_eq!(parse_uv_outdated_latest("ruff", outdated), None);
+
+        let entries = vec![
+            UvToolEntry {
+                name: "Ansible_Core".into(),
+                version: "2.20.0".into(),
+                venv_path: None,
+            },
+            UvToolEntry {
+                name: "ruff".into(),
+                version: "0.17.0".into(),
+                venv_path: None,
+            },
+        ];
+        let latest = BTreeMap::from([(normalize_pep503("ansible-core"), "2.22.0".to_owned())]);
+        let items = build_uv_tools(entries, &latest);
+        assert_eq!(items[0].name, "Ansible_Core");
+        assert!(items[0].outdated);
+        assert_eq!(items[0].latest, "2.22.0");
+        assert!(!items[1].outdated);
+
+        assert!(same_package("uv", "Ansible_Core", "ansible-core"));
+        assert!(!same_package("npm", "Foo", "foo"));
+        let managed = [orbit_proto::managed::Tool {
+            id: 1,
+            manager: "uv".into(),
+            package: "ansible-core".into(),
+            display_name: None,
+        }];
+        assert_eq!(filter_managed_tools(items.clone(), &managed).len(), 1);
+        assert_eq!(
+            resolve_managed_upgrades(&["uv:Ansible_Core".into()], &items, &managed).unwrap(),
+            [("uv".to_owned(), "ansible-core".to_owned())]
         );
     }
 

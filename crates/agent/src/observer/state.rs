@@ -257,6 +257,7 @@ pub async fn run(
     node: String,
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
+    running: crate::executor::bus::Running,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
@@ -287,7 +288,10 @@ pub async fn run(
                 continue;
             }
         };
-        if state.firewall.is_none_or(|state| state.needs_reconcile()) {
+        // While the agent's restart is next, the reconcile is left for the restarted agent.
+        if state.firewall.is_none_or(|state| state.needs_reconcile())
+            && let Some(_hold) = running.hold()
+        {
             let settings = settings.clone();
             match tokio::task::spawn_blocking(move || firewall::reconcile(&settings, None)).await {
                 Ok(Ok(())) => {}

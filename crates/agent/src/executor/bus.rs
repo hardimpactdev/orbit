@@ -9,8 +9,11 @@
 //! order to a node that is down waits in the stream until its agent pulls it, unless it expired
 //! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
 //!
-//! The agent Tool's swap restarts this agent. Before it starts, the agent takes no new order and
-//! waits until the orders in flight ended ([`Running::drain`]): the restart cuts off no action.
+//! The agent Tool's swap restarts this agent. The order that prepared it closes the agent to new
+//! orders before it leaves the running set, so the pull loop fetches no further order. Its receipt
+//! is stored and its order acknowledged first; then the agent waits until the orders in flight
+//! ended and the background host changes ([`Running::hold`]) settled ([`Running::drain`]), and only
+//! then starts the swap. A swap that does not start opens the agent to orders again.
 //!
 //! Each order runs on its own task, at most [`SLOTS`] at once, so a long order (a database import of up to an hour)
 //! holds one slot and never holds up the others. The consumer lets [`stream::ORDER_ACK_PENDING`] orders wait for their
@@ -48,6 +51,18 @@ const DRAIN_REDELIVERY: Duration = Duration::from_secs(5);
 /// the unit at once, so an agent that still runs after this was not restarted: it takes orders
 /// again.
 const SWAP_RESTART_WAIT: Duration = Duration::from_secs(60);
+/// How long the swap waits for background host changes (firewall reconcile, Instance wake and
+/// idle sleep) to end. A stuck one cannot hold the update back forever; the restart cuts it off and
+/// the next run of its loop redoes it.
+const BACKGROUND_SETTLE: Duration = Duration::from_secs(120);
+/// Tries to store the receipt of an order that prepared a swap. Without a stored receipt the
+/// swap does not start.
+const SWAP_RECEIPT_TRIES: usize = 3;
+/// Tries to acknowledge the order that prepared a swap. A lost acknowledgement is answered from
+/// the journal after the restart, so the swap starts either way.
+const SWAP_ACK_TRIES: usize = 3;
+/// The wait between those tries.
+const SWAP_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Runs one opened order: [`dispatch`] in the agent, a stand-in in tests.
 pub type Runner = fn(&Context, &ActionRequest) -> ActionResult;
@@ -74,8 +89,10 @@ pub struct Running(Arc<Orders>);
 #[derive(Debug, Default)]
 struct Orders {
     state: Mutex<State>,
-    /// Wakes [`Running::drain`] when the last running order ends.
+    /// Wakes [`Running::drain`] when the last running order or background change ends.
     idle: tokio::sync::Notify,
+    /// Wakes the pull loop when the agent takes orders again.
+    opened: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +101,10 @@ struct State {
     running: HashMap<String, Arc<OutputCancel>>,
     /// Set while the agent waits to restart itself: no new order starts.
     draining: bool,
+    /// Set once the orders ended and the swap is next: no new background change starts.
+    closed: bool,
+    /// Background host changes running now.
+    background: usize,
 }
 
 /// Why an order does not start now.
@@ -114,28 +135,82 @@ impl Running {
         })
     }
 
-    /// Stops new orders and waits until the running ones ended. The agent's own restart waits here,
-    /// so it cuts off no action. New orders stay refused until [`Running::resume`].
-    async fn drain(&self) {
+    /// Stops new orders. The order that prepares a swap calls this before it leaves the running
+    /// set, so no new order starts in between.
+    fn stop_taking(&self) {
+        self.0.state.lock().expect("running orders").draining = true;
+    }
+
+    /// Whether the agent takes new orders.
+    fn taking(&self) -> bool {
+        !self.0.state.lock().expect("running orders").draining
+    }
+
+    /// Waits until the agent takes orders. The pull loop waits here, so it fetches no order while
+    /// the agent waits to restart itself.
+    async fn wait_open(&self) {
+        loop {
+            let opened = self.0.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            if self.taking() {
+                return;
+            }
+            opened.await;
+        }
+    }
+
+    /// Marks a background host change, such as a firewall reconcile or an Instance wake, so the
+    /// agent's restart waits for it. `None` while the swap is next: the change is left for the
+    /// restarted agent.
+    pub fn hold(&self) -> Option<Background> {
+        let mut state = self.0.state.lock().expect("running orders");
+        if state.closed {
+            return None;
+        }
+        state.background += 1;
+        Some(Background(self.clone()))
+    }
+
+    /// Waits until `done` holds, woken by [`Orders::idle`].
+    async fn until_idle(&self, done: impl Fn(&mut State) -> bool) {
         loop {
             let idle = self.0.idle.notified();
             tokio::pin!(idle);
-            // Registered before the check, so an order that ends in between still wakes the wait.
+            // Registered before the check, so work that ends in between still wakes the wait.
             idle.as_mut().enable();
-            {
-                let mut state = self.0.state.lock().expect("running orders");
-                state.draining = true;
-                if state.running.is_empty() {
-                    return;
-                }
+            if done(&mut self.0.state.lock().expect("running orders")) {
+                return;
             }
             idle.await;
         }
     }
 
-    /// Takes orders again, after a restart that did not happen.
+    /// Stops new orders and waits until the running ones ended, then stops new background changes
+    /// and waits up to `settle` until the running ones ended. The agent's own restart waits here,
+    /// so it cuts off no action. Returns whether the background changes ended in time. New orders
+    /// stay refused until [`Running::resume`].
+    async fn drain(&self, settle: Duration) -> bool {
+        self.until_idle(|state| {
+            state.draining = true;
+            state.running.is_empty()
+        })
+        .await;
+        let background = self.until_idle(|state| {
+            state.closed = true;
+            state.background == 0
+        });
+        tokio::time::timeout(settle, background).await.is_ok()
+    }
+
+    /// Takes orders and background changes again, after a restart that did not happen.
     fn resume(&self) {
-        self.0.state.lock().expect("running orders").draining = false;
+        {
+            let mut state = self.0.state.lock().expect("running orders");
+            state.draining = false;
+            state.closed = false;
+        }
+        self.0.opened.notify_waiters();
     }
 
     /// Signals work in flight or durably fences an order that has yet to start.
@@ -166,6 +241,21 @@ impl Running {
             .put(&call.id, &call.kind, &result)
             .map_err(|_| "operation.cancel_failed: could not fence the order".to_owned())?;
         Ok(Fenced)
+    }
+}
+
+/// A background host change in progress; see [`Running::hold`].
+#[must_use]
+pub struct Background(Running);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let orders = &(self.0).0;
+        let mut state = orders.state.lock().expect("running orders");
+        state.background -= 1;
+        if state.background == 0 {
+            orders.idle.notify_waiters();
+        }
     }
 }
 
@@ -213,22 +303,39 @@ pub async fn run_with(bus: Bus, ctx: Arc<Context>, runner: Runner) -> anyhow::Re
     let mut consumer = consumer;
     let ack_wait = consumer.info().await?.config.ack_wait;
     tracing::info!(consumer = %consumer_name, ?ack_wait, "pulling orders");
-    let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
     // One message per pull: an order is taken only when a slot can run it.
     let mut messages = consumer
         .stream()
         .max_messages_per_batch(1)
         .messages()
         .await?;
-    loop {
-        let permit = Arc::clone(&slots).acquire_owned().await?;
-        let Some(message) = messages.next().await else {
-            break;
-        };
+    let running = bus.running.clone();
+    pull(&running, &mut messages, move |message| {
         let message = message.map_err(|e| anyhow::anyhow!("pull orders: {e}"))?;
         let (bus, js, ctx) = (bus.clone(), js.clone(), Arc::clone(&ctx));
+        Ok(async move { handle(&bus, &js, &ctx, message, runner, ack_wait).await })
+    })
+    .await
+}
+
+/// Takes one item at a time from `messages` and runs the work `handle` makes of it on its own
+/// task, at most [`SLOTS`] at once. While the agent waits to restart itself it fetches nothing.
+async fn pull<S, H, F>(running: &Running, messages: &mut S, handle: H) -> anyhow::Result<()>
+where
+    S: futures::Stream + Unpin,
+    H: Fn(S::Item) -> anyhow::Result<F>,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
+    loop {
+        let permit = Arc::clone(&slots).acquire_owned().await?;
+        running.wait_open().await;
+        let Some(item) = messages.next().await else {
+            break;
+        };
+        let work = handle(item)?;
         tokio::spawn(async move {
-            handle(&bus, &js, &ctx, message, runner, ack_wait).await;
+            work.await;
             drop(permit);
         });
     }
@@ -297,18 +404,40 @@ async fn handle(
     else {
         return;
     };
+    if swap.is_some() {
+        // Closed before this order leaves the running set: no new order starts before the swap.
+        bus.running.stop_taking();
+    }
     drop(active);
     let receipt = Receipt {
         order: order.id.clone(),
         result: result.clone(),
     };
-    if !publish_receipt(bus, js, &receipt, fresh).await {
+    let tries = if swap.is_some() {
+        SWAP_RECEIPT_TRIES
+    } else {
+        1
+    };
+    if !retry(tries, || publish_receipt(bus, js, &receipt, fresh)).await {
         tracing::warn!(id = %order.id, "receipt not stored; the order comes back and the journal answers it");
-        start_swap(bus, ctx, swap).await;
+        if let Some(plan) = swap {
+            abandon_swap(bus, ctx, plan).await;
+        }
         return;
     }
-    if let Err(err) = message.double_ack().await {
-        tracing::warn!(%err, id = %order.id, "order ack failed");
+    let tries = if swap.is_some() { SWAP_ACK_TRIES } else { 1 };
+    let acked = retry(tries, || async {
+        match message.double_ack().await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, id = %order.id, "order ack failed");
+                false
+            }
+        }
+    })
+    .await;
+    if !acked && swap.is_some() {
+        tracing::warn!(id = %order.id, "order not acknowledged; the journal answers it after the restart");
     }
     start_swap(bus, ctx, swap).await;
     if fresh {
@@ -328,31 +457,90 @@ fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
     kind == action::NODE_REMOVE && result.ok
 }
 
-/// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
-/// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
+/// Runs `attempt` up to `tries` times, [`SWAP_RETRY_WAIT`] apart, until it succeeds.
+async fn retry<F: Future<Output = bool>>(tries: usize, mut attempt: impl FnMut() -> F) -> bool {
+    for n in 0..tries {
+        if n > 0 {
+            tokio::time::sleep(SWAP_RETRY_WAIT).await;
+        }
+        if attempt().await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gives up a swap whose order's receipt was never stored: the running version stays, the install
+/// record says why, and the agent takes orders again.
+async fn abandon_swap(bus: &Bus, ctx: &Arc<Context>, plan: agent_install::swap::Plan) {
+    let ctx = Arc::clone(ctx);
+    let _ = tokio::task::spawn_blocking(move || {
+        agent_install::abandon(
+            &super::tools::install_node(&ctx),
+            &plan,
+            "tool.agent_swap_receipt_unconfirmed",
+            "the order's receipt was not stored, so the swap did not start",
+        );
+    })
+    .await;
+    bus.running.resume();
+}
+
+/// Starts the agent Tool's swap an action prepared, after its answer is in the journal, its
+/// receipt stored and its order acknowledged. The swap restarts the agent; an order that comes
+/// back after that gets the journal's answer, never a second swap.
 async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::swap::Plan>) {
     let Some(plan) = swap else {
         return;
     };
+    let ctx = Arc::clone(ctx);
+    let client = bus.client.clone();
+    swap_when_drained(
+        &bus.running,
+        async move {
+            let _ = client.flush().await;
+        },
+        move || agent_install::start(&super::tools::install_node(&ctx), &plan),
+        BACKGROUND_SETTLE,
+        SWAP_RESTART_WAIT,
+    )
+    .await;
+}
+
+/// Waits until the orders in flight ended and background changes settled (at most `settle`),
+/// flushes, then runs `start` on a blocking thread. A swap that did not start opens the agent to
+/// orders at once; one that started but did not restart the agent within `restart_wait` does so
+/// then. Returns whether the swap started.
+async fn swap_when_drained(
+    running: &Running,
+    flush: impl Future<Output = ()>,
+    start: impl FnOnce() -> bool + Send + 'static,
+    settle: Duration,
+    restart_wait: Duration,
+) -> bool {
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
     // them journals its answer before it leaves `running`, so a receipt the restart loses is
     // answered from the journal.
-    bus.running.drain().await;
-    let _ = bus.client.flush().await;
-    let ctx = Arc::clone(ctx);
-    let started = tokio::task::spawn_blocking(move || {
-        agent_install::start(&super::tools::install_node(&ctx), &plan)
-    })
-    .await
-    .unwrap_or(false);
-    let running = bus.running.clone();
+    if !running.drain(settle).await {
+        tracing::warn!(
+            ?settle,
+            "background host changes did not end in time; the restart cuts them off"
+        );
+    }
+    flush.await;
+    let started = tokio::task::spawn_blocking(start).await.unwrap_or(false);
+    if !started {
+        tracing::warn!("the agent swap did not start; taking orders again");
+        running.resume();
+        return false;
+    }
+    let running = running.clone();
     tokio::spawn(async move {
-        if started {
-            tokio::time::sleep(SWAP_RESTART_WAIT).await;
-            tracing::warn!("the agent swap did not restart this agent; taking orders again");
-        }
+        tokio::time::sleep(restart_wait).await;
+        tracing::warn!("the agent swap did not restart this agent; taking orders again");
         running.resume();
     });
+    true
 }
 
 /// Runs the action on a blocking thread and keeps the order alive with progress acknowledgements. Also returns the swap
@@ -604,6 +792,117 @@ mod tests {
         assert_eq!(IMPORTS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// Once an order prepared a swap, the pull loop fetches no further order until the agent
+    /// takes orders again.
+    #[tokio::test]
+    async fn the_pull_loop_takes_no_order_while_a_swap_is_pending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = Running::default();
+        let (tx, rx) = futures::channel::mpsc::unbounded::<&'static str>();
+        let mut items = rx;
+        let handled = Arc::new(AtomicUsize::new(0));
+        // The agent Tool's order is still running when it closes the agent to new orders.
+        let install = running.claim("op.tool-install.0").unwrap();
+        running.stop_taking();
+        drop(install);
+        tx.unbounded_send("op.ping.0").unwrap();
+        let loop_running = running.clone();
+        let counter = Arc::clone(&handled);
+        let pulling = tokio::spawn(async move {
+            pull(&loop_running, &mut items, move |_| {
+                let counter = Arc::clone(&counter);
+                Ok(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            handled.load(Ordering::SeqCst),
+            0,
+            "an order was pulled while draining"
+        );
+
+        running.resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handled.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the order is pulled once the agent takes orders again");
+        drop(tx);
+        assert!(
+            pulling.await.unwrap().is_err(),
+            "the loop ends with the stream"
+        );
+    }
+
+    /// The swap waits for background host changes, at most `settle`; none starts meanwhile.
+    #[tokio::test]
+    async fn the_swap_waits_for_background_changes_up_to_a_bound() {
+        let running = Running::default();
+        let reconcile = running.hold().expect("no swap pending");
+        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(60)));
+        assert!(futures::poll!(&mut drained).is_pending());
+        assert!(
+            running.hold().is_none(),
+            "a change started while the swap is next"
+        );
+        drop(reconcile);
+        assert_eq!(futures::poll!(&mut drained), std::task::Poll::Ready(true));
+
+        // A stuck change cannot hold the update back forever.
+        running.resume();
+        let _stuck = running.hold().unwrap();
+        assert!(!running.drain(Duration::from_millis(50)).await);
+        running.resume();
+        assert!(running.hold().is_some());
+    }
+
+    /// A swap that does not start opens the agent to orders at once; one that started keeps it
+    /// closed until the restart wait ran out.
+    #[tokio::test]
+    async fn a_swap_that_does_not_start_takes_orders_again() {
+        let running = Running::default();
+        running.stop_taking();
+        let started = swap_when_drained(
+            &running,
+            async {},
+            || false,
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(!started);
+        assert!(running.claim("op.ping.0").is_ok());
+        assert!(running.hold().is_some());
+
+        running.stop_taking();
+        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&flushed);
+        let started = swap_when_drained(
+            &running,
+            async move { seen.store(true, std::sync::atomic::Ordering::SeqCst) },
+            || true,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert!(started);
+        assert!(
+            flushed.load(std::sync::atomic::Ordering::SeqCst),
+            "the swap started before the flush"
+        );
+        assert!(matches!(running.claim("op.ping.1"), Err(Busy::Draining)));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            running.claim("op.ping.1").is_ok(),
+            "the agent never took orders again"
+        );
+    }
+
     #[test]
     fn an_order_runs_once_at_a_time() {
         let running = Running::default();
@@ -626,7 +925,7 @@ mod tests {
         // The agent Tool's own order ended before its swap starts.
         drop(running.claim("op.tool-install.0").unwrap());
 
-        let mut drained = std::pin::pin!(running.drain());
+        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(1)));
         assert!(
             futures::poll!(&mut drained).is_pending(),
             "the restart did not wait for the import"

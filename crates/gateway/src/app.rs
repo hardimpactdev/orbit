@@ -248,16 +248,17 @@ pub fn serve(
             let router = (*state).clone();
             // Without receipts no Operation can finish.
             ready.listen("receipt consumer", async move {
-                let running = |order: String| async move {
+                let fate = |order: String| async move {
                     let Some(op) = order.split('.').next().and_then(|id| id.parse().ok()) else {
-                        return false;
+                        return orbit_gateway_core::bus::ReceiptFate::Drop;
                     };
-                    matches!(
-                        crate::db::get_operation(op).await,
-                        Ok(Some(op)) if op.status == crate::db::Status::Running
+                    let operation = crate::db::get_operation(op).await;
+                    orbit_gateway_core::bus::ReceiptFate::of(
+                        &order,
+                        operation.map(|op| op.map(|op| op.status)),
                     )
                 };
-                router.bus.route_receipts(receipts, running).await
+                router.bus.route_receipts(receipts, fate).await
             });
             // Without it no Schedule run is recorded.
             let runs = crate::schedule_runs::subscribe(&state)

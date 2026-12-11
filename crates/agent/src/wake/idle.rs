@@ -213,6 +213,10 @@ pub async fn run(ctx: Arc<Context>, settings: Settings) {
             if !eligible(&ctx, id).await {
                 continue;
             }
+            // While the agent's restart is next, the sleep is left for the restarted agent.
+            let Some(_hold) = ctx.running.hold() else {
+                break;
+            };
             let local = Arc::clone(&ctx);
             match tokio::task::spawn_blocking(move || {
                 instance::sleep_idle(&local, id, idle, address, production)

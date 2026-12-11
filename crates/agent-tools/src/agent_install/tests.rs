@@ -325,3 +325,100 @@ fn a_prepared_swap_is_taken_once() {
     assert_eq!(take_pending(), Some(plan));
     assert_eq!(take_pending(), None);
 }
+
+fn plan_for(b: &Box_, version: &str) -> swap::Plan {
+    swap::Plan {
+        id: Uuid::new_v4(),
+        root: b.node.runtime.clone(),
+        version: version.into(),
+        previous: "v1".into(),
+        unit: b.node.unit.clone(),
+        state: b.node.state.clone(),
+    }
+}
+
+/// Two installs each keep their own plan file, so a second plan never overwrites the plan a swap
+/// is about to read, and the swap command names its own plan's file.
+#[test]
+fn each_plan_has_its_own_file_and_the_swap_reads_that_file() {
+    let b = Box_::new();
+    let (first, second) = (plan_for(&b, "v2"), plan_for(&b, "v3"));
+    for plan in [&first, &second] {
+        write_json(&plan_path(&b.node.state, plan.id), plan).unwrap();
+    }
+    let a = plan_path(&b.node.state, first.id);
+    let c = plan_path(&b.node.state, second.id);
+    assert_ne!(a, c);
+    let read =
+        |path: &Path| serde_json::from_slice::<swap::Plan>(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(read(&a), first);
+    assert_eq!(read(&c), second);
+
+    let command = swap_command(&b.node, &first);
+    let args: Vec<_> = command.get_args().map(|a| a.to_owned()).collect();
+    assert_eq!(args.last().map(PathBuf::from), Some(a.clone()));
+    assert_eq!(args[args.len() - 2], SWAP_ARG);
+}
+
+/// A swap that cannot start records the failure under its install id and removes its plan file;
+/// another plan's file stays.
+#[test]
+fn a_swap_that_cannot_start_records_why_and_removes_only_its_plan() {
+    let b = Box_::new();
+    let (failed, other) = (plan_for(&b, "v2"), plan_for(&b, "v3"));
+    for plan in [&failed, &other] {
+        write_json(&plan_path(&b.node.state, plan.id), plan).unwrap();
+    }
+    let started = start_with(&b.node, &failed, |_| {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no systemd-run"))
+    });
+    assert!(!started);
+    assert!(!plan_path(&b.node.state, failed.id).exists());
+    assert!(plan_path(&b.node.state, other.id).exists());
+    let record: InstallRecord =
+        serde_json::from_slice(&fs::read(record_path(&b.node.state)).unwrap()).unwrap();
+    assert_eq!(record.id, failed.id);
+    assert_eq!(record.outcome, InstallOutcome::RolledBack);
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some("tool.agent_swap_start_failed")
+    );
+
+    // A started swap keeps its plan file: the swap reads it and removes it when it ends.
+    let ok = start_with(&b.node, &other, |_| {
+        use std::os::unix::process::ExitStatusExt as _;
+        Ok(std::process::ExitStatus::from_raw(0))
+    });
+    assert!(ok);
+    assert!(plan_path(&b.node.state, other.id).exists());
+}
+
+/// The sweep removes the legacy shared plan file and old plan files, never a fresh one.
+#[test]
+fn the_sweep_removes_only_orphaned_plans() {
+    let b = Box_::new();
+    fs::create_dir_all(&b.node.state).unwrap();
+    let fresh = plan_for(&b, "v2");
+    let stale = plan_for(&b, "v3");
+    write_json(&plan_path(&b.node.state, fresh.id), &fresh).unwrap();
+    write_json(&plan_path(&b.node.state, stale.id), &stale).unwrap();
+    let old = std::time::SystemTime::now() - ORPHAN_PLAN_AGE - Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(plan_path(&b.node.state, stale.id))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let legacy = b.node.state.join(LEGACY_PLAN);
+    fs::write(&legacy, "{}").unwrap();
+    let record = record_path(&b.node.state);
+    fs::write(&record, "{}").unwrap();
+
+    let mut removed = sweep_plans(&b.node.state);
+    removed.sort();
+    let mut expected = vec![legacy.clone(), plan_path(&b.node.state, stale.id)];
+    expected.sort();
+    assert_eq!(removed, expected);
+    assert!(plan_path(&b.node.state, fresh.id).exists());
+    assert!(record.exists(), "the sweep touched the install record");
+}

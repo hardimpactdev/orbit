@@ -28,6 +28,61 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 const STORE_RETRY: Duration = Duration::from_secs(1);
 /// When a receipt nobody waits for comes back.
 const UNCLAIMED_RETRY: Duration = Duration::from_secs(2);
+/// The longest wait before a receipt whose Operation could not be read comes back.
+const TRANSIENT_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// What becomes of a receipt nobody waits for, by the Operation its order names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptFate {
+    /// The Operation is queued or runs: the job that resumes it will wait for the receipt, so it
+    /// goes back to the stream and comes again shortly.
+    Keep,
+    /// The Operation ended, is gone, or the order id names none: nobody will ever wait for it.
+    Drop,
+    /// The Operation could not be read now (a database error): the receipt comes back later,
+    /// never dropped on a transient error.
+    Retry,
+}
+
+impl ReceiptFate {
+    /// The fate of a receipt whose order names an Operation, from reading it.
+    pub fn of<E: std::fmt::Display>(
+        order: &str,
+        operation: Result<Option<crate::db::Status>, E>,
+    ) -> Self {
+        match operation {
+            Ok(Some(status)) if status.is_open() => Self::Keep,
+            Ok(_) => Self::Drop,
+            Err(err) => {
+                tracing::warn!(%err, %order, "could not read the receipt's Operation; it comes back later");
+                Self::Retry
+            }
+        }
+    }
+}
+
+/// What the router answers a receipt with.
+/// `fate` is asked only of a receipt nobody waits for; one missing there is treated as unreadable.
+fn verdict(delivery: Delivery, fate: Option<ReceiptFate>, delivered: i64) -> AckKind {
+    match delivery {
+        Delivery::Taken => AckKind::Ack,
+        Delivery::WrongNode => AckKind::Term,
+        Delivery::Unclaimed => match fate {
+            Some(ReceiptFate::Keep) => AckKind::Nak(Some(UNCLAIMED_RETRY)),
+            Some(ReceiptFate::Drop) => AckKind::Ack,
+            Some(ReceiptFate::Retry) | None => AckKind::Nak(Some(transient_retry(delivered))),
+        },
+    }
+}
+
+/// The wait before a receipt whose Operation could not be read comes back: doubling from
+/// [`UNCLAIMED_RETRY`] with each delivery, at most [`TRANSIENT_RETRY_MAX`].
+fn transient_retry(delivered: i64) -> Duration {
+    let doublings = u32::try_from(delivered.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
+    UNCLAIMED_RETRY
+        .saturating_mul(1 << doublings)
+        .min(TRANSIENT_RETRY_MAX)
+}
 
 struct Waiter {
     node: String,
@@ -328,16 +383,18 @@ impl Bus {
         }
     }
 
-    /// Reads receipts until the consumer ends. `running` answers whether the Operation an order
-    /// id names still runs, so its receipt is kept for the job that resumes it.
+    /// Reads receipts until the consumer ends. `fate` answers, from the Operation an order id
+    /// names, what becomes of a receipt nobody waits for yet ([`ReceiptFate`]): one for a queued or
+    /// running Operation is kept for the job that resumes it, and one whose Operation could not be
+    /// read comes back later.
     pub async fn route_receipts<F, Fut>(
         &self,
         consumer: jetstream::consumer::PullConsumer,
-        running: F,
+        fate: F,
     ) -> anyhow::Result<()>
     where
         F: Fn(String) -> Fut,
-        Fut: Future<Output = bool>,
+        Fut: Future<Output = ReceiptFate>,
     {
         let mut messages = consumer
             .messages()
@@ -360,16 +417,16 @@ impl Bus {
                 }
             };
             let order = receipt.order.clone();
-            let verdict = match self.deliver(&node, receipt) {
-                Delivery::Taken => AckKind::Ack,
-                Delivery::WrongNode => {
-                    tracing::warn!(%node, %order, "receipt from a node the order was not for");
-                    AckKind::Term
-                }
-                Delivery::Unclaimed if running(order).await => AckKind::Nak(Some(UNCLAIMED_RETRY)),
-                Delivery::Unclaimed => AckKind::Ack,
+            let delivery = self.deliver(&node, receipt);
+            if matches!(delivery, Delivery::WrongNode) {
+                tracing::warn!(%node, %order, "receipt from a node the order was not for");
+            }
+            let fate = match delivery {
+                Delivery::Unclaimed => Some(fate(order).await),
+                Delivery::Taken | Delivery::WrongNode => None,
             };
-            let _ = message.ack_with(verdict).await;
+            let delivered = message.info().map_or(1, |info| info.delivered);
+            let _ = message.ack_with(verdict(delivery, fate, delivered)).await;
         }
         anyhow::bail!("receipt consumer ended")
     }
@@ -824,6 +881,70 @@ mod tests {
     use super::{test_nats::Nats, *};
     use serde_json::json;
 
+    fn nak(kind: &AckKind) -> Option<Duration> {
+        match kind {
+            AckKind::Nak(delay) => *delay,
+            _ => None,
+        }
+    }
+
+    /// A queued or running Operation keeps its receipt; an ended or missing one drops it; a
+    /// database error never drops it.
+    #[test]
+    fn a_receipts_fate_follows_its_operation_and_never_drops_on_a_read_error() {
+        use crate::db::Status;
+        let of = |status: Result<Option<Status>, &str>| ReceiptFate::of("op.0", status);
+        assert_eq!(of(Ok(Some(Status::Queued))), ReceiptFate::Keep);
+        assert_eq!(of(Ok(Some(Status::Running))), ReceiptFate::Keep);
+        for ended in [Status::Succeeded, Status::Failed, Status::Cancelled] {
+            assert_eq!(of(Ok(Some(ended))), ReceiptFate::Drop, "{ended:?}");
+        }
+        assert_eq!(of(Ok(None)), ReceiptFate::Drop);
+        assert_eq!(of(Err("database is locked")), ReceiptFate::Retry);
+    }
+
+    /// An unclaimed receipt whose Operation is open or unreadable goes back to the stream (nak);
+    /// only an ended or missing Operation acknowledges and drops it.
+    #[test]
+    fn an_unclaimed_receipt_is_dropped_only_for_an_ended_operation() {
+        let keep = verdict(Delivery::Unclaimed, Some(ReceiptFate::Keep), 1);
+        assert_eq!(nak(&keep), Some(UNCLAIMED_RETRY));
+        let retry = verdict(Delivery::Unclaimed, Some(ReceiptFate::Retry), 1);
+        assert_eq!(nak(&retry), Some(UNCLAIMED_RETRY));
+        assert!(matches!(
+            verdict(Delivery::Unclaimed, Some(ReceiptFate::Drop), 1),
+            AckKind::Ack
+        ));
+        assert!(matches!(
+            verdict(Delivery::Unclaimed, None, 1),
+            AckKind::Nak(Some(_))
+        ));
+        assert!(matches!(verdict(Delivery::Taken, None, 1), AckKind::Ack));
+        assert!(matches!(
+            verdict(Delivery::WrongNode, None, 1),
+            AckKind::Term
+        ));
+    }
+
+    /// A receipt whose Operation stays unreadable comes back less and less often, at most every
+    /// [`TRANSIENT_RETRY_MAX`].
+    #[test]
+    fn a_read_error_backs_off() {
+        let wait = |delivered| {
+            nak(&verdict(
+                Delivery::Unclaimed,
+                Some(ReceiptFate::Retry),
+                delivered,
+            ))
+        };
+        assert_eq!(wait(0), Some(Duration::from_secs(2)));
+        assert_eq!(wait(1), Some(Duration::from_secs(2)));
+        assert_eq!(wait(2), Some(Duration::from_secs(4)));
+        assert_eq!(wait(3), Some(Duration::from_secs(8)));
+        assert_eq!(wait(6), Some(TRANSIENT_RETRY_MAX));
+        assert_eq!(wait(i64::MAX), Some(TRANSIENT_RETRY_MAX));
+    }
+
     #[tokio::test]
     async fn receipts_reach_only_the_waiter_of_their_node() {
         let client = async_nats::ConnectOptions::new()
@@ -907,7 +1028,9 @@ mod tests {
         let receipts = bus.setup().await.unwrap();
         let router = std::sync::Arc::clone(&bus);
         let routing = tokio::spawn(async move {
-            let _ = router.route_receipts(receipts, |_| async { true }).await;
+            let _ = router
+                .route_receipts(receipts, |_| async { ReceiptFate::Keep })
+                .await;
         });
         (bus, routing)
     }

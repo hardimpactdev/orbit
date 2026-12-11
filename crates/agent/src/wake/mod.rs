@@ -122,6 +122,14 @@ impl Backend for Node {
         if let Some(address) = self.ready.get(instance_id) {
             return futures::future::ready(Ok(address)).boxed();
         }
+        // The agent's own restart waits for a wake in progress; while that restart is next, the
+        // visit is refused and the visitor tries again.
+        let Some(hold) = self.ctx.running.hold() else {
+            return futures::future::ready(Err(
+                "instance.wake_failed: the agent is restarting; try again".into(),
+            ))
+            .boxed();
+        };
         let ctx = Arc::clone(&self.ctx);
         let ready = Arc::clone(&self.ready);
         async move {
@@ -159,6 +167,7 @@ impl Backend for Node {
                     outcome
                 })
                 .await;
+                drop(hold);
                 if let Ok(Ok(Some(at))) = finished {
                     notify(&notify_ctx, instance_id, PowerState::Awake, at);
                 }
