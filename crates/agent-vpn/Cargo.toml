@@ -8,6 +8,7 @@ license.workspace = true
 test-util = ["dep:uuid"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+orbit-atomic-file = { path = "../atomic-file" }
 async-trait = "0.1"
 hickory-server = { version = "0.26.4", default-features = false }
 libc.workspace = true

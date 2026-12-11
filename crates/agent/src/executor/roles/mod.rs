@@ -286,20 +286,11 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// Writes `bytes` to `path` in `dir` atomically, mode 0600.
+/// Writes `bytes` to `path` in `dir` atomically and durably, mode 0600, making `dir` (mode 0755) when missing.
 fn write_private(dir: &str, path: &str, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {dir}: {e}"))?;
-    let tmp = format!("{path}.new");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| std::fs::rename(&tmp, path))
+    orbit_atomic_file::Publish::new(0o600)
+        .write(std::path::Path::new(path), bytes)
         .map_err(|e| format!("record {path}: {e}"))
 }
 

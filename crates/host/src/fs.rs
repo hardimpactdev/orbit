@@ -2,16 +2,13 @@
 //! and moved in place, written only when its bytes differ, and put back byte for byte on a rollback.
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::unix::fs::{fchown, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Ids;
-
-/// A file's device and inode: the same file under any of its names.
-pub(crate) type Identity = (u64, u64);
 
 /// The plain file at `dest` with its owner and mode, `None` when nothing is there, and an error for anything that is not
 /// a plain file or cannot be read.
@@ -96,25 +93,10 @@ pub(crate) fn scratch<T>(
     Err(std::io::Error::other("no free scratch name"))
 }
 
-/// Writes `content` with its owner and mode to a new file beside `dest` that this run creates, then moves it in place.
+/// Writes `content` with its owner and mode to a new file beside `dest` that this run creates, moves it in place and
+/// syncs the folder ([`orbit_atomic_file`]).
 pub(crate) fn replace(dest: &Path, content: &[u8], ids: Ids) -> std::io::Result<()> {
-    let (temporary, mut stream) = scratch(dest, "partial", |path| {
-        File::options()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)
-    })?;
-    let result = (|| {
-        fchown(&stream, Some(ids.uid), Some(ids.gid))?;
-        stream.set_permissions(fs::Permissions::from_mode(ids.mode))?;
-        stream.write_all(content)?;
-        stream.sync_all()?;
-        fs::rename(&temporary, dest)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    orbit_atomic_file::Publish::new(ids.mode)
+        .owner(ids.uid, ids.gid)
+        .write(dest, content)
 }

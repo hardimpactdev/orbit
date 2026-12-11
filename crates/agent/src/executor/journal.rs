@@ -5,8 +5,7 @@
 //! hold secrets, so the folder is root only.
 
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -64,21 +63,12 @@ impl Journal {
         let path = self
             .path(order)
             .ok_or_else(|| std::io::Error::other("invalid order id"))?;
-        let tmp = path.with_extension("tmp");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
         let entry = Entry {
             kind: kind.to_owned(),
             result,
         };
-        file.write_all(&serde_json::to_vec(&entry).map_err(std::io::Error::other)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        fs::File::open(&self.dir)?.sync_all()
+        let body = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
+        orbit_atomic_file::Publish::new(0o600).write(&path, &body)
     }
 
     /// Deletes results older than [`KEEP`]. Answers how many went.

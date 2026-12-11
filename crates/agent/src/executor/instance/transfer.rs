@@ -93,19 +93,9 @@ fn claimed_by(claim: &Path) -> Option<String> {
 
 /// Names `transfer` in the claim, replaced in one rename and synced: it must outlive the agent that wrote it.
 fn write_claim(claim: &Path, transfer: &str) -> Result<(), String> {
-    let next = claim.with_extension("import.tmp");
-    let written = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&next)?;
-        file.write_all(transfer.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&next, claim)
-    })();
-    written.map_err(|e| format!("write {}: {e}", claim.display()))
+    orbit_atomic_file::Publish::new(0o600)
+        .write(claim, transfer.as_bytes())
+        .map_err(|e| format!("write {}: {e}", claim.display()))
 }
 
 /// Clears the destination for an import. A container under this transfer's own claim is what an earlier run of the

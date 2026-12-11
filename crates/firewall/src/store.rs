@@ -9,7 +9,6 @@
 //! The agent touches exactly one table, the one it is configured with, and no other.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub use orbit_proto::firewall::Report;
@@ -287,32 +286,10 @@ fn matches(live: &Live, ruleset: &Ruleset) -> bool {
         })
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    fs::File::open(dir)?.sync_all()
-}
-
-/// Writes `name` in `dir` through a synced temporary file and a rename, creating `dir` (mode 0700) when needed. The
+/// Writes `name` in `dir` atomically and durably ([`orbit_atomic_file`]), creating `dir` (mode 0700) when needed. The
 /// file is mode 0600.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    if !dir.exists() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir)?;
-    }
-    let tmp = dir.join(format!(".{name}.tmp"));
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, dir.join(name))?;
-    sync_dir(dir)
+    orbit_atomic_file::publish_file(&dir.join(name), bytes, 0o600)
 }
 
 #[cfg(test)]

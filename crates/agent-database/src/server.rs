@@ -197,10 +197,10 @@ pub fn update_active(path: &str, change: impl FnOnce(&mut BTreeSet<String>)) -> 
     if before.as_ref() == Some(&active) {
         return Ok(());
     }
-    let staged = format!("{path}.new");
     let bytes = serde_json::to_vec(&active).map_err(|e| e.to_string())?;
-    std::fs::write(&staged, bytes).map_err(|e| format!("write {staged}: {e}"))?;
-    std::fs::rename(&staged, path).map_err(|e| format!("rename {staged}: {e}"))
+    orbit_atomic_file::Publish::new(0o644)
+        .write(std::path::Path::new(path), &bytes)
+        .map_err(|e| format!("write {path}: {e}"))
 }
 
 /// What `node.converge` learns of each server the Gateway records on the node: its slug and whether the Gateway

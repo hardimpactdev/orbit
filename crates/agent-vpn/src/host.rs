@@ -262,33 +262,10 @@ impl Host {
         self.publish(path, content, 0o600)
     }
 
-    /// Writes a file through a candidate and a rename. Answers whether the content changed.
+    /// Writes a file through a candidate and a rename ([`orbit_atomic_file`]); an unchanged file only has its mode
+    /// corrected. Answers whether the content changed.
     pub fn publish(&self, path: &Path, content: &[u8], mode: u32) -> io::Result<bool> {
-        if fs::read(path).is_ok_and(|old| old == content) {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-            return Ok(false);
-        }
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("no file name"))?;
-        let candidate = path.with_file_name(format!(".{}.candidate", name.to_string_lossy()));
-        remove(&candidate)?;
-        let written = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&candidate)?;
-            file.write_all(content)?;
-            file.sync_all()?;
-            fs::set_permissions(&candidate, fs::Permissions::from_mode(mode))?;
-            fs::rename(&candidate, path)
-        })();
-        if written.is_err() {
-            let _ = remove(&candidate);
-        }
-        written.map(|()| true)
+        orbit_atomic_file::Publish::new(mode).write_if_changed(path, content)
     }
 }
 

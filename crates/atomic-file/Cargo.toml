@@ -1,0 +1,15 @@
+[package]
+name = "orbit-atomic-file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic, crash-safe publication of whole files on Unix (Linux and macOS)"
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

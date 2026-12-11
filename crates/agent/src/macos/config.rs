@@ -1,9 +1,7 @@
 //! Persistent macOS agent configuration stored in `<state>/config.json` and private
 //! NATS nkey seed stored in `<state>/nats.nkey` (mode `0600`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -59,20 +57,13 @@ pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {
 
 pub fn save(state_dir: &str, cfg: &SavedConfig) -> Result<(), String> {
     let p = config_path(state_dir);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let body = serde_json::to_vec_pretty(cfg).map_err(|e| format!("encode config: {e}"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(state_dir)
-        .map_err(|e| format!("create temporary config: {e}"))?;
-    temp.write_all(&body)
-        .map_err(|e| format!("write {}: {e}", p.display()))?;
-    temp.persist(&p)
-        .map_err(|e| format!("replace {}: {e}", p.display()))?;
-    Ok(())
+    orbit_atomic_file::publish_file(&p, &body, 0o600)
+        .map_err(|e| format!("replace {}: {e}", p.display()))
 }
 
-/// Writes the node's NATS nkey seed privately (mode `0600`, `O_NOFOLLOW`), validating it first.
+/// Writes the node's NATS nkey seed privately (mode `0600`), validating it first. The old seed stays in place until
+/// the new one replaces it whole.
 pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
     let trimmed = seed.trim();
     match nkeys::KeyPair::from_seed(trimmed) {
@@ -80,23 +71,8 @@ pub fn write_nats_seed(state_dir: &str, seed: &str) -> Result<PathBuf, String> {
         _ => return Err("invalid NATS user nkey seed".into()),
     }
     let p = nats_key_path(state_dir);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    if p.exists() || p.is_symlink() {
-        fs::remove_file(&p).map_err(|e| format!("replace {}: {e}", p.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&p)
-        .map_err(|e| format!("create {}: {e}", p.display()))?;
-    file.write_all(format!("{trimmed}\n").as_bytes())
-        .map_err(|e| format!("write {}: {e}", p.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("sync {}: {e}", p.display()))?;
+    orbit_atomic_file::publish_file(&p, format!("{trimmed}\n").as_bytes(), 0o600)
+        .map_err(|e| format!("replace {}: {e}", p.display()))?;
     Ok(p)
 }
 
@@ -111,5 +87,31 @@ mod tests {
         assert_eq!(load(state_dir).unwrap(), SavedConfig::default());
         fs::write(config_path(state_dir), b"{").unwrap();
         assert!(load(state_dir).is_err());
+    }
+
+    #[test]
+    fn config_and_seed_replace_old_files_privately() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let state_dir = state_dir.to_str().unwrap();
+        let cfg = SavedConfig {
+            node: Some("mac".into()),
+            ..SavedConfig::default()
+        };
+        save(state_dir, &cfg).unwrap();
+        assert_eq!(load(state_dir).unwrap(), cfg);
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(config_path(state_dir)), 0o600);
+
+        let first = nkeys::KeyPair::new_user().seed().unwrap();
+        let second = nkeys::KeyPair::new_user().seed().unwrap();
+        write_nats_seed(state_dir, &first).unwrap();
+        // A rejected seed keeps the node's identity.
+        assert!(write_nats_seed(state_dir, "not a seed").is_err());
+        let path = write_nats_seed(state_dir, &second).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{second}\n"));
+        assert_eq!(mode(path), 0o600);
+        assert_eq!(fs::read_dir(state_dir).unwrap().count(), 2);
     }
 }

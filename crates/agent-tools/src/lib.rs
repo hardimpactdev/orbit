@@ -29,9 +29,6 @@ pub mod reserved;
 
 use orbit_proto::ActionError;
 
-use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -79,32 +76,12 @@ impl std::fmt::Display for ToolError {
     }
 }
 
-/// Writes `bytes` to a new file beside `path` with `mode`, syncs it and moves it in place.
+/// Writes `bytes` to a new file beside `path` with `mode`, syncs it and moves it in place ([`orbit_atomic_file`]),
+/// making missing folders with mode 0755.
 pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let folder = path.parent().unwrap_or(Path::new("/"));
-    fs::create_dir_all(folder)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = folder.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        fs::File::open(folder)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    orbit_atomic_file::Publish::new(mode)
+        .create_parent(0o755)
+        .write(path, bytes)
 }
 
 /// One Tool as an action names it.

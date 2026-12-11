@@ -29,12 +29,8 @@ pub(crate) fn release_id(commit: &str) -> &str {
 }
 
 pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let dir = path.parent().context("missing journal directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    File::open(dir)?.sync_all()?;
+    let body = serde_json::to_vec(value)?;
+    orbit_atomic_file::Publish::new(0o600).write(path, &body)?;
     Ok(())
 }
 

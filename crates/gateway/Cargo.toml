@@ -17,6 +17,7 @@ orbit-gateway-nodes = { path = "../gateway-nodes" }
 orbit-gateway-instances = { path = "../gateway-instances" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-proto = { path = "../proto" }
+orbit-atomic-file = { path = "../atomic-file" }
 orbit-redact = { path = "../redact" }
 orbit-extension = { path = "../extension" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
