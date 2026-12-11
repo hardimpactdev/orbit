@@ -14,6 +14,7 @@ use laravel::{
     container,
     db::{Connection, Query, Row},
 };
+use orbit_extension::Refusal;
 use serde::Serialize;
 
 use crate::{documents, s3::ClientService, storage::Config};
@@ -132,13 +133,17 @@ async fn import(
         }
     }
     // All S3 I/O is complete. Recheck the destination and resolve identities inside SQLite's snapshot.
-    db.transaction(async |_| {
+    orbit_extension::transaction(import_failed, async {
         apply(db, &snapshot, &bodies, mode)
             .await
-            .map_err(|error| laravel::Error::msg(format!("{error:#}")))
+            .map_err(import_failed)
     })
     .await
-    .map_err(database_error)
+    .map_err(|refusal| anyhow::anyhow!(refusal.message))
+}
+
+fn import_failed(error: impl std::fmt::Display) -> Refusal {
+    Refusal::new(500, "project_documents.import_failed", format!("{error:#}"))
 }
 
 fn database_error(error: laravel::Error) -> anyhow::Error {

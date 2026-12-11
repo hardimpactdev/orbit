@@ -261,7 +261,7 @@ async fn observe_receipt(task: i64, turn: &(i64, String), run: &str, receipt: &V
         event: finished(run, present(receipt)),
     };
     let turn = prepare(task, &observation).await.unwrap().unwrap();
-    tasks::transaction(async || advance(task, &observation, turn).await)
+    tasks::transaction(async { advance(task, &observation, turn).await })
         .await
         .unwrap();
     assert!(prepare(task, &observation).await.unwrap().is_none());
@@ -284,7 +284,7 @@ async fn check(task: i64) {
             .code,
         "tasks.stale_check"
     );
-    tasks::transaction(async || {
+    tasks::transaction(async {
         let workflow = checking(task, candidate.handoff_id, &candidate.commit).await?;
         checked_delivery(task, workflow, candidate.commit).await
     })
@@ -429,7 +429,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
         },
     };
     let turn = prepare(group.id, &failed).await.unwrap().unwrap();
-    tasks::transaction(async || advance(group.id, &failed, turn).await)
+    tasks::transaction(async { advance(group.id, &failed, turn).await })
         .await
         .unwrap();
     assert_eq!(
@@ -443,7 +443,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     );
 
     assert!(
-        tasks::transaction(async || prepare_start(group.id).await)
+        tasks::transaction(async { prepare_start(group.id).await })
             .await
             .unwrap()
     );

@@ -314,12 +314,12 @@ async fn create(
     let record = if let Some(content) = content {
         let _lock = host.lock(super::SLUG, LOCK_KEY).await?;
         let author = caller.as_ref().and_then(|Extension(caller)| caller.node());
-        create_file(&db, &http.0, project, entry, content, author, async || {
-            check_project(&*host, &slug, project).await
+        create_file(&db, &http.0, project, entry, content, author, || {
+            check_project(&*host, &slug, project)
         })
         .await?
     } else {
-        transaction(&db, async || {
+        transaction(async {
             check_project(&*host, &slug, project).await?;
             entries::insert(&db, project, entry, None).await
         })
@@ -335,19 +335,22 @@ async fn check_project(host: &dyn Host, slug: &str, project: i64) -> HostResult<
     Ok(())
 }
 
-async fn create_file(
+async fn create_file<CheckProject>(
     db: &Connection,
     http: &reqwest::Client,
     project: i64,
     entry: NewEntry,
     content: Content,
     author: Option<&str>,
-    check_project: impl AsyncFnOnce() -> HostResult<()>,
-) -> HostResult<Entry> {
+    check_project: impl FnOnce() -> CheckProject + Send,
+) -> HostResult<Entry>
+where
+    CheckProject: Future<Output = HostResult<()>> + Send,
+{
     entries::check_create(db, project, &entry).await?;
     let config = Config::load(db).await?;
     let s3 = config.s3(http);
-    upload(db, &s3, content, author, async |version| {
+    upload(db, &s3, content, author, move |version| async move {
         check_project().await?;
         entries::insert(db, project, entry, Some(version)).await
     })
@@ -355,13 +358,16 @@ async fn create_file(
 }
 
 // The storage lock prevents reconciliation from deleting a live upload reservation.
-async fn upload(
+async fn upload<Published>(
     db: &Connection,
     s3: &S3<'_>,
     content: Content,
     author: Option<&str>,
-    publish: impl AsyncFnOnce(NewVersion<'_>) -> HostResult<Entry>,
-) -> HostResult<Entry> {
+    publish: impl FnOnce(NewVersion) -> Published + Send,
+) -> HostResult<Entry>
+where
+    Published: Future<Output = HostResult<Entry>> + Send,
+{
     let storage_key = format!("orbit-project-documents/{}", Uuid::new_v4());
     let size_bytes = content.bytes.len();
     // Reserve cleanup before uploading. The publish transaction removes this reservation.
@@ -370,13 +376,13 @@ async fn upload(
         s3.put(&storage_key, content.bytes.clone())
             .await
             .map_err(body_error)?;
-        transaction(db, async || {
+        transaction(async {
             let version = NewVersion {
-                media_type: &content.media_type,
+                media_type: content.media_type.clone(),
                 size_bytes,
-                sha256: &content.sha256,
-                storage_key: &storage_key,
-                author,
+                sha256: content.sha256.clone(),
+                storage_key: storage_key.clone(),
+                author: author.map(str::to_owned),
             };
             let inserted = publish(version).await?;
             entries::index_body(
@@ -461,7 +467,7 @@ async fn write_file(
         && current.size_bytes == content.bytes.len()
         && current.media_type == content.media_type
     {
-        return transaction(db, async || {
+        return transaction(async {
             entries::publish_content(db, entry, precondition, None).await
         })
         .await;
@@ -478,8 +484,8 @@ async fn append_version(
     content: Content,
     author: Option<&str>,
 ) -> HostResult<Entry> {
-    upload(db, s3, content, author, async |version| {
-        entries::publish_content(db, entry, precondition, Some(version)).await
+    upload(db, s3, content, author, move |version| {
+        entries::publish_content(db, entry, precondition, Some(version))
     })
     .await
 }
@@ -492,7 +498,7 @@ async fn versions(
     let (slug, id) = entry_path(path)?;
     let filters = query(filters)?;
     let db = host.database()?;
-    let (data, next_cursor) = transaction(&db, async || {
+    let (data, next_cursor) = transaction(async {
         let entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
         entries::versions(&db, &entry, filters).await
     })
@@ -520,7 +526,7 @@ async fn restore_version(
     positive("expected_revision", input.expected_revision)?;
     let precondition = Precondition::Revision(input.expected_revision);
     let db = host.database()?;
-    let (entry, source) = transaction(&db, async || {
+    let (entry, source) = transaction(async {
         let mut entry = entries::show(&db, project_id(&*host, &slug).await?, id).await?;
         entry.check_content_change(precondition)?;
         let source = entries::version(&db, &mut entry, Some(input.version_id)).await?;
@@ -561,10 +567,9 @@ async fn list(
 ) -> HostResult<Response> {
     let filters = query(filters)?;
     let db = host.database()?;
-    let (data, next_cursor) = transaction(&db, async || {
-        entries::list(&db, project_id(&*host, &slug).await?, filters).await
-    })
-    .await?;
+    let (data, next_cursor) =
+        transaction(async { entries::list(&db, project_id(&*host, &slug).await?, filters).await })
+            .await?;
     Ok(json(
         StatusCode::OK,
         Page {
@@ -592,7 +597,7 @@ async fn update(
     let changes = serde_json::from_slice(&body)
         .map_err(|_| invalid("body", "Supply expected_revision and a name or parent_id."))?;
     let db = host.database()?;
-    let data = transaction(&db, async || {
+    let data = transaction(async {
         entries::update(&db, project_id(&*host, &slug).await?, entry, changes).await
     })
     .await?;
@@ -607,7 +612,7 @@ async fn file(
     let (slug, id) = entry_path(path)?;
     let ContentQuery { version } = query(args)?;
     let db = host.database()?;
-    transaction(&db, async || {
+    transaction(async {
         let mut entry = entries::show(&db, project_id(host, &slug).await?, id).await?;
         let version = entries::version(&db, &mut entry, version).await?;
         let config = Config::load(&db).await?;

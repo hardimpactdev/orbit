@@ -131,6 +131,7 @@ async fn fixture(test: impl AsyncFnOnce(Connection, Fixture)) {
             config.database.default = "primary".into();
         })
         .with_services(move |services| {
+            orbit_extension::testing::register(services);
             services.singleton(move |_| {
                 let client = client.clone();
                 async move { Ok(ClientService(client)) }

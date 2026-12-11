@@ -434,4 +434,70 @@ mod tests {
         let (settled, ()) = tokio::join!(wait, finish);
         assert_eq!(settled.unwrap().status, OperationStatus::Succeeded);
     }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn extension_transactions_trip_the_host_outside_transaction_guards(app: Application) {
+        let host = app.resolve::<dyn Host>().await;
+        assert!(host.nats().is_ok());
+
+        let refusal = orbit_extension::transaction(db_error, async {
+            assert!(crate::locks::in_transaction());
+            host.nats().map(drop)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.code, "extension.transaction_open");
+
+        // A plain `Connection::transaction` is invisible to the guard, so clippy refuses it outside tests.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "shows the untracked transaction that clippy.toml refuses"
+        )]
+        let untracked = laravel::db::default_connection()
+            .unwrap()
+            .transaction(async |_| Ok(host.nats().is_ok()))
+            .await
+            .unwrap();
+        assert!(untracked);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn extension_transactions_return_refusals_unchanged_and_roll_back(app: Application) {
+        app.resolve::<dyn Host>().await;
+        let db = laravel::db::default_connection().unwrap();
+        db.query("CREATE TABLE extension_transaction_rows (id INTEGER PRIMARY KEY)")
+            .statement()
+            .await
+            .unwrap();
+        let rows = async || {
+            db.query("SELECT count(*) FROM extension_transaction_rows")
+                .scalar::<i64>()
+                .await
+                .unwrap()
+        };
+
+        let refused = Refusal::conflict("test.refused", "Roll back.").with_details(json!({"n": 1}));
+        let result: HostResult<()> = orbit_extension::transaction(db_error, async {
+            db.query("INSERT INTO extension_transaction_rows (id) VALUES (1)")
+                .statement()
+                .await
+                .map_err(db_error)?;
+            Err(refused.clone())
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), refused);
+        assert_eq!(rows().await, Some(0));
+
+        let id = orbit_extension::transaction(db_error, async {
+            db.query("INSERT INTO extension_transaction_rows (id) VALUES (2)")
+                .statement()
+                .await
+                .map_err(db_error)?;
+            Ok(2)
+        })
+        .await
+        .unwrap();
+        assert_eq!(id, 2);
+        assert_eq!(rows().await, Some(1));
+    }
 }

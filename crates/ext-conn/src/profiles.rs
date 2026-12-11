@@ -105,7 +105,7 @@ pub(crate) async fn bind(node: &str, body: &Value) -> Result<Value> {
     };
     v.finish()?;
     let id = id.unwrap_or_default();
-    store::transaction(async || {
+    store::transaction(async {
         if store::by_id(id).await?.is_none() {
             let mut v = Validator::default();
             v.fail("profile_id", "The selected profile_id is invalid.");
@@ -135,7 +135,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value> {
     };
     v.finish()?;
     let name = name.unwrap_or_default();
-    let id = store::transaction(async || {
+    let id = store::transaction(async {
         if store::name_taken(&name).await? {
             let mut v = Validator::default();
             v.fail("name", "The name has already been taken.");
@@ -258,7 +258,7 @@ struct ProfileUpdated {
 /// font change never conflicts with a Mac's theme change, but two edits of the same section do. All or none: each
 /// written section moves to its next version, and so does the document.
 pub(crate) async fn patch(host: &dyn Host, node: &str, key: &str, body: &Value) -> Result<Value> {
-    store::transaction(async || {
+    store::transaction(async {
         let mut profile = store::find(key).await?.ok_or_else(|| not_found(key))?;
         let (changes, lookups) = changes(body)?;
         apply(host, &mut profile, node, changes, lookups, &now()).await?;

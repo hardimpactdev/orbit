@@ -403,8 +403,7 @@ async fn project_documents_version_routes_share_http_and_mcp_preconditions(app: 
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{project}");
-    let db = laravel::db::default_connection().unwrap();
-    db.transaction(async |tx| {
+    crate::db::transaction(async |tx| {
         tx.query(
             "INSERT INTO project_document_entries
                   (id, project_id, kind, name, revision, current_version_id, created_at, updated_at)

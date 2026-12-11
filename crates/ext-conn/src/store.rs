@@ -169,21 +169,8 @@ pub(crate) async fn bind(node: &str, profile_id: i64, now: &str) -> Result<()> {
 
 /// Runs `work` in one database transaction, so a check and the writes it allows cannot interleave with another
 /// request. Any error, a refusal included, rolls the writes back.
-pub(crate) async fn transaction<T>(work: impl AsyncFnOnce() -> Result<T>) -> Result<T> {
-    let mut refused = None;
-    let db = laravel::db::default_connection().map_err(|e| internal(&e))?;
-    let done = db
-        .transaction(async |_| match work().await {
-            Ok(value) => Ok(value),
-            Err(refusal) => {
-                refused = Some(refusal);
-                Err(laravel::Error::msg("rolled back"))
-            }
-        })
-        .await;
-    match (done, refused) {
-        (_, Some(refusal)) => Err(refusal),
-        (Ok(value), None) => Ok(value),
-        (Err(error), None) => Err(internal(&error)),
-    }
+pub(crate) async fn transaction<T: Send>(
+    work: impl Future<Output = Result<T>> + Send,
+) -> Result<T> {
+    orbit_extension::transaction(|error| internal(&error), work).await
 }

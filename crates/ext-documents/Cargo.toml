@@ -30,6 +30,7 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
+orbit-extension = { path = "../extension", features = ["testing"] }
 laravel-database.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 tempfile.workspace = true
