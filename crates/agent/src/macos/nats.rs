@@ -673,7 +673,7 @@ impl Orders {
         let recall = match self.journal.recall(&order.id, &order.kind) {
             Ok(recall) => recall,
             Err(err) => {
-                tracing::error!(%err, id = %order.id, "journal write failed");
+                tracing::error!(%err, id = %order.id, "journal recall failed");
                 settle_logged(&message, Verdict::Nak(RETRY_AFTER), &order.id).await;
                 return;
             }

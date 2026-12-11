@@ -30,7 +30,9 @@ use crate::{
 };
 
 const MAX_JSON: usize = 32 * 1024 * 1024;
-/// The bridge's connections: model responses stream for minutes, so only the headers have a deadline.
+/// Maximum time to read a client's JSON request body so a slow body cannot pin a connection slot.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The bridge's connections: model responses stream for minutes, so only headers and request bodies have deadlines.
 const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -113,6 +115,24 @@ fn refusal(status: StatusCode, code: &'static str) -> Response<Body> {
     )
 }
 
+async fn read_request_body<B>(body: B, timeout: Duration) -> Result<Bytes, Response<Body>>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match tokio::time::timeout(timeout, Limited::new(body, MAX_JSON).collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) => Err(refusal(StatusCode::BAD_REQUEST, "invalid_model_body")),
+        Err(_) => {
+            let mut response = refusal(StatusCode::REQUEST_TIMEOUT, "request_body_timeout");
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            Err(response)
+        }
+    }
+}
+
 fn authorization(headers: &HeaderMap) -> Option<&str> {
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         let (scheme, key) = value.to_str().ok()?.split_once(' ')?;
@@ -185,6 +205,7 @@ pub struct Forwarder {
     snapshot: watch::Receiver<Option<Snapshot>>,
     task_guards: TaskGuardClient,
     relay: Client<HttpConnector, Full<Bytes>>,
+    body_read_timeout: Duration,
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -216,6 +237,7 @@ impl Forwarder {
             snapshot,
             task_guards,
             relay,
+            body_read_timeout: BODY_READ_TIMEOUT,
         })
     }
 
@@ -260,10 +282,10 @@ impl Forwarder {
         let body = if route == Route::Models {
             Bytes::new()
         } else {
-            let Ok(collected) = Limited::new(body, MAX_JSON).collect().await else {
-                return refusal(StatusCode::BAD_REQUEST, "invalid_model_body");
-            };
-            collected.to_bytes()
+            match read_request_body(body, self.body_read_timeout).await {
+                Ok(body) => body,
+                Err(response) => return response,
+            }
         };
         let model = match route {
             Route::Models => None,
@@ -353,7 +375,105 @@ impl Forwarder {
 
 #[cfg(test)]
 mod tests {
-    use super::request_model;
+    use std::convert::Infallible;
+    use std::io;
+    use std::time::Duration;
+
+    use hyper::{Request, StatusCode, body::Incoming, service::service_fn};
+    use orbit_http1_server::Limits;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{json, read_request_body, request_model};
+
+    async fn write_all_raw(stream: &TcpStream, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            stream.writable().await.expect("writable");
+            match stream.try_write(bytes) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("write failed: {err}"),
+            }
+        }
+    }
+
+    async fn read_to_end_raw(stream: &TcpStream) -> String {
+        let mut out = Vec::new();
+        let mut buf = [0_u8; 1024];
+        loop {
+            stream.readable().await.expect("readable");
+            match stream.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("read failed: {err}"),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn slow_request_body_returns_408_and_releases_connection_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local addr");
+        let body_timeout = Duration::from_millis(200);
+        tokio::spawn(orbit_http1_server::serve(
+            listener,
+            Limits::new(1, Duration::from_secs(5)),
+            |_: &TcpStream, _: &_| Some(()),
+            move |()| {
+                service_fn(move |request: Request<Incoming>| async move {
+                    let response = match read_request_body(request.into_body(), body_timeout).await
+                    {
+                        Ok(body) => json(StatusCode::OK, body),
+                        Err(response) => response,
+                    };
+                    Ok::<_, Infallible>(response)
+                })
+            },
+            std::future::pending(),
+        ));
+
+        // Client 1 sends valid headers promising a 100-byte body and stalls mid-body.
+        let slow = TcpStream::connect(address).await.expect("connect slow");
+        write_all_raw(
+            &slow,
+            b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{\"model\":\"",
+        )
+        .await;
+
+        let response = tokio::time::timeout(Duration::from_secs(5), read_to_end_raw(&slow))
+            .await
+            .expect("slow request body did not time out");
+        assert!(
+            response.starts_with("HTTP/1.1 408 Request Timeout"),
+            "{response}"
+        );
+        assert!(
+            response.to_ascii_lowercase().contains("connection: close"),
+            "{response}"
+        );
+        assert!(
+            response.contains(r#"{"error":{"code":"request_body_timeout"}}"#),
+            "{response}"
+        );
+        drop(slow);
+
+        // Once the slow client timed out and closed, the single slot is free for the next client.
+        let fast = TcpStream::connect(address).await.expect("connect fast");
+        write_all_raw(
+            &fast,
+            b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await;
+        let fast_response = tokio::time::timeout(Duration::from_secs(5), read_to_end_raw(&fast))
+            .await
+            .expect("fast client timed out waiting for freed slot");
+        assert!(
+            fast_response.starts_with("HTTP/1.1 200 OK"),
+            "{fast_response}"
+        );
+        assert!(fast_response.ends_with("{}"), "{fast_response}");
+    }
 
     #[test]
     fn request_model_reads_the_one_model_key() {

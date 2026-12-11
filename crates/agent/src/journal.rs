@@ -157,10 +157,24 @@ impl Journal {
         is_order_id(order).then(|| self.dir.join(format!("{order}.json")))
     }
 
-    /// The stored kind and optional result of `order`.
-    pub fn get(&self, order: &str) -> Option<Entry> {
-        let text = fs::read(self.path(order)?).ok()?;
-        serde_json::from_slice(&text).ok()
+    /// The stored kind and optional result of `order`, or `Ok(None)` when no entry exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidInput`] for an invalid order id, [`std::io::ErrorKind::InvalidData`] when
+    /// the stored entry is corrupted JSON, or any other I/O error from reading the file.
+    pub fn get(&self, order: &str) -> std::io::Result<Option<Entry>> {
+        let path = self.path(order).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid order id")
+        })?;
+        let text = match fs::read(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let entry = serde_json::from_slice(&text)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        Ok(Some(entry))
     }
 
     /// What the journal knows about `order` arriving as `kind`. A result under the same kind answers it, and a result or
@@ -169,9 +183,10 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// Returns the I/O error when the interrupted answer could not be stored.
+    /// Returns an I/O error when the order id is invalid, an existing entry cannot be read or parsed, or the
+    /// interrupted answer could not be stored.
     pub fn recall(&self, order: &str, kind: &str) -> std::io::Result<Recall> {
-        let Some(stored) = self.get(order) else {
+        let Some(stored) = self.get(order)? else {
             return Ok(Recall::New);
         };
         if stored.kind != kind {
@@ -210,9 +225,9 @@ impl Journal {
     }
 
     fn write(&self, order: &str, kind: &str, result: Option<ActionResult>) -> std::io::Result<()> {
-        let path = self
-            .path(order)
-            .ok_or_else(|| std::io::Error::other("invalid order id"))?;
+        let path = self.path(order).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid order id")
+        })?;
         let entry = Entry {
             kind: kind.to_owned(),
             result,
@@ -251,11 +266,11 @@ mod tests {
     fn stores_and_reads_results_by_order_and_refuses_bad_ids() {
         let dir = std::env::temp_dir().join(format!("orbit-journal-{}", std::process::id()));
         let journal = Journal::open(&dir).unwrap();
-        assert!(journal.get("op.1").is_none());
+        assert!(journal.get("op.1").unwrap().is_none());
         let result = ActionResult::success(uuid::Uuid::nil(), json!({"n": 1}));
         journal.put("op.1", "ping", &result).unwrap();
         assert_eq!(
-            journal.get("op.1"),
+            journal.get("op.1").unwrap(),
             Some(Entry {
                 kind: "ping".into(),
                 result: Some(result)
@@ -270,7 +285,14 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(journal.get("../x").is_none());
+        assert_eq!(
+            journal.get("../x").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            journal.recall("../x", "ping").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         let mode = fs::metadata(&dir).unwrap().permissions();
         assert_eq!(
             std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
@@ -300,7 +322,10 @@ mod tests {
             Some("database.write_outcome_unknown")
         );
         // The answer is stored, so every later delivery gets the same one.
-        assert_eq!(journal.get(id).unwrap().result.as_ref(), Some(&answer));
+        assert_eq!(
+            journal.get(id).unwrap().unwrap().result.as_ref(),
+            Some(&answer)
+        );
         assert_eq!(
             journal.recall(id, action::DATABASE_WRITE).unwrap(),
             Recall::Answer(answer)
@@ -407,7 +432,7 @@ mod tests {
             .unwrap();
         assert!(ran.fresh && ran.result.ok);
         assert_eq!(
-            journal.get(&write.id).unwrap().result,
+            journal.get(&write.id).unwrap().unwrap().result,
             Some(ran.result.clone())
         );
         let recall = journal.recall(&write.id, &write.kind).unwrap();
@@ -421,5 +446,50 @@ mod tests {
             .await
             .unwrap();
         assert!(resumed.fresh && resumed.result.ok);
+    }
+
+    #[test]
+    fn corrupted_journal_entry_fails_recall_instead_of_returning_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = "op.database.write.corrupt";
+        fs::write(dir.path().join(format!("{id}.json")), b"{truncated").unwrap();
+
+        let get_err = journal.get(id).unwrap_err();
+        assert_eq!(get_err.kind(), std::io::ErrorKind::InvalidData);
+        let recall_err = journal.recall(id, action::DATABASE_WRITE).unwrap_err();
+        assert_eq!(recall_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn unreadable_journal_entry_fails_recall_instead_of_returning_new() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+
+        // A directory at the entry path causes an I/O error even when tests run as root.
+        let dir_id = "op.database.write.dir";
+        fs::create_dir(dir.path().join(format!("{dir_id}.json"))).unwrap();
+        let dir_get_err = journal.get(dir_id).unwrap_err();
+        assert_ne!(dir_get_err.kind(), std::io::ErrorKind::NotFound);
+        let dir_recall_err = journal.recall(dir_id, action::DATABASE_WRITE).unwrap_err();
+        assert_ne!(dir_recall_err.kind(), std::io::ErrorKind::NotFound);
+
+        // When not running as root, a mode-000 file also reproduces EACCES directly.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let perm_id = "op.database.write.unreadable";
+            journal.start(perm_id, action::DATABASE_WRITE).unwrap();
+            let path = dir.path().join(format!("{perm_id}.json"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let perm_get_err = journal.get(perm_id).unwrap_err();
+            assert_eq!(perm_get_err.kind(), std::io::ErrorKind::PermissionDenied);
+            let perm_recall_err = journal.recall(perm_id, action::DATABASE_WRITE).unwrap_err();
+            assert_eq!(perm_recall_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 }

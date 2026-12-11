@@ -142,11 +142,27 @@ async fn start_proxy(
     upstream_proxy: Option<UpstreamProxy>,
     dialer: Arc<dyn Dialer>,
 ) -> RunningProxy {
+    start_proxy_with_limit(
+        client_cidr,
+        upstream_proxy,
+        dialer,
+        orbit_proxy::DEFAULT_MAX_CONNECTIONS,
+    )
+    .await
+}
+
+async fn start_proxy_with_limit(
+    client_cidr: Ipv4Cidr,
+    upstream_proxy: Option<UpstreamProxy>,
+    dialer: Arc<dyn Dialer>,
+    max_connections: usize,
+) -> RunningProxy {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let addr = listener.local_addr().expect("local addr");
     let mut cfg = Config::new(addr, client_cidr);
     cfg.upstream_proxy = upstream_proxy;
     cfg.connect_timeout = Duration::from_secs(5);
+    cfg.max_connections = max_connections;
     let policies = Arc::clone(&cfg.policies);
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
@@ -564,4 +580,146 @@ async fn per_ip_domain_policy_enforces_allowlist_and_live_updates() {
     let (st, _) =
         send_http_via_proxy(proxy.addr, Method::GET, "http://blocked.example/now-ok", "").await;
     assert_eq!(st, StatusCode::OK);
+}
+
+/// Starts a TCP echo server that keeps each tunnel open until the client closes it.
+async fn start_persistent_tcp_echo() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind persistent echo");
+    let addr = listener.local_addr().expect("persistent echo addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn open_connect_tunnel(
+    proxy: SocketAddr,
+    authority: &str,
+) -> TokioIo<hyper::upgrade::Upgraded> {
+    let stream = TcpStream::connect(proxy).await.expect("connect proxy");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let req = Request::builder()
+        .method(Method::CONNECT)
+        .uri(authority)
+        .header(http::header::HOST, authority)
+        .body(Empty::<Bytes>::new())
+        .expect("build CONNECT");
+    let resp = sender.send_request(req).await.expect("send CONNECT");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "CONNECT to {authority} must succeed"
+    );
+    let upgraded = hyper::upgrade::on(resp).await.expect("upgrade");
+    TokioIo::new(upgraded)
+}
+
+#[tokio::test]
+async fn direct_and_chained_connect_tunnels_hold_their_concurrency_slot_until_closed() {
+    let http_origin = start_http_origin().await;
+    let echo_origin = start_persistent_tcp_echo().await;
+
+    let dns = HashMap::from([(
+        "tunnel.example".into(),
+        vec![SocketAddr::from((PUBLIC_IP, 80))],
+    )]);
+    let routes = HashMap::from([
+        (SocketAddr::from((PUBLIC_IP, 80)), http_origin),
+        (SocketAddr::from((PUBLIC_IP, 443)), echo_origin),
+    ]);
+
+    // 1. Direct CONNECT holds the single slot until the tunnel closes.
+    let direct_dialer = Arc::new(TestDialer::new(dns.clone(), routes.clone()));
+    let direct_proxy = start_proxy_with_limit(
+        "127.0.0.1/32".parse().expect("cidr"),
+        None,
+        direct_dialer,
+        1,
+    )
+    .await;
+
+    let mut tunnel = open_connect_tunnel(direct_proxy.addr, "tunnel.example:443").await;
+    tunnel.write_all(b"ping").await.expect("write ping");
+    let mut echoed = [0_u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut echoed))
+        .await
+        .expect("direct tunnel echo timed out")
+        .expect("read direct tunnel echo");
+    assert_eq!(&echoed, b"ping");
+
+    let direct_addr = direct_proxy.addr;
+    let blocked = tokio::spawn(async move {
+        send_http_via_proxy(direct_addr, Method::GET, "http://tunnel.example/next", "").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !blocked.is_finished(),
+        "direct CONNECT tunnel released its concurrency slot before closing"
+    );
+    drop(tunnel);
+    let (status, _) = tokio::time::timeout(Duration::from_secs(5), blocked)
+        .await
+        .expect("waiting client timed out after direct tunnel closed")
+        .expect("waiting client panicked");
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Chained CONNECT via parent proxy holds the child proxy's single slot until the tunnel closes.
+    let parent_dialer = Arc::new(TestDialer::new(dns, routes));
+    let parent = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, parent_dialer).await;
+    let upstream = UpstreamProxy::parse(&format!("http://{}", parent.addr)).expect("parent url");
+    let child = start_proxy_with_limit(
+        "127.0.0.1/32".parse().expect("cidr"),
+        Some(upstream),
+        Arc::new(ForbidDirectDialer),
+        1,
+    )
+    .await;
+
+    let mut chained_tunnel = open_connect_tunnel(child.addr, "tunnel.example:443").await;
+    chained_tunnel.write_all(b"pong").await.expect("write pong");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        chained_tunnel.read_exact(&mut echoed),
+    )
+    .await
+    .expect("chained tunnel echo timed out")
+    .expect("read chained tunnel echo");
+    assert_eq!(&echoed, b"pong");
+
+    let child_addr = child.addr;
+    let blocked_chained = tokio::spawn(async move {
+        send_http_via_proxy(child_addr, Method::GET, "http://tunnel.example/next", "").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !blocked_chained.is_finished(),
+        "chained CONNECT tunnel released its concurrency slot before closing"
+    );
+    drop(chained_tunnel);
+    let (status, _) = tokio::time::timeout(Duration::from_secs(5), blocked_chained)
+        .await
+        .expect("waiting client timed out after chained tunnel closed")
+        .expect("waiting client panicked");
+    assert_eq!(status, StatusCode::OK);
 }

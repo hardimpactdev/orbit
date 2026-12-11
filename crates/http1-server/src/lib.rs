@@ -25,7 +25,7 @@ use hyper::server::conn::http1;
 use hyper::service::HttpService;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The first wait after an `accept()` error that is not a single peer's connection error.
 pub const MIN_ACCEPT_BACKOFF: Duration = Duration::from_millis(10);
@@ -74,7 +74,8 @@ impl Limits {
         self
     }
 
-    /// Lets responses upgrade the connection.
+    /// Lets responses upgrade the connection. Use [`serve_with_slot`] and move a [`Slot`] clone into each spawned
+    /// upgrade task so upgraded tunnels keep holding their concurrency slot.
     #[must_use]
     pub const fn with_upgrades(mut self) -> Self {
         self.upgrades = true;
@@ -277,13 +278,73 @@ where
     }
 }
 
+/// One concurrency slot held for a connection's lifetime, including across an HTTP upgrade (`CONNECT` tunnel,
+/// websocket).
+///
+/// [`serve_with_slot`] keeps one handle until [`serve_connection`] returns and passes a clone to `make_service`. A
+/// service that spawns a post-upgrade tunnel moves a clone into that task so the slot stays reserved until the tunnel
+/// closes.
+pub struct Slot(Arc<OwnedSemaphorePermit>);
+
+impl Clone for Slot {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Slot").finish_non_exhaustive()
+    }
+}
+
 /// Serves `listener` until `shutdown` resolves: each connection `admit` accepts gets a slot, then a service from
 /// `make_service` on its own task. A connection `admit` refuses is closed at once and never takes a slot.
+///
+/// Servers that enable [`Limits::with_upgrades`] should use [`serve_with_slot`] so spawned upgrade tasks keep holding
+/// their connection slot after the HTTP/1 handshake ends.
 ///
 /// # Errors
 ///
 /// Returns the `accept()` error once the listener cannot accept any more connections ([`AcceptFailure::Fatal`]).
 pub async fn serve<L, P, A, M, S, B>(
+    listener: L,
+    limits: Limits,
+    admit: A,
+    mut make_service: M,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()>
+where
+    L: Accept,
+    A: FnMut(&L::Stream, &L::Addr) -> Option<P>,
+    M: FnMut(P) -> S,
+    S: HttpService<Incoming, ResBody = B> + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<Box<dyn StdError + Send + Sync>>,
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    serve_with_slot(
+        listener,
+        limits,
+        admit,
+        move |peer, _slot| make_service(peer),
+        shutdown,
+    )
+    .await
+}
+
+/// Like [`serve`], passing a cloneable [`Slot`] to `make_service` for each admitted connection.
+///
+/// The accept loop keeps one clone of the slot until [`serve_connection`] returns; services that spawn post-upgrade
+/// tasks (`CONNECT` tunnels, websockets) move a clone into those tasks so the concurrency cap stays enforced until the
+/// upgraded stream closes.
+///
+/// # Errors
+///
+/// Returns the `accept()` error once the listener cannot accept any more connections ([`AcceptFailure::Fatal`]).
+pub async fn serve_with_slot<L, P, A, M, S, B>(
     mut listener: L,
     limits: Limits,
     mut admit: A,
@@ -293,7 +354,7 @@ pub async fn serve<L, P, A, M, S, B>(
 where
     L: Accept,
     A: FnMut(&L::Stream, &L::Addr) -> Option<P>,
-    M: FnMut(P) -> S,
+    M: FnMut(P, Slot) -> S,
     S: HttpService<Incoming, ResBody = B> + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn StdError + Send + Sync>>,
@@ -342,9 +403,10 @@ where
             // The semaphore is never closed.
             return Ok(());
         };
-        let service = make_service(peer);
+        let slot = Slot(Arc::new(permit));
+        let service = make_service(peer, slot.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             if let Err(error) = serve_connection(stream, &limits, service).await {
                 tracing::debug!(%error, "HTTP/1 connection ended");
             }

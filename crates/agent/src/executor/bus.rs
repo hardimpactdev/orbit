@@ -225,7 +225,9 @@ impl Running {
             return Err("validation.failed: invalid order id".into());
         }
         let state = self.0.state.lock().expect("running orders");
-        let entry = journal.get(&call.id);
+        let entry = journal
+            .get(&call.id)
+            .map_err(|err| format!("operation.cancel_failed: could not read the journal: {err}"))?;
         if entry.as_ref().is_some_and(|entry| entry.result.is_some()) {
             return Ok(Finished);
         }
@@ -382,7 +384,7 @@ async fn handle(
         Ok(recall) => recall,
         Err(err) => {
             // Without the journal an interrupted write could run twice; leave the order unacknowledged.
-            tracing::error!(%err, id = %order.id, "journal write failed");
+            tracing::error!(%err, id = %order.id, "journal recall failed");
             return;
         }
     };
@@ -962,7 +964,7 @@ mod tests {
             rpc::CancelOrderReply::Fenced
         );
         let reopened = Journal::open(dir.path()).unwrap();
-        let entry = reopened.get("op.0").unwrap();
+        let entry = reopened.get("op.0").unwrap().unwrap();
         assert_eq!(entry.kind, action::INSTANCE_SETUP);
         assert_eq!(
             entry.result.unwrap().into_result().unwrap_err().code(),
@@ -981,7 +983,7 @@ mod tests {
             running.cancel(&journal, cancel("op.1")).unwrap(),
             rpc::CancelOrderReply::Signaled
         );
-        assert!(journal.get("op.1").unwrap().result.is_none());
+        assert!(journal.get("op.1").unwrap().unwrap().result.is_none());
         let err = cancellation::checkpoint().unwrap_err();
         assert_eq!(err.code(), rpc::CANCELLED);
         let result = ActionResult::failure(Uuid::nil(), err);
@@ -993,7 +995,11 @@ mod tests {
             running.cancel(&journal, cancel("op.1")).unwrap(),
             rpc::CancelOrderReply::Finished
         );
-        assert_eq!(journal.get("op.1").unwrap().result, Some(result));
+        assert_eq!(journal.get("op.1").unwrap().unwrap().result, Some(result));
+
+        std::fs::write(dir.path().join("op.corrupt.json"), b"{bad").unwrap();
+        let err = running.cancel(&journal, cancel("op.corrupt")).unwrap_err();
+        assert!(err.starts_with("operation.cancel_failed:"), "{err}");
     }
 
     #[test]

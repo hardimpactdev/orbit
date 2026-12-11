@@ -16,7 +16,7 @@ use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use orbit_http1_server::Limits;
+use orbit_http1_server::{Limits, Slot};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -155,14 +155,17 @@ pub async fn serve_listener(
             None
         }
     };
-    let make_service = |client_ip: IpAddr| {
+    let make_service = |client_ip: IpAddr, slot: Slot| {
         let state = Arc::clone(&state);
         service_fn(move |req: Request<Incoming>| {
             let state = Arc::clone(&state);
-            async move { Ok::<_, std::convert::Infallible>(handle_request(req, client_ip, state).await) }
+            let slot = slot.clone();
+            async move {
+                Ok::<_, std::convert::Infallible>(handle_request(req, client_ip, state, slot).await)
+            }
         })
     };
-    orbit_http1_server::serve(listener, limits, admit, make_service, shutdown).await?;
+    orbit_http1_server::serve_with_slot(listener, limits, admit, make_service, shutdown).await?;
     tracing::info!("orbit-proxy shutting down");
     Ok(())
 }
@@ -173,9 +176,10 @@ async fn handle_request(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: Arc<SharedState>,
+    slot: Slot,
 ) -> Response<ProxyBody> {
     if req.method() == Method::CONNECT {
-        handle_connect(req, client_ip, state).await
+        handle_connect(req, client_ip, state, slot).await
     } else {
         handle_http(req, client_ip, state).await
     }
@@ -185,6 +189,7 @@ async fn handle_connect(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: Arc<SharedState>,
+    slot: Slot,
 ) -> Response<ProxyBody> {
     let target = req.uri().to_string();
     let Some((host, port)) = parse_connect_authority(req.uri()) else {
@@ -228,6 +233,7 @@ async fn handle_connect(
             &authority,
             parent,
             state.connect_timeout,
+            slot,
         )
         .await;
     }
@@ -285,6 +291,7 @@ async fn handle_connect(
     let dest = dest_addr.to_string();
     let upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
+        let _slot = slot;
         let mut bytes = 0_u64;
         match upgrade.await {
             Ok(upgraded) => {
@@ -312,6 +319,7 @@ async fn handle_connect_via_parent(
     authority: &str,
     parent: &UpstreamProxy,
     connect_timeout: Duration,
+    slot: Slot,
 ) -> Response<ProxyBody> {
     let stream = match connect_parent(parent, connect_timeout).await {
         Ok(stream) => stream,
@@ -445,6 +453,7 @@ async fn handle_connect_via_parent(
     let client_upgrade = hyper::upgrade::on(req);
     let authority_owned = authority.to_owned();
     tokio::spawn(async move {
+        let _slot = slot;
         let mut bytes = 0_u64;
         match tokio::try_join!(client_upgrade, parent_upgrade) {
             Ok((downstream_up, parent_up)) => {
