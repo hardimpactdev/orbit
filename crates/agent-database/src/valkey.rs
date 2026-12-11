@@ -274,7 +274,28 @@ pub fn parse_server_version(info: &str) -> Option<String> {
     None
 }
 
-const INIT: &str = r#"
+/// `acl_pipe <socket> <commands>`: sends the bootstrap commands with `valkey-cli --pipe` and
+/// succeeds only when the client exits 0 and its summary reads `errors: 0`. A `-ERR` reply to
+/// `ACL SETUSER` or `ACL SAVE` fails it whatever the client's exit status. The client's output may
+/// echo command arguments, so it is never printed.
+macro_rules! acl_pipe {
+    () => {
+        r#"
+acl_pipe() {
+    local out line
+    out=$(valkey-cli -s "$1" --pipe < "$2" 2>&1) || return 1
+    while IFS= read -r line; do
+        [[ $line =~ ^errors:\ 0,\ replies:\ [0-9]+$ ]] && return 0
+    done <<< "$out"
+    return 1
+}
+"#
+    };
+}
+
+const INIT: &str = concat!(
+    acl_pipe!(),
+    r#"
 umask 077
 dir=/run/orbit-init
 cat > "$dir/commands"
@@ -289,12 +310,19 @@ docker-entrypoint.sh valkey-server --port 0 --unixsocket "$dir/valkey.sock" \
 server=$!
 deadline=$((SECONDS + 120))
 while ! test -S "$dir/valkey.sock"; do (( SECONDS < deadline )); kill -0 "$server"; sleep 0.25; done
-valkey-cli -s "$dir/valkey.sock" --pipe < "$dir/commands" >/dev/null 2>&1
+if ! acl_pipe "$dir/valkey.sock" "$dir/commands"; then
+    kill -TERM "$server"
+    wait "$server" || true
+    rm -f -- "$acl"
+    printf 'orbit-init-acl-failed\n' >&2
+    exit 1
+fi
 kill -TERM "$server"
 wait "$server"
 mv -f -- "$acl" /data/users.acl
 printf 'orbit-init-complete\n'
-"#;
+"#
+);
 
 fn encode(wire: &mut Vec<u8>, args: &[&str]) {
     write!(wire, "*{}\r\n", args.len()).expect("Vec write");
@@ -468,6 +496,70 @@ pub fn user_destroy(settings: &Settings<'_>, params: &Value) -> Result<Value, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `acl_pipe` against a stand-in `valkey-cli` that prints `output` and exits with `status`.
+    fn acl_pipe_with(output: &str, status: i32) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("valkey-cli");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/bash\ncat > /dev/null\nprintf '%s' '{output}'\nexit {status}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let commands = dir.path().join("commands");
+        std::fs::write(&commands, "ACL SAVE\r\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        std::process::Command::new("bash")
+            .args([
+                "-eu",
+                "-c",
+                &format!("{}acl_pipe sock \"$1\"", acl_pipe!()),
+                "bash",
+            ])
+            .arg(&commands)
+            .env("PATH", path)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn the_acl_bootstrap_fails_on_any_error_reply() {
+        let summary = "All data transferred. Waiting for the last reply...\nLast reply received from server.\n";
+        assert!(acl_pipe_with(
+            &format!("{summary}errors: 0, replies: 5\n"),
+            0
+        ));
+        // `-ERR` replies fail the bootstrap even when the client exits 0.
+        assert!(!acl_pipe_with(
+            &format!(
+                "ERR Error in ACL SETUSER modifier: Syntax error\n{summary}errors: 1, replies: 5\n"
+            ),
+            0
+        ));
+        assert!(!acl_pipe_with(
+            &format!("{summary}errors: 2, replies: 5\n"),
+            1
+        ));
+        assert!(!acl_pipe_with(
+            &format!("{summary}errors: 0, replies: 5\n"),
+            1
+        ));
+        assert!(!acl_pipe_with("Error: Connection refused\n", 0));
+        assert!(!acl_pipe_with(
+            &format!("{summary}errors: 10, replies: 5\n"),
+            0
+        ));
+        assert!(INIT.contains("if ! acl_pipe \"$dir/valkey.sock\" \"$dir/commands\"; then"));
+        assert!(!INIT.contains(">/dev/null 2>&1\nkill"));
+    }
 
     #[test]
     fn server_version_parses_valkey_and_redis_info_lines() {

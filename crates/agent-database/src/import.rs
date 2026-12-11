@@ -559,6 +559,23 @@ impl Session {
         .map(|(oid, started)| format!("{oid}:{started}"))
     }
 
+    /// Runs one dump statement. PostgreSQL gets it over the extended protocol: its Parse message
+    /// holds exactly one statement, so a literal the splitter read differently from the server can
+    /// never carry `; COMMIT; …` past the load's transaction.
+    async fn statement(&mut self, sql: &str) -> Result<(), sqlx::Error> {
+        match self {
+            Self::Pg(connection) => sqlx::query(AssertSqlSafe(sql.to_owned()))
+                .persistent(false)
+                .execute(connection)
+                .await
+                .map(drop),
+            Self::My(connection) => sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+                .execute(connection)
+                .await
+                .map(drop),
+        }
+    }
+
     async fn raw(&mut self, sql: &str) -> Result<(), sqlx::Error> {
         let stmt = sqlx::raw_sql(AssertSqlSafe(sql.to_owned()));
         match self {
@@ -650,7 +667,7 @@ async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> 
             }
             (session, Item::Statement { sql, .. }) => {
                 session
-                    .raw(&sql)
+                    .statement(&sql)
                     .await
                     .map_err(|error| sql_error(&error, line))?;
                 if let (Session::My(connection), true) =
@@ -1044,6 +1061,83 @@ mod tests {
             node: "test",
             postgres_port: 5432,
         }
+    }
+
+    fn pg_dump(text: &str) -> Dump {
+        let reader: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(text.as_bytes().to_vec()));
+        Splitter::new(
+            BufReader::new(reader),
+            Dialect::Pg,
+            PG_CAP,
+            "shop",
+            Source::Plain,
+        )
+    }
+
+    /// Loads dumps into a throwaway PostgreSQL server (see `users_on_a_real_server` in `lib.rs` for the container):
+    /// a dump whose function quietly flips `standard_conforming_strings` back on, so the splitter and the server
+    /// read a literal differently, cannot commit early or run the statements it hid in the literal.
+    #[test]
+    #[ignore = "needs a PostgreSQL container; see the doc comment"]
+    fn a_misread_literal_cannot_commit_on_a_real_server() {
+        let t = crate::pg_test::Target::from_env();
+        t.admin_exec(
+            "postgres",
+            "DROP DATABASE IF EXISTS import_breakout WITH (FORCE)",
+        );
+        t.admin_exec("postgres", "CREATE DATABASE import_breakout");
+        let options = t.admin().pg_options("import_breakout", None);
+        let dump = "SET standard_conforming_strings = off;\n\
+             CREATE TABLE kept (id int);\n\
+             CREATE FUNCTION public.flip() RETURNS text LANGUAGE sql AS \
+             $$ SELECT pg_catalog.set_config('standard_' || 'conforming_strings', 'on', false) $$;\n\
+             SELECT public.flip();\n\
+             SELECT 'a\\'; COMMIT; CREATE TABLE escaped (id int); -- '\n;\n";
+        let good = "SET standard_conforming_strings = on;\n\
+             SELECT pg_catalog.set_config('search_path', '', false);\n\
+             CREATE TABLE public.items (id int, note text);\n\
+             COPY public.items (id, note) FROM stdin;\n1\tsemi;colon\n\\.\n\
+             INSERT INTO public.items VALUES (2, 'it''s');\n";
+        let (breakout, loaded, left) = session::block_on(async {
+            let connection = sqlx::ConnectOptions::connect(&options).await.expect("connect");
+            let mut session = Session::Pg(connection);
+            session.raw("BEGIN").await.expect("begin");
+            let breakout = load_items(&mut session, &mut pg_dump(dump)).await.err().map(|stop| stop.message());
+            session.raw("ROLLBACK").await.expect("rollback");
+            // The real `pg_dump` 18 fixture loads statement by statement over the extended protocol.
+            session.raw("BEGIN").await.expect("begin");
+            let fixture = std::str::from_utf8(include_bytes!("testdata/pg18.sql")).expect("UTF-8");
+            let fixture = load_items(&mut session, &mut pg_dump(fixture)).await.err().map(|stop| stop.message());
+            session.raw("ROLLBACK").await.expect("rollback");
+            assert_eq!(fixture, None, "the pg_dump fixture loads");
+            session.raw("BEGIN").await.expect("begin");
+            let loaded = load_items(&mut session, &mut pg_dump(good)).await.err().map(|stop| stop.message());
+            session.raw("COMMIT").await.expect("commit");
+            let Session::Pg(connection) = &mut session else {
+                unreachable!()
+            };
+            let left: Vec<String> = sqlx::query_scalar(
+                "SELECT c.relname::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1",
+            )
+            .fetch_all(connection)
+            .await
+            .expect("tables");
+            session.close().await;
+            (breakout, loaded, left)
+        })
+        .expect("runtime");
+        t.admin_exec(
+            "postgres",
+            "DROP DATABASE IF EXISTS import_breakout WITH (FORCE)",
+        );
+        assert_eq!(breakout.as_deref(), Some("ERROR 42601 at line 5"));
+        assert_eq!(loaded, None);
+        assert_eq!(
+            left,
+            ["items"],
+            "nothing from the refused dump was committed"
+        );
     }
 
     #[test]

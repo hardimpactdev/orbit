@@ -11,6 +11,22 @@ use crate::server::Driver;
 
 const MAX_TEST_CLEAN_DATABASES: usize = 33;
 
+/// The schemas a test database's owner created besides `public`, for `$1` the owner's role OID.
+/// PostgreSQL's own namespaces (`pg_catalog`, `information_schema`, `pg_toast*`, `pg_temp_*`) and
+/// anything from initdb (OID below 16384) never count; `LIKE` escapes `_`, so `pgtap` and
+/// `pg_custom` do.
+const PG_OWNER_SCHEMAS: &str = "FROM pg_catalog.pg_namespace \
+     WHERE nspowner::bigint = $1 \
+       AND oid::bigint >= 16384 \
+       AND nspname NOT IN ('public', 'pg_catalog', 'information_schema') \
+       AND nspname NOT LIKE 'pg\\_toast%' ESCAPE '\\' \
+       AND nspname NOT LIKE 'pg\\_temp\\_%' ESCAPE '\\'";
+
+/// A PostgreSQL identifier in double quotes, any name the catalog holds.
+fn pg_quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 pub(super) async fn pg_prove_login(
     admin: &session::Admin,
     database: &str,
@@ -217,24 +233,19 @@ async fn clean_pg_async(
     for db in databases {
         let mut inside = admin.pg_connect(db, Some(ADMIN_TIMEOUT)).await?;
         let reset = async {
-            let extra_schemas: Vec<String> = sqlx::query_scalar(
-                "SELECT nspname::text FROM pg_catalog.pg_namespace \
-                 WHERE nspowner::bigint = $1 \
-                   AND nspname NOT IN ('public', 'pg_catalog', 'information_schema') \
-                   AND nspname NOT LIKE 'pg_%'",
-            )
+            let extra_schemas: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT nspname::text {PG_OWNER_SCHEMAS} ORDER BY 1"
+            )))
             .bind(role_oid)
             .fetch_all(&mut inside)
             .await
             .map_err(|_| "database.query_failed: failed to list test schemas".to_owned())?;
             for schema in extra_schemas {
-                if valid_name_max(&schema, 63) {
-                    pg_exec(
-                        &mut inside,
-                        format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
-                    )
-                    .await?;
-                }
+                pg_exec(
+                    &mut inside,
+                    format!("DROP SCHEMA IF EXISTS {} CASCADE", pg_quote(&schema)),
+                )
+                .await?;
             }
             pg_exec(
                 &mut inside,
@@ -246,17 +257,19 @@ async fn clean_pg_async(
                 ),
             )
             .await?;
-            let remaining: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'",
-            )
+            let remaining: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT (SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'), \
+                        (SELECT count(*) {PG_OWNER_SCHEMAS})"
+            )))
+            .bind(role_oid)
             .fetch_one(&mut inside)
             .await
             .map_err(|_| {
                 "database.query_failed: failed to verify clean test database".to_owned()
             })?;
-            if remaining != 0 {
+            if remaining != (0, 0) {
                 return Err(format!(
-                    "database.test_clean_incomplete: test database {db} still contains tables"
+                    "database.test_clean_incomplete: test database {db} still contains tables or schemas"
                 ));
             }
             Ok::<_, String>(())
@@ -329,6 +342,80 @@ pub fn test_clean(settings: &Settings<'_>, params: &Value) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_schema_names_are_quoted_not_skipped() {
+        assert_eq!(pg_quote("pgtap"), "\"pgtap\"");
+        assert_eq!(pg_quote("pg_custom"), "\"pg_custom\"");
+        assert_eq!(pg_quote("tenant-42"), "\"tenant-42\"");
+        assert_eq!(pg_quote("a\"b"), "\"a\"\"b\"");
+        assert_eq!(
+            pg_quote("x\"; DROP DATABASE y; --"),
+            "\"x\"\"; DROP DATABASE y; --\""
+        );
+        // `_` is escaped in every LIKE, so only PostgreSQL's own `pg_toast*` and `pg_temp_*` are skipped.
+        assert!(!PG_OWNER_SCHEMAS.contains("'pg_%'"));
+        assert!(PG_OWNER_SCHEMAS.contains(r"NOT LIKE 'pg\_toast%' ESCAPE '\'"));
+        assert!(PG_OWNER_SCHEMAS.contains(r"NOT LIKE 'pg\_temp\_%' ESCAPE '\'"));
+    }
+
+    /// Resets a test database on a throwaway PostgreSQL server (see `users_on_a_real_server` in `lib.rs` for the
+    /// container): every schema the owner created goes, `pgtap`, `pg_custom` and quoted names included.
+    #[test]
+    #[ignore = "needs a PostgreSQL container; see the doc comment"]
+    fn test_clean_drops_every_owner_schema_on_a_real_server() {
+        let t = crate::pg_test::Target::from_env();
+        t.admin_exec(
+            "postgres",
+            "DROP DATABASE IF EXISTS pool_test_1 WITH (FORCE)",
+        );
+        t.admin_exec("postgres", "DROP ROLE IF EXISTS pool_owner");
+        t.admin_exec(
+            "postgres",
+            "CREATE ROLE pool_owner LOGIN PASSWORD 'pool-pw'",
+        );
+        t.admin_exec("postgres", "CREATE DATABASE pool_test_1 OWNER pool_owner");
+        t.admin_exec(
+            "pool_test_1",
+            "CREATE SCHEMA pgtap AUTHORIZATION pool_owner;
+             CREATE SCHEMA \"tenant-42\" AUTHORIZATION pool_owner;
+             CREATE SCHEMA \"a\"\"b\" AUTHORIZATION pool_owner;
+             SET allow_system_table_mods = on;
+             CREATE SCHEMA pg_custom AUTHORIZATION pool_owner;
+             RESET allow_system_table_mods;
+             CREATE SCHEMA kept_by_admin;
+             CREATE TABLE public.items (id int);
+             CREATE TABLE pgtap.plan (id int);
+             CREATE TABLE \"tenant-42\".rows (id int);
+             CREATE TABLE \"a\"\"b\".rows (id int);
+             CREATE TABLE pg_custom.rows (id int);",
+        );
+        let admin = t.admin();
+        session::block_on(clean_pg_async(&admin, "pool_owner", &["pool_test_1"]))
+            .unwrap()
+            .unwrap();
+        let options = admin.pg_options("pool_test_1", None);
+        let schemas: Vec<String> = session::block_on(async {
+            let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
+            let rows = sqlx::query_scalar(
+                "SELECT nspname::text FROM pg_catalog.pg_namespace \
+                 WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND nspname NOT LIKE 'pg\\_to%' \
+                 ORDER BY 1",
+            )
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let _ = conn.close().await;
+            rows
+        })
+        .unwrap();
+        t.admin_exec(
+            "postgres",
+            "DROP DATABASE IF EXISTS pool_test_1 WITH (FORCE)",
+        );
+        t.admin_exec("postgres", "DROP ROLE IF EXISTS pool_owner");
+        assert_eq!(schemas, ["kept_by_admin", "public"]);
+    }
 
     #[test]
     fn test_clean_never_accepts_primary_or_system_databases() {

@@ -8,11 +8,15 @@
 //!   backslash escapes), `"…"`, `$tag$…$tag$`, `--` comments and nested `/* */`. `COPY … FROM stdin;` switches to copy
 //!   data until a line `\.`. A backslash outside a literal is a psql meta-command: only the header `\restrict <key>`
 //!   and its matching `\unrestrict <key>` (`pg_dump` 17.6 and later) are dropped; any other refuses the dump.
-//!   Transaction control refuses too: the load is one transaction.
+//!   Transaction control refuses too: the load is one transaction. `SET`/`RESET standard_conforming_strings` is read
+//!   in every spelling PostgreSQL accepts; any other statement that names the setting (`set_config(…)`, a function
+//!   body) refuses the dump. The loader sends each statement over the extended protocol, so a literal read
+//!   differently by the server still cannot run a second statement.
 //! - **MySQL** (mysql client rules): `'…'` and `"…"` with backslash escapes unless the session's `sql_mode` has
 //!   `NO_BACKSLASH_ESCAPES`, `` `…` ``, `#` and `-- ` comments, `/* */` (kept, so `/*!…*/` reaches the server) and the
 //!   client's `DELIMITER` line. A backslash outside a literal is a client command and refuses the dump, as do the
-//!   client's command words and a `USE` of another database.
+//!   client's command words and a `USE` of another database, also inside `/*!…*/`. A delimiter inside `/*!…*/`
+//!   refuses the dump.
 //!
 //! Text goes to sqlx as UTF-8. A MySQL `_binary '…'` literal with bytes that are not UTF-8 is rewritten as
 //! `_binary X'…'`, the same bytes in hex; any other text that is not UTF-8 refuses the dump. Copy data is sent as bytes.
@@ -138,6 +142,8 @@ pub(crate) struct Splitter<R> {
     escapes: Escapes,
     restrict: Restrict,
     copying: bool,
+    /// MySQL: the open block comment is `/*!…*/`, which the server runs as code.
+    executable: bool,
 }
 
 const COPY_CHUNK: usize = 1024 * 1024;
@@ -211,6 +217,7 @@ impl<R: BufRead> Splitter<R> {
             },
             restrict: Restrict::Header,
             copying: false,
+            executable: false,
         }
     }
 
@@ -453,6 +460,8 @@ impl<R: BufRead> Splitter<R> {
                 {
                     self.code = true;
                 }
+                self.executable =
+                    self.dialect == Dialect::My && self.line.get(self.pos + 2) == Some(&b'!');
                 self.state = State::Block(1);
                 if self.code {
                     self.take(2)?;
@@ -564,6 +573,11 @@ impl<R: BufRead> Splitter<R> {
 
     /// A comment before any code is dropped; one inside a statement (or MySQL's `/*!…*/`) is kept.
     fn block(&mut self, depth: u32) -> Result<(), Refusal> {
+        // The mysql client ends a statement at a delimiter inside `/*!…*/`; the server would run
+        // the rest as another statement, so a dump that relies on either reading is refused.
+        if self.executable && self.line[self.pos..].starts_with(&self.delimiter) {
+            return Err(self.refuse_here("delimiter in comment"));
+        }
         let byte = self.line[self.pos];
         let next = self.line.get(self.pos + 1).copied();
         let (taken, state) = if byte == b'*' && next == Some(b'/') {
@@ -664,7 +678,7 @@ impl<R: BufRead> Splitter<R> {
             // The header ended without a `\restrict` line; a later one is not a header line.
             self.restrict = Restrict::Closed;
         }
-        let words = leading_words(&sql, 2);
+        let words = leading_words(&sql, 2, Dialect::Pg);
         let first = words.first().map(String::as_str).unwrap_or_default();
         if PG_TRANSACTION.contains(&first)
             || (first == "PREPARE" && words.get(1).is_some_and(|w| w == "TRANSACTION"))
@@ -680,13 +694,14 @@ impl<R: BufRead> Splitter<R> {
             {
                 return Err(self.refuse("client encoding"));
             }
-            if upper.contains("STANDARD_CONFORMING_STRINGS") {
-                if upper.contains("OFF") || upper.contains("FALSE") {
-                    self.escapes = Escapes::Backslash;
-                } else if upper.contains(" ON") || upper.contains("TRUE") || first == "RESET" {
-                    self.escapes = Escapes::Plain;
-                }
+            match pg_conforming(&sql) {
+                Conforming::Unchanged => {}
+                Conforming::Set(escapes) => self.escapes = escapes,
+                Conforming::Unknown => return Err(self.refuse("standard conforming strings")),
             }
+        } else if upper_contains(&sql, "STANDARD_CONFORMING_STRINGS") {
+            // `set_config(…)`, a function body or any other route the splitter cannot follow.
+            return Err(self.refuse("standard conforming strings"));
         }
         if first == "COPY" {
             if !copy_from_stdin(&sql) {
@@ -699,12 +714,13 @@ impl<R: BufRead> Splitter<R> {
     }
 
     fn my_item(&self, sql: String, line: u64) -> Result<Item, Refusal> {
-        let words = leading_words(&sql, 1);
+        let body = statement_body(&sql, Dialect::My);
+        let words = leading_words(&body, 1, Dialect::My);
         let first = words.first().map(String::as_str).unwrap_or_default();
         if MYSQL_COMMANDS.contains(&first.to_ascii_lowercase().as_str()) {
             return Err(self.refuse("client command"));
         }
-        if first == "USE" && use_target(&sql).as_deref() != Some(self.database.as_str()) {
+        if first == "USE" && use_target(&body).as_deref() != Some(self.database.as_str()) {
             return Err(self.refuse("other database"));
         }
         Ok(Item::Statement { sql, line })
@@ -781,29 +797,154 @@ fn binary_prefix(statement: &[u8]) -> bool {
         && (head.len() == 7 || !ident(head[head.len() - 8]))
 }
 
-/// The first `count` words of a statement in upper case, after comments.
-fn leading_words(sql: &str, count: usize) -> Vec<String> {
-    let mut rest = sql.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix("--").or_else(|| rest.strip_prefix('#')) {
-            rest = after
-                .split_once('\n')
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else if rest.starts_with("/*") && !rest.starts_with("/*!") && !rest.starts_with("/*+") {
-            rest = rest
-                .split_once("*/")
-                .map_or("", |(_, tail)| tail)
-                .trim_start();
-        } else {
-            break;
-        }
-    }
-    rest.split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+/// The first `count` words of a statement in upper case, after its leading comments.
+fn leading_words(sql: &str, count: usize, dialect: Dialect) -> Vec<String> {
+    statement_body(sql, dialect)
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
         .filter(|word| !word.is_empty())
         .take(count)
         .map(str::to_ascii_uppercase)
         .collect()
+}
+
+/// The statement as the server reads its start: leading comments dropped (nested on PostgreSQL)
+/// and, on MySQL, executable comments `/*!` and `/*!<version>` unwrapped, their `*/` read as a
+/// space. `/*!50000 USE other */` is `USE other`.
+fn statement_body(sql: &str, dialect: Dialect) -> String {
+    let mut rest = sql.trim_start();
+    let mut unwrapped = false;
+    loop {
+        let line_comment = rest.strip_prefix("--").or_else(|| {
+            (dialect == Dialect::My)
+                .then(|| rest.strip_prefix('#'))
+                .flatten()
+        });
+        if let Some(after) = line_comment {
+            rest = after
+                .split_once('\n')
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+        } else if let Some(after) = rest.strip_prefix("/*!").filter(|_| dialect == Dialect::My) {
+            rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+            unwrapped = true;
+        } else if rest.starts_with("/*") {
+            rest = skip_block(rest, dialect).trim_start();
+        } else {
+            break;
+        }
+    }
+    if unwrapped {
+        rest.replace("*/", " ")
+    } else {
+        rest.to_owned()
+    }
+}
+
+/// The text after the block comment `text` starts with; PostgreSQL nests them.
+fn skip_block(text: &str, dialect: Dialect) -> &str {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') if depth == 0 || dialect == Dialect::Pg => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return &text[i..];
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    ""
+}
+
+/// What a PostgreSQL `SET` or `RESET` does to `standard_conforming_strings`.
+#[derive(Debug, PartialEq, Eq)]
+enum Conforming {
+    /// The statement sets something else.
+    Unchanged,
+    /// The setting's new value, as literal escapes.
+    Set(Escapes),
+    /// The statement names the setting with a value the splitter cannot read.
+    Unknown,
+}
+
+fn upper_contains(sql: &str, word: &str) -> bool {
+    sql.to_ascii_uppercase().contains(word)
+}
+
+/// Reads `SET [SESSION | LOCAL] standard_conforming_strings { TO | = } <value>`, `RESET
+/// standard_conforming_strings` and `RESET ALL` as PostgreSQL does. Any other `SET` or `RESET`
+/// that names the setting is [`Conforming::Unknown`].
+fn pg_conforming(sql: &str) -> Conforming {
+    let body = statement_body(sql, Dialect::Pg).replace('=', " = ");
+    let words: Vec<&str> = body.split_ascii_whitespace().collect();
+    let names = |word: &str| unquote(word).eq_ignore_ascii_case("standard_conforming_strings");
+    let mentions = upper_contains(sql, "STANDARD_CONFORMING_STRINGS");
+    let Some(first) = words.first() else {
+        return Conforming::Unchanged;
+    };
+    let mut rest = &words[1..];
+    if first.eq_ignore_ascii_case("RESET") {
+        return match rest {
+            [all] if all.eq_ignore_ascii_case("ALL") => Conforming::Set(Escapes::Plain),
+            [name] if names(name) => Conforming::Set(Escapes::Plain),
+            _ if mentions => Conforming::Unknown,
+            _ => Conforming::Unchanged,
+        };
+    }
+    if let [scope, tail @ ..] = rest
+        && (scope.eq_ignore_ascii_case("SESSION") || scope.eq_ignore_ascii_case("LOCAL"))
+    {
+        rest = tail;
+    }
+    match rest {
+        [name, ..] if !names(name) && !mentions => Conforming::Unchanged,
+        [name, to, value] if names(name) && (to.eq_ignore_ascii_case("TO") || *to == "=") => {
+            if value.eq_ignore_ascii_case("DEFAULT") {
+                return Conforming::Set(Escapes::Plain);
+            }
+            match pg_bool(unquote(value)) {
+                Some(true) => Conforming::Set(Escapes::Plain),
+                Some(false) => Conforming::Set(Escapes::Backslash),
+                None => Conforming::Unknown,
+            }
+        }
+        _ => Conforming::Unknown,
+    }
+}
+
+/// A value without one pair of surrounding single or double quotes.
+fn unquote(word: &str) -> &str {
+    for quote in ['\'', '"'] {
+        if let Some(inner) = word
+            .strip_prefix(quote)
+            .and_then(|tail| tail.strip_suffix(quote))
+        {
+            return inner;
+        }
+    }
+    word
+}
+
+/// PostgreSQL's boolean spellings (`parse_bool`): `on`, `off`, `1`, `0` and any prefix of `true`,
+/// `false`, `yes` or `no`, in any case. `o` alone is ambiguous and reads as nothing.
+fn pg_bool(value: &str) -> Option<bool> {
+    let value = value.to_ascii_lowercase();
+    let prefix = |word: &str| !value.is_empty() && word.starts_with(value.as_str());
+    match value.as_str() {
+        "1" | "on" => Some(true),
+        "0" | "of" | "off" => Some(false),
+        _ if prefix("true") || prefix("yes") => Some(true),
+        _ if prefix("false") || prefix("no") => Some(false),
+        _ => None,
+    }
 }
 
 /// `COPY … FROM stdin` with nothing after `stdin` but options in parentheses or `WITH …`.
