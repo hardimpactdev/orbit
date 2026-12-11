@@ -142,7 +142,7 @@ mod tests {
         )));
         assert!(steps.iter().any(|step| matches!(
             step,
-            Step::Script { name, .. } if name == "varnish-disable-stock"
+            Step::Script { name, .. } if *name == "varnish-disable-stock"
         )));
         assert!(steps.iter().any(|step| matches!(
             step,
@@ -167,7 +167,7 @@ mod tests {
         let steps = install(&s);
         assert!(!steps.iter().any(|step| matches!(
             step,
-            Step::Script { name, .. } if name == "varnish-disable-stock"
+            Step::Script { name, .. } if *name == "varnish-disable-stock"
         )));
         assert!(steps.iter().any(|step| matches!(
             step,
