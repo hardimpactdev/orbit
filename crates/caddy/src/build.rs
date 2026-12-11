@@ -372,35 +372,17 @@ fn metrics_server(state: &State, listener: MetricsListener) -> Server {
         path(
             format!("/frankenphp/{id}"),
             vec![
-                        Handler::Rewrite {
-                            uri: "/metrics".into(),
-                        },
-                        if site.edge_cache.is_some() {
-                request
-                    .set
-                    .insert("X-Forwarded-Host".into(), vec![site.domain.clone()]);
-                request
-                    .set
-                    .insert("X-Forwarded-Proto".into(), vec!["https".into()]);
-                request.delete.extend(
-                    [
-                        "X-Orbit-Cache-Host",
-                        orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER,
-                        orbit_proto::ingress::EDGE_CACHE_SITE_HEADER,
-                        orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER,
-                    ]
-                    .into_iter()
-                    .map(str::to_owned),
-                );
-            }
-            Handler::ReverseProxy(Box::new(ReverseProxy {
-                            upstreams: vec![Upstream {
-                                dial: format!("{ip}:{port}"),
-                            }],
-                            transport: Some(transport(false, false)),
-                            ..ReverseProxy::default()
-                        })),
-                    ],
+                Handler::Rewrite {
+                    uri: "/metrics".into(),
+                },
+                Handler::ReverseProxy(Box::new(ReverseProxy {
+                    upstreams: vec![Upstream {
+                        dial: format!("{ip}:{port}"),
+                    }],
+                    transport: Some(transport(false, false)),
+                    ..ReverseProxy::default()
+                })),
+            ],
         )
     }));
     routes.push(Route {
@@ -723,24 +705,6 @@ fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
     let dial = Dial::http(auth.gateway.to_string());
     let mut transport = transport(dial.tls, false);
     transport.response_header_timeout = Some(3_000_000_000);
-    if site.edge_cache.is_some() {
-        request
-            .set
-            .insert("X-Forwarded-Host".into(), vec![site.domain.clone()]);
-        request
-            .set
-            .insert("X-Forwarded-Proto".into(), vec!["https".into()]);
-        request.delete.extend(
-            [
-                "X-Orbit-Cache-Host",
-                orbit_proto::ingress::EDGE_CACHE_INTERNAL_PURGE_HEADER,
-                orbit_proto::ingress::EDGE_CACHE_SITE_HEADER,
-                orbit_proto::ingress::EDGE_CACHE_PURGE_TOKEN_HEADER,
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-    }
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream { dial: dial.address }],
         transport: Some(transport),

@@ -6,6 +6,9 @@
 command: route:update
 commands:
   - route:target:set
+  - route:cache:purge
+  - route:cache:token
+  - route:cache:token:rotate
 chart: route/update
 target: app-dev
 sources: [gateway]
@@ -27,6 +30,19 @@ cases:
           method: PUT
           path: routes/999999/target
           body: {instance_id: 1}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: routes/999999/cache/purge
+          body: {soft: true}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: routes/999999/cache/token
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: routes/999999/cache/token/rotate
           expect: {status: 404, code: not_found, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
