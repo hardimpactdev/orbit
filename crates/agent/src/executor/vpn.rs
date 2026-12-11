@@ -8,10 +8,11 @@ use std::{
 
 use orbit_agent_vpn::{
     Host, HubInput, PeerInput, converge_hub, converge_peer, host, parse_peer, remove_hub,
+    wireguard_down, wireguard_up,
 };
 use serde_json::{Value, json};
 
-use super::{Context, firewall, role, roles};
+use super::{Context, firewall, role};
 
 fn has_vpn_role(ctx: &Context) -> bool {
     Path::new(&format!("{}/vpn", ctx.roles.role_marks())).exists()
@@ -25,10 +26,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !has_vpn_role(ctx) {
         return Err("vpn.role_missing: add the vpn role first".into());
     }
-    let host = host(ctx.roles.wireguard_interface())?;
-    if host.is_system() {
-        roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
-    }
+    let host = host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?;
     let wireguard = converge_hub(&host, &input, |ports| {
         firewall::sync(&ctx.roles, Some(ports))
     })?;
@@ -44,33 +42,60 @@ pub fn node_converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             "wireguard.node_is_hub: the vpn node's interface is the hub (vpn.converge)".into(),
         );
     }
-    apply_peer(&host(ctx.roles.wireguard_interface())?, &input, params)
+    let host = host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?;
+    apply_peer(&host, &input, params)
 }
 
 fn apply_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<Value, String> {
-    if host.is_system() {
-        roles::run(&[roles::Step::Packages(vec!["wireguard-tools".into()])])?;
-    }
     converge_peer(host, input, params)
+}
+
+fn prefix() -> String {
+    std::env::var("ORBIT_NAME_PREFIX")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| orbit_proto::DEFAULT_NAME_PREFIX.into())
+}
+
+/// The interface of `[--interface <name>]`, or the configured one.
+fn interface(args: &[OsString], usage: &str) -> Result<String, String> {
+    match args {
+        [] => Ok(std::env::var("ORBIT_WIREGUARD_INTERFACE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(prefix)),
+        [flag, iface] if flag == "--interface" => Ok(iface
+            .to_str()
+            .ok_or("WireGuard interface name must be UTF-8")?
+            .to_owned()),
+        _ => Err(format!("usage: orbit-agent {usage} [--interface <name>]")),
+    }
 }
 
 /// Configures a peer before the agent can reach NATS.
 pub fn wireguard_bootstrap(args: &[OsString]) -> Result<(), String> {
-    let iface = match args {
-        [] => std::env::var("ORBIT_WIREGUARD_INTERFACE")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| std::env::var("ORBIT_NAME_PREFIX").ok())
-            .unwrap_or_else(|| orbit_proto::DEFAULT_NAME_PREFIX.into()),
-        [flag, iface] if flag == "--interface" => iface
-            .to_str()
-            .ok_or("WireGuard interface name must be UTF-8")?
-            .to_owned(),
-        _ => return Err("usage: orbit-agent wireguard-bootstrap [--interface <name>]".into()),
-    };
+    let iface = interface(args, "wireguard-bootstrap")?;
     wireguard_bootstrap_with(io::stdin().lock(), io::stdout().lock(), |input, params| {
-        apply_peer(&host(&iface)?, input, params)
+        apply_peer(&host(&iface, &prefix())?, input, params)
     })
+}
+
+/// `orbit-agent wireguard-up`, run by `orbit-vpn@<interface>.service` at boot: applies the stored interface, key and
+/// split DNS to the kernel in place.
+pub fn wireguard_up_command(args: &[OsString]) -> Result<(), String> {
+    let host = host(&interface(args, "wireguard-up")?, &prefix())?;
+    let out = wireguard_up(&host)?;
+    tracing::info!(result = %out, "WireGuard interface up");
+    Ok(())
+}
+
+/// `orbit-agent wireguard-down`, run when `orbit-vpn@<interface>.service` stops: reverts the split DNS and deletes the
+/// interface.
+pub fn wireguard_down_command(args: &[OsString]) -> Result<(), String> {
+    let host = host(&interface(args, "wireguard-down")?, &prefix())?;
+    let out = wireguard_down(&host)?;
+    tracing::info!(result = %out, "WireGuard interface down");
+    Ok(())
 }
 
 fn wireguard_bootstrap_with(
@@ -88,7 +113,11 @@ fn wireguard_bootstrap_with(
 
 /// Stops the hub after the `vpn` role has been removed.
 pub fn role_removed(ctx: &Context, purge: bool) -> Result<Value, String> {
-    remove_hub(&host(ctx.roles.wireguard_interface())?, &ctx.dns, purge)
+    remove_hub(
+        &host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?,
+        &ctx.dns,
+        purge,
+    )
 }
 
 #[cfg(test)]
@@ -122,7 +151,7 @@ mod tests {
         let line = std::str::from_utf8(&output).unwrap();
         assert_eq!(line.lines().count(), 1);
         let reply: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(reply["public_key"], fixture::PUBLIC);
+        assert_eq!(reply["public_key"], fixture::public());
         assert!(fixture.host.config().is_file());
     }
 
@@ -130,7 +159,7 @@ mod tests {
     fn vpn_converge_changes_the_listener_and_firewall_without_a_rule_mutation() {
         let fixture = fixture::Fixture::new("orbit");
         let dir = tempfile::tempdir().unwrap();
-        let mut roles = roles::tests::settings("orbit");
+        let mut roles = super::super::roles::tests::settings("orbit");
         roles.state = dir.path().to_str().unwrap().into();
         let kernel = TestKernel::with_wireguard_config(fixture.host.config());
         kernel.restore(&roles, || Ok(PolicyMode::Enforce)).unwrap();

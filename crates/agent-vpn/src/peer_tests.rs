@@ -1,12 +1,12 @@
-//! A node's own tunnel and split DNS against the sandbox of [`super::super::fixture`]. Port of the old
-//! `wireguard_peer_tests.rs` and `peer_dns_tests.rs` cases that apply to a converge (keys made once and kept, no key on
-//! a command line, routing domains never expand, the uplink check, the marker), plus the restore of a lost config.
+//! A node's own tunnel and split DNS against the sandbox of [`super::super::fixture`]: keys made once and kept, no key
+//! on a command line, routing domains set by the agent itself, the uplink check, the marker, the restore of a lost
+//! config, the move off `wg-quick@`, and the boot unit's `wireguard-up` and `wireguard-down`.
 
-use super::super::fixture::{Fixture, OTHER_PRIVATE, OTHER_PUBLIC, PUBLIC};
+use super::super::fixture::{Fixture, OTHER_PRIVATE, PRIVATE, RESOLVED, other_public, public};
 use super::super::peer_dns::{Check, usable_uplink};
 use super::*;
 
-const HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH=";
+const HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
 
 fn input(dns: bool) -> Input {
     serde_json::from_value(json!({
@@ -26,17 +26,39 @@ fn apply(host: &Host, input: &Input) -> Result<Value, String> {
 #[test]
 fn refuses_an_address_owned_by_another_interface_before_creating_a_key() {
     let f = Fixture::new("orbit-omega");
-    f.write(
-        "state/other-addresses",
-        "3: orbit    inet 10.6.0.4/24 scope global orbit\n3: orbit    inet 10.6.0.5/32 scope global secondary orbit\n",
-    );
+    f.kernel
+        .add_link("orbit", Some("wireguard"), &["10.6.0.4/24", "10.6.0.5/32"]);
     assert_eq!(
         apply(&f.host, &input(true)).unwrap_err(),
         "wireguard.address_in_use: 10.6.0.5 is already assigned to orbit"
     );
     assert!(!f.host.key().exists());
     assert!(!f.host.config().exists());
-    assert!(!f.exists("state/active"));
+    assert!(!f.kernel.exists("orbit-omega"));
+}
+
+#[test]
+fn makes_the_tunnel_on_the_kernel_interface() {
+    let f = Fixture::new("orbit");
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(out["started"], true);
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+    assert_eq!(
+        f.live_peers(),
+        vec![(HUB.to_owned(), "10.6.0.0/24".to_owned())]
+    );
+    assert_eq!(
+        f.kernel.endpoint_of("orbit", HUB),
+        Some(format!("{RESOLVED}:51820").parse().unwrap())
+    );
+    assert_eq!(
+        f.kernel.listen_port("orbit"),
+        Some(0),
+        "a peer keeps a random port"
+    );
+    assert!(f.kernel.is_up("orbit"));
+    assert!(f.kernel.routes_of("orbit").is_empty());
+    assert!(f.unit_enabled("orbit-vpn@orbit.service"));
 }
 
 #[test]
@@ -51,10 +73,16 @@ fn reports_the_applied_input_until_the_peer_drifts() {
         observe(&f.host),
         Some(WireGuardPeerState {
             input_digest: digest,
-            public_key: PUBLIC.to_owned(),
+            public_key: public(),
         })
     );
     f.write("state/resolver/domain", "~orbit\n");
+    assert!(observe(&f.host).is_none());
+    apply(&f.host, &input).unwrap();
+    assert!(observe(&f.host).is_some());
+
+    // A re-enabled legacy unit is drift too.
+    f.unit("wg-quick@orbit.service", true, false);
     assert!(observe(&f.host).is_none());
 }
 
@@ -62,34 +90,33 @@ fn reports_the_applied_input_until_the_peer_drifts() {
 fn a_new_node_makes_its_key_once_and_reports_only_the_public_key() {
     let f = Fixture::new("orbit");
     let out = apply(&f.host, &input(true)).unwrap();
-    assert_eq!(out["public_key"], PUBLIC);
+    assert_eq!(out["public_key"], public());
     assert_eq!(out["key_created"], true);
     assert!(
-        !out.to_string().contains("BBBB"),
+        !out.to_string().contains(PRIVATE),
         "no private key in the output"
     );
+    f.clear_log();
     let again = apply(&f.host, &input(true)).unwrap();
     assert_eq!(again["key_created"], false);
     assert_eq!(again["config_changed"], false);
-    assert_eq!(again["restarted"], false);
+    assert_eq!(again["started"], false);
+    assert!(f.kernel.log().is_empty(), "{:?}", f.kernel.log());
     assert!(
-        !f.commands().join("\n").contains("BBBB"),
+        !f.commands().join("\n").contains(PRIVATE),
         "no private key on a command line"
     );
 }
 
 #[test]
-fn renders_the_tunnel_and_the_dns_hook() {
+fn renders_the_tunnel_without_a_key_or_hook() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
-    let conf = f.read("wireguard/orbit.conf");
     assert_eq!(
-        conf,
+        f.read("wireguard/orbit.conf"),
         format!(
-            "# Managed by Orbit.\n[Interface]\nAddress = 10.6.0.5/24\nPostUp = wg set %i private-key {key}\n\
-             PostUp = resolvectl dns %i 10.6.0.1; resolvectl domain %i \\~orbit \\~test; case \"$(resolvectl default-route %i 2>/dev/null)\" in *:no|*\" no\") ;; *) resolvectl default-route %i no ;; esac\n\n\
-             [Peer]\nPublicKey = {HUB}\nEndpoint = vpn.example.net:51820\nAllowedIPs = 10.6.0.0/24\nPersistentKeepalive = 25\n",
-            key = f.host.key().display()
+            "# Managed by Orbit.\n[Interface]\nAddress = 10.6.0.5/24\n\n\
+             [Peer]\nPublicKey = {HUB}\nEndpoint = vpn.example.net:51820\nAllowedIPs = 10.6.0.0/24\nPersistentKeepalive = 25\n"
         )
     );
 }
@@ -106,126 +133,78 @@ fn sets_split_dns_on_the_link_and_writes_the_marker() {
         f.read("wireguard/orbit.dns-link"),
         "orbit\n10.6.0.1\norbit\ntest\n"
     );
+    let mode = fs::metadata(f.host.dns_link())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
 }
 
 #[test]
-fn loads_the_local_apparmor_policy_before_starting_a_confined_peer() {
+fn removes_the_legacy_apparmor_rules_and_keeps_local_ones() {
     let f = Fixture::new("orbit");
     f.write(
         "apparmor.d/wg-quick",
         "include if exists <local/wg-quick>\n",
     );
-
-    apply(&f.host, &input(true)).unwrap();
-
-    let local = f.read("apparmor.d/local/wg-quick");
-    for rule in [
-        "path=/org/freedesktop/resolve1\n",
-        "interface=org.freedesktop.resolve1.Manager",
-        r#"member="{RevertLink,GetLink,SetLinkDefaultRoute}""#,
-        "path=/org/freedesktop/resolve1/link/*",
-        "interface=org.freedesktop.DBus.Properties",
-        r#"member="{Get,GetAll}""#,
-        "file r /etc/nsswitch.conf,",
-        "file r /etc/passwd,",
-    ] {
-        assert!(local.contains(rule), "local profile is missing {rule}");
-    }
+    f.write(
+        "apparmor.d/local/wg-quick",
+        &Fixture::legacy_apparmor_block(),
+    );
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(out["legacy_apparmor_removed"], true);
+    assert!(
+        !f.exists("apparmor.d/local/wg-quick"),
+        "only Orbit's rules were in it"
+    );
     assert!(f.exists("state/apparmor-loaded"));
-    assert!(f.exists("state/active"));
-    assert_eq!(f.read("state/resolver/default-route").trim(), "no");
-}
 
-#[test]
-fn repairs_apparmor_for_a_running_peer_once_and_preserves_local_rules() {
-    let f = Fixture::new("orbit");
-    let input = input(true);
-    apply(&f.host, &input).unwrap();
-    f.write(
-        "apparmor.d/wg-quick",
-        "include if exists <local/wg-quick>\n",
-    );
-    fs::create_dir(f.root.join("apparmor.d/local")).unwrap();
     let custom = "  # Site policy\n  file r /etc/group,";
-    f.write("apparmor.d/local/wg-quick", custom);
-    assert!(observe(&f.host).is_none());
-
-    f.clear_log();
-    let out = apply(&f.host, &input).unwrap();
-    assert_eq!(out["config_changed"], false);
-    assert_eq!(out["restarted"], false);
-    assert!(
-        f.commands()
-            .iter()
-            .any(|cmd| cmd == "apparmor_parser -r ROOT/apparmor.d/wg-quick")
-    );
-    assert!(observe(&f.host).is_some());
-    let local_path = f.root.join("apparmor.d/local/wg-quick");
-    let local = fs::read_to_string(&local_path).unwrap();
-    let modified = fs::metadata(&local_path).unwrap().modified().unwrap();
-    assert!(local.starts_with(&format!("{custom}\n")));
-
-    f.clear_log();
-    apply(&f.host, &input).unwrap();
-    assert_eq!(fs::read_to_string(&local_path).unwrap(), local);
-    assert_eq!(
-        fs::metadata(&local_path).unwrap().modified().unwrap(),
-        modified
-    );
-    assert!(
-        !f.commands()
-            .iter()
-            .any(|cmd| cmd.starts_with("apparmor_parser "))
-    );
-}
-
-#[test]
-fn skips_the_local_override_when_the_package_profile_is_absent() {
-    let f = Fixture::new("orbit");
-    apply(&f.host, &input(true)).unwrap();
-    assert!(!f.exists("apparmor.d/local"));
-    assert!(
-        !f.commands()
-            .iter()
-            .any(|cmd| cmd.starts_with("apparmor_parser "))
-    );
-}
-
-#[test]
-fn retries_apparmor_after_a_failed_reload() {
-    let f = Fixture::new("orbit");
     f.write(
-        "apparmor.d/wg-quick",
-        "include if exists <local/wg-quick>\n",
+        "apparmor.d/local/wg-quick",
+        &format!("{custom}\n{}", Fixture::legacy_apparmor_block()),
     );
     f.flag("apparmor-reload-failure");
-    let err = apply(&f.host, &input(true)).unwrap_err();
-    assert!(err.starts_with("wireguard.peer_apparmor_failed:"), "{err}");
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(
+        out["legacy_apparmor_removed"], true,
+        "a failed reload is not fatal"
+    );
+    assert_eq!(f.read("apparmor.d/local/wg-quick"), format!("{custom}\n"));
+
+    f.clear_log();
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(out["legacy_apparmor_removed"], false);
+    assert!(
+        !f.commands()
+            .iter()
+            .any(|c| c.starts_with("apparmor_parser"))
+    );
+}
+
+#[test]
+fn needs_no_apparmor_profile_or_parser() {
+    let f = Fixture::new("orbit");
+    fs::remove_file(f.root.join("bin/apparmor_parser")).unwrap();
+    f.write(
+        "apparmor.d/local/wg-quick",
+        &Fixture::legacy_apparmor_block(),
+    );
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(out["legacy_apparmor_removed"], true);
     assert!(!f.exists("apparmor.d/local/wg-quick"));
-    assert!(!f.exists("state/active"));
-
-    f.unflag("apparmor-reload-failure");
-    apply(&f.host, &input(true)).unwrap();
-    assert!(f.exists("state/apparmor-loaded"));
-    assert!(f.exists("state/active"));
 }
 
 #[test]
-fn routing_domains_that_match_accounts_never_expand_to_home_directories() {
-    let mut policy = input(true).dns.unwrap();
-    policy.domains = vec!["root".into()];
-    assert!(super::super::peer_dns::post_up(&policy).contains("resolvectl domain %i \\~root;"));
-}
-
-#[test]
-fn repairs_live_dns_drift_without_restarting_the_tunnel() {
+fn repairs_live_dns_drift_without_touching_the_tunnel() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
     f.write("state/resolver/default-route", "yes\n");
     f.clear_log();
     let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["dns"]["changed"], true);
-    assert_eq!(out["restarted"], false);
+    assert!(f.kernel.log().is_empty());
     assert_eq!(f.read("state/resolver/default-route").trim(), "no");
 }
 
@@ -235,37 +214,73 @@ fn a_node_that_lost_its_config_gets_it_back() {
     apply(&f.host, &input(true)).unwrap();
     let conf = f.read("wireguard/orbit.conf");
     fs::remove_file(f.host.config()).unwrap();
-    f.unflag("active");
     let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["config_changed"], true);
-    assert_eq!(out["restarted"], true);
     assert_eq!(out["key_created"], false);
     assert_eq!(f.read("wireguard/orbit.conf"), conf);
-    assert!(f.exists("state/active"));
 }
 
 #[test]
-fn a_node_that_lost_its_key_gets_a_new_pair() {
+fn a_node_whose_interface_vanished_gets_it_back() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    crate::boot::down(&f.host).unwrap();
+    assert!(!f.kernel.exists("orbit"));
+    let out = apply(&f.host, &input(true)).unwrap();
+    assert_eq!(out["started"], true);
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+}
+
+#[test]
+fn a_node_that_lost_its_key_gets_a_new_pair_in_the_running_tunnel() {
     let f = Fixture::new("orbit");
     f.host.ensure_directory().unwrap();
     fs::write(f.host.key(), format!("{OTHER_PRIVATE}\n")).unwrap();
     assert_eq!(
         apply(&f.host, &input(true)).unwrap()["public_key"],
-        OTHER_PUBLIC
+        other_public()
     );
+    let index = f.kernel.index("orbit");
     fs::remove_file(f.host.key()).unwrap();
     let out = apply(&f.host, &input(true)).unwrap();
     assert_eq!(out["key_created"], true);
-    assert_eq!(out["public_key"], PUBLIC);
-    assert_eq!(
-        out["restarted"], false,
-        "the file holds no key, so it did not change"
-    );
-    assert_eq!(
-        f.read("state/live-key").trim(),
-        super::super::fixture::PRIVATE,
-        "the tunnel runs the new key"
-    );
+    assert_eq!(out["key_changed"], true);
+    assert_eq!(out["public_key"], public());
+    assert_eq!(out["config_changed"], false, "the file holds no key");
+    assert_eq!(f.kernel.index("orbit"), index, "the same interface");
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+}
+
+/// P1 #17: `systemctl reload wg-quick@` once synced a hook-loaded key away. No change now leaves the device without the
+/// node's key: not a peer change, not an address change, not a DNS change, not a boot-time reapply.
+#[test]
+fn the_live_private_key_survives_every_change() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+
+    let mut endpoint = input(true);
+    endpoint.hub.endpoint = "198.51.100.9:51821".into();
+    apply(&f.host, &endpoint).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+
+    let mut moved: Input = input(true);
+    moved.address = "10.6.0.9/24".parse().unwrap();
+    apply(&f.host, &moved).unwrap();
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.9/24"]);
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+
+    let mut domains = input(true);
+    domains.dns.as_mut().unwrap().domains.push("prod".into());
+    apply(&f.host, &domains).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+
+    apply(&f.host, &input(false)).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+
+    crate::boot::up(&f.host).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+    assert!(!f.kernel.log().iter().any(|op| op.starts_with("delete")));
 }
 
 #[test]
@@ -282,13 +297,26 @@ fn refuses_split_dns_without_an_uplink_server() {
 }
 
 #[test]
+fn refuses_an_endpoint_that_does_not_resolve_before_any_change() {
+    let f = Fixture::new("orbit");
+    let mut bad = input(false);
+    bad.hub.endpoint = "unresolvable.example:51820".into();
+    let err = apply(&f.host, &bad).unwrap_err();
+    assert!(
+        err.starts_with("wireguard.peer_endpoint_unresolved"),
+        "{err}"
+    );
+    assert!(!f.exists("wireguard/orbit.conf"));
+    assert!(!f.kernel.exists("orbit"));
+}
+
+#[test]
 fn a_node_without_a_policy_drops_the_marker_and_the_link_settings() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
     let out = apply(&f.host, &input(false)).unwrap();
     assert_eq!(out["dns"], json!(null));
     assert!(!f.exists("wireguard/orbit.dns-link"));
-    assert!(!f.read("wireguard/orbit.conf").contains("resolvectl"));
     assert!(
         f.commands()
             .contains(&"resolvectl revert orbit".to_string())
@@ -324,18 +352,24 @@ fn checks_that_only_orbit_names_go_through_the_link() {
 }
 
 #[test]
-fn a_failed_restart_puts_the_previous_file_back() {
+fn a_failed_live_change_puts_the_previous_file_back() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
     let before = f.read("wireguard/orbit.conf");
-    f.flag("start-failure");
+    f.kernel.fail("configure");
     let mut moved = input(true);
-    moved.hub.endpoint = "vpn2.example.net:51820".into();
-    assert_eq!(
-        apply(&f.host, &moved).unwrap_err(),
-        "wireguard.peer_start_failed"
-    );
+    moved.hub.endpoint = "vpn2.example.net:51821".into();
+    let err = apply(&f.host, &moved).unwrap_err();
+    assert!(err.starts_with("wireguard.peer_start_failed"), "{err}");
     assert_eq!(f.read("wireguard/orbit.conf"), before);
+}
+
+#[test]
+fn a_failed_unit_enable_fails_the_converge() {
+    let f = Fixture::new("orbit");
+    f.flag("enable-failure");
+    let err = apply(&f.host, &input(false)).unwrap_err();
+    assert!(err.starts_with("wireguard.peer_start_failed"), "{err}");
 }
 
 #[test]
@@ -343,6 +377,7 @@ fn refuses_bad_input_before_any_change() {
     let f = Fixture::new("orbit");
     for (path, value) in [
         ("/hub/public_key", json!("short")),
+        ("/hub/public_key", json!(format!("{}=", "H".repeat(43)))),
         ("/hub/endpoint", json!("vpn.example.net")),
         ("/hub/endpoint", json!("a b:1")),
         ("/address", json!("10.7.0.5/24")),
@@ -367,6 +402,7 @@ fn refuses_bad_input_before_any_change() {
         );
     }
     assert!(f.commands().is_empty());
+    assert!(f.kernel.log().is_empty());
 }
 
 #[test]
@@ -419,20 +455,172 @@ fn reads_the_link_of_a_query() {
 }
 
 #[test]
-fn reloads_an_active_peer_in_place_without_restarting_the_tunnel() {
+fn changes_an_active_peer_in_place() {
     let f = Fixture::new("orbit");
     apply(&f.host, &input(true)).unwrap();
+    let index = f.kernel.index("orbit");
+    f.clear_log();
     let mut updated = input(true);
     updated.dns.as_mut().unwrap().domains.push("prod".into());
+    updated.hub.endpoint = "198.51.100.9:51821".into();
     let out = apply(&f.host, &updated).unwrap();
     assert_eq!(out["config_changed"], true);
-    assert_eq!(out["restarted"], false);
-    assert!(
-        f.commands()
-            .iter()
-            .any(|cmd| cmd == "systemctl reload wg-quick@orbit.service"),
-        "expected in-place reload, got: {:?}",
-        f.commands()
+    assert_eq!(out["started"], false);
+    assert_eq!(out["peer_changed"], true);
+    assert_eq!(f.kernel.index("orbit"), index);
+    assert_eq!(f.kernel.log(), vec!["configure orbit peers=1 key"]);
+    assert_eq!(
+        f.kernel.endpoint_of("orbit", HUB),
+        Some("198.51.100.9:51821".parse().unwrap())
     );
     assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~prod ~test");
 }
+
+/// An upgraded peer: wg-quick made the tunnel and runs it; its unit is enabled and active. The converge reconfigures
+/// nothing that already matches, enables `orbit-vpn@`, and disables `wg-quick@` without stopping it.
+#[test]
+fn a_wg_quick_peer_moves_to_the_boot_unit_without_dropping_its_tunnel() {
+    let f = Fixture::new("orbit");
+    f.host.ensure_directory().unwrap();
+    fs::write(f.host.key(), format!("{PRIVATE}\n")).unwrap();
+    f.kernel.add_wg_quick_interface(
+        "orbit",
+        "10.6.0.5/24",
+        PRIVATE,
+        43_210,
+        &[(
+            HUB,
+            Some(&format!("{RESOLVED}:51820")),
+            25,
+            &["10.6.0.0/24"],
+        )],
+    );
+    f.unit("wg-quick@orbit.service", true, true);
+    let index = f.kernel.index("orbit");
+
+    let params = serde_json::to_value(input(true)).unwrap();
+    let out = crate::converge_peer(&f.host, &input(true), &params).unwrap();
+    assert_eq!(out["started"], false);
+    assert_eq!(out["key_changed"], false);
+    assert!(f.kernel.log().is_empty(), "{:?}", f.kernel.log());
+    assert_eq!(f.kernel.index("orbit"), index);
+    assert_eq!(f.kernel.listen_port("orbit"), Some(43_210));
+    assert_eq!(out["unit"]["legacy_disabled"], true);
+    assert_eq!(out["unit"]["started"], true);
+    assert!(!f.unit_enabled("wg-quick@orbit.service"));
+    assert!(f.unit_active("wg-quick@orbit.service"), "never stopped");
+    assert!(f.unit_enabled("orbit-vpn@orbit.service"));
+    assert!(f.unit_active("orbit-vpn@orbit.service"));
+    assert!(
+        !f.commands()
+            .iter()
+            .any(|c| c.contains("wg-quick@") && (c.contains(" stop") || c.contains("--now")))
+    );
+    assert!(observe(&f.host).is_some());
+}
+
+#[test]
+fn wireguard_up_restores_the_tunnel_and_dns_at_boot_and_down_removes_them() {
+    let f = Fixture::new("orbit");
+    apply(&f.host, &input(true)).unwrap();
+    // A reboot: no interface, no link DNS.
+    crate::boot::down(&f.host).unwrap();
+    assert!(!f.kernel.exists("orbit"));
+    assert_eq!(f.read("state/resolver/dns"), "");
+
+    let out = crate::wireguard_up(&f.host).unwrap();
+    assert_eq!(out["created"], true);
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+    assert_eq!(f.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+    assert_eq!(
+        f.live_peers(),
+        vec![(HUB.to_owned(), "10.6.0.0/24".to_owned())]
+    );
+    assert_eq!(
+        f.kernel.endpoint_of("orbit", HUB),
+        Some(format!("{RESOLVED}:51820").parse().unwrap())
+    );
+    assert!(f.kernel.is_up("orbit"));
+    assert_eq!(f.read("state/resolver/dns").trim(), "10.6.0.1");
+    assert_eq!(f.read("state/resolver/domain").trim(), "~orbit ~test");
+    assert_eq!(f.read("state/resolver/default-route").trim(), "no");
+    assert!(observe(&f.host).is_some());
+
+    // Again, on a running tunnel: nothing changes.
+    f.clear_log();
+    let out = crate::wireguard_up(&f.host).unwrap();
+    assert_eq!(out["created"], false);
+    assert!(f.kernel.log().is_empty(), "{:?}", f.kernel.log());
+
+    let out = crate::wireguard_down(&f.host).unwrap();
+    assert_eq!(out["deleted"], true);
+    assert_eq!(out["dns_reverted"], true);
+    assert!(!f.kernel.exists("orbit"));
+}
+
+#[test]
+fn wireguard_up_reads_a_legacy_file_with_hooks() {
+    let f = Fixture::new("orbit");
+    f.host.ensure_directory().unwrap();
+    fs::write(f.host.key(), format!("{PRIVATE}\n")).unwrap();
+    fs::write(
+        f.host.config(),
+        format!(
+            "# Managed by Orbit.\n[Interface]\nAddress = 10.6.0.5/24\nPostUp = wg set %i private-key {}\n\
+             PostUp = resolvectl dns %i 10.6.0.1\n\n[Peer]\nPublicKey = {HUB}\nEndpoint = vpn.example.net:51820\n\
+             AllowedIPs = 10.6.0.0/24, 10.9.0.0/16\nPersistentKeepalive = 25\n",
+            f.host.key().display()
+        ),
+    )
+    .unwrap();
+    crate::wireguard_up(&f.host).unwrap();
+    assert_eq!(f.live_private_key().as_deref(), Some(PRIVATE));
+    assert_eq!(
+        f.kernel.routes_of("orbit"),
+        vec!["10.9.0.0/16 proto 3"],
+        "an allowed network outside the subnet gets a route"
+    );
+    assert!(
+        f.commands()
+            .iter()
+            .all(|c| !c.starts_with("resolvectl dns orbit")),
+        "no marker, no DNS"
+    );
+}
+
+#[test]
+fn routes_follow_allowed_ips_and_never_clobber_host_routes() {
+    let f = Fixture::new("orbit");
+    f.host.ensure_directory().unwrap();
+    fs::write(f.host.key(), format!("{PRIVATE}\n")).unwrap();
+    f.kernel.add_link("eth1", None, &["192.168.50.2/24"]);
+    f.kernel.add_host_route("eth1", "10.10.0.0/16", 4);
+    let write = |ips: &str| {
+        fs::write(
+            f.host.config(),
+            format!(
+                "[Interface]\nAddress = 10.6.0.5/24\n\n[Peer]\nPublicKey = {HUB}\nEndpoint = 192.0.2.7:51820\nAllowedIPs = {ips}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("10.6.0.0/24, 10.9.0.0/16, 10.10.0.0/16, 0.0.0.0/0");
+    crate::wireguard_up(&f.host).unwrap();
+    assert_eq!(f.kernel.routes_of("orbit"), vec!["10.9.0.0/16 proto 3"]);
+    assert_eq!(f.kernel.routes_of("eth1"), vec!["10.10.0.0/16 proto 4"]);
+
+    write("10.6.0.0/24, 10.11.0.0/16");
+    crate::wireguard_up(&f.host).unwrap();
+    assert_eq!(f.kernel.routes_of("orbit"), vec!["10.11.0.0/16 proto 3"]);
+    assert_eq!(f.kernel.routes_of("eth1"), vec!["10.10.0.0/16 proto 4"]);
+}
+
+#[test]
+fn wireguard_up_without_a_file_fails_and_changes_nothing() {
+    let f = Fixture::new("orbit");
+    let err = crate::wireguard_up(&f.host).unwrap_err();
+    assert!(err.starts_with("wireguard.config_missing"), "{err}");
+    assert!(!f.kernel.exists("orbit"));
+}
+
+use std::os::unix::fs::PermissionsExt;

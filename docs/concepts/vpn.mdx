@@ -12,15 +12,17 @@ Use `vpn-show` to inspect the hub, peers, and desired DNS zone. Set the hub addr
 The Gateway records every peer and every private DNS record and sends the whole list to the hub with `vpn.converge`. The node agent on the hub then:
 
 - keeps the hub's private key on the node in `/etc/wireguard/orbit.key` (root only, mode `0600`), making it once if it is missing;
-- writes `/etc/wireguard/orbit.conf` with every peer so a reboot brings them back, and keeps IPv4 forwarding on so peers reach each other through the hub;
-- changes the running interface peer by peer: it adds, changes, or removes only the peers that differ, and every other peer keeps its tunnel;
+- writes `/etc/wireguard/orbit.conf` with every peer and enables `orbit-vpn@orbit.service`, so a reboot brings them back, and keeps IPv4 forwarding on so peers reach each other through the hub;
+- changes the kernel's WireGuard interface in place over netlink, peer by peer: it adds, changes, or removes only the peers that differ, and every other peer keeps its tunnel;
 - serves the private DNS zone on UDP and TCP port 53 of the hub's WireGuard address.
 
-A peer the Gateway no longer lists is removed from the hub. A hub address change cycles the interface and every peer reconnects.
+A peer the Gateway no longer lists is removed from the hub. A hub address change moves the address on the running interface; the peers stay loaded.
 
 ## A node's own tunnel
 
-Node converge restores each managed Linux Node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Gateway's input and starts or cycles `wg-quick@orbit` only when that file changed or the tunnel was down. A node that lost its configuration gets it back this way.
+Node converge restores each managed Linux Node's tunnel to the hub with `node.wireguard_converge`. The node writes `/etc/wireguard/orbit.conf` from the Gateway's input and changes only what differs on its kernel WireGuard interface, making the interface when it is missing. A node that lost its configuration or its interface gets it back this way.
+
+Orbit drives the Linux kernel's WireGuard directly. No node needs `wireguard-tools`, and restarting or upgrading `orbit-agent` never drops a tunnel. At boot, `orbit-vpn@orbit.service` runs `orbit-agent wireguard-up`, which applies the stored file, key and split DNS. On a node an older agent set up with `wg-quick@orbit`, the next converge takes over the running tunnel without restarting it, enables `orbit-vpn@orbit`, and disables `wg-quick@orbit` without stopping it.
 
 The private key never leaves the node. When the key file is missing, the node generates a new key pair, loads it into the running tunnel, and reports only the new public key (`key_created: true`). The Gateway then sends the hub the new key with `vpn.converge`.
 
@@ -32,8 +34,7 @@ The node applies the policy in three places:
 
 | Where | What it holds |
 | --- | --- |
-| `PostUp` line in `orbit.conf` | `resolvectl dns`, `resolvectl domain` with each domain as `~domain`, and `resolvectl default-route no`, so the policy returns whenever the tunnel starts. |
-| `/etc/wireguard/orbit.dns-link` | The link, the DNS server, then one routing domain per line. |
+| `/etc/wireguard/orbit.dns-link` | The link, the DNS server, then one routing domain per line. `orbit-agent wireguard-up` applies it at boot with `resolvectl dns`, `resolvectl domain` (each domain as `~domain`) and `resolvectl default-route no`. |
 | The live `orbit` link | Set again by converge when it drifted, without cycling the tunnel. |
 
 A node needs a resolver off the tunnel before it takes the policy (`wireguard.peer_dns_uplink_missing` otherwise).
@@ -58,13 +59,14 @@ Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the
 | `vpn.role_missing` | The node has no `vpn` role, so it does not become a hub. |
 | `vpn.input_invalid` | A peer has a bad name or key, a repeated key or address, or an address outside the hub's subnet. |
 | `vpn.dns_zone_invalid` | A zone name is not a lowercase DNS name, or an override names no requester. |
-| `vpn.hub_config_invalid`, `vpn.hub_start_failed`, `vpn.hub_apply_failed` | The hub file was refused, the hub did not start, or a live change failed. The previous hub file is back. |
+| `vpn.hub_start_failed`, `vpn.hub_apply_failed` | The boot unit could not be installed or started, or a live change failed. After a failed live change the previous hub file is back. |
 | `vpn.hub_peer_missing` | After the change, the running hub does not hold exactly the listed peers. |
 | `vpn.dns_listen_failed` | The DNS server could not bind port 53 on the hub address. |
 | `wireguard.input_invalid` | The node's address, the hub's key or endpoint, or the DNS policy is invalid. |
 | `wireguard.node_is_hub` | The `vpn` node's interface is the hub; use `vpn.converge`. |
 | `wireguard.peer_dns_uplink_missing` | No resolver off the tunnel answers public names. |
-| `wireguard.peer_config_invalid`, `wireguard.peer_start_failed` | The tunnel file was refused or the tunnel did not start. The previous file is back. |
+| `wireguard.peer_endpoint_unresolved` | The hub's endpoint name does not resolve. Nothing changed. |
+| `wireguard.peer_start_failed` | A live change to the tunnel failed or its boot unit could not be installed. After a failed live change the previous file is back. |
 | `wireguard.peer_key_mismatch` | The running tunnel does not run the node's key. |
 | `dns.private_unresolved`, `dns.private_not_on_link`, `dns.public_unresolved`, `dns.public_on_link` | The split DNS check failed. |
 | `wireguard.busy` | Another WireGuard change holds the node's lock. |

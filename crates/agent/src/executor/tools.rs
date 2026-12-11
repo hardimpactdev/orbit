@@ -81,7 +81,6 @@ mod tests {
             "caddy",
             "docker.io",
             "docker-ce",
-            "wireguard-tools",
             "incus-base",
             "git",
             "curl",
@@ -96,6 +95,7 @@ mod tests {
             "jq",
             "incus",
             "conn-server",
+            "wireguard-tools",
         ] {
             assert_eq!(r.get(p), Some(&PROTECTED), "{p}");
         }

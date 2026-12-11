@@ -535,8 +535,9 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "database" => database::install(s),
         "websocket" => websocket::install(s),
         "ingress" => caddy::install(s),
-        // The hub itself comes with `vpn.converge`, which holds the peer list and zone.
-        "vpn" => vec![Step::Packages(vec!["wireguard-tools".into()])],
+        // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
+        // WireGuard over netlink, so the role installs no package.
+        "vpn" => Vec::new(),
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
         _ => return Vec::new(),
     };
@@ -1036,7 +1037,10 @@ pub(crate) mod tests {
         );
         let db = packages("database", &s);
         assert!(db.contains("docker.io") && db.contains("docker-ce"));
-        assert!(packages("vpn", &s).contains("wireguard-tools"));
+        assert!(
+            packages("vpn", &s).is_empty(),
+            "the hub needs no wireguard-tools"
+        );
         assert!(packages("gateway", &s).is_empty());
     }
 

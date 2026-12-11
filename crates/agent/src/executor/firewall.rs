@@ -248,7 +248,8 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
         Self {
             roles,
             netfilter: NodeNetfilter,
-            wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface()).config(),
+            wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
+                .config(),
         }
     }
 }

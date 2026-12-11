@@ -432,7 +432,7 @@ pub fn script(s: &Script) -> String {
 [Unit]
 Description=Orbit node agent
 Wants=network-online.target
-After=network-online.target wg-quick@{iface}.service
+After=network-online.target orbit-vpn@{iface}.service
 
 [Service]
 Type=simple
@@ -744,7 +744,7 @@ mod tests {
         )));
         assert!(s.contains(r#"[ -e "$ag" ] && ! [ -w "$ag" ]"#));
         assert!(!s.contains(SEND_WIREGUARD));
-        assert!(s.contains("After=network-online.target wg-quick@orbit-omega.service"));
+        assert!(s.contains("After=network-online.target orbit-vpn@orbit-omega.service"));
         // The seed arrives on stdin, owned by root and mode 0600, and replaces the old one only when it differs.
         assert!(s.contains(
             "echo orbit:send-credentials\nhead -c 58 | dd of=\"$tmp\" oflag=nofollow status=none"
@@ -1058,7 +1058,7 @@ mod tests {
             "echo orbit:send-wireguard\n  head -c 123 | dd of=\"$wg_tmp\" oflag=nofollow status=none"
         ));
         assert!(out.contains("wireguard-bootstrap --interface 'orbit'"));
-        assert!(out.contains("After=network-online.target wg-quick@orbit.service"));
+        assert!(out.contains("After=network-online.target orbit-vpn@orbit.service"));
         let install = out.find("mv -T").unwrap();
         let wireguard = out.find(SEND_WIREGUARD).unwrap();
         let start = out.find("systemctl restart").unwrap();

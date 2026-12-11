@@ -34,7 +34,7 @@ description: "Assign a role to a node, or retry a failed role."
   - `app-prod`: Incus production container host (restricted `orbit-releases` project, storage pool with ZFS ARC cap on ZFS pools, bridge, `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind the default-reject guard ACL allowing port `3128`), Caddy (the web proxy), and the shared production runtime (PHP with FrankenPHP and Composer).
   - `database` — Docker. [`database:server:create`](/api/database/server-create) then runs the PostgreSQL server.
   - `websocket` runs the pinned Reverb container and Caddy. Caddy serves the private Instance listener on port 8443.
-  - `vpn` — `wireguard-tools` (assigned at [`node:add`](/api/node/add); `node:role:add` refuses `vpn` as protected; the WireGuard hub and private DNS zone are configured when `vpn.converge` runs).
+  - `vpn` — no package; the agent drives the kernel's WireGuard (assigned at [`node:add`](/api/node/add); `node:role:add` refuses `vpn` as protected; the WireGuard hub and private DNS zone are configured when `vpn.converge` runs).
   - `ingress` — Caddy (the web proxy) for the public edge.
   - `gateway` — no extra node software; the Gateway runs from its own bootstrap.
   - Every role download (pinned packages, release Tools, APT signing keys, and role scripts) goes through the node's egress proxy when configured.

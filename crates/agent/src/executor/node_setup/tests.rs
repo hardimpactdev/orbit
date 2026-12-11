@@ -423,10 +423,13 @@ fn defaults_include_all_orbit_base_packages_and_resolute_release() {
         "libnss-resolve",
         "openssh-client",
         "sudo",
-        "wireguard",
     ] {
         assert!(input.packages.iter().any(|p| p == pkg), "missing {pkg}");
     }
+    assert!(
+        !input.packages.iter().any(|p| p.starts_with("wireguard")),
+        "the agent drives the kernel's WireGuard itself"
+    );
     assert!(
         !input.packages.iter().any(|p| p == "ufw"),
         "pure Orbit nodes must not install ufw"
