@@ -8,6 +8,7 @@ description = "Orbit's nftables table over netlink: the node's firewall rules, a
 [dependencies]
 orbit-proto = { path = "../proto" }
 orbit-atomic-file = { path = "../atomic-file" }
+orbit-command = { path = "../command" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

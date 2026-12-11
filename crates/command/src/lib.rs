@@ -223,6 +223,15 @@ impl std::fmt::Debug for BoundedCommand {
     }
 }
 
+impl Drop for BoundedCommand {
+    // Input the run never wrote, because the program did not start, is wiped too.
+    fn drop(&mut self) {
+        if let (true, Some(input)) = (self.sensitive, self.stdin.as_mut()) {
+            wipe(input);
+        }
+    }
+}
+
 impl BoundedCommand {
     /// A run of `program` (a path, or a name looked up on `PATH`) that is stopped after `timeout`. The child inherits the
     /// caller's environment and folder until the builder changes them; its output is captured up to

@@ -26,7 +26,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
@@ -337,14 +337,13 @@ fn read_only(path: &Path) -> bool {
     }
 }
 
+/// One `systemctl` or `systemd-run` call's bound: each asks the manager one thing and returns.
+const COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn quiet(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
+    command.args(args).discard_stdout().discard_stderr();
+    command.run().is_ok_and(|out| out.success())
 }
 
 fn busy() -> ToolError {
@@ -410,11 +409,17 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
 /// removes its plan file. Returns whether the swap started.
 pub fn start(node: &Node, plan: &swap::Plan) -> bool {
     start_with(node, plan, |command| {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+        // systemd starts the swap in its own unit, outside this process group: `systemd-run` returns once it has started.
+        let mut bounded = orbit_command::BoundedCommand::new(command.get_program(), COMMAND_LIMIT);
+        bounded
+            .args(command.get_args())
+            .discard_stdout()
+            .discard_stderr();
+        match bounded.run() {
+            Ok(out) => Ok(out.status),
+            Err(orbit_command::Error::Spawn(err)) => Err(err),
+            Err(err) => Err(io::Error::other(err.to_string())),
+        }
     })
 }
 
