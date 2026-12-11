@@ -30,6 +30,24 @@ const WEB_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 12);
 const COMMIT_1: &str = "1111111111111111111111111111111111111111";
 const COMMIT_2: &str = "2222222222222222222222222222222222222222";
 
+#[derive(Clone, Default)]
+enum SplitWebFailure {
+    #[default]
+    None,
+    /// Web fails before switching traffic (live stays on previous commit).
+    BeforeSwitch { action: String, commit: String },
+    /// Web commits traffic to `commit` and then fails (e.g. required `after_activation` step).
+    AfterSwitch { action: String, commit: String },
+    /// Web fails AND subsequent web `INSTANCE_RELEASE_READ` fails (web node unreachable).
+    Unreachable { action: String, commit: String },
+}
+
+#[derive(Default)]
+struct SplitFakeConfig {
+    web_failure: SplitWebFailure,
+    fail_worker_activate_commit: Option<String>,
+}
+
 #[derive(Default)]
 struct SplitFakeState {
     web_live: Option<String>,
@@ -37,12 +55,13 @@ struct SplitFakeState {
     worker_live: Option<String>,
     worker_old: Option<String>,
     worker_exposed_by_commit: HashMap<String, Value>,
-    fail_web_commit: Option<String>,
+    config: SplitFakeConfig,
+    web_unreachable_now: bool,
 }
 
-fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
+fn make_split_agent_with(config: SplitFakeConfig) -> Arc<Agent> {
     let shared = Arc::new(Mutex::new(SplitFakeState {
-        fail_web_commit: fail_web_commit.map(str::to_owned),
+        config,
         ..Default::default()
     }));
     Agent::new_with_node(move |node, kind, params| {
@@ -140,6 +159,13 @@ fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
                         }))
                     }
                     "activate_candidate" => {
+                        if st.config.fail_worker_activate_commit.as_deref() == Some(commit.as_str())
+                        {
+                            return Err(orbit_proto::ActionError::coded(
+                                "deployment.not_ready",
+                                "worker process failed to activate",
+                            ));
+                        }
                         let prev = st.worker_live.replace(commit.clone());
                         if prev.as_deref() != Some(commit.as_str()) {
                             st.worker_old = prev;
@@ -161,11 +187,35 @@ fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
             }
             action::INSTANCE_SPLIT_WEB_DEPLOY => {
                 let commit = params["commit"].as_str().unwrap_or(COMMIT_1).to_owned();
-                if st.fail_web_commit.as_deref() == Some(commit.as_str()) {
-                    return Err(orbit_proto::ActionError::coded(
-                        "deployment.not_ready",
-                        "public HTTPS /up returned 502",
-                    ));
+                let act = params["action"].as_str().unwrap_or("deploy");
+                match &st.config.web_failure {
+                    SplitWebFailure::BeforeSwitch { action, commit: c }
+                        if action == act && c == &commit =>
+                    {
+                        return Err(orbit_proto::ActionError::coded(
+                            "deployment.not_ready",
+                            "public HTTPS /up returned 502",
+                        ));
+                    }
+                    SplitWebFailure::AfterSwitch { action, commit: c }
+                        if action == act && c == &commit =>
+                    {
+                        let prev = st.web_live.replace(commit.clone());
+                        if prev.as_deref() != Some(commit.as_str()) {
+                            st.web_old = prev;
+                        }
+                        return Err(orbit_proto::ActionError::coded(
+                            "deployment.step_failed",
+                            "after_activation step 1 (cache-warm) failed",
+                        ));
+                    }
+                    SplitWebFailure::Unreachable { action, commit: c }
+                        if action == act && c == &commit =>
+                    {
+                        st.web_unreachable_now = true;
+                        return Err(orbit_proto::ActionError::from("web node disconnected"));
+                    }
+                    _ => {}
                 }
                 let id = params["instance_id"].as_u64().unwrap_or(1);
                 let prev = st.web_live.replace(commit.clone());
@@ -199,6 +249,9 @@ fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
                         "exposed_services": exposed,
                     }))
                 } else {
+                    if st.web_unreachable_now {
+                        return Err(orbit_proto::ActionError::from("web readback timed out"));
+                    }
                     Ok(json!({
                         "live": st.web_live,
                         "old": st.web_old,
@@ -254,6 +307,20 @@ fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
             })),
             _ => Ok(json!({"state": "active"})),
         }
+    })
+}
+
+fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
+    let web_failure = match fail_web_commit {
+        Some(commit) => SplitWebFailure::BeforeSwitch {
+            action: "deploy".into(),
+            commit: commit.to_owned(),
+        },
+        None => SplitWebFailure::None,
+    };
+    make_split_agent_with(SplitFakeConfig {
+        web_failure,
+        ..Default::default()
     })
 }
 
@@ -955,4 +1022,440 @@ async fn split_database_attachment_and_destroy_both_fan_out_to_web_and_worker(ap
     assert_eq!(web_destroy[0].params["flavor"], "production");
     assert_eq!(worker_destroy[0].params["flavor"], "production");
     assert!(idb::get(id).await.unwrap().is_none());
+}
+
+fn split_post_switch_web_error_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    web_failure: SplitWebFailure::AfterSwitch {
+                        action: "deploy".into(),
+                        commit: COMMIT_2.into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+fn split_web_unreachable_deploy_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    web_failure: SplitWebFailure::Unreachable {
+                        action: "deploy".into(),
+                        commit: COMMIT_2.into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+fn split_worker_activate_fails_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    fail_worker_activate_commit: Some(COMMIT_2.into()),
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+fn split_rollback_post_switch_web_error_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    web_failure: SplitWebFailure::AfterSwitch {
+                        action: "rollback".into(),
+                        commit: COMMIT_1.into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+fn split_rollback_pre_switch_web_error_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    web_failure: SplitWebFailure::BeforeSwitch {
+                        action: "rollback".into(),
+                        commit: COMMIT_1.into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+fn split_rollback_web_unreachable_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(
+                make_split_agent_with(SplitFakeConfig {
+                    web_failure: SplitWebFailure::Unreachable {
+                        action: "rollback".into(),
+                        commit: COMMIT_1.into(),
+                    },
+                    ..Default::default()
+                }),
+            ),
+        );
+    })
+}
+
+#[laravel::test(app = split_post_switch_web_error_app)]
+async fn split_deploy_post_switch_web_error_rolls_forward_worker_and_never_aborts(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    // First deploy (COMMIT_1) succeeds.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    let runs_before = agent.runs().len();
+
+    // Second deploy (COMMIT_2): web switches to COMMIT_2 and then fails in after_activation.
+    // Gateway must read back web, see live == COMMIT_2, and roll worker FORWARD (ActivateCandidate),
+    // NEVER AbortCandidate, while still honestly surfacing the after_activation failure.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.step_failed", "{op}");
+
+    let runs = agent.runs();
+    let second_runs = &runs[runs_before..];
+    let web_reads = find_runs(second_runs, "web", action::INSTANCE_RELEASE_READ);
+    assert_eq!(
+        web_reads.len(),
+        1,
+        "gateway must read back web once before deciding cutover"
+    );
+    let cutovers = find_runs(second_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(
+        cutovers.len(),
+        2,
+        "expected quiesce_previous + activate_candidate: {cutovers:?}"
+    );
+    assert_eq!(cutovers[0].params["phase"], "quiesce_previous");
+    assert_eq!(cutovers[1].params["phase"], "activate_candidate");
+    assert_eq!(cutovers[1].params["commit"], COMMIT_2);
+    assert!(
+        cutovers
+            .iter()
+            .all(|r| r.params["phase"] != "abort_candidate"),
+        "must never abort worker after web already switched"
+    );
+
+    // DB records the actual live commit serving on web (and now active on worker).
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_2));
+    assert_eq!(current.release_old.as_deref(), Some(COMMIT_1));
+}
+
+#[laravel::test(app = split_web_unreachable_deploy_app)]
+async fn split_deploy_web_unreachable_refuses_blind_abort_and_marks_selection_unconfirmed(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    // First deploy (COMMIT_1) succeeds.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    let runs_before = agent.runs().len();
+
+    // Second deploy (COMMIT_2): web disconnects during web-deploy AND readback fails.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.selection_unconfirmed", "{op}");
+    let err_msg = op["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("deployment.selection_unconfirmed"),
+        "{err_msg}"
+    );
+    assert!(err_msg.contains("web readback timed out"), "{err_msg}");
+
+    let runs = agent.runs();
+    let second_runs = &runs[runs_before..];
+    let cutovers = find_runs(second_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(
+        cutovers.len(),
+        1,
+        "only quiesce_previous should run; must refuse blind abort/activate when web is unreachable: {cutovers:?}"
+    );
+    assert_eq!(cutovers[0].params["phase"], "quiesce_previous");
+    let web_reads = find_runs(second_runs, "web", action::INSTANCE_RELEASE_READ);
+    assert_eq!(
+        web_reads.len(),
+        1,
+        "must not repeat web readback a second time in finish()"
+    );
+}
+
+#[laravel::test(app = split_worker_activate_fails_app)]
+async fn split_deploy_worker_activate_failure_surfaces_divergence_and_keeps_processes_unchanged(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    // First deploy (COMMIT_1) succeeds.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+
+    // Add a new project-level process so COMMIT_2 plans a new process on `worker`.
+    let inst = idb::get(id).await.unwrap().unwrap();
+    db::projects::save_project_process(
+        &db::projects::ProjectProcess {
+            id: "proj-proc-queue".into(),
+            project_id: inst.project_id,
+            name: "queue-extra".into(),
+            environments: vec!["production".into()],
+            spec: json!({"runtime": "systemd", "command": ["php", "artisan", "queue:work"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    // Second deploy (COMMIT_2): web succeeds, worker ActivateCandidate fails -> diverged!
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.not_ready", "{op}");
+    let err_msg = op["error"].as_str().unwrap_or_default();
+    assert!(
+        err_msg.contains("worker diverged"),
+        "must clearly surface worker divergence: {err_msg}"
+    );
+
+    // DB reflects web's actual live commit, while the new worker process was NOT falsely marked active.
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_2));
+    assert!(
+        pdb::find_by_name(&pdb::Owner::Instance(id), "queue-extra")
+            .await
+            .unwrap()
+            .is_none(),
+        "new planned worker process must not be marked active when ActivateCandidate failed"
+    );
+}
+
+#[laravel::test(app = split_rollback_post_switch_web_error_app)]
+async fn split_rollback_post_switch_web_error_rolls_forward_worker_and_never_aborts(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    for commit in [COMMIT_1, COMMIT_2] {
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            Some(json!({"commit": commit})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    }
+    let runs_before = agent.runs().len();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.step_failed", "{op}");
+
+    let runs = agent.runs();
+    let rb_runs = &runs[runs_before..];
+    let cutovers = find_runs(rb_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(
+        cutovers.len(),
+        2,
+        "expected rollback_prepare + activate_candidate: {cutovers:?}"
+    );
+    assert_eq!(cutovers[0].params["phase"], "rollback_prepare");
+    assert_eq!(cutovers[1].params["phase"], "activate_candidate");
+    assert_eq!(cutovers[1].params["commit"], COMMIT_1);
+
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_1));
+    assert_eq!(current.release_old.as_deref(), Some(COMMIT_2));
+}
+
+#[laravel::test(app = split_rollback_pre_switch_web_error_app)]
+async fn split_rollback_pre_switch_web_error_aborts_worker_and_preserves_live(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    for commit in [COMMIT_1, COMMIT_2] {
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            Some(json!({"commit": commit})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    }
+    let runs_before = agent.runs().len();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.not_ready", "{op}");
+
+    let runs = agent.runs();
+    let rb_runs = &runs[runs_before..];
+    let cutovers = find_runs(rb_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(cutovers.len(), 2);
+    assert_eq!(cutovers[0].params["phase"], "rollback_prepare");
+    assert_eq!(cutovers[1].params["phase"], "abort_candidate");
+    assert_eq!(cutovers[1].params["action"], "rollback");
+    assert_eq!(cutovers[1].params["previous"], COMMIT_2);
+
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_2));
+    assert_eq!(current.release_old.as_deref(), Some(COMMIT_1));
+}
+
+#[laravel::test(app = split_rollback_web_unreachable_app)]
+async fn split_rollback_web_unreachable_refuses_blind_abort(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    for commit in [COMMIT_1, COMMIT_2] {
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            Some(json!({"commit": commit})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    }
+    let runs_before = agent.runs().len();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.selection_unconfirmed", "{op}");
+
+    let runs = agent.runs();
+    let rb_runs = &runs[runs_before..];
+    let cutovers = find_runs(rb_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(
+        cutovers.len(),
+        1,
+        "only rollback_prepare should run; must refuse blind abort when web is unreachable: {cutovers:?}"
+    );
+    assert_eq!(cutovers[0].params["phase"], "rollback_prepare");
 }
