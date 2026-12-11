@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The capacity guard of a migration host (Recall migration-host-capacity-rules-v4; the clone cap itself is enforced by omega-clone.sh create): prints `ok` or `pause` with the reason.
+# The capacity guard of a fan-out host (the clone cap itself is enforced by orbit-clone.sh create): prints `ok` or `pause` with the reason.
 # Copied from orbit-omega-panel-old scripts/migration-guard.sh (the migration weekend), logic unchanged. The round baseline
 # (~/.migration-round-baseline.json) is the weekend's: one guard per host for both tool sets.
 #
@@ -15,7 +15,7 @@
 # GB here is GiB, as `free -g` shows. The baseline lives on the host at ~/.migration-round-baseline.json; the first check
 # without one records it. The host is read over ssh, or directly when it is this machine.
 #
-# Exit codes: 0 ok, 1 pause, 2 unreachable or a usage error. dev/fanout/fanout-proof.sh, fanout-build.sh and omega-clone.sh refuse on pause.
+# Exit codes: 0 ok, 1 pause, 2 unreachable or a usage error. dev/fanout/fanout-proof.sh, fanout-build.sh and orbit-clone.sh refuse on pause.
 
 set -euo pipefail
 PROG=$(basename "$0")

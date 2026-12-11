@@ -8,11 +8,11 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
                           offline+force node:remove, then node:add again), and each of its roles active (node:role:add
                           for every role that is not). Idempotent: a joined fleet changes nothing.
   fanout-fleet.py agents  puts the Gateway's agent on every joined node (a new version in its agent folder, `current`
-                          flipped, the unit restarted) and waits until each is online. omega-clone.sh runtime and refresh
+                          flipped, the unit restarted) and waits until each is online. orbit-clone.sh runtime and refresh
                           run it after a new runtime.
   fanout-fleet.py converge
                           one full node.converge of every app node (POST /nodes/converge with `full`), so every role runs
-                          with the current agent's steps and settings. Exits 1 when the Operation fails. omega-base.sh
+                          with the current agent's steps and settings. Exits 1 when the Operation fails. orbit-base.sh
                           refresh runs it after join.
   fanout-fleet.py check   one line per node: online, agent, roles. Exits 1 when a node is offline or a role is not active.
 
@@ -218,10 +218,11 @@ def agent_of(name):
 
 
 def agent_current(name):
-    """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted."""
+    """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
+    when already installed (a fresh unjoined guest gets the unit during node:add)."""
     version, digest = agent_of(GATEWAY)
     if not version:
-        sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (omega-runtime-refresh makes it)")
+        sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
     have, have_digest = agent_of(name)
     if have_digest == digest:
         return False
@@ -231,8 +232,10 @@ def agent_current(name):
         sys.exit("the agent changed while it was read")
     subprocess.run(["incus", "file", "push", "--create-dirs", "--uid", "0", "--gid", "0", "--mode", "0755", "-",
                     f"{name}{AGENT}/{version}/bin/orbit-agent"], input=binary, check=True)
-    guest(name, "sh", "-c", f"cd {AGENT} && ln -sfn {version} .current.new && mv -T .current.new current && "
-                            "systemctl restart orbit-agent.service")
+    guest(name, "sh", "-c",
+          f"cd {AGENT} && ln -sfn {version} .current.new && mv -T .current.new current && "
+          "if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then "
+          "systemctl restart orbit-agent.service; fi")
     say(f"{name}: agent {have or 'none'} -> {version}")
     return True
 

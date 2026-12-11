@@ -1,25 +1,23 @@
 #!/usr/bin/env bash
 # Run cargo on a fan-out host under the host's cargo semaphore and capacity guard.
 #
-#   dev/fanout/fanout-build.sh beast --clone omega-beast-1 -- test --locked -p orbit-gateway
-#   dev/fanout/fanout-build.sh beast --clone omega-beast-1 --cwd crates/agent -- build --locked --release
-#   dev/fanout/fanout-build.sh shark --cwd ~/work/orbit-omega -- clippy --locked --all-targets
+#   dev/fanout/fanout-build.sh beast --clone orbit-beast-1 -- test --locked -p orbit-gateway
+#   dev/fanout/fanout-build.sh beast --clone orbit-beast-1 --cwd crates/agent -- build --locked --release
+#   dev/fanout/fanout-build.sh shark --cwd ~/work/orbit -- clippy --locked --all-targets
 #   dev/fanout/fanout-build.sh shark --sync . --task fix-x -- check --locked -p orbit-agent   # a local checkout, built on Shark
 #
-# Adapted from orbit-omega-panel-old scripts/mig-build.sh (the migration weekend). Same rules:
-# - At most 2 cargo builds or tests run at once per host (flock slots, fanout-slots.sh, shared with the weekend tooling;
-#   MIG_CARGO_SLOTS). Others wait.
+# Rules:
+# - At most MIG_CARGO_SLOTS cargo builds or tests run at once per host (flock slots, fanout-slots.sh). Others wait.
 # - It refuses to start (exit 11) when fanout-guard.sh <host> says pause, checked before and after the wait.
 # - Host builds get a per-branch CARGO_TARGET_DIR (~/cargo-target/<branch>) and a shared sccache (~/.cache/sccache).
 # - CARGO_BUILD_JOBS defaults to half the host's cores (two builds fill the host once), nice 10, CARGO_INCREMENTAL=0.
 # - --clone runs cargo in a fan-out clone as agent, in /srv/workspace or --cwd relative to it, holding a host slot (the clone
 #   keeps its own target/). A relative --manifest-path is relative to /srv/workspace too.
-# - Sabre never builds (exit 2): relay a runtime with omega-host-copy.sh --runtime.
-# Dropped from the weekend: the CI clippy toolchain switch (Omega pins 1.100.1 in rust-toolchain.toml; the hosts' runtime has it).
-# - --sync <dir> --task <name> copies a local checkout (without target/) with rsync to ~/omega-builds/<name> on <host> and
+# - Sabre never builds (exit 2): relay a runtime with orbit-host-copy.sh --runtime.
+# - --sync <dir> --task <name> copies a local checkout (without target/ or apps/macos/.build/) with rsync to ~/omega-builds/<name> on <host> and
 #   builds it there under that host's slots and guard. --task defaults to the checkout's branch.
 # From the Mac (or another host) it runs itself on <host> over ssh to the host's LAN address (fanout-common.sh), from
-# ~/omega-fanout. A route over WireGuard is refused. Exit: cargo's code, 11 paused, 2 usage or connection error.
+# ~/orbit-fanout. A route over WireGuard is refused. Exit: cargo's code, 11 paused, 2 usage or connection error.
 
 set -euo pipefail
 PROG=$(basename "$0")
@@ -50,7 +48,7 @@ done
 [ -n "$HOST" ] || { usage >&2; die "missing <host>"; }
 [ $# -gt 0 ] || die "missing the cargo arguments after --. Example: $PROG $HOST --clone <name> -- build --locked --release"
 [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad host '$HOST'"
-[ "$HOST" != sabre ] || die "Sabre never builds: build on Beast or Shark and relay the runtime (omega-host-copy.sh --runtime)"
+[ "$HOST" != sabre ] || die "Sabre never builds: build on Beast or Shark and relay the runtime (orbit-host-copy.sh --runtime)"
 [ -z "$JOBS" ] || [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs: a whole number"
 fanout_lan "$HOST" >/dev/null
 [ -z "$SYNC" ] || { [ -z "$CWD" ] && [ -z "$CLONE" ]; } || die "--sync takes neither --cwd nor --clone"
@@ -68,12 +66,12 @@ if [ -n "$SYNC" ]; then
   CWD="omega-builds/$TASK"
   if fanout_is_here "$HOST"; then
     mkdir -p "$HOME/$CWD"
-    rsync -a --delete --exclude /target/ "$SYNC/" "$HOME/$CWD/"
+    rsync -a --delete --exclude /target/ --exclude /apps/macos/.build/ "$SYNC/" "$HOME/$CWD/"
   else
     lan=$(fanout_lan_route "$HOST")
     started=$SECONDS
     fanout_ssh "$HOST" "mkdir -p $(printf '%q' "$CWD")" || die "cannot reach $HOST ($lan)"
-    rsync -a --delete --exclude /target/ -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "$SYNC/" "$lan:$CWD/" \
+    rsync -a --delete --exclude /target/ --exclude /apps/macos/.build/ -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "$SYNC/" "$lan:$CWD/" \
       || die "rsync to $HOST ($lan) failed"
     echo "[$PROG] synced $SYNC to $HOST:~/$CWD over the LAN ($lan) in $((SECONDS - started))s" >&2
   fi
@@ -90,7 +88,7 @@ if ! fanout_is_here "$HOST"; then
   [ -z "$JOBS" ] || args+=(--jobs "$JOBS")
   args+=(--project "$PROJECT" -- "$@")
   # shellcheck disable=SC2088 # the tilde expands on the host
-  inner="~/omega-fanout/fanout-build.sh $(printf '%q ' "${args[@]}")"
+  inner="~/orbit-fanout/fanout-build.sh $(printf '%q ' "${args[@]}")"
   fanout_lan_route "$HOST" >/dev/null
   exec ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 "$(fanout_lan "$HOST")" "bash -c $(printf '%q' "$inner")"
 fi
