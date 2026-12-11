@@ -33,7 +33,6 @@ cases:
 
   - id: access-required
     batch: fresh-fleet
-    read_only: true
     covers: [auth, refused]
     summary: GET /api/v1/github/token from app-prod without a Gateway grant returns 403 node_access.required and exposes no token.
     act:

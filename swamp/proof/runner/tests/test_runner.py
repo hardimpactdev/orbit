@@ -42,7 +42,7 @@ class FakeFleet:
         ans = self.responses.pop(0)
         return ans(request) if callable(ans) else ans
 
-    def sh(self, node, command, timeout=60, stdin_text=None):
+    def sh(self, node, command, timeout=60, stdin_text=None, read=False):
         self.sh_calls.append((node, command, stdin_text))
         if self.sh_responses:
             ans = self.sh_responses.pop(0)
@@ -219,6 +219,51 @@ class CasesValidationTest(unittest.TestCase):
             with self.subTest(step=name), self.assertRaisesRegex(spec_module.SpecError, 'read_only'):
                 spec_module.check_read_only('case', [], [spec_module.Stage([step], [])], None)
 
+    def test_read_only_rejects_orbits_mutating_gets(self):
+        for path in ('conn/environments/env-1/session', '/api/v1/conn/environments/${env}/session',
+                     'github/app/callback', 'github/token', '/api/v1/github//token?project=x',
+                     '/api/v1/github/%74oken', '/api/v1/nodes/../github/token'):
+            for method in ('GET', 'HEAD'):
+                step = spec_module.Step('api', {'method': method, 'path': path, 'expect': {'request': 'none'}}, 'step')
+                with self.subTest(path=path, method=method):
+                    self.assertFalse(spec_module.is_read_step(step))
+                    with self.assertRaisesRegex(spec_module.SpecError, 'read_only'):
+                        spec_module.check_read_only('case', [], [spec_module.Stage([step], [])], None)
+        read = spec_module.Step('api', {'method': 'GET', 'path': 'github/app', 'expect': {'request': 'none'}}, 'step')
+        self.assertTrue(spec_module.is_read_step(read))
+        # The request runs before `expect` is checked, so a GET without the no-Operation assertion is no read step.
+        self.assertFalse(spec_module.is_read_step(spec_module.Step('api', {'method': 'GET', 'path': 'github/app'}, 'step')))
+
+    def test_route_loop_stop_writes_its_stop_file_so_it_is_no_read_step(self):
+        self.assertNotIn('route_loop_stop', spec_module.registry.locked('read'))
+
+    def test_read_only_fleet_refuses_writes_at_the_transport(self):
+        transport = fleet_module.Fleet(FakeFleet().nodes)
+        transport.read_only = True
+        with patch.object(fleet_module.subprocess, 'run') as run:
+            for request in ({'method': 'POST', 'path': '/api/v1/nodes'}, {'method': 'DELETE', 'path': '/api/v1/nodes/web'},
+                            {'method': 'GET', 'path': '/api/v1/github/token'},
+                            {'method': 'GET', 'path': '/api/v1/conn/environments/env-1/session'}):
+                with self.subTest(request=request), self.assertRaises(fleet_module.ReadOnlyViolation):
+                    transport.api(request)
+            with self.assertRaises(fleet_module.ReadOnlyViolation):
+                transport.sh('app-dev', 'touch /tmp/stop')
+            with self.assertRaises(fleet_module.ReadOnlyViolation):
+                transport.reset()
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 0, '', '')
+            transport.sh('app-dev', 'cat /etc/os-release', read=True)
+            run.assert_called_once()
+
+    def test_read_only_job_marks_its_fleet_read_only(self):
+        fake = FakeFleet(responses=[
+            {'status': 200, 'headers': {}, 'request_id': None, 'body': {'status': 'ok'}, 'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None},
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            runner.run_job('gateway:status', PROOF_ROOT / 'gateway' / 'status.cases.yaml', PROOF_ROOT / 'batches.yaml',
+                           case_filter=['health-unauthenticated'], read_only=True, evidence=tmp, fleet=fake)
+        self.assertTrue(fake.read_only)
+
     def test_read_only_mode_skips_mutating_cases_and_never_resets(self):
         class GuardedFleet(FakeFleet):
             def reset(self, *a, **kw):
@@ -318,6 +363,90 @@ class CheckJsonAndRedactionTest(unittest.TestCase):
         self.assertIn('exposes the supplied environment value', failures[0])
         self.assertNotIn(value, saved)
         self.assertIn('[REDACTED]', saved)
+
+
+class StrictCheckJsonTest(unittest.TestCase):
+    def test_every_colocated_matcher_runs_after_present_or_not_null(self):
+        doc = {'data': {'id': 'op-1', 'tags': ['a']}}
+        for flag in ('present', 'not_null'):
+            with self.subTest(flag=flag):
+                failures = steps.check_json(doc, [
+                    {'path': 'data.id', flag: True, 'equals': 'op-2'},
+                    {'path': 'data.id', flag: True, 'matches': '^x'},
+                    {'path': 'data', flag: True, 'has_keys': ['missing']},
+                    {'path': 'data.tags', flag: True, 'contains': 'z'},
+                ])
+                self.assertEqual(len(failures), 4, failures)
+        self.assertEqual(len(steps.check_json(doc, [{'path': 'data.gone', 'present': True, 'equals': 1}])), 1)
+
+    def test_booleans_never_equal_numbers(self):
+        doc = {'yes': True, 'no': False, 'one': 1, 'zero': 0, 'list': [1, 0], 'flags': [True]}
+        failures = steps.check_json(doc, [
+            {'path': 'yes', 'equals': 1}, {'path': 'no', 'equals': 0}, {'path': 'one', 'equals': True},
+            {'path': 'zero', 'equals': False}, {'path': 'yes', 'in': [1]}, {'path': 'list', 'contains': True},
+            {'path': 'list', 'equals': [True, False]}, {'path': 'flags', 'contains': 1},
+        ])
+        self.assertEqual(len(failures), 8, failures)
+        self.assertEqual(steps.check_json(doc, [
+            {'path': 'yes', 'equals': True, 'not_equals': 1}, {'path': 'one', 'equals': 1.0, 'not_in': [True]},
+            {'path': 'list', 'not_contains': False}, {'path': 'flags', 'not_contains': 1},
+        ]), [])
+
+    def test_not_contains_and_lacks_keys_fail_on_the_wrong_type(self):
+        failures = steps.check_json({'n': 5, 's': 'text'}, [
+            {'path': 'n', 'not_contains': 'x'}, {'path': 's', 'lacks_keys': ['secret']},
+        ])
+        self.assertEqual(len(failures), 2, failures)
+
+    def test_unknown_or_missing_matchers_fail(self):
+        failures = steps.check_json({'a': 1}, [{'path': 'a', 'equal': 2}, {'path': 'a'}, {'path': 'a', 'type': 'int'}])
+        self.assertEqual(len(failures), 3, failures)
+        self.assertIn('unknown matchers', failures[0])
+
+    def test_validate_refuses_a_matcher_typo_in_any_assertion(self):
+        for expect in ("{status: 200, json: [{path: data.id, equal: x}]}",
+                       "{status: 202, operation: [{path: status, eqauls: succeeded}]}",
+                       "{status: 200, text: {contain: x}}",
+                       "{status: 200, headers: {content-type: {match: json}}}",
+                       "{status: 200, json: [{path: data, absent: true, equals: 1}]}"):
+            with self.subTest(expect=expect), tempfile.TemporaryDirectory() as tmp:
+                cases_file = Path(tmp) / 'typo.cases.yaml'
+                cases_file.write_text(
+                    'command: gateway:status\nchart: gateway/status\ntarget: gateway\nsources: [gateway]\n'
+                    'cases:\n  - id: typo\n    batch: fresh-fleet\n    covers: [main]\n    summary: typo\n'
+                    f'    act:\n      - api: {{method: GET, path: gateway/status, expect: {expect}}}\n    expect: []\n')
+                with self.assertRaisesRegex(spec_module.SpecError, 'typo act'):
+                    spec_module.load(cases_file, PROOF_ROOT / 'batches.yaml')
+
+    def test_evidence_redacts_secret_like_keys_environment_values_and_embedded_json(self):
+        cleaned = steps.redacted({
+            'api_key': 'k1', 'secret_access_key': 's1', 'access_key_id': 'a1', 'webhook_secret': 'w1',
+            'cliproxy_management_key': 'c1', 'nkey_seed': 'n1', 'ssh_passphrase': 'p1', 'refresh_token': 'r1',
+            'Idempotency-Key': 'visible-key', 'name': 'visible-name',
+            'environment': {'APP_KEY': 'base64:e1', 'DB_PASSWORD': 'e2', 'APP_NAME': 'visible-app'},
+            'variables': [{'name': 'STRIPE_SECRET', 'value': 'e3'}, {'name': 'APP_ENV', 'value': 'visible-env'}],
+            'result': {'content': [{'type': 'text', 'text': json.dumps({'data': {
+                'token': 't1', 'environment': {'AWS_SECRET_ACCESS_KEY': 'e4'}, 'id': 'visible-id'}})}]},
+        })
+        text = json.dumps(cleaned)
+        for secret in ('k1', 's1', 'a1', 'w1', 'c1', 'n1', 'p1', 'r1', 'e1', 'e2', 'e3', 'e4', 't1'):
+            self.assertNotIn(secret, text)
+        for kept in ('visible-key', 'visible-name', 'visible-app', 'visible-env', 'visible-id'):
+            self.assertIn(kept, text)
+
+    def test_mcp_evidence_never_holds_a_plaintext_secret_from_the_tool_reply(self):
+        reply = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [{'type': 'text', 'text': json.dumps(
+            {'data': {'api_key': 'sk-live-proof', 'webhook_secret': 'whsec-proof'}})}]}}
+        fleet = FakeFleet(responses=[{'status': 200, 'headers': {}, 'request_id': None, 'body': reply,
+                                      'tool': json.loads(reply['result']['content'][0]['text']), 'text': None,
+                                      'secs': 0.01, 'operation': None, 'operation_error': None}])
+        with tempfile.TemporaryDirectory() as evidence:
+            run = runner.Run(fleet, None, evidence, target='gateway')
+            self.assertEqual(steps.mcp(run, {'tool': 'analytics-credentials', 'expect': {
+                'json': [{'path': 'data.api_key', 'not_null': True}]}}), [])
+            saved = (Path(evidence) / 'mcp-1.json').read_text()
+        self.assertNotIn('sk-live-proof', saved)
+        self.assertNotIn('whsec-proof', saved)
 
 
 class FleetTransportTest(unittest.TestCase):

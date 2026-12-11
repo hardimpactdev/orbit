@@ -23,7 +23,11 @@ The highlight moves at once, and the tab strip scrolls the active tab into view.
 of the reads listed in `apiAllowlist.ts` (the lists of `dev/hud-api.md`, one Operation, one Process's logs and the
 realtime settings) plus same-origin `POST /api/v1/realtime/auth` requests (which mint a 15-minute peer-bound NATS
 WebSocket grant). Any other path under `/api/` answers `403 hud.path_forbidden` and never reaches the Gateway, so the
-HUD cannot be used to read tokens or credentials. It relays `/realtime` WebSocket frames to the NATS WebSocket listener. The Gateway's NATS auth callout gives
+HUD cannot be used to read tokens or credentials. Because the HUD speaks with its host's identity, `/api/*` and `/realtime`
+also require a `Host` that names this HUD: `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`, `HOST` when it is one
+address, or `ORBIT_HUD_ORIGIN`'s host. Any other `Host` answers `403 hud.host_forbidden`, so a DNS-rebound name cannot
+reach the Gateway. Browser reads from another site (`Sec-Fetch-Site` other than `same-origin`/`none`, or a foreign
+`Origin`) answer `403 hud.origin_forbidden`. It relays `/realtime` WebSocket frames to the NATS WebSocket listener. The Gateway's NATS auth callout gives
 that connection subscribe-only access to record events until the grant expires.
 
 ## Run it
@@ -37,7 +41,7 @@ ORBIT_GATEWAY_URL=https://<gateway>:8080 bun run serve     # http://127.0.0.1:52
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ORBIT_GATEWAY_URL` | required | The Gateway's API origin. Run the HUD server on a host admitted by WireGuard peer address. |
-| `ORBIT_HUD_ORIGIN` | request origin | The HUD's public origin when a reverse proxy changes the request scheme or host (used to check same-origin `POST /api/v1/realtime/auth` calls). |
+| `ORBIT_HUD_ORIGIN` | loopback origins | The HUD's public origin when a reverse proxy changes the request scheme or host. `/api/*` and `/realtime` accept only its host and origin plus the loopback names. |
 | `ORBIT_HUD_NATS_URL` | the Gateway's `realtime:show` `url` | Where the relay connects: a `ws://` or `wss://` NATS WebSocket listener. |
 | `HOST`, `PORT` | `127.0.0.1`, `5207` | Where the server listens. |
 
@@ -45,7 +49,8 @@ The relay needs a NATS to reach: the Gateway's `ORBIT_REALTIME_URL` with a NATS 
 `dev/hud-api.md`), or `ORBIT_HUD_NATS_URL`. Without either the HUD loads the lists every 30 s and shows "Polling".
 
 For development, keep `bun run serve` running and start `bun run dev` (Vite on port 5208). Vite forwards `/api` and
-`/realtime` to the server on 5207 (`ORBIT_HUD_SERVER` to change it).
+`/realtime` to the server on 5207 (`ORBIT_HUD_SERVER` to change it). Start the server with
+`ORBIT_HUD_ORIGIN=http://localhost:5208` so it accepts the Vite page's host and origin.
 
 ## In Conn
 

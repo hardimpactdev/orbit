@@ -2,26 +2,76 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allowRealtimeAuth, relayUpstream } from "./natsRelay";
+import { allowApiRead, allowHost, allowRealtimeAuth, hudAccess, relayUpstream } from "./natsRelay";
 
 describe("HUD realtime grant proxy", () => {
-  const request = (origin?: string, site?: string) => {
+  const local = hudAccess(5207, "127.0.0.1");
+  const proxied = hudAccess(5207, "127.0.0.1", "https://hud.test");
+  const request = (origin?: string, site?: string, url = "http://127.0.0.1:5207/api/v1/realtime/auth") => {
     const headers = new Headers();
     if (origin) headers.set("origin", origin);
     if (site) headers.set("sec-fetch-site", site);
-    return new Request("http://hud.test/api/v1/realtime/auth", { method: "POST", headers });
+    return new Request(url, { method: "POST", headers });
   };
 
-  test("accepts a same-origin POST and the configured public origin behind a proxy", () => {
-    expect(allowRealtimeAuth(request("http://hud.test", "same-origin"))).toBe(true);
-    expect(allowRealtimeAuth(request("https://hud.test", "same-origin"), "https://hud.test")).toBe(true);
+  test("accepts a loopback same-origin POST and the configured public origin behind a proxy", () => {
+    for (const origin of ["http://127.0.0.1:5207", "http://localhost:5207", "http://[::1]:5207"]) {
+      expect(allowRealtimeAuth(request(origin, "same-origin"), local)).toBe(true);
+    }
+    expect(allowRealtimeAuth(request("https://hud.test", "same-origin"), proxied)).toBe(true);
   });
 
   test("refuses a cross-site POST, a sibling origin and a missing Origin", () => {
-    expect(allowRealtimeAuth(request("https://other.test", "cross-site"))).toBe(false);
-    expect(allowRealtimeAuth(request("http://hud.test:5208"))).toBe(false);
-    expect(allowRealtimeAuth(request("http://hud.test", "cross-site"))).toBe(false);
-    expect(allowRealtimeAuth(request())).toBe(false);
+    expect(allowRealtimeAuth(request("https://other.test", "cross-site"), local)).toBe(false);
+    expect(allowRealtimeAuth(request("http://127.0.0.1:5208"), local)).toBe(false);
+    expect(allowRealtimeAuth(request("http://127.0.0.1:5207", "cross-site"), local)).toBe(false);
+    expect(allowRealtimeAuth(request(), local)).toBe(false);
+    expect(allowRealtimeAuth(request("http://127.0.0.1:5207", "same-origin"), proxied)).toBe(false);
+  });
+
+  test("never trusts the origin the request URL claims (DNS rebinding)", () => {
+    const rebound = request("http://rebind.evil.test:5207", "same-origin", "http://rebind.evil.test:5207/api/v1/realtime/auth");
+    expect(allowRealtimeAuth(rebound, local)).toBe(false);
+  });
+
+  test("names only loopback hosts, a specific bind address and the public origin", () => {
+    expect([...local.hosts].sort()).toEqual(["127.0.0.1:5207", "[::1]:5207", "localhost:5207"]);
+    expect(hudAccess(5207, "0.0.0.0").hosts.has("0.0.0.0:5207")).toBe(false);
+    expect(hudAccess(5207, "10.6.0.4").origins.has("http://10.6.0.4:5207")).toBe(true);
+    expect(hudAccess(5207, "fd00::4").hosts.has("[fd00::4]:5207")).toBe(true);
+    expect(proxied.hosts.has("hud.test")).toBe(true);
+    expect([...proxied.origins]).toEqual(["https://hud.test"]);
+  });
+
+  test("refuses a foreign, missing or repeated Host", () => {
+    const withHost = (host?: string) => {
+      const headers = new Headers();
+      if (host !== undefined) headers.set("host", host);
+      return new Request("http://127.0.0.1:5207/api/v1/nodes", { headers });
+    };
+    expect(allowHost(withHost("127.0.0.1:5207"), local)).toBe(true);
+    expect(allowHost(withHost("LOCALHOST:5207"), local)).toBe(true);
+    expect(allowHost(withHost("rebind.evil.test:5207"), local)).toBe(false);
+    expect(allowHost(withHost("127.0.0.1"), local)).toBe(false);
+    expect(allowHost(withHost("127.0.0.1:5207, rebind.evil.test:5207"), local)).toBe(false);
+    expect(allowHost(withHost(""), local)).toBe(false);
+    expect(allowHost(withHost("hud.test"), proxied)).toBe(true);
+  });
+
+  test("refuses cross-site browser reads", () => {
+    const read = (origin?: string, site?: string) => {
+      const headers = new Headers();
+      if (origin) headers.set("origin", origin);
+      if (site) headers.set("sec-fetch-site", site);
+      return new Request("http://127.0.0.1:5207/api/v1/processes/1/logs", { headers });
+    };
+    expect(allowApiRead(read(), local)).toBe(true);
+    expect(allowApiRead(read(undefined, "same-origin"), local)).toBe(true);
+    expect(allowApiRead(read(undefined, "none"), local)).toBe(true);
+    expect(allowApiRead(read("http://127.0.0.1:5207", "same-origin"), local)).toBe(true);
+    expect(allowApiRead(read(undefined, "cross-site"), local)).toBe(false);
+    expect(allowApiRead(read(undefined, "same-site"), local)).toBe(false);
+    expect(allowApiRead(read("https://evil.test"), local)).toBe(false);
   });
 
   test("only relays to a NATS WebSocket listener", () => {
@@ -155,6 +205,32 @@ test("the HUD proxies only its allowlisted Gateway reads", async () => {
     }
     const write = await fetch(new URL("/api/v1/nodes", url), { method: "POST" });
     expect(write.status).toBe(405);
+    expect(upstreamRequests()).toBe(1);
+  });
+});
+
+test("the HUD refuses a rebound Host and cross-site reads before reaching the Gateway", async () => {
+  await withRelay(async (url, upstreamRequests) => {
+    const logs = new URL("/api/v1/processes/1/logs", url);
+    for (const host of ["rebind.evil.test:5207", "hud.test.evil.test"]) {
+      const res = await fetch(logs, { headers: { host } });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { code: "hud.host_forbidden" } });
+    }
+    const realtime = await fetch(url, {
+      headers: { host: "rebind.evil.test:5207", origin: "https://hud.test", "sec-fetch-site": "same-origin" },
+    });
+    expect(realtime.status).toBe(403);
+    expect(await realtime.json()).toMatchObject({ error: { code: "hud.host_forbidden" } });
+    for (const headers of [{ "sec-fetch-site": "cross-site" }, { origin: "https://evil.test" }] as Record<string, string>[]) {
+      const res = await fetch(logs, { headers });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { code: "hud.origin_forbidden" } });
+    }
+    expect(upstreamRequests()).toBe(0);
+
+    const proxied = await fetch(logs, { headers: { host: "hud.test", "sec-fetch-site": "same-origin" } });
+    expect(proxied.status).toBe(200);
     expect(upstreamRequests()).toBe(1);
   });
 });

@@ -351,7 +351,7 @@ def prod_route_probe(run, args):
     last_body = ''
     last_err = ''
     for attempt in range(retries):
-        done = run.fleet.sh(node, shlex.join(curl_args), timeout=timeout + 10)
+        done = run.fleet.sh(node, shlex.join(curl_args), timeout=timeout + 10, read=True)
         out = done.stdout
         if '__STATUS__:' in out:
             body_part, code_part = out.rsplit('__STATUS__:', 1)
@@ -419,7 +419,7 @@ def prod_release_facts(run, args):
         inst_id, PRODUCTION_ROOT, RELEASES_PROJECT, RELEASES_POOL,
         json.dumps(active_units), json.dumps(stopped_units),
     ])
-    done = run.fleet.sh(node, cmd, timeout=30)
+    done = run.fleet.sh(node, cmd, timeout=30, read=True)
     if done.returncode != 0:
         raise steps.Infra(f'prod_release_facts {node} instance {inst_id}: {done.stderr.strip()[-240:]}')
     try:
@@ -622,7 +622,6 @@ def route_loop_start(run, args):
     ('act', 'expect'),
     {'loop'},
     {'min_requests', 'max_failures', 'expect_bodies'},
-    lock='read',
 )
 def route_loop_stop(run, args):
     """Stop a running route_loop_start probe and assert zero failed requests (and observed release bodies)."""

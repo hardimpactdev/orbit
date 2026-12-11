@@ -18,11 +18,29 @@ API_OPERATION_SECONDS = 180
 CLEANUP_SECONDS = 30
 BASELINE_PROVIDERS = ('operations',)
 
-# Keys whose values are redacted in evidence files and receipts.
+# Keys whose values are redacted in evidence files and receipts: these names, and any name with a secret-like part.
 SECRET_FIELDS = frozenset({
     'token', 'access_token', 'admin_session', 'client_secret', 'master_password',
-    'nats_seed', 'password', 'private_key', 'secret', 'authorization',
+    'nats_seed', 'password', 'private_key', 'secret', 'authorization', 'proxy_authorization',
+    'cookie', 'set_cookie', 'api_key', 'secret_access_key', 'access_key_id', 'webhook_secret',
 })
+SECRET_PARTS = ('secret', 'token', 'password', 'passwd', 'private_key', 'api_key', 'apikey', 'nkey', 'seed', 'passphrase')
+SECRET_PATTERN = re.compile(r'cliproxy_.*_key')
+# An environment variable's value is redacted when its name has one of these parts (APP_KEY, DB_PASSWORD, ...).
+SECRET_ENV_PARTS = ('KEY', 'SECRET', 'TOKEN', 'PASSWORD', 'PASSWD', 'PASS', 'PRIVATE', 'CREDENTIAL', 'SEED', 'AUTH',
+                    'SALT', 'DSN', 'COOKIE', 'SESSION', 'PASSPHRASE')
+ENVIRONMENT_FIELDS = frozenset({'environment', 'env', 'env_vars', 'variables'})
+REDACTED = '[REDACTED]'
+
+
+def is_secret_name(name):
+    name = str(name).lower().replace('-', '_')
+    return name in SECRET_FIELDS or any(part in name for part in SECRET_PARTS) or bool(SECRET_PATTERN.fullmatch(name))
+
+
+def is_secret_env_name(name):
+    name = str(name).upper()
+    return is_secret_name(name) or any(part in name for part in SECRET_ENV_PARTS)
 
 
 class Infra(Exception):
@@ -41,22 +59,39 @@ class Failed(Exception):
     """An assertion failed and dependent steps cannot continue."""
 
 
-def redacted(value, secret=None):
+def redacted(value, secret=None, environment=False):
+    """`value` with every secret replaced: secret-like keys, secret-like variables of an environment map or of a
+    `{name, value}` entry, `secret` anywhere in a string, and the same inside strings that hold JSON (such as an MCP
+    tool reply's `result.content[*].text`)."""
     if isinstance(value, dict):
-        return {
-            key: '[REDACTED]' if str(key).lower() in SECRET_FIELDS else redacted(item, secret)
-            for key, item in value.items()
-        }
+        named = value.get('name', value.get('key'))
+        secret_entry = isinstance(named, str) and 'value' in value and is_secret_env_name(named)
+        cleaned = {}
+        for key, item in value.items():
+            if is_secret_name(key) or (environment and is_secret_env_name(key)) or (secret_entry and key == 'value'):
+                cleaned[key] = REDACTED
+            else:
+                cleaned[key] = redacted(item, secret, str(key).lower() in ENVIRONMENT_FIELDS)
+        return cleaned
     if isinstance(value, list):
-        return [redacted(item, secret) for item in value]
-    if secret and isinstance(value, str):
-        return value.replace(secret, '[REDACTED]')
+        return [redacted(item, secret, environment) for item in value]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ('{', '['):
+            try:
+                embedded = json.loads(stripped)
+            except ValueError:
+                embedded = None
+            if isinstance(embedded, (dict, list)):
+                return json.dumps(redacted(embedded, secret, environment))
+        if secret:
+            return value.replace(secret, REDACTED)
     return value
 
 
 def redacted_names(names):
     return {
-        name: '[REDACTED]' if any(s in name.lower() for s in ('token', 'secret', 'password', 'key', 'session')) else redacted(value)
+        name: REDACTED if is_secret_name(name) or any(s in name.lower() for s in ('key', 'session')) else redacted(value)
         for name, value in names.items()
     }
 
@@ -108,18 +143,101 @@ def json_type(value):
     return type(value).__name__
 
 
+MATCHERS = frozenset({
+    'equals', 'not_equals', 'in', 'not_in', 'not_null', 'is_null', 'absent', 'present', 'contains', 'not_contains',
+    'matches', 'gte', 'lte', 'type', 'len', 'min_len', 'has_keys', 'lacks_keys',
+})
+VALUE_MATCHERS = MATCHERS - {'absent', 'present', 'not_null', 'is_null', 'type'}
+JSON_TYPES = frozenset({'missing', 'null', 'boolean', 'number', 'string', 'array', 'object'})
+
+
+def json_equal(left, right):
+    """JSON equality: unlike Python's `==`, true is not 1 and false is not 0, also inside arrays and objects."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_equal(a, b) for a, b in zip(left, right))
+    return type(left) is type(right) and left == right
+
+
+def json_in(needle, items):
+    return any(json_equal(needle, item) for item in items)
+
+
+def matcher_problems(item, with_path=True):
+    """Why one assertion cannot be evaluated as written: a typo in a matcher name would otherwise pass silently."""
+    if not isinstance(item, dict):
+        return ['an assertion is a mapping']
+    problems = []
+    keys = set(item) - ({'path'} if with_path else set())
+    unknown = sorted(keys - MATCHERS, key=str)
+    if unknown:
+        problems.append(f'unknown matchers {unknown}')
+    if not keys & MATCHERS and not unknown:
+        problems.append('an assertion needs a matcher')
+    if with_path and not isinstance(item.get('path', ''), str):
+        problems.append('path is a string')
+    if 'absent' in item and keys - {'absent'}:
+        problems.append('absent takes no other matcher')
+    if 'type' in item and item['type'] not in JSON_TYPES:
+        problems.append(f"type is one of {sorted(JSON_TYPES)}")
+    for flag in ('absent', 'present', 'not_null', 'is_null'):
+        if flag in item and item[flag] is not True:
+            problems.append(f'{flag} is true')
+    return problems
+
+
+def assertions_problems(assertions):
+    if not isinstance(assertions, list):
+        return ['assertions are a list']
+    return [f'[{index}] {problem}' for index, item in enumerate(assertions) for problem in matcher_problems(item)]
+
+
+def step_assertion_problems(name, args):
+    """Problems in the `check_json` assertions a step's arguments hold, so `validate` refuses a typo before any run."""
+    problems = []
+    expect = args.get('expect')
+    lists, single = [], []
+    if name in ('api', 'mcp') and isinstance(expect, dict):
+        lists += [('expect.json', expect.get('json')), ('expect.operation', expect.get('operation'))]
+        if 'text' in expect:
+            single.append(('expect.text', expect['text']))
+        headers = expect.get('headers')
+        if isinstance(headers, dict):
+            single += [(f'expect.headers.{header}', want) for header, want in headers.items() if isinstance(want, dict)]
+    if name == 'mcp':
+        lists.append(('rpc_error', args.get('rpc_error')))
+    if name in ('env_file', 'sqlite_facts'):
+        lists.append(('expect', expect))
+    for label, assertions in lists:
+        if assertions is not None:
+            problems += [f'{label}{problem}' for problem in assertions_problems(assertions)]
+    for label, matcher in single:
+        problems += [f'{label}: {problem}' for problem in matcher_problems(matcher, with_path=False)]
+    return problems
+
+
 def check_json(document, assertions):
     """Evaluate a list of structured assertions against `document`.
 
     Each item is a dict with `path` and one or more matchers:
       equals, not_equals, in, not_in, not_null, is_null, absent, present,
       contains, not_contains, matches, gte, lte, type, len, min_len, has_keys, lacks_keys.
+    Every matcher of an item is checked; an unknown matcher fails.
     """
     failures = []
     for item in assertions or []:
-        path = item.get('path', '')
+        problems = matcher_problems(item)
+        path = item.get('path', '') if isinstance(item, dict) else ''
+        if problems:
+            failures += [f'{path}: {problem}' for problem in problems]
+            continue
         value = json_lookup(document, path)
-        secret_path = any(part.lower() in SECRET_FIELDS for part in path.split('.'))
+        secret_path = any(is_secret_name(part) for part in path.split('.'))
 
         def show(item):
             return '[REDACTED]' if secret_path and item is not MISSING else redacted(item)
@@ -128,33 +246,27 @@ def check_json(document, assertions):
             if value is not MISSING:
                 failures.append(f'{path}: expected absent, got {show(value)!r}')
             continue
-        if item.get('present'):
-            if value is MISSING:
-                failures.append(f'{path}: expected present, was missing')
-            continue
-        if item.get('is_null'):
-            if value is not None:
-                failures.append(f'{path}: expected null, got {show(value)!r}')
-            continue
-        if item.get('not_null'):
-            if value is MISSING or value is None:
-                failures.append(f'{path}: expected non-null, got {show(value)!r}')
-            continue
+        if item.get('present') and value is MISSING:
+            failures.append(f'{path}: expected present, was missing')
+        if item.get('is_null') and value is not None:
+            failures.append(f'{path}: expected null, got {show(value)!r}')
+        if item.get('not_null') and (value is MISSING or value is None):
+            failures.append(f'{path}: expected non-null, got {show(value)!r}')
         if 'type' in item:
             got = json_type(value)
             if got != item['type']:
                 failures.append(f'{path}: type {got!r}, expected {item["type"]!r}')
         if value is MISSING:
-            if any(k in item for k in ('equals', 'not_equals', 'in', 'not_in', 'contains', 'not_contains', 'matches', 'gte', 'lte', 'len', 'min_len', 'has_keys', 'lacks_keys')):
+            if VALUE_MATCHERS & set(item) and not (item.get('present') or item.get('not_null')):
                 failures.append(f'{path}: missing')
             continue
-        if 'equals' in item and value != item['equals']:
+        if 'equals' in item and not json_equal(value, item['equals']):
             failures.append(f'{path}: got {show(value)!r}, expected {show(item["equals"])!r}')
-        if 'not_equals' in item and value == item['not_equals']:
+        if 'not_equals' in item and json_equal(value, item['not_equals']):
             failures.append(f'{path}: got forbidden value {show(value)!r}')
-        if 'in' in item and value not in item['in']:
+        if 'in' in item and not (isinstance(item['in'], list) and json_in(value, item['in'])):
             failures.append(f'{path}: got {show(value)!r}, expected one of {show(item["in"])!r}')
-        if 'not_in' in item and value in item['not_in']:
+        if 'not_in' in item and (not isinstance(item['not_in'], list) or json_in(value, item['not_in'])):
             failures.append(f'{path}: got {show(value)!r}, expected none of {show(item["not_in"])!r}')
         if 'contains' in item:
             needle = item['contains']
@@ -162,16 +274,20 @@ def check_json(document, assertions):
                 if str(needle) not in value:
                     failures.append(f'{path}: {show(value)!r} does not contain {show(needle)!r}')
             elif isinstance(value, list):
-                if needle not in value:
+                if not json_in(needle, value):
                     failures.append(f'{path}: list does not contain {show(needle)!r}')
             else:
                 failures.append(f'{path}: cannot check contains on {json_type(value)}')
         if 'not_contains' in item:
             needle = item['not_contains']
-            if isinstance(value, str) and str(needle) in value:
-                failures.append(f'{path}: unexpectedly contains {show(needle)!r}')
-            elif isinstance(value, list) and needle in value:
-                failures.append(f'{path}: list unexpectedly contains {show(needle)!r}')
+            if isinstance(value, str):
+                if str(needle) in value:
+                    failures.append(f'{path}: unexpectedly contains {show(needle)!r}')
+            elif isinstance(value, list):
+                if json_in(needle, value):
+                    failures.append(f'{path}: list unexpectedly contains {show(needle)!r}')
+            else:
+                failures.append(f'{path}: cannot check not_contains on {json_type(value)}')
         if 'matches' in item:
             if not isinstance(value, str) or not re.search(item['matches'], value):
                 failures.append(f'{path}: {show(value)!r} does not match /{show(item["matches"])}/')
@@ -195,7 +311,9 @@ def check_json(document, assertions):
                 if missing_keys:
                     failures.append(f'{path}: missing keys {missing_keys}')
         if 'lacks_keys' in item:
-            if isinstance(value, dict):
+            if not isinstance(value, dict):
+                failures.append(f'{path}: expected object for lacks_keys, got {json_type(value)}')
+            else:
                 present_keys = [k for k in item['lacks_keys'] if k in value]
                 if present_keys:
                     failures.append(f'{path}: unexpected keys {present_keys}')
@@ -540,7 +658,7 @@ def env_file(run, args):
         cmd = shlex.join(['incus', 'exec', '--project', 'orbit-instances', str(args['container']), '--', 'sh', '-c', script, 'sh', str(args['path'])])
     else:
         cmd = shlex.join(['sh', '-c', script, 'sh', str(args['path'])])
-    done = run.fleet.sh(node, cmd)
+    done = run.fleet.sh(node, cmd, read=True)
     lines = done.stdout.splitlines()
     if done.returncode or not lines:
         raise Infra(f'env_file {node}: {done.stderr.strip()[-200:]}')
@@ -577,7 +695,7 @@ def sqlite_facts(run, args):
     """Run a read-only SQLite query against gateway:/var/lib/orbit/gateway.db and check safe facts."""
     db_path = str(args.get('db', '/var/lib/orbit/gateway.db'))
     cmd = shlex.join(['python3', '-c', SQLITE_HELPER, db_path, str(args['query'])])
-    done = run.fleet.sh('gateway', cmd, timeout=30)
+    done = run.fleet.sh('gateway', cmd, timeout=30, read=True)
     if done.returncode != 0:
         raise Infra(f'sqlite_facts: {done.stderr.strip()[-240:]}')
     raw = done.stdout.strip()

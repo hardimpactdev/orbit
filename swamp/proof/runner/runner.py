@@ -412,6 +412,9 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
 
     if fleet is None and planned:
         fleet = fleet_module.from_environment(outer_clone=outer_clone)
+    if fleet is not None:
+        # The spec check keeps writes out of read_only cases; the transport refuses any that still reach it.
+        fleet.read_only = bool(read_only)
 
     verdict = {
         'job': operation,

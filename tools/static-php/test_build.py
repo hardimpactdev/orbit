@@ -23,6 +23,10 @@ prove_loader = importlib.machinery.SourceFileLoader('static_php_prove', str(HERE
 prove = importlib.util.module_from_spec(importlib.util.spec_from_loader(prove_loader.name, prove_loader))
 prove_loader.exec_module(prove)
 
+check_loader = importlib.machinery.SourceFileLoader('static_php_check', str(HERE / 'check.py'))
+check_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(check_loader.name, check_loader))
+check_loader.exec_module(check_mod)
+
 WORKFLOW = (ROOT / '.github/workflows/static-php.yml').read_text()
 DEFINITION = json.loads((HERE / 'definition.json').read_text())
 
@@ -75,6 +79,58 @@ class StaticPhpBuildTest(unittest.TestCase):
                 build.verify_pins()
         finally:
             build.definitions = original
+
+    def test_a_malformed_version_or_php_version_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'definition.json'
+            for version, change in (
+                ('8.5"; id; "', lambda d: d['versions'].update({'8.5"; id; "': d['versions']['8.5']})),
+                ('8.5', lambda d: d['versions']['8.5'].update(php_version='8.5.13 $(id)')),
+                ('8.5', lambda d: d['versions']['8.5'].update(php_version='8.5')),
+            ):
+                bad = copy.deepcopy(DEFINITION)
+                change(bad)
+                path.write_text(json.dumps(bad))
+                with self.subTest(version=version, change=change), self.assertRaises(check_mod.StaticPhpError):
+                    check_mod.check_definition(version, Path(folder) / 'bin', path)
+
+    def test_the_check_reads_another_commits_definition_as_data(self):
+        other = copy.deepcopy(DEFINITION)
+        other['versions']['8.5']['php_version'] = '8.5.99'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'definition.json'
+            path.write_text(json.dumps(other))
+            with mock.patch.object(check_mod, 'check', return_value=[]) as run_check:
+                check_mod.check_definition('8.5', Path(folder) / 'bin', path)
+                self.assertEqual(run_check.call_args.args[2], '8.5.99')
+                with self.assertRaisesRegex(check_mod.StaticPhpError, 'no version'):
+                    check_mod.check_definition('9.9', Path(folder) / 'bin', path)
+
+    def test_no_shell_step_interpolates_a_matrix_value(self):
+        # A `${{ }}` inside `run:` is pasted into bash before it runs; matrix values reach shell steps only through env.
+        runs, lines = [], WORKFLOW.splitlines()
+        for index, line in enumerate(lines):
+            key = re.match(r'( *)run: ?(.*)', line)
+            if key:
+                indent = len(key.group(1))
+                block = [key.group(2)]
+                for following in lines[index + 1:]:
+                    if following.strip() and len(following) - len(following.lstrip()) <= indent:
+                        break
+                    block.append(following)
+                runs.append('\n'.join(block))
+        self.assertGreater(len(runs), 5)
+        for run in runs:
+            self.assertNotIn('${{ matrix.', run)
+
+    def test_the_release_refuses_malformed_names_before_creating_it(self):
+        publish = WORKFLOW[WORKFLOW.index('- name: Publish the release'):]
+        self.assertIn('PHP_VERSION: ${{ matrix.build.php_version }}', publish)
+        self.assertIn('--title "Static PHP ${PHP_VERSION} (${TAG})"', publish)
+        for check in ('[[ "$PHP_VERSION" =~', '[[ "$TAG" =~', '[[ "$SOURCE" =~'):
+            self.assertLess(publish.index(check), publish.index('gh release create'))
+        definition = WORKFLOW[WORKFLOW.index('- name: List the builds without a release'):WORKFLOW.index('\n  build:\n')]
+        self.assertLess(definition.index("jq -e '(.version"), definition.index('gh release view'))
 
     def test_extension_names_follow_static_php_cli(self):
         self.assertEqual(build.spc_names(['core', 'date', 'pdo_pgsql', 'standard', 'uri', 'zend opcache']), ['pdo_pgsql', 'opcache'])
@@ -258,8 +314,12 @@ class StaticPhpProofWorkflowTest(unittest.TestCase):
         self.assertIn('path: .proof', checkout)
         self.assertIn('python3 .proof/tools/static-php/prove.py build --bin "$STATIC" --config "$RUNNER_TEMP/php-config"', self.prove)
         self.assertNotIn('python3 tools/static-php/prove.py', self.prove)
+        # No script of the ref runs before the proof: main's check.py checks the binaries against the ref's definition.
+        self.assertIn('python3 .proof/tools/static-php/check.py --definition tools/static-php/definition.json', self.prove)
+        self.assertNotIn('python3 tools/static-php/build.py', self.prove)
+        self.assertNotIn('python3 tools/static-php/check.py', self.prove)
         # The check runs before php-cli.ini exists; the proof runs before any other step runs the binaries.
-        self.assertLess(self.prove.index('tools/static-php/build.py check'), self.prove.index('prove.py build'))
+        self.assertLess(self.prove.index('tools/static-php/check.py'), self.prove.index('prove.py build'))
         self.assertLess(self.prove.index('prove.py build'), self.prove.index('"$STATIC/php" -v'))
 
     def test_fresh_laravel_11_and_12_apps_answer_200_from_frankenphp(self):

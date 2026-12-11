@@ -8,7 +8,6 @@ parallel: 1
 cases:
   - id: unknown-environment-refused
     batch: fresh-fleet
-    read_only: true
     covers: [refused]
     summary: A held session request for an unknown Conn environment returns 404.
     act:
