@@ -37,11 +37,13 @@ pub async fn with_token<T>(
 }
 
 fn client() -> HostResult<Client> {
-    Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| failed())
+    orbit_http::hardened_client(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
+    )
+    .timeout(std::time::Duration::from_secs(15))
+    .build()
+    .map_err(|_| failed())
 }
 
 fn request(client: &Client, api: &str, token: &str, method: Method, path: &str) -> RequestBuilder {
@@ -54,18 +56,13 @@ fn request(client: &Client, api: &str, token: &str, method: Method, path: &str) 
 }
 
 async fn send<T: DeserializeOwned>(request: RequestBuilder) -> HostResult<T> {
-    let mut response = request.send().await.map_err(|_| failed())?;
+    let response = request.send().await.map_err(|_| failed())?;
     if !response.status().is_success() {
         return Err(failed());
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
-        if body.len() + chunk.len() > super::BODY_LIMIT {
-            return Err(failed());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| failed())
+    orbit_http::read_bounded_json(response, super::BODY_LIMIT)
+        .await
+        .map_err(|_| failed())
 }
 
 #[derive(Deserialize)]

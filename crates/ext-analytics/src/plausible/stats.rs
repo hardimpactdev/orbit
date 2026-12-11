@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::Plausible;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// The most a Stats API answer may hold. Orbit asks for aggregates and at most a page of breakdown rows.
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
 const METRICS: &str = "visitors,pageviews";
 const PAGE_LIMIT: usize = 10;
 
@@ -190,10 +192,12 @@ impl Plausible {
         if !response.status().is_success() {
             return Err(ReadError::from_status(response.status()));
         }
-        response
-            .json()
+        orbit_http::read_bounded_json(response, BODY_LIMIT)
             .await
-            .map_err(|error| ReadError::from_request(&error))
+            .map_err(|error| match error {
+                orbit_http::BodyError::Transport(error) => ReadError::from_request(&error),
+                _ => ReadError::INVALID_RESPONSE,
+            })
     }
 }
 

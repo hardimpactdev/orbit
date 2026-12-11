@@ -77,11 +77,9 @@ impl Catalog {
     pub(super) fn new() -> HostResult<Self> {
         let config = laravel::config();
         let registries = config.get::<Registries>().ok_or_else(unavailable)?.clone();
-        laravel_core::tls::install_crypto_provider();
-        let client = Client::builder()
+        let client = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(8))
             .user_agent("orbit-gateway")
             .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| unavailable())?;
         Ok(Self {
@@ -202,7 +200,7 @@ impl Catalog {
     }
 
     async fn read(&self, url: Url) -> HostResult<Option<Vec<u8>>> {
-        let mut reply = self
+        let reply = self
             .client
             .get(url)
             .send()
@@ -213,14 +211,10 @@ impl Catalog {
             StatusCode::OK => {}
             _ => return Err(unavailable()),
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = reply.chunk().await.map_err(|_| unavailable())? {
-            if chunk.len() > MAX_REPLY_BYTES - bytes.len() {
-                return Err(unavailable());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Some(bytes))
+        orbit_http::read_bounded_bytes(reply, MAX_REPLY_BYTES)
+            .await
+            .map(Some)
+            .map_err(|_| unavailable())
     }
 }
 

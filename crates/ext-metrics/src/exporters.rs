@@ -13,7 +13,7 @@ use orbit_extension::{
     DockerVolume, ExporterConverge, HOST_ROOT, Host, HostInspection, HostResult,
     NODE_EXPORTER_PORT, NodeFacts, Refusal, StartProcess,
 };
-use reqwest::{Client, StatusCode, header, redirect::Policy};
+use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -579,9 +579,7 @@ async fn verify_native_exporter(node: &str, endpoint: SocketAddrV4) -> HostResul
 }
 
 pub(super) fn probe_client(timeout: Duration) -> HostResult<Client> {
-    Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
+    orbit_http::hardened_client(timeout, timeout)
         .timeout(timeout)
         .build()
         .map_err(|_| {

@@ -3,7 +3,7 @@
 use std::{fmt, time::Duration};
 
 use reqwest::{
-    Client, Method, RequestBuilder, Response, StatusCode, Url,
+    Client, Method, RequestBuilder, StatusCode, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue, LINK},
 };
 use serde::{
@@ -101,12 +101,9 @@ impl RepositoryClient {
         if let Some(prefix) = api.path().trim_end_matches('/').strip_suffix("/api/v3") {
             graphql.set_path(&format!("{prefix}/api/graphql"));
         }
-        laravel_core::tls::install_crypto_provider();
-        let http = Client::builder()
+        let http = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(15))
             .user_agent("orbit-gateway")
             .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self {
@@ -143,7 +140,7 @@ impl RepositoryClient {
 
     pub(super) async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
         let url = path(&self.repository, &["contents", file.name()])?;
-        let mut response = self
+        let response = self
             .request_accept(Method::GET, url, "application/vnd.github.raw+json")
             .query(&[("ref", commit)])
             .send()
@@ -154,14 +151,11 @@ impl RepositoryClient {
             StatusCode::OK => {}
             status => return Err(Error::Http(status)),
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
-            if chunk.len() > MAX_LOCKFILE_BYTES - bytes.len() {
-                return Err(Error::LockfileTooLarge(file));
-            }
-            bytes.extend(chunk);
+        match orbit_http::read_bounded_bytes(response, MAX_LOCKFILE_BYTES).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(orbit_http::BodyError::TooLarge { .. }) => Err(Error::LockfileTooLarge(file)),
+            Err(_) => Err(Error::Transport),
         }
-        Ok(Some(bytes))
     }
 
     /// Reads a pull request, including its author, node ID and current head. Requires Pull requests read.
@@ -361,7 +355,7 @@ impl RepositoryClient {
             let request = self
                 .request(Method::GET, url.clone())
                 .query(&[("per_page", PAGE_SIZE), ("page", page)]);
-            let (response, body) = read(request).await?;
+            let (headers, body) = read(request).await?;
             let (rows, count) = unpack(body)?;
             let empty = rows.is_empty();
             if rows.len() > PAGE_SIZE || total.is_some_and(|total| count != Some(total)) {
@@ -369,7 +363,7 @@ impl RepositoryClient {
             }
             all.extend(rows);
             total = count;
-            let next = has_next(response.headers());
+            let next = has_next(&headers);
             if let Some(total) = total {
                 if all.len() > total || (all.len() == total && next) {
                     return Err(Error::Response);
@@ -639,20 +633,19 @@ fn has_next(headers: &HeaderMap) -> bool {
     })
 }
 
-async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<(Response, T)> {
-    let mut response = request.send().await.map_err(|_| Error::Transport)?;
+async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<(HeaderMap, T)> {
+    let response = request.send().await.map_err(|_| Error::Transport)?;
     if !response.status().is_success() {
         return Err(Error::Http(response.status()));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
-        if chunk.len() > BODY_LIMIT - bytes.len() {
-            return Err(Error::Response);
-        }
-        bytes.extend(chunk);
-    }
-    let decoded = serde_json::from_slice(&bytes).map_err(|_| Error::Response)?;
-    Ok((response, decoded))
+    let headers = response.headers().clone();
+    let decoded = orbit_http::read_bounded_json(response, BODY_LIMIT)
+        .await
+        .map_err(|error| match error {
+            orbit_http::BodyError::Transport(_) => Error::Transport,
+            _ => Error::Response,
+        })?;
+    Ok((headers, decoded))
 }
 
 #[cfg(test)]

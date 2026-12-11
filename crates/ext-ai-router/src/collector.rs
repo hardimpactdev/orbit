@@ -14,6 +14,9 @@ use crate::{
     snapshot::{Account, AccountStatus, Model, Provider, Snapshot, Window},
 };
 
+/// The most a management API answer may hold: the account list and provider quota replies are small JSON.
+const MANAGEMENT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) url: String,
@@ -167,10 +170,9 @@ pub(crate) struct Management<'a> {
 
 impl<'a> Management<'a> {
     pub(crate) fn new(config: &'a Config) -> Result<Self, FetchError> {
-        laravel_core::tls::install_crypto_provider();
-        let http = Client::builder()
+        // The management key must never reach a host proxy or a redirect target.
+        let http = orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(10))
             .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| FetchError::Request)?;
         Ok(Self { http, config })
@@ -386,9 +388,7 @@ impl<'a> Management<'a> {
 }
 
 async fn response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, FetchError> {
-    checked(request)
-        .await?
-        .json()
+    orbit_http::read_bounded_json(checked(request).await?, MANAGEMENT_BODY_LIMIT)
         .await
         .map_err(|_| FetchError::Response)
 }

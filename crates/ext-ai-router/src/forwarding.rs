@@ -17,13 +17,13 @@ pub(crate) struct Relay {
 
 impl Default for Relay {
     fn default() -> Self {
-        laravel_core::tls::install_crypto_provider();
         Self {
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .build(),
+            // A model can think for minutes before its first byte, so only a stalled upstream times out.
+            http: orbit_http::hardened_client(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(600),
+            )
+            .build(),
         }
     }
 }

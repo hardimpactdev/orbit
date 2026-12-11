@@ -47,21 +47,10 @@ pub struct Relay<I> {
 
 impl<I: Instances> Relay<I> {
     pub fn new(instances: I, workspace: &'static str) -> Result<Self, reqwest::Error> {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            #[expect(
-                deprecated,
-                reason = "use the agent's existing ring provider for reqwest"
-            )]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
         Ok(Self {
             instances,
             workspace,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .read_timeout(Duration::from_secs(45))
+            http: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
                 .build()?,
         })
     }

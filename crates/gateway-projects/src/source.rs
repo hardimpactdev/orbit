@@ -28,6 +28,9 @@ use crate::github::{
 /// The most commits a read scans (GitHub's page size).
 const SCAN: usize = 100;
 
+/// The most a GitHub answer may hold. A compare of two commits lists up to 300 files with their patches.
+const SOURCE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 /// Why a source read failed, with Orbit's codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
@@ -96,10 +99,10 @@ async fn get(
     token: Option<&str>,
     path: &str,
 ) -> Result<(u16, Value), String> {
-    let mut req = client::get(format!(
+    let mut req = crate::github::hardened(client::get(format!(
         "{}{path}",
         gateway.github_api.trim_end_matches('/')
-    ))
+    )))
     .accept("application/vnd.github+json")
     .header("X-GitHub-Api-Version", "2022-11-28")
     .user_agent("orbit-gateway");
@@ -107,6 +110,7 @@ async fn get(
         req = req.token(token);
     }
     let res = req
+        .stream()
         .await
         .map_err(|e| format!("GitHub: {}", redact_error(&e)))?;
     let status = res.status().as_u16();
@@ -116,7 +120,16 @@ async fn get(
     {
         cache.forget(repository);
     }
-    Ok((status, res.json().unwrap_or(Value::Null)))
+    let length = res
+        .header("content-length")
+        .and_then(|length| length.parse().ok());
+    let body = orbit_http::read_bounded_stream(length, res.chunks(), SOURCE_BODY_LIMIT)
+        .await
+        .map_err(|e| match e {
+            orbit_http::BodyError::Transport(e) => format!("GitHub: {}", redact_error(&e)),
+            e => format!("GitHub: {e}"),
+        })?;
+    Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
 async fn get_ok(

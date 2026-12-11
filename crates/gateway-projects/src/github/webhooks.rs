@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use laravel::http::client::{
     PendingRequest,
-    reqwest::{Method, StatusCode, Url, header::LINK, redirect::Policy},
+    reqwest::{Method, StatusCode, Url, header::LINK},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -16,9 +16,8 @@ fn app_request(
     method: Method,
     path: &str,
 ) -> Result<PendingRequest> {
-    Ok(request(method, api, path)
-        .token(credentials.jwt()?)
-        .configure_transport(|transport| transport.redirect(Policy::none())))
+    // `request` already refuses redirects, so the App JWT never leaves GitHub's API.
+    Ok(request(method, api, path).token(credentials.jwt()?))
 }
 
 /// Changes the public webhook URL and signing secret as a single GitHub configuration update.

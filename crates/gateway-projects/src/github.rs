@@ -29,7 +29,10 @@ use base64::{
 };
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use laravel::http::client::{self, PendingRequest, Response};
+use laravel::http::client::{
+    self, PendingRequest,
+    reqwest::{StatusCode, header::HeaderMap},
+};
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -41,6 +44,8 @@ pub use orbit_gateway_core::state::DEFAULT_GITHUB_API as DEFAULT_API;
 
 /// The most a GitHub answer may be before the Gateway reads it as a failure.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Installations and check runs per page, GitHub's largest page.
 const PAGE_SIZE: usize = 100;
@@ -194,30 +199,76 @@ pub fn rsa_key(pem: &str) -> Option<ring::signature::RsaKeyPair> {
     }
 }
 
+/// Applies Orbit's outbound hardening to a GitHub request: no host proxy and no redirects, so an App JWT or
+/// installation token only ever reaches the configured API.
+pub(crate) fn hardened(request: PendingRequest) -> PendingRequest {
+    request.configure_transport(|transport| {
+        orbit_http::HardenedClient::new(CONNECT_TIMEOUT, READ_TIMEOUT).apply(transport)
+    })
+}
+
 /// A request to GitHub's REST API with its version headers.
 fn request(method: client::reqwest::Method, api: &str, path: &str) -> PendingRequest {
-    client::request(method, format!("{}{path}", api.trim_end_matches('/')))
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .user_agent("orbit-gateway")
-        .timeout(15.seconds())
+    hardened(client::request(
+        method,
+        format!("{}{path}", api.trim_end_matches('/')),
+    ))
+    .header("Accept", "application/vnd.github+json")
+    .header("X-GitHub-Api-Version", "2022-11-28")
+    .user_agent("orbit-gateway")
+    .timeout(15.seconds())
+}
+
+/// GitHub's answer with a body of at most [`BODY_LIMIT`] bytes.
+pub(crate) struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) fn successful(&self) -> bool {
+        self.status.is_success()
+    }
+
+    pub(crate) fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub(crate) fn json<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
+        serde_json::from_slice(&self.body)
+    }
 }
 
 /// Sends a request; any failure to get an answer, or an answer over [`BODY_LIMIT`], is [`GitHubError::Unavailable`].
-async fn send(request: PendingRequest) -> Result<Response> {
-    let response = request.await.map_err(|err| {
+/// The body is read as it arrives and the read stops once it passes the limit.
+async fn send(request: PendingRequest) -> Result<Answer> {
+    let response = request.stream().await.map_err(|err| {
         // The client's error names only the URL, which holds no secret except a manifest code, consumed by then.
         tracing::warn!(timeout = err.is_timeout(), "GitHub request failed");
         GitHubError::Unavailable
     })?;
-    if response.bytes().len() > BODY_LIMIT {
-        return Err(GitHubError::Unavailable);
-    }
-    Ok(response)
+    let status = response.status();
+    let headers = response.headers().clone();
+    let length = response
+        .header("content-length")
+        .and_then(|length| length.parse().ok());
+    let body = orbit_http::read_bounded_stream(length, response.chunks(), BODY_LIMIT)
+        .await
+        .map_err(|_| GitHubError::Unavailable)?;
+    Ok(Answer {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// The JSON of a 2xx answer.
-fn ok_json(response: &Response) -> Result<Value> {
+fn ok_json(response: &Answer) -> Result<Value> {
     if !response.successful() {
         return Err(GitHubError::Unavailable);
     }

@@ -9,8 +9,10 @@ axum.workspace = true
 futures.workspace = true
 laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
+orbit-http = { path = "../http" }
 reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 
 [lints]

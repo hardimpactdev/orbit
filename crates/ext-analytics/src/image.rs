@@ -1,7 +1,10 @@
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, time::Duration};
 
 use axum::http::StatusCode;
-use laravel::{http::client, time::ToSpan};
+use laravel::{
+    http::client::{self, PendingRequest},
+    time::ToSpan,
+};
 use orbit_extension::{HostResult, Refusal};
 use serde::Deserialize;
 
@@ -10,6 +13,9 @@ const TOKEN_URL: &str =
     "https://ghcr.io/token?service=ghcr.io&scope=repository:plausible/community-edition:pull";
 const MANIFESTS: &str = "https://ghcr.io/v2/plausible/community-edition/manifests";
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+/// The most the registry's token answer may hold. It is one short JSON object.
+const TOKEN_BODY_LIMIT: usize = 64 * 1024;
 
 pub(super) const INITIAL_VERSION: Version = Version([3, 2, 2]);
 pub(super) const INITIAL_IMAGE: &str = "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4";
@@ -49,6 +55,14 @@ struct PullToken {
     token: String,
 }
 
+/// Registry requests use no host proxy and follow no redirect; ghcr.io answers both reads directly.
+fn hardened(request: PendingRequest) -> PendingRequest {
+    request.configure_transport(|transport| {
+        orbit_http::HardenedClient::new(Duration::from_secs(5), Duration::from_secs(10))
+            .apply(transport)
+    })
+}
+
 pub(super) async fn resolve(version: Version) -> HostResult<String> {
     let unavailable = || {
         Refusal::new(
@@ -57,14 +71,20 @@ pub(super) async fn resolve(version: Version) -> HostResult<String> {
             "The registry could not confirm the requested Plausible version.",
         )
     };
-    let grant: PullToken = client::get(TOKEN_URL)
+    let grant = hardened(client::get(TOKEN_URL))
         .timeout(10.seconds())
         .ensure_successful()
+        .stream()
         .await
-        .map_err(|_| unavailable())?
-        .json()
         .map_err(|_| unavailable())?;
-    let manifest = client::head(format!("{MANIFESTS}/v{version}"))
+    let length = grant
+        .header("content-length")
+        .and_then(|length| length.parse().ok());
+    let grant = orbit_http::read_bounded_stream(length, grant.chunks(), TOKEN_BODY_LIMIT)
+        .await
+        .map_err(|_| unavailable())?;
+    let grant: PullToken = serde_json::from_slice(&grant).map_err(|_| unavailable())?;
+    let manifest = hardened(client::head(format!("{MANIFESTS}/v{version}")))
         .token(&grant.token)
         .header("Accept", MANIFEST_TYPES)
         .timeout(10.seconds())

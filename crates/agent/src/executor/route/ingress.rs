@@ -19,23 +19,14 @@ const RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CONCURRENT_CHECKS: usize = 16;
+/// The most a DNS-over-HTTPS answer may hold. One name's A or AAAA records fit in a few KiB.
+const DNS_BODY_LIMIT: usize = 64 * 1024;
 const A: u16 = 1;
 const CNAME: u16 = 5;
 const AAAA: u16 = 28;
 
 fn client() -> ClientBuilder {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // Another thread may install the same process-wide provider first.
-        #[expect(
-            deprecated,
-            reason = "Use the same ring provider as the agent's database clients"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-    Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REQUEST_TIMEOUT)
+    orbit_http::hardened_client(REQUEST_TIMEOUT, REQUEST_TIMEOUT).timeout(REQUEST_TIMEOUT)
 }
 
 pub(super) async fn verify_upstreams(sites: &[Site], root: Option<&str>) -> Result<(), String> {
@@ -163,8 +154,8 @@ impl Addresses {
     }
 }
 
-async fn lookup(client: &Client, name: &str, kind: u16) -> Result<Response, reqwest::Error> {
-    client
+async fn lookup(client: &Client, name: &str, kind: u16) -> Result<Response, orbit_http::BodyError> {
+    let response = client
         .get(RESOLVER)
         .query(&[
             ("name", name),
@@ -172,10 +163,10 @@ async fn lookup(client: &Client, name: &str, kind: u16) -> Result<Response, reqw
         ])
         .header(header::ACCEPT, "application/dns-json")
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(orbit_http::BodyError::Transport)?;
+    orbit_http::read_bounded_json(response, DNS_BODY_LIMIT).await
 }
 
 async fn reaches_destination(name: &str, ip: IpAddr, check: Uuid) -> bool {

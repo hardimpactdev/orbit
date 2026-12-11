@@ -48,13 +48,9 @@ pub(super) fn http_client() -> Result<Client, Unavailable> {
         .map_err(|_| Unavailable::Transport)
 }
 
+/// Signed S3 requests never follow a redirect or pass through a host proxy.
 fn http_client_builder() -> reqwest::ClientBuilder {
-    laravel_core::tls::install_crypto_provider();
-    Client::builder()
-        .connect_timeout(Duration::from_secs(2))
-        .read_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
+    orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(5))
 }
 
 pub(super) struct S3<'a> {
@@ -93,15 +89,13 @@ impl<'a> S3<'a> {
     }
 
     pub(super) async fn get(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, Unavailable> {
-        let mut response = self.open(key).await?;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable::Transport)? {
-            if chunk.len() > max_bytes - data.len() {
-                return Err(Unavailable::Response);
-            }
-            data.extend_from_slice(&chunk);
-        }
-        Ok(data)
+        let response = self.open(key).await?;
+        orbit_http::read_bounded_bytes(response, max_bytes)
+            .await
+            .map_err(|error| match error {
+                orbit_http::BodyError::Transport(_) => Unavailable::Transport,
+                _ => Unavailable::Response,
+            })
     }
 
     pub(super) async fn open(&self, key: &str) -> Result<Response, Unavailable> {

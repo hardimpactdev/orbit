@@ -17,6 +17,8 @@ const SERVICE: &str = "orbit-gateway.service";
 pub(super) const ARG: &str = "release-swap";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(30);
 const HEALTH_WINDOW: Duration = Duration::from_secs(3);
+/// The most the Gateway's `/health` answer may hold. It is a status and a version.
+const HEALTH_BODY_LIMIT: usize = 64 * 1024;
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(90);
 const SWAP_TIMEOUT: Duration = Duration::from_secs(480);
 
@@ -243,16 +245,20 @@ impl System<'_> {
                 continue;
             }
             let version = async {
-                self.http
+                let response = self
+                    .http
                     .get(&self.plan.health_url)
                     .send()
-                    .await?
-                    .error_for_status()?
-                    .json::<super::Health>()
                     .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?;
+                orbit_http::read_bounded_json::<super::Health>(response, HEALTH_BODY_LIMIT)
+                    .await
+                    .ok()
             }
             .await;
-            if !version.is_ok_and(|health| health.status == "ok" && health.version == commit) {
+            if !version.is_some_and(|health| health.status == "ok" && health.version == commit) {
                 healthy = None;
                 continue;
             }
@@ -321,12 +327,9 @@ async fn worker(path: &Path) -> Result<()> {
     }
     let started = plan.started_path();
     let interrupted = install::read_json::<bool>(&started)?.is_some();
-    laravel_core::tls::install_crypto_provider();
     let mut host = System {
         plan: &plan,
-        http: reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
             .build()?,
     };

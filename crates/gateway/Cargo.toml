@@ -28,6 +28,7 @@ orbit-ext-vault = { path = "../ext-vault" }
 orbit-ext-metrics = { path = "../ext-metrics" }
 orbit-ext-analytics = { path = "../ext-analytics" }
 anyhow.workspace = true
+orbit-http = { path = "../http" }
 reqwest.workspace = true
 laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
 laravel-rust.workspace = true
