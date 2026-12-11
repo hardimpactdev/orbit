@@ -7,7 +7,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import fleet as fleet_module
 import registry
+import steps as steps_module
 import yaml
 
 NODES = ('gateway', 'app-dev', 'app-prod')
@@ -300,6 +302,9 @@ def build_case(raw, file_vars, fixtures, static, batches):
         negative = dict(negative, do=expand_steps(negative.get('do') or [], 'negative', f'{where} negative', file_vars, fixtures, static))
     all_steps = setup + [step for stage in stages for step in stage.act + stage.expect] + (negative['do'] if negative else [])
     check_names(case_id, all_steps, set())
+    for step in all_steps:
+        for problem in steps_module.step_assertion_problems(step.name, step.args):
+            raise SpecError(f'case {case_id} {step.where} {step.name}: {problem}')
     if raw.get('node') is not None and raw['node'] not in NODES:
         raise SpecError(f"{where}: node is one of {NODES}")
     for flag in ('exclusive', 'fails_on_base', 'read_only'):
@@ -317,8 +322,11 @@ def build_case(raw, file_vars, fixtures, static, batches):
 
 
 def is_read_step(step):
+    """Whether a step cannot change the fleet. The api step sends its request before it checks `expect`, so
+    `expect.request: none` only reports a write after the fact: the method and path alone decide, and the step must
+    also assert that no Operation started."""
     if step.name == 'api':
-        return (str(step.args['method']).upper() in ('GET', 'HEAD', 'OPTIONS')
+        return (fleet_module.is_read_request(step.args['method'], step.args['path'])
                 and (step.args.get('expect') or {}).get('request') == 'none')
     return step.name in registry.locked('read')
 
@@ -329,8 +337,8 @@ def check_read_only(where, setup, stages, negative):
     for stage in stages:
         for step in stage.act + stage.expect:
             if not is_read_step(step):
-                raise SpecError(f'{where}: read_only refuses {step.where} {step.name}; '
-                                'use a read step or GET, HEAD, or OPTIONS with expect.request: none')
+                raise SpecError(f'{where}: read_only refuses {step.where} {step.name}; use a read step, or a GET, HEAD, '
+                                'or OPTIONS of a path that changes nothing with expect.request: none')
 
 
 def case_steps(case):

@@ -130,10 +130,11 @@ while True:
         sys.exit(1)
     os.read(fd, 4096)
 '''
-    done = run.fleet.sh(node, shlex.join(['python3', '-c', script, args['app_id'], args['key']]))
+    done = run.fleet.sh(node, shlex.join(['python3', '-c', script, args['app_id'], args['key']]), read=True)
     if done.returncode:
         return [f'{node}: Reverb projection lacks the expected app ID and key']
-    container = run.fleet.sh(node, "docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.State.Running}}' orbit-websocket")
+    container = run.fleet.sh(node, "docker inspect --format '{{.Id}} {{.State.StartedAt}} {{.State.Running}}' orbit-websocket",
+                             read=True)
     identifier = container.stdout.strip()
     if container.returncode or not identifier.endswith(' true'):
         return [f'{node}: the Reverb container is not running']
@@ -154,14 +155,15 @@ def caddy_fleet_ca(run, args):
     node = args['on']
     public = run.fleet.api({'path': '/api/v1/ca/root'})
     certificate = public.get('text')
-    config = run.fleet.sh(node, 'curl -fsS --unix-socket /run/orbit-caddy/admin.sock http://localhost/config/apps/pki/certificate_authorities/')
+    config = run.fleet.sh(node, 'curl -fsS --unix-socket /run/orbit-caddy/admin.sock http://localhost/config/apps/pki/certificate_authorities/',
+                          read=True)
     root_file = '/var/lib/orbit/caddy/orbit-ca/root.crt'
     if public['status'] != 200 or not certificate or config.returncode:
         return [f'{node}: Fleet Root CA or managed Caddy admin API is unavailable']
     authorities = json.loads(config.stdout)
     if not any((authority.get('root') or {}).get('certificate') == root_file for authority in authorities.values()):
         return [f'{node}: the Caddy admin configuration does not reference the Fleet Root CA']
-    guest = run.fleet.sh(node, f'cat {root_file}')
+    guest = run.fleet.sh(node, f'cat {root_file}', read=True)
     if guest.returncode or ssl.PEM_cert_to_DER_cert(guest.stdout) != ssl.PEM_cert_to_DER_cert(certificate):
         return [f'{node}: Caddy uses a different root certificate']
     digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
@@ -411,7 +413,7 @@ with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
 sys.exit(0 if found else 1)
 '''
     done = run.fleet.sh(args['on'], shlex.join(['python3', '-c', script, args['container'], args['unit'], args['line']]),
-                        timeout=25)
+                        timeout=25, read=True)
     if done.returncode:
         return ['the Schedule did not produce its expected journal output']
     return []

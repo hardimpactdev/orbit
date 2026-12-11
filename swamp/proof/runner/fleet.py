@@ -7,6 +7,8 @@ Request bodies and headers travel on stdin to the source guest.
 """
 import json
 import os
+import posixpath
+import re
 import shlex
 import subprocess
 import time
@@ -20,6 +22,13 @@ TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
 INNER_POOL = 'inner'
+READ_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
+# Orbit `GET`s that change state: a session mint, the GitHub App manifest callback and an installation token mint.
+MUTATING_GETS = (
+    re.compile(r'/api/v1/conn/environments/[^/]+/session'),
+    re.compile(r'/api/v1/github/app/callback'),
+    re.compile(r'/api/v1/github/token'),
+)
 
 # Run inside the selected guest so the Gateway sees that guest's source address.
 GUEST_HTTP_HELPER = r"""
@@ -54,6 +63,24 @@ class FleetError(Exception):
     def __init__(self, message, *, returncode=None):
         super().__init__(message)
         self.returncode = returncode
+
+
+class ReadOnlyViolation(FleetError):
+    """A `--read-only` run tried to change the fleet."""
+
+
+def api_path(path):
+    """A step's request path as the Gateway routes it: `/api/v1/` prefixed when relative, decoded and normalized."""
+    path = urllib.parse.unquote(str(path).split('?', 1)[0].split('#', 1)[0])
+    if not path.startswith('/'):
+        path = '/api/v1/' + path
+    return posixpath.normpath(re.sub('/+', '/', path))
+
+
+def is_read_request(method, path):
+    """Whether an HTTP request only reads: a read method on a path that is not one of Orbit's mutating `GET`s."""
+    return (str(method).upper() in READ_METHODS
+            and not any(pattern.fullmatch(api_path(path)) for pattern in MUTATING_GETS))
 
 
 def parse_response_body(text):
@@ -131,10 +158,16 @@ class Fleet:
         self.outer_clone = outer_clone if outer_clone is not None else (os.environ.get('ORBIT_PROOF_CLONE') or None)
         self.outer_project = outer_project or os.environ.get('ORBIT_PROOF_CLONE_PROJECT') or 'orbit-instances-nested'
         self._domain_suffix = None
+        # Set by a `--read-only` job: every request that could change the fleet raises ReadOnlyViolation.
+        self.read_only = False
+
+    def refuse_write(self, what):
+        if self.read_only:
+            raise ReadOnlyViolation(f'read-only run refuses {what}')
 
     def domain_suffix(self):
         if self._domain_suffix is None:
-            done = self.sh('gateway', "sed -n 's/^ORBIT_DOMAIN_SUFFIX=//p' /etc/orbit/gateway.env", timeout=10)
+            done = self.sh('gateway', "sed -n 's/^ORBIT_DOMAIN_SUFFIX=//p' /etc/orbit/gateway.env", timeout=10, read=True)
             suffix = done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else 'orbit'
             self._domain_suffix = suffix
         return self._domain_suffix
@@ -148,9 +181,12 @@ class Fleet:
             return ['incus', 'exec', '--project', self.outer_project, self.outer_clone, '--', *inner]
         return inner
 
-    def sh(self, node, command, timeout=60, stdin_text=None):
+    def sh(self, node, command, timeout=60, stdin_text=None, read=False):
+        """Run `command` in a guest. Only a caller that passes `read=True` may run in a read-only job."""
         if node not in self.nodes:
             raise FleetError(f'unknown inner node: {node}')
+        if not read:
+            self.refuse_write(f'a guest command on {node}')
         guest = self.nodes[node]['instance']
         argv = self._incus_cmd('exec', guest, '--', 'bash', '-c', command)
         return subprocess.run(
@@ -171,8 +207,9 @@ class Fleet:
             'raw_body': raw_body,
             'timeout': timeout,
         }
+        # `api` refused a write before this transport runs.
         done = self.sh(source_node, shlex.join(['python3', '-I', '-c', GUEST_HTTP_HELPER]),
-                       timeout=timeout + 15, stdin_text=json.dumps(payload))
+                       timeout=timeout + 15, stdin_text=json.dumps(payload), read=True)
         if done.returncode != 0:
             raise FleetError(f'{method} {url} as {source_node}: {done.stderr.strip()[-300:]}')
         try:
@@ -185,6 +222,8 @@ class Fleet:
         path = str(request['path'])
         if not path.startswith('/'):
             path = '/' + path
+        if not is_read_request(method, path):
+            self.refuse_write(f'{method} {path}')
         query = request.get('query') or {}
         if query:
             qs = urllib.parse.urlencode(query, doseq=True)
@@ -305,6 +344,7 @@ class Fleet:
 
     def reset(self, snapshot='base', ready_seconds=READY_SECONDS):
         """Restore inner guests and their Instance pools to `base` and wait for Gateway, NATS, and enrolled nodes."""
+        self.refuse_write('a fleet reset')
         started = time.monotonic()
         for role in ROLES:
             guest = self.nodes[role]['instance']

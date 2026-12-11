@@ -84,7 +84,7 @@ def realtime_socket(run, args):
         return ['realtime_socket: grant must expire in approximately 15 minutes']
     payload = {key: args[key] for key in ('url', 'token', 'subject') if key in args}
     done = run.fleet.sh(node, shlex.join(['python3', '-I', '-c', NATS_WEBSOCKET]),
-                        timeout=15, stdin_text=json.dumps(payload))
+                        timeout=15, stdin_text=json.dumps(payload), read=True)
     if done.returncode:
         return [f'realtime_socket {node}: {done.stderr.strip().splitlines()[-1] if done.stderr else "probe failed"}']
     reply = json.loads(done.stdout)
