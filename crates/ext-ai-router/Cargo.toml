@@ -7,6 +7,7 @@ publish = false
 description = "The AI Router extension and its in-process CLIProxyAPI collector."
 
 [dependencies]
+orbit-gateway-core = { path = "../gateway-core" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }

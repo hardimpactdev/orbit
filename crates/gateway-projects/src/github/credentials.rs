@@ -140,22 +140,31 @@ mod tests {
         let nats = &state.nats;
         let api = github.api.as_str();
         let ask = |msg| async move {
-            crate::objects::answer(
+            let mut requests = orbit_gateway_core::node_requests::NodeRequests::fixture(
                 nats,
-                prefix,
-                Some((api, |api, node, request| {
-                    Box::pin(answer(api, node, request))
-                })),
-                &msg,
+                orbit_proto::subject::object_read_all(prefix),
+                [msg],
+            );
+            let request = requests.next().await?;
+            Some(
+                crate::objects::answer(
+                    nats,
+                    prefix,
+                    Some((api, |api, node, request| {
+                        Box::pin(answer(api, node, request))
+                    })),
+                    &request,
+                )
+                .await
+                .unwrap(),
             )
-            .await
         };
         for request in [
             relay("dev", "_INBOX.dev.a", request(shop, Some("a/other"))),
             relay("dev", "_INBOX.dev.a", request(other, Some("a/shop.git"))),
             relay("other", "_INBOX.other.a", request(shop, None)),
         ] {
-            let (_, _, payload) = ask(request).await.unwrap();
+            let (_, payload) = ask(request).await.unwrap();
             assert!(matches!(
                 serde_json::from_slice(&payload).unwrap(),
                 Reply::Denied
@@ -166,7 +175,7 @@ mod tests {
         assert!(github.mints().is_empty());
 
         let valid = relay("dev", "_INBOX.dev.a", request(shop, None));
-        let (_, _, payload) = ask(valid).await.unwrap();
+        let (_, payload) = ask(valid).await.unwrap();
         assert!(!payload.windows(4).any(|chunk| chunk == b"ghs_"));
         let Reply::SealedToken(sealed) = serde_json::from_slice(&payload).unwrap() else {
             panic!("the assigned node should receive a sealed token");

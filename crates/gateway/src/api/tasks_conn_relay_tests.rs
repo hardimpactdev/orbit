@@ -370,7 +370,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         db::record_seal_key(NODE, &seal.public()).await.unwrap();
         let first = task_instance(&state, project, "first").await;
         let requests = crate::conn_relay::start(&state).await.unwrap();
-        let inventory = laravel::task::spawn(crate::conn_relay::serve((*state).clone(), requests));
+        let inventory = laravel::task::spawn(crate::conn_relay::serve(requests));
 
         let (opened, mut streams) = mpsc::unbounded_channel();
         let (prompts, mut received) = mpsc::unbounded_channel();

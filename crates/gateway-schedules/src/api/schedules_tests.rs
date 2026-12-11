@@ -425,12 +425,7 @@ async fn node_schedules_use_host_placement_and_keep_a_stable_timer_id(app: Appli
         timer_state: Some(orbit_proto::ScheduleTimerState::Disabled),
     };
     let payload = serde_json::to_vec(&report).unwrap();
-    let subject = orbit_proto::subject::schedule_runs(&s.subject_prefix, node);
-    assert!(
-        crate::schedule_runs::answer(&s.subject_prefix, &subject, &payload)
-            .await
-            .ok
-    );
+    assert!(crate::schedule_runs::answer(node, &payload).await.ok);
     assert_eq!(
         sdb::get(&first.id)
             .await
@@ -568,12 +563,7 @@ async fn split_production_instance_schedules_route_to_worker_node(app: Applicati
         })
         .unwrap()
     };
-    let web_subj = orbit_proto::subject::schedule_runs(&s.subject_prefix, "web");
-    assert!(
-        crate::schedule_runs::answer(&s.subject_prefix, &web_subj, &report(7))
-            .await
-            .ok
-    );
+    assert!(crate::schedule_runs::answer("web", &report(7)).await.ok);
     assert_eq!(
         sdb::get(&sched.id)
             .await
@@ -584,12 +574,7 @@ async fn split_production_instance_schedules_route_to_worker_node(app: Applicati
         None
     );
 
-    let worker_subj = orbit_proto::subject::schedule_runs(&s.subject_prefix, "worker");
-    assert!(
-        crate::schedule_runs::answer(&s.subject_prefix, &worker_subj, &report(0))
-            .await
-            .ok
-    );
+    assert!(crate::schedule_runs::answer("worker", &report(0)).await.ok);
     assert_eq!(
         sdb::get(&sched.id)
             .await

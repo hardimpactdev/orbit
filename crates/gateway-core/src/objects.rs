@@ -12,12 +12,12 @@
 
 use std::time::Duration;
 
+use crate::node_requests::{NodeRequest, NodeRequests};
+use async_nats::HeaderMap;
 use async_nats::jetstream::{
     self,
     object_store::{Config, ObjectStore},
 };
-use async_nats::{HeaderMap, Message};
-use futures::StreamExt as _;
 use orbit_proto::{github_credentials, object, subject};
 
 use crate::AppState;
@@ -296,8 +296,8 @@ pub async fn serve_node_requests(state: AppState, credentials: Credentials) -> a
 pub async fn node_requests(
     nats: &async_nats::Client,
     prefix: &str,
-) -> anyhow::Result<async_nats::Subscriber> {
-    Ok(nats.subscribe(subject::object_read_all(prefix)).await?)
+) -> anyhow::Result<NodeRequests> {
+    NodeRequests::subscribe(nats, subject::object_read_all(prefix)).await
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -310,40 +310,26 @@ pub async fn relay(
     nats: async_nats::Client,
     prefix: &str,
     github: Option<(&str, Credentials)>,
-    requests: async_nats::Subscriber,
+    mut requests: NodeRequests,
 ) -> anyhow::Result<()> {
+    let nats = &nats;
     requests
-        .for_each_concurrent(RELAY_CONCURRENCY, |msg| {
-            let nats = nats.clone();
-            async move {
-                if let Some((reply, headers, payload)) = answer(&nats, prefix, github, &msg).await
-                    && let Err(err) = nats.publish_with_headers(reply, headers, payload).await
-                {
-                    tracing::warn!(%err, "answer a node relay request");
-                }
-            }
+        .serve(RELAY_CONCURRENCY, |request| async move {
+            let (headers, payload) = answer(nats, prefix, github, &request).await?;
+            request.reply.with_headers(headers, payload).await
         })
         .await;
     anyhow::bail!("node relay subscription ended")
 }
 
-/// The answer to one relay request, or None when it gets none: a subject that names no node, or a reply subject
-/// outside the node's own inbox. The Gateway may publish anywhere, so it never lets a node choose where the bytes go.
+/// The headers and bytes for a validated relay request.
 pub async fn answer(
     nats: &async_nats::Client,
     prefix: &str,
     github: Option<(&str, Credentials)>,
-    msg: &Message,
-) -> Option<(async_nats::Subject, HeaderMap, axum::body::Bytes)> {
-    let node = subject::object_read_node(prefix, &msg.subject)?;
-    let reply = msg.reply.clone()?;
-    if !subject::own_inbox(node, &reply) {
-        tracing::warn!(
-            node,
-            "node relay request with a reply subject outside the node's inbox"
-        );
-        return None;
-    }
+    msg: &NodeRequest,
+) -> anyhow::Result<(HeaderMap, axum::body::Bytes)> {
+    let node = &msg.node;
     if let Some(version) = msg
         .headers
         .as_ref()
@@ -362,13 +348,13 @@ pub async fn answer(
             github_credentials::REQUEST_HEADER,
             github_credentials::VERSION,
         );
-        let payload = serde_json::to_vec(&response).ok()?.into();
-        return Some((reply, headers, payload));
+        let payload = serde_json::to_vec(&response)?.into();
+        return Ok((headers, payload));
     }
     let status = |s: &str| {
         let mut h = HeaderMap::new();
         h.insert(object::STATUS_HEADER, s);
-        Some((reply.clone(), h, axum::body::Bytes::new()))
+        Ok((h, axum::body::Bytes::new()))
     };
     let Ok(request) = serde_json::from_slice::<object::ReadRequest>(&msg.payload) else {
         return status(object::FAILED);
@@ -377,7 +363,7 @@ pub async fn answer(
         Ok(Some((seq, payload))) => {
             let mut h = HeaderMap::new();
             h.insert(object::SEQ_HEADER, seq.to_string().as_str());
-            Some((reply, h, payload))
+            Ok((h, payload))
         }
         Ok(None) => status(object::END),
         Err(Missing) => status(object::MISSING),

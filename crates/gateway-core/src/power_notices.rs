@@ -3,17 +3,17 @@
 //!
 //! Only the Instance's own node may report it. A notice is safe to repeat and records a wake after Conn revocation.
 
-use futures::StreamExt as _;
 use orbit_proto::{IdleSleepReply, IdleSleepRequest, PowerNotice, PowerNoticeReply, subject};
 
 use crate::{
     AppState,
+    node_requests::{NodeRequest, NodeRequests},
     operations::{conn, power},
 };
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
-    let prefix = state.subject_prefix.clone();
-    let sub = state.nats.subscribe(subject::power_all(&prefix)).await?;
+    let requests =
+        NodeRequests::subscribe(&state.nats, subject::power_all(&state.subject_prefix)).await?;
     // The listener is started after Operation recovery marks interrupted holds revoking.
     let startup = state.clone();
     laravel::task::spawn(async move {
@@ -21,39 +21,34 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
             tracing::error!(%err, "load pending Conn revocations after restart");
         }
     });
-    let state = &state;
-    sub.for_each_concurrent(32, |msg| async move {
-        if let Some(reply) = msg.reply {
-            let payload =
-                if let Ok(request) = serde_json::from_slice::<IdleSleepRequest>(&msg.payload) {
-                    serde_json::to_vec(&idle_eligibility(state, &msg.subject, request).await)
-                } else {
-                    serde_json::to_vec(&answer(state, &msg.subject, &msg.payload).await)
-                };
-            match payload {
-                Ok(payload) => {
-                    if let Err(err) = state.nats.publish(reply, payload.into()).await {
-                        tracing::warn!(%err, "answer a power notice");
-                    }
-                }
-                Err(err) => tracing::error!(%err, "encode a power notice answer"),
-            }
-        }
-    })
-    .await;
+    receive(&state, requests).await;
     anyhow::bail!("power notice subscription ended")
 }
 
-pub async fn idle_eligibility(
+async fn receive(
     state: &AppState,
-    topic: &str,
-    request: IdleSleepRequest,
-) -> IdleSleepReply {
+    mut requests: NodeRequests<impl futures::Stream<Item = async_nats::Message> + Unpin>,
+) {
+    requests.serve(32, |request| handle(state, request)).await;
+}
+
+async fn handle(state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
+    if let Ok(query) = serde_json::from_slice::<IdleSleepRequest>(&request.payload) {
+        request
+            .reply
+            .json(&idle_eligibility(&request.node, query).await)
+            .await
+    } else {
+        request
+            .reply
+            .json(&answer(state, &request.node, &request.payload).await)
+            .await
+    }
+}
+
+pub async fn idle_eligibility(node: &str, request: IdleSleepRequest) -> IdleSleepReply {
     use crate::{db, operations::instances};
     let eligible = async {
-        let Some(node) = subject::power_node(&state.subject_prefix, topic) else {
-            return Ok(false);
-        };
         let Ok(id) = i64::try_from(request.idle_instance_id) else {
             return Ok(false);
         };
@@ -73,10 +68,7 @@ pub async fn idle_eligibility(
 
 /// The answer to one notice: `ok` once the record follows, or when it never can (an unknown Instance, another node's
 /// Instance). A parse, revoke or database failure answers `ok: false`, so the node sends it again.
-pub async fn answer(state: &AppState, subject: &str, payload: &[u8]) -> PowerNoticeReply {
-    let Some(node) = subject::power_node(&state.subject_prefix, subject) else {
-        return PowerNoticeReply { ok: false };
-    };
+pub async fn answer(state: &AppState, node: &str, payload: &[u8]) -> PowerNoticeReply {
     let notice = match serde_json::from_slice::<PowerNotice>(payload) {
         Ok(notice) => notice,
         Err(err) => {
@@ -155,9 +147,36 @@ mod tests {
     }
 
     #[laravel::test(app = crate::testing::testing)]
+    async fn a_power_notice_with_a_foreign_inbox_cannot_wake_the_instance(app: Application) {
+        let state = state(&app).await;
+        let id = crate::db::schedules::tests::instance(idb::tests::project("shop").await).await;
+        idb::set_status(id, idb::status::ACTIVE, Utc::now())
+            .await
+            .unwrap();
+        idb::set_power(id, idb::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let host = idb::get(id).await.unwrap().unwrap().node;
+        let message = crate::node_requests::test_message(
+            subject::power(&state.subject_prefix, &host),
+            Some("_INBOX.other.abc"),
+            notice(id),
+        );
+        let requests = NodeRequests::fixture(
+            &state.nats,
+            subject::power_all(&state.subject_prefix),
+            [message],
+        );
+        receive(&state, requests).await;
+        assert_eq!(
+            idb::get(id).await.unwrap().unwrap().power,
+            idb::power::ASLEEP
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
     async fn only_the_instances_node_records_its_wake(app: Application) {
         let state = state(&app).await;
-        let prefix = &state.subject_prefix;
         let i = crate::db::schedules::tests::instance(
             crate::db::instances::tests::project("shop").await,
         )
@@ -171,24 +190,22 @@ mod tests {
             .unwrap();
 
         // Another node's word changes nothing, and is never sent again.
-        let other = subject::power(prefix, "elsewhere");
-        assert!(answer(&state, &other, &notice(i)).await.ok);
+        assert!(answer(&state, "elsewhere", &notice(i)).await.ok);
         assert_eq!(
             idb::get(i).await.unwrap().unwrap().power,
             idb::power::ASLEEP
         );
 
-        let own = subject::power(prefix, &host);
         let asleep = serde_json::to_vec(&PowerNotice {
             instance_id: i.unsigned_abs(),
             power: PowerState::Asleep,
             observed_at: Utc::now(),
         })
         .unwrap();
-        assert!(answer(&state, &own, &notice(i)).await.ok);
+        assert!(answer(&state, &host, &notice(i)).await.ok);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
         // A sleep notice that was delayed until after the wake cannot send the record backwards.
-        assert!(answer(&state, &own, &asleep).await.ok);
+        assert!(answer(&state, &host, &asleep).await.ok);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
         // The next wake may arrive before its sleep, while Gateway already records the Instance as awake.
         let delayed = serde_json::to_vec(&PowerNotice {
@@ -197,24 +214,18 @@ mod tests {
             observed_at: Utc::now(),
         })
         .unwrap();
-        assert!(answer(&state, &own, &notice(i)).await.ok);
-        assert!(answer(&state, &own, &delayed).await.ok);
+        assert!(answer(&state, &host, &notice(i)).await.ok);
+        assert!(answer(&state, &host, &delayed).await.ok);
         assert_eq!(idb::get(i).await.unwrap().unwrap().power, idb::power::AWAKE);
 
         assert!(
-            answer(&state, &own, &notice(9999)).await.ok,
+            answer(&state, &host, &notice(9999)).await.ok,
             "an unknown Instance"
         );
         assert!(
-            !answer(&state, &own, b"{").await.ok,
+            !answer(&state, &host, b"{").await.ok,
             "unreadable: sent again"
         );
-        assert!(
-            !answer(&state, "omega.agent.x.schedule_runs", &notice(i))
-                .await
-                .ok
-        );
-
         // A node-state report repairs a missed idle-sleep notice.
         let report = serde_json::from_value(serde_json::json!({
             "node": host,

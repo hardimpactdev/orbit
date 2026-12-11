@@ -34,6 +34,7 @@ pub mod logs;
 pub mod managed;
 pub mod nats_auth;
 pub mod nats_config;
+pub mod node_requests;
 pub mod objects;
 pub mod pki;
 pub mod power_notices;

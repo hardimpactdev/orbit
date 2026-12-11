@@ -7,6 +7,7 @@ use axum::{
 use laravel::{container::Inject, crypt::Encrypted, routing::Router};
 use orbit_ai_forwarder::{RELAY_PATH, Route, request_headers, response_headers, route};
 use orbit_extension::{Host, HostResult, Refusal};
+use orbit_gateway_core::node_requests::{NodeRequest, NodeRequests};
 
 /// The shared HTTP pool for model requests. Redirects and host proxy variables cannot forward the credential.
 #[derive(Debug)]
@@ -202,7 +203,6 @@ async fn configured(host: &dyn Host) -> HostResult<bool> {
 }
 
 async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> HostResult<Worker> {
-    use futures::StreamExt as _;
     use laravel::context::Context;
     use laravel_core::context::Internals as _;
     use orbit_ai_forwarder::{
@@ -213,16 +213,13 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
     let store = GuardStore::open(nats.clone(), prefix)
         .await
         .map_err(|_| guard_unavailable())?;
-    let mut guards = nats
-        .subscribe(snapshot_subject(prefix, "*"))
+    let mut guards = NodeRequests::subscribe(nats, snapshot_subject(prefix, "*"))
         .await
         .map_err(|_| guard_unavailable())?;
-    let mut activation = nats
-        .subscribe(activation_subject(prefix, "*"))
+    let mut activation = NodeRequests::subscribe(nats, activation_subject(prefix, "*"))
         .await
         .map_err(|_| guard_unavailable())?;
-    let mut tasks = nats
-        .subscribe(task_guard_subject(prefix, "*"))
+    let mut tasks = NodeRequests::subscribe(nats, task_guard_subject(prefix, "*"))
         .await
         .map_err(|_| guard_unavailable())?;
     nats.flush().await.map_err(|_| guard_unavailable())?;
@@ -238,16 +235,12 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
                     request = activation.next() => (request, None),
                 };
                 let Some(request) = request else { break };
-                if let Err(error) = answer(&*host, &nats, request, store).await {
+                if let Err(error) = answer(&*host, request, store).await {
                     tracing::warn!(code = error.code, "AI Router node request failed");
                 }
             }
         };
-        let task_admissions = (&mut tasks).for_each_concurrent(64, |request| async {
-            if let Err(error) = answer_task(&*host, &nats, &store, request).await {
-                tracing::warn!(code = error.code, "AI Router task guard request failed");
-            }
-        });
+        let task_admissions = tasks.serve(64, |request| answer_task(&*host, &store, request));
         tokio::select! {
             biased;
             _ = &mut cancel => (),
@@ -268,18 +261,14 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
 
 async fn answer_task(
     host: &dyn Host,
-    nats: &async_nats::Client,
     store: &orbit_ai_forwarder::GuardStore,
-    request: async_nats::Message,
+    request: NodeRequest,
 ) -> HostResult<()> {
     use orbit_ai_forwarder::{TaskGuardDecision, TaskGuardRequest};
 
-    let Some((node, reply)) = node_reply(&request) else {
-        return Ok(());
-    };
     let decision = match serde_json::from_slice::<TaskGuardRequest>(&request.payload) {
         Ok(input) if input.instance_id > 0 => {
-            match crate::task_guard::check(host, store, node, &input).await {
+            match crate::task_guard::check(host, store, &request.node, &input).await {
                 Ok(decision) => decision,
                 Err(error) => {
                     tracing::warn!(code = error.code, "AI Router task guard unavailable");
@@ -289,54 +278,41 @@ async fn answer_task(
         }
         _ => TaskGuardDecision::InstanceDenied,
     };
-    let payload = serde_json::to_vec(&decision).map_err(|_| guard_unavailable())?;
-    nats.publish(reply, payload.into())
+    request
+        .reply
+        .json(&decision)
         .await
         .map_err(|_| guard_unavailable())
 }
 
-fn node_reply(request: &async_nats::Message) -> Option<(&str, async_nats::Subject)> {
-    let node = request.subject.split('.').nth(2)?;
-    let reply = request
-        .reply
-        .as_ref()
-        .filter(|reply| orbit_proto::subject::own_inbox(node, reply))?;
-    Some((node, reply.clone()))
-}
-
 async fn answer(
     host: &dyn Host,
-    nats: &async_nats::Client,
-    request: async_nats::Message,
+    request: NodeRequest,
     store: Option<&orbit_ai_forwarder::GuardStore>,
 ) -> HostResult<()> {
-    let Some((node, reply)) = node_reply(&request) else {
-        return Ok(());
-    };
     if !host
-        .node(node)
+        .node(&request.node)
         .await?
         .is_some_and(|node| node.roles.iter().any(|role| role == "app-dev"))
     {
         return Ok(());
     }
-    let payload = if let Some(store) = store {
+    if let Some(store) = store {
         let guards = store
-            .snapshot(node)
+            .snapshot(&request.node)
             .await
             .map_err(|_| guard_unavailable())?;
-        serde_json::to_vec(&orbit_ai_forwarder::Snapshot {
-            origin: host.node_http_address(),
-            guards,
-        })
-        .map_err(|_| guard_unavailable())?
-        .into()
+        request
+            .reply
+            .json(&orbit_ai_forwarder::Snapshot {
+                origin: host.node_http_address(),
+                guards,
+            })
+            .await
     } else {
-        Bytes::new()
-    };
-    nats.publish(reply, payload)
-        .await
-        .map_err(|_| guard_unavailable())
+        request.reply.bytes(Bytes::new()).await
+    }
+    .map_err(|_| guard_unavailable())
 }
 
 fn guard_unavailable() -> Refusal {

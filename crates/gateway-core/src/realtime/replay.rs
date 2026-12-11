@@ -142,7 +142,7 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) {
         let Some(reply) = message.reply else { continue };
         // JetStream sends pulled events to the caller's reply address. Constrain that address
         // before forwarding, since a raw JetStream pull can name another client's subject.
-        if !subject::own_inbox(&consumer_name(id), &reply) || reply.contains(['*', '>']) {
+        if !subject::own_inbox(&consumer_name(id), &reply) {
             continue;
         }
         let Ok(Pull {

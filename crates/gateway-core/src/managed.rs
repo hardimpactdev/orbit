@@ -1,8 +1,8 @@
 //! Serves each node its Gateway-managed (adopted) Tools and Processes over Core NATS Request/Reply.
 
-use futures::StreamExt as _;
-use orbit_proto::{managed, subject};
+use orbit_proto::managed;
 
+use crate::node_requests::NodeRequests;
 use crate::{AppState, db};
 
 /// Subscribes to `<prefix>.agent.*.managed` so agents can query their adopted inventory on connect.
@@ -10,45 +10,23 @@ use crate::{AppState, db};
 /// # Errors
 ///
 /// Returns an error if the NATS subscription or initial flush fails.
-pub async fn start(state: &AppState) -> anyhow::Result<async_nats::Subscriber> {
-    let requests = state
-        .nats
-        .subscribe(managed::subject(&state.subject_prefix, "*"))
-        .await?;
+pub async fn start(state: &AppState) -> anyhow::Result<NodeRequests> {
+    let requests =
+        NodeRequests::subscribe(&state.nats, managed::subject(&state.subject_prefix, "*")).await?;
     state.nats.flush().await?;
     Ok(requests)
 }
 
 /// Answers managed-inventory requests until the NATS subscription closes.
-pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) {
-    while let Some(request) = requests.next().await {
-        if let Err(error) = answer(&state, request).await {
-            tracing::warn!(%error, "managed inventory request failed");
-        }
-    }
-}
-
-async fn answer(state: &AppState, request: async_nats::Message) -> anyhow::Result<()> {
-    let Some(node) = request
-        .subject
-        .split('.')
-        .nth(2)
-        .filter(|n| orbit_proto::is_subject_token(n))
-    else {
-        return Ok(());
-    };
-    let Some(reply) = request
-        .reply
-        .filter(|reply| subject::own_inbox(node, reply))
-    else {
-        return Ok(());
-    };
-    let inv = inventory(node)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let payload = serde_json::to_vec(&inv)?;
-    state.nats.publish(reply, payload.into()).await?;
-    Ok(())
+pub async fn serve(mut requests: NodeRequests) {
+    requests
+        .serve(1, |request| async move {
+            let inventory = inventory(&request.node)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            request.reply.json(&inventory).await
+        })
+        .await;
 }
 
 /// Builds the node's adopted/managed Tools and Processes from the Gateway database.

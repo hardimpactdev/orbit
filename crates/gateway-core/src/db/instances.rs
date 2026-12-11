@@ -976,20 +976,16 @@ mod unit_tests {
     use crate::db;
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn production_idle_sleep_follows_the_powersync_attachment_until_overridden(
-        app: laravel::Application,
-    ) {
+    async fn production_idle_sleep_follows_the_powersync_attachment_until_overridden() {
         let id = instance("shop").await;
         set_status(id, status::ACTIVE, Utc::now()).await.unwrap();
         set_production(id, id, "main", &"1".repeat(40), Utc::now())
             .await
             .unwrap();
-        let state = crate::api::tests::state(&app).await;
-        let subject = orbit_proto::subject::power(&state.subject_prefix, "n1");
         let request = orbit_proto::IdleSleepRequest {
             idle_instance_id: id.unsigned_abs(),
         };
-        let eligible = || crate::power_notices::idle_eligibility(&state, &subject, request);
+        let eligible = || crate::power_notices::idle_eligibility("n1", request);
         let process = db::processes::insert_process(
             &db::processes::NewProcess {
                 node: "n1".into(),
