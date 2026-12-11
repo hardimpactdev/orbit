@@ -42,6 +42,7 @@ export interface HudState extends FleetCollections {
   lastUpdatedAt: number | null;
   errors: string[];
   nodeReadFailed: boolean;
+  nodeListReadAt: number | null;
 
   cacheHydrated: boolean;
   cacheReady: boolean;
@@ -161,6 +162,7 @@ export const useHudStore = create<HudState>((set, get) => {
     lastUpdatedAt: null,
     errors: [],
     nodeReadFailed: false,
+    nodeListReadAt: null,
 
     cacheHydrated: false,
     cacheReady: false,
@@ -265,6 +267,7 @@ export const useHudStore = create<HudState>((set, get) => {
 
     async refresh(silent = false, scope = "fleet") {
       const seq = ++refreshSeq;
+      const startedAt = Date.now();
       pendingEvents = pendingEvents ?? [];
       set({ loading: !silent && get().lastUpdatedAt === null, refreshing: true });
       try {
@@ -276,6 +279,7 @@ export const useHudStore = create<HudState>((set, get) => {
           status: snap.status ?? prev.status,
           nodes: snap.nodes ?? prev.nodes.map(nodeSummary),
           nodeReadFailed: snap.nodes === null,
+          nodeListReadAt: snap.nodes === null ? null : startedAt,
           instances: snap.instances ?? prev.instances,
           routes: snap.routes ?? prev.routes,
           processes: snap.processes ?? prev.processes,
@@ -292,6 +296,7 @@ export const useHudStore = create<HudState>((set, get) => {
           errors: [err instanceof Error ? err.message : String(err)],
           nodes: prev.nodes.map(nodeSummary),
           nodeReadFailed: true,
+          nodeListReadAt: null,
           loading: false,
           refreshing: false,
         }));
@@ -381,6 +386,13 @@ export const useHudStore = create<HudState>((set, get) => {
     },
   };
 });
+
+export async function refreshLiveNodeInspector(): Promise<void> {
+  const { inspector, realtimeStatus, refreshing, refresh } = useHudStore.getState();
+  if (inspector?.kind === "node" && realtimeStatus === "live" && !refreshing) {
+    await refresh(true, "nodes");
+  }
+}
 
 /** Test helper: resets the module's timers, controller and queues between cases. */
 export function resetHudStoreInternalsForTest(): void {

@@ -3,7 +3,7 @@ import { createMemoryFleetStorage, normalizeCacheKey, saveCachedFleet, setFleetC
 import { setFetcherForTest } from "@/lib/hudClient";
 import { nodeHealth } from "@/lib/nodeHealth";
 import { handleToolCall } from "@/bridge";
-import { resetHudStoreInternalsForTest, useHudStore } from "@/store/hudStore";
+import { refreshLiveNodeInspector, resetHudStoreInternalsForTest, useHudStore } from "@/store/hudStore";
 import type { HudRealtimeEvent } from "@/types";
 import { fakeConnection } from "./fakeNats";
 
@@ -127,9 +127,9 @@ test("the selected node uses the latest list through switching, read failure and
   await cachedOnce;
 
   const selected = () => {
-    const { nodes, inspector, nodeReadFailed } = useHudStore.getState();
+    const { nodes, inspector, nodeReadFailed, nodeListReadAt } = useHudStore.getState();
     const row = nodes.find((n) => n.name === inspector?.id)!;
-    return nodeHealth(row, at, nodeReadFailed);
+    return nodeHealth(row, at, { readFailed: nodeReadFailed, listReadAt: nodeListReadAt });
   };
   const { openInspector, refresh, applyEvent, cacheKey } = useHudStore.getState();
   const refreshFinished = () => new Promise<void>((resolve) => {
@@ -174,6 +174,45 @@ test("the selected node uses the latest list through switching, read failure and
   gateway({ "/nodes": [{ ...mac, health: "healthy", drift: { reported_at: reportedAt, items: [] } }, shark] });
   await refresh();
   expect(selected()).toMatchObject({ reason: null, differences: [], report: "0s ago" });
+});
+
+test("the live node drawer refreshes both timestamps without node events or overlapping reads", async () => {
+  const openedAt = Date.now() - 82_000;
+  const displayAt = openedAt + 82_000;
+  const earlier = (at: number, seconds: number) => new Date(at - seconds * 1000).toISOString();
+  const mini = (at: number, reportAge: number) => ({
+    ...node("mini", true),
+    last_seen: earlier(at, 2),
+    drift: { reported_at: earlier(at, reportAge), items: [] },
+  });
+  const calls = gateway({ "/nodes": [mini(openedAt, 19)] });
+  await useHudStore.getState().refresh();
+  const display = (at: number) => {
+    const { nodes, nodeListReadAt } = useHudStore.getState();
+    return nodeHealth(nodes[0]!, at, { listReadAt: nodeListReadAt });
+  };
+  expect(display(openedAt)).toMatchObject({ heartbeat: "2s ago", report: "19s ago", reason: null });
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  calls.length = 0;
+  setFetcherForTest(async (path) => {
+    calls.push(path);
+    await gate;
+    return Response.json({ data: [mini(displayAt, 12)] });
+  });
+  useHudStore.setState({ realtimeStatus: "live", inspector: { kind: "node", id: "mini" } });
+  const refresh = refreshLiveNodeInspector();
+  await refreshLiveNodeInspector();
+  expect(calls).toEqual(["/api/v1/nodes?limit=200"]);
+  release();
+  await refresh;
+
+  expect(display(displayAt)).toMatchObject({ heartbeat: "2s ago", report: "12s ago", reason: null });
+  expect(useHudStore.getState().realtimeEventCount).toBe(0);
+  useHudStore.getState().openInspector(null);
+  await refreshLiveNodeInspector();
+  expect(calls).toHaveLength(1);
 });
 
 describe("live events", () => {

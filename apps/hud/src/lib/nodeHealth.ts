@@ -59,7 +59,11 @@ function describeDifference(item: NodeDriftItem) {
   return { key: `${family}/${resource}`, label, detail };
 }
 
-export function nodeHealth(node: OrbitNode, now: number, readFailed = false) {
+export function nodeHealth(
+  node: OrbitNode,
+  now: number,
+  { readFailed = false, listReadAt = null }: { readFailed?: boolean; listReadAt?: number | null } = {},
+) {
   const agentless = node.agent?.state === "agentless" || node.health === "agentless";
   const presence = agentless ? "agentless" : node.online === true ? "online" : node.online === false ? "offline" : undefined;
   const heartbeatAge = secondsSince(node.last_seen, now);
@@ -69,10 +73,14 @@ export function nodeHealth(node: OrbitNode, now: number, readFailed = false) {
   const drift = readFailed ? undefined : node.drift;
   const reportedAt = drift?.reported_at;
   const reportAge = secondsSince(reportedAt, now);
-  const expired = reportedAt != null && now - Date.parse(reportedAt) >= REPORT_FRESH_MS;
-  const report = reportAge !== null ? `${formatSeconds(reportAge)} ago${expired ? " (expired)" : ""}`
+  const reportTime = Date.parse(reportedAt ?? "");
+  // Only explain the Gateway's assessment using the report age when the list was requested.
+  const expiredAtRead = node.health === "unverified" && listReadAt !== null &&
+    listReadAt - reportTime >= REPORT_FRESH_MS;
+  const report = reportAge !== null ? `${formatSeconds(reportAge)} ago${expiredAtRead ? " (expired)" : ""}`
     : reportedAt === null ? "None available" : "Unavailable";
-  const reportFresh = reportAge !== null && !expired;
+  // Age can limit how long we show old item details without changing the Gateway's health word.
+  const reportFresh = reportAge !== null && now - reportTime < REPORT_FRESH_MS;
   const heartbeatFresh = heartbeatAge !== null && now - Date.parse(node.last_seen ?? "") < HEARTBEAT_FRESH_MS;
   const items = drift?.items ?? [];
   const differences = presence === "online" && node.health === "drifted"
@@ -89,17 +97,24 @@ export function nodeHealth(node: OrbitNode, now: number, readFailed = false) {
     reason = node.agent?.state === "not_seen" ? "The Gateway has yet to receive a heartbeat from this agent."
       : "The Gateway has no current heartbeat from this agent.";
   } else if (presence === "online") {
-    if (expired) reason = "The last state report has expired.";
-    else if (node.health === "unverified" || items.some((item) => item.unverifiable === true)) {
-      reason = reportedAt === null ? "The Gateway has no state report for this node."
+    if (node.health === "unverified") {
+      reason = expiredAtRead ? "The state report had expired when the HUD last checked."
+        : reportedAt === null ? "The Gateway had no state report when the HUD last checked."
         : reportAge !== null && items.some((item) => item.unverifiable === true)
-          ? "The latest state report and heartbeat do not cover every check."
+          ? "The state report and heartbeat did not cover every check at the last refresh."
           : "The Gateway could not verify all checks. Details are unavailable.";
-    } else if (node.health === "drifted" && differences.length === 0) {
-      reason = "The Gateway reported differences. Item details are unavailable.";
+    } else if (node.health === "drifted") {
+      if (differences.length === 0) {
+        reason = "The Gateway reported differences. Item details are unavailable.";
+      } else if (items.some((item) => item.unverifiable === true)) {
+        reason = "Some checks were unverified at the last refresh.";
+      }
     }
   }
 
-  return { presence, heartbeat, report, reason, differences, expired, agentless,
-    showReboot: !readFailed && !expired && !agentless && node.reboot_required === true };
+  return {
+    presence, heartbeat, report, reason, differences, agentless,
+    healthLabel: readFailed ? "Last known health" : "Health",
+    showReboot: !readFailed && !expiredAtRead && !agentless && node.reboot_required === true,
+  };
 }

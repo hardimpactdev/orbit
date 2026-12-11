@@ -20,6 +20,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
   const inspector = useHudStore((s) => s.inspector);
   const nodes = useHudStore((s) => s.nodes);
   const nodeReadFailed = useHudStore((s) => s.nodeReadFailed);
+  const nodeListReadAt = useHudStore((s) => s.nodeListReadAt);
   const instances = useHudStore((s) => s.instances);
   const routes = useHudStore((s) => s.routes);
   const processes = useHudStore((s) => s.processes);
@@ -34,7 +35,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
   if (!inspector) return null;
 
   const node = inspector.kind === "node" ? nodes.find((n) => n.name === inspector.id) : undefined;
-  const health = node ? nodeHealth(node, now, nodeReadFailed) : undefined;
+  const health = node ? nodeHealth(node, now, { readFailed: nodeReadFailed, listReadAt: nodeListReadAt }) : undefined;
   const instance = inspector.kind === "instance" ? instances.find((i) => i.id === inspector.id) : undefined;
   const route = inspector.kind === "route" ? routes.find((r) => r.id === inspector.id) : undefined;
   const process = inspector.kind === "process" ? processes.find((p) => p.id === inspector.id) : undefined;
@@ -104,7 +105,7 @@ export function InspectorDrawer({ navigate }: { navigate: (route: PanelRoute) =>
               {!health.agentless && (
                 <>
                   {node.health && (
-                    <Field label={nodeReadFailed || (health.expired && node.health !== "offline" && node.health !== "unverified") ? "Last known health" : "Health"}>
+                    <Field label={health.healthLabel}>
                       <Badge tone={toneForStatus(node.health)}>{node.health}</Badge>
                       {health.showReboot && <Badge tone="warning" className="ml-1">Reboot required</Badge>}
                     </Field>

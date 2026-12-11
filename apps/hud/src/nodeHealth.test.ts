@@ -15,16 +15,18 @@ const tool: NodeDriftItem = {
 test("a current heartbeat and expired report explain unverified state without a missing tool diagnosis", () => {
   const expired = nodeHealth({
     ...mac, drift: { reported_at: before(75), items: [{ ...tool, observed: null, unverifiable: true }] },
-  }, now);
+  }, now, { listReadAt: now });
   expect(expired).toMatchObject({
     presence: "online", heartbeat: "2s ago", report: "1m 15s ago (expired)",
-    reason: "The last state report has expired.", differences: [],
+    reason: "The state report had expired when the HUD last checked.", differences: [],
   });
 
   // Even a previously verified difference ages out while the drawer stays open.
   expect(nodeHealth({
-    ...mac, health: "drifted", drift: { reported_at: before(75), items: [tool] },
-  }, now).differences).toEqual([]);
+    ...mac, health: "drifted", drift: { reported_at: before(5), items: [tool] },
+  }, now + 82_000, { listReadAt: now })).toMatchObject({
+    report: "1m 27s ago", differences: [], reason: "The Gateway reported differences. Item details are unavailable.",
+  });
 });
 
 test("only verified differences from the fresh report are described", () => {
@@ -45,7 +47,7 @@ test("only verified differences from the fresh report are described", () => {
 
 test("explains absent, incomplete and undisclosed reports separately", () => {
   expect(nodeHealth({ ...mac, drift: { reported_at: null, items: [] } }, now).reason).toContain("no state report");
-  expect(nodeHealth({ ...mac, drift: { reported_at: before(3), items: [{ ...tool, unverifiable: true }] } }, now).reason).toContain("do not cover every check");
+  expect(nodeHealth({ ...mac, drift: { reported_at: before(3), items: [{ ...tool, unverifiable: true }] } }, now).reason).toContain("did not cover every check");
   expect(nodeHealth(mac, now).reason).toContain("Details are unavailable");
 });
 
@@ -56,6 +58,25 @@ test("offline uses heartbeat information while healthy and agentless nodes stay 
   expect(nodeHealth({ ...mac, online: false, health: "offline" }, now).reason).toContain("no current heartbeat");
   expect(nodeHealth({ ...mac, health: "healthy" }, now).reason).toBeNull();
   expect(nodeHealth({ ...mac, online: false, health: "agentless" }, now)).toMatchObject({ presence: "agentless", reason: null });
+});
+
+test("a healthy drawer stays quiet and keeps its reboot notice after an old snapshot ages past 75s", () => {
+  const mini: OrbitNode = {
+    ...mac, name: "mini", health: "healthy", reboot_required: true,
+    drift: { reported_at: before(19), items: [] },
+  };
+  expect(nodeHealth(mini, now + 82_000, { listReadAt: now })).toMatchObject({
+    presence: "online", healthLabel: "Health", report: "1m 41s ago", reason: null, showReboot: true,
+  });
+});
+
+test("an incomplete report keeps the reason from the last read as the drawer ages", () => {
+  const incomplete: OrbitNode = {
+    ...mac, drift: { reported_at: before(5), items: [{ ...tool, observed: null, unverifiable: true }] },
+  };
+  expect(nodeHealth(incomplete, now + 82_000, { listReadAt: now })).toMatchObject({
+    report: "1m 27s ago", reason: "The state report and heartbeat did not cover every check at the last refresh.",
+  });
 });
 
 test("a verified agent binary difference uses heartbeat freshness independently", () => {
