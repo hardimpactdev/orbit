@@ -163,6 +163,13 @@ impl Units {
                 if let Some(text) = self.star_show(argv) {
                     return Ok(text);
                 }
+                if argv.iter().any(|arg| arg == "*")
+                    && *self.active.borrow() == "inactive"
+                    && !argv.iter().any(|arg| arg == "--all")
+                {
+                    // Without `--all`, `systemctl show -- *` omits loaded inactive units.
+                    return Ok("Id=active.service\nNeedDaemonReload=no\n\n".to_owned());
+                }
                 let active = *self.active.borrow();
                 let sub = match active {
                     "active" => "running",
@@ -482,6 +489,30 @@ fn the_manager_reloads_once_and_a_repeat_does_not() {
     assert_eq!(manager_ensure(&units, &input), Ok(Changes { count: 0 }));
     assert_eq!(units.changes(), Vec::<String>::new());
     assert_eq!(starts(&units), Vec::<String>::new());
+}
+
+#[test]
+fn the_manager_includes_inactive_loaded_units_when_checking_reload_state() {
+    let units = Units::new("loaded", "inactive", "enabled");
+    *units.need_reload.borrow_mut() = "yes";
+    let input = ManagerEnsure { budget_ms: 5000 };
+    assert_eq!(manager_ensure(&units, &input), Ok(Changes { count: 1 }));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    let show_calls: Vec<Vec<String>> = units
+        .calls
+        .borrow()
+        .iter()
+        .filter(|argv| argv.get(1).map(String::as_str) == Some("show"))
+        .cloned()
+        .collect();
+    assert_eq!(show_calls.len(), 2);
+    for argv in &show_calls {
+        assert!(
+            argv.iter().any(|arg| arg == "--all"),
+            "missing --all: {argv:?}"
+        );
+    }
 }
 
 #[test]

@@ -201,9 +201,12 @@ pub fn manager_ensure(system: &impl System, input: &ManagerEnsure) -> Result<Cha
         }
     };
     let show = || {
+        // `--all` includes loaded inactive units (e.g. stopped enabled services and timer targets)
+        // that `systemctl show -- *` otherwise omits even when `NeedDaemonReload=yes`.
         needs_reload(&run(&[
             SYSTEMCTL,
             "show",
+            "--all",
             "--property=Id",
             "--property=NeedDaemonReload",
             "--",
