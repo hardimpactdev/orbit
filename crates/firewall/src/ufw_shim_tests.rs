@@ -184,3 +184,151 @@ fn failed_or_unrecognized_status_leaves_bridge_rules_untouched() {
     assert!(!dir.join("rules").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ensures_and_removes_scoped_lan_peer_rule_idempotently() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    let dir = temp_dir("lan-peer");
+    let ufw = fake_ufw(&dir);
+    fs::write(dir.join("rules"), "ufw allow 22/tcp comment 'host-ssh'\n").expect("seed");
+
+    let peer = LanPeerPort {
+        source: "10.0.0.10".parse().unwrap(),
+        port: std::num::NonZeroU16::new(20_180).unwrap(),
+    };
+    assert!(
+        lan_peer_rule(
+            &ufw,
+            "orbit",
+            "split-svc:90:ssr:20180",
+            peer,
+            Change::Ensure
+        )
+        .unwrap()
+    );
+    let rules = fs::read_to_string(dir.join("rules")).expect("read rules");
+    let lines: Vec<&str> = rules.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "ufw allow 22/tcp comment 'host-ssh'",
+            "ufw allow from 10.0.0.10 to any port 20180 proto tcp comment 'orbit-lan-peer:split-svc:90:ssr:20180'",
+        ]
+    );
+
+    // Repeating is a no-op.
+    assert!(
+        !lan_peer_rule(
+            &ufw,
+            "orbit",
+            "split-svc:90:ssr:20180",
+            peer,
+            Change::Ensure
+        )
+        .unwrap()
+    );
+
+    // Removal deletes only the matching peer rule.
+    assert!(
+        lan_peer_rule(
+            &ufw,
+            "orbit",
+            "split-svc:90:ssr:20180",
+            peer,
+            Change::Remove
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("rules")).expect("read after remove"),
+        "ufw allow 22/tcp comment 'host-ssh'\n"
+    );
+    let calls = fs::read_to_string(dir.join("calls")).expect("read calls");
+    assert!(calls.contains(
+        "--force delete allow from 10.0.0.10 to any port 20180 proto tcp comment orbit-lan-peer:split-svc:90:ssr:20180"
+    ));
+    assert!(
+        !lan_peer_rule(
+            &ufw,
+            "orbit",
+            "split-svc:90:ssr:20180",
+            peer,
+            Change::Remove
+        )
+        .unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lan_peer_rule_rejects_public_ips_and_invalid_identifiers_and_noops_when_inactive() {
+    let _guard = FIXTURE_LOCK.lock().unwrap();
+    let public_peer = LanPeerPort {
+        source: "203.0.113.10".parse().unwrap(),
+        port: std::num::NonZeroU16::new(20_180).unwrap(),
+    };
+    assert!(
+        lan_peer_rule(
+            "/nonexistent/ufw",
+            "orbit",
+            "split-svc:1:ssr:20180",
+            public_peer,
+            Change::Ensure
+        )
+        .is_err()
+    );
+    let private_peer = LanPeerPort {
+        source: "10.0.0.10".parse().unwrap(),
+        port: std::num::NonZeroU16::new(20_180).unwrap(),
+    };
+    for bad_prefix in ["", "bad prefix", "orbit'quote"] {
+        assert!(
+            lan_peer_rule(
+                "/nonexistent/ufw",
+                bad_prefix,
+                "split-svc:1:ssr:20180",
+                private_peer,
+                Change::Ensure
+            )
+            .is_err()
+        );
+    }
+    for bad_key in ["", "bad key", "a'b", "a/b"] {
+        assert!(
+            lan_peer_rule(
+                "/nonexistent/ufw",
+                "orbit",
+                bad_key,
+                private_peer,
+                Change::Ensure
+            )
+            .is_err()
+        );
+    }
+
+    let dir = temp_dir("lan-peer-inactive");
+    let ufw = fake_ufw(&dir);
+    fs::write(dir.join("inactive"), b"").expect("mark inactive");
+    assert!(
+        !lan_peer_rule(
+            &ufw,
+            "orbit",
+            "split-svc:1:ssr:20180",
+            private_peer,
+            Change::Ensure
+        )
+        .unwrap()
+    );
+    assert!(
+        !lan_peer_rule(
+            "/nonexistent/ufw",
+            "orbit",
+            "split-svc:1:ssr:20180",
+            private_peer,
+            Change::Ensure
+        )
+        .unwrap()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
