@@ -212,9 +212,9 @@ sub vcl_synth {
     if (resp.status == 200 && req.method == "PURGE") {
         set resp.http.Content-Type = "application/json; charset=utf-8";
         if (req.http.X-Purge-Soft == "1") {
-            synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":true,"message":"Purged "} + resp.reason + {" objects"} + "}");
+            synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":true,"message":"Purged "} + resp.reason + {" objects""} + "}");
         } else {
-            synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":false,"message":"Purged "} + resp.reason + {" objects"} + "}");
+            synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":false,"message":"Purged "} + resp.reason + {" objects""} + "}");
         }
         return (deliver);
     }

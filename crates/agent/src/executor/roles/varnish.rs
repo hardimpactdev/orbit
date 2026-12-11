@@ -277,4 +277,15 @@ mod tests {
         assert!(strict_vcl.contains("if (req.http.Cookie) {\n        return (pass);\n    }"));
         assert!(!strict_vcl.contains("set req.http.X-Orbit-App-Cookies ="));
     }
+
+    #[test]
+    fn vcl_synth_purge_response_terminates_json_message_string() {
+        let vcl = render_vcl(&settings("orbit"));
+        assert!(vcl.contains(
+            r#"synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":true,"message":"Purged "} + resp.reason + {" objects""} + "}");"#
+        ));
+        assert!(vcl.contains(
+            r#"synthetic({"{"status":"ok","purged":"} + resp.reason + {","soft":false,"message":"Purged "} + resp.reason + {" objects""} + "}");"#
+        ));
+    }
 }
