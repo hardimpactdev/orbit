@@ -228,6 +228,9 @@ mod tests {
             step,
             Step::File { owned, content, .. }
                 if owned.path == "/etc/systemd/system/orbit-varnish.service"
+                    && content.contains("Type=exec")
+                    && content.contains("LimitMEMLOCK=85983232")
+                    && content.contains("-j unix,user=orbit-varnish,workuser=orbit-varnish")
                     && content.contains("-a 127.0.0.1:16081")
                     && content.contains("-T 127.0.0.1:16082")
                     && content.contains("-s malloc,256m")
