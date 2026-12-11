@@ -560,6 +560,57 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
         Ok(peer)
     }
+
+    fn remove_lan_peers_with_prefix(&self, prefix: &str) -> Result<usize, String> {
+        let _guard = LOCK.lock().expect("firewall lock is poisoned");
+        let mut records = self.lan_peers()?;
+        let before = records.len();
+        records.retain(|key, _| !key.starts_with(prefix));
+        let removed = before - records.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        let config = self.load()?;
+        if let Some(config) = config {
+            let mut firewall = self.firewall(config.mode, config.transport_ports);
+            let previous = std::mem::take(&mut firewall.policy.lan_peers);
+            if config.mode == PolicyMode::Enforce {
+                firewall
+                    .policy
+                    .lan_peers
+                    .extend(records.values().copied().collect::<BTreeSet<_>>());
+            }
+            firewall.sync().map_err(|error| error.to_string())?;
+            let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+            let saved = orbit_host::file_publish(
+                &self.lan_peers_path(),
+                &data,
+                orbit_host::FileMode {
+                    owner: None,
+                    mode: 0o600,
+                },
+            );
+            if let Err(error) = saved {
+                firewall.policy.lan_peers = previous;
+                firewall.sync().map_err(|rollback| {
+                    format!("save LAN peer policy: {error}; restore: {rollback}")
+                })?;
+                return Err(format!("save LAN peer policy: {error}"));
+            }
+        } else {
+            let data = serde_json::to_vec(&records).map_err(|error| error.to_string())?;
+            orbit_host::file_publish(
+                &self.lan_peers_path(),
+                &data,
+                orbit_host::FileMode {
+                    owner: None,
+                    mode: 0o600,
+                },
+            )
+            .map_err(|error| format!("save LAN peer policy: {error}"))?;
+        }
+        Ok(removed)
+    }
 }
 
 /// Installs the scoped LAN policy before returning a listener the database can publish.
@@ -581,11 +632,18 @@ pub(super) fn set_lan_peer(
 }
 
 /// Removes a previously registered private-LAN peer rule for `key`.
-#[allow(dead_code)]
 pub(super) fn remove_lan_peer(settings: &roles::Settings, key: &str) -> Result<(), String> {
     HostFirewall::system(settings)
         .set_lan_peer(key, None)
         .map(drop)
+}
+
+/// Removes all registered private-LAN peer rules whose key starts with `prefix`.
+pub(super) fn remove_lan_peers_with_prefix(
+    settings: &roles::Settings,
+    prefix: &str,
+) -> Result<usize, String> {
+    HostFirewall::system(settings).remove_lan_peers_with_prefix(prefix)
 }
 
 fn failure(error: orbit_firewall::Failure) -> orbit_proto::ActionError {
@@ -944,6 +1002,57 @@ pub(crate) mod tests {
         host.set_lan_peer("incus-peer:worker-1", None).unwrap();
         assert!(!has_peer_rule());
         assert!(host.lan_peers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_lan_peers_with_prefix_clears_only_matching_instance_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        host.configure(None, || Some(PolicyMode::Enforce)).unwrap();
+
+        let peer = |port| LanPeerPort {
+            source: "192.168.6.12".parse().unwrap(),
+            port: NonZeroU16::new(port).unwrap(),
+        };
+        host.set_lan_peer("incus-peer:worker-1", Some(peer(8444)))
+            .unwrap();
+        host.set_lan_peer("split-svc:42:ssr:20084", Some(peer(20_084)))
+            .unwrap();
+        host.set_lan_peer("split-svc:42:nightwatch:24084", Some(peer(24_084)))
+            .unwrap();
+        host.set_lan_peer("split-svc:99:ssr:20198", Some(peer(20_198)))
+            .unwrap();
+
+        assert_eq!(
+            host.remove_lan_peers_with_prefix("split-svc:42:").unwrap(),
+            2
+        );
+        // Repeat is a clean no-op.
+        assert_eq!(
+            host.remove_lan_peers_with_prefix("split-svc:42:").unwrap(),
+            0
+        );
+
+        let remaining = host.lan_peers().unwrap();
+        assert!(remaining.contains_key("incus-peer:worker-1"));
+        assert!(remaining.contains_key("split-svc:99:ssr:20198"));
+        assert_eq!(remaining.len(), 2);
+
+        let lan_peer_rules: Vec<String> = kernel
+            .ruleset()
+            .rules
+            .iter()
+            .filter(|r| r.chain == "input" && r.comment == "floor:lan-peer")
+            .map(|r| format!("{r:?}"))
+            .collect();
+        assert_eq!(lan_peer_rules.len(), 2, "{lan_peer_rules:?}");
+        let be = |port: u16| format!("{:?}", port.to_be_bytes());
+        assert!(lan_peer_rules.iter().any(|r| r.contains(&be(8_444))));
+        assert!(lan_peer_rules.iter().any(|r| r.contains(&be(20_198))));
+        assert!(!lan_peer_rules.iter().any(|r| r.contains(&be(20_084))));
+        assert!(!lan_peer_rules.iter().any(|r| r.contains(&be(24_084))));
     }
 
     #[test]

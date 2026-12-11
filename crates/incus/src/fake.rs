@@ -399,6 +399,9 @@ fn answer(
             if let Some(snapshots) = list_volume_snapshots(&state.docs, target) {
                 return FakeReply::sync(200, snapshots, None);
             }
+            if let Some(volumes) = list_custom_volumes(&state.docs, target) {
+                return FakeReply::sync(200, volumes, None);
+            }
             not_found()
         }
         "DELETE" => state
@@ -854,6 +857,30 @@ fn list_volume_snapshots(docs: &BTreeMap<String, Doc>, target: &str) -> Option<V
     } else {
         None
     }
+}
+
+/// Lists stored custom volume URLs for `GET /1.0/storage-pools/<pool>/volumes/custom`.
+fn list_custom_volumes(docs: &BTreeMap<String, Doc>, target: &str) -> Option<Value> {
+    let (path, query) = split_query(target);
+    if !custom_volume_collection(path) {
+        return None;
+    }
+    let prefix = format!("{path}/");
+    let urls: Vec<String> = docs
+        .keys()
+        .filter_map(|key| {
+            let (doc_path, doc_query) = split_query(key);
+            if doc_query != query {
+                return None;
+            }
+            let segment = doc_path.strip_prefix(&prefix)?;
+            if segment.is_empty() {
+                return None;
+            }
+            Some(doc_path.to_owned())
+        })
+        .collect();
+    Some(json!(urls))
 }
 
 /// `/1.0/instances/<instance>/snapshots`, the collection a snapshot create posts to.

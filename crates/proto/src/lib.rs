@@ -571,6 +571,23 @@ pub mod action {
     /// production release project, and answers
     /// `{"https_address", "server_cert_pem", "server_cert_fingerprint"}`.
     pub const INCUS_PEER_TRUST_ENSURE: &str = "incus.peer_trust_ensure";
+    /// Runs on a split production Instance's `worker_node`: builds the release in preparation,
+    /// clones the worker release container (Processes + Schedules, no FrankenPHP), exposes any
+    /// internal LAN services (SSR / Nightwatch) via Incus `proxy` devices + `/32` LAN firewall
+    /// rules, pre-warms those exposed services, stages the stripped web workspace into
+    /// `workspace-stage-<id>`, snapshots it, and pushes it incrementally over Incus `:8444` to
+    /// the web node.
+    pub const INSTANCE_SPLIT_WORKER_PREPARE: &str = "instance.split_worker_prepare";
+    /// Runs on a split production Instance's web node (`instance.node`) for both `deploy` and
+    /// `rollback`: materializes (or wakes for rollback) the slim web release container backed by
+    /// a local CoW workspace volume cloned from the pushed staging snapshot, installs web `.env`,
+    /// `Access`, and FrankenPHP (no Processes or Schedules), runs readiness checks, switches
+    /// Caddy, verifies public HTTPS `/up`, and drains/retires the previous web release.
+    pub const INSTANCE_SPLIT_WEB_DEPLOY: &str = "instance.split_web_deploy";
+    /// Runs on a split production Instance's `worker_node` to coordinate cutover phases around
+    /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
+    /// `activate_candidate`, and `abort_candidate`.
+    pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -658,6 +675,9 @@ pub mod action {
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,
+        INSTANCE_SPLIT_WORKER_PREPARE,
+        INSTANCE_SPLIT_WEB_DEPLOY,
+        INSTANCE_SPLIT_WORKER_CUTOVER,
     ];
 }
 

@@ -6,7 +6,7 @@
 //! (`checkout`, `links`, `digest`).
 
 use orbit_proto::ActionError;
-use orbit_proto::production::{Capacity, Memory, Pool};
+use orbit_proto::production::{Capacity, Memory, Pool, ReleaseRole};
 
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -28,7 +28,7 @@ use super::super::super::route;
 use super::super::super::schedules;
 use super::super::attach;
 use super::super::phases::Step;
-use super::super::render::{self, Names};
+use super::super::render::{self, Names, Web};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
     fetch, git_at, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
@@ -38,27 +38,41 @@ use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
 use super::stability;
 use super::{Live, ReleaseParams};
 
-const FLAVOR: Flavor = Flavor::Production;
+pub(super) const FLAVOR: Flavor = Flavor::Production;
 /// Each release container's identity, as Orbit's `user.orbit.release.*` keys.
-const KEY: &str = "user.orbit.release.";
+pub(super) const KEY: &str = "user.orbit.release.";
 /// Where the shared volume is mounted in every release container.
 pub const SHARED: &str = "/srv/shared";
 /// Where `before_activation` deploy steps with `inputs` record their last passing digest inside preparation.
 const RELEASE_STEP_RECORDS: &str = "/srv/workspace/.git/orbit-release-steps/done";
 
-fn project(s: &Settings) -> String {
+/// Whether a deploy step runs with the shared package cache mounted (preparation) or in a release container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepMount {
+    WithPkgCache,
+    ReleaseOnly,
+}
+
+/// Whether readiness checks verify the `public/storage` symlink resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkCheck {
+    Verify,
+    Skip,
+}
+
+pub(super) fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
 }
 
-fn prep_name(id: u64) -> String {
+pub(super) fn prep_name(id: u64) -> String {
     format!("prepare-instance-{id}")
 }
 
-fn release_name(id: u64, sha: &str) -> String {
+pub(super) fn release_name(id: u64, sha: &str) -> String {
     format!("instance-{id}-{}", short(sha))
 }
 
-fn volume_name(id: u64) -> String {
+pub(super) fn volume_name(id: u64) -> String {
     format!("instance-{id}-shared")
 }
 
@@ -237,7 +251,7 @@ fn ensure_preparation_container(
 }
 
 /// Attaches the Instance's shared custom volume at `/srv/shared` through [`orbit_incus::device_ensure`].
-fn attach_shared(
+pub(super) fn attach_shared(
     socket: Option<&str>,
     project: &str,
     name: &str,
@@ -363,7 +377,7 @@ fn clone_release_from_snapshot(
 
 /// Reserves `ip` on the release's `eth0` ([`incus::pin_address`]). Refuses if a different IP is already
 /// pinned.
-fn pin_address(
+pub(super) fn pin_address(
     socket: Option<&str>,
     project: &str,
     name: &str,
@@ -393,9 +407,13 @@ fn stop_release(socket: Option<&str>, project: &str, name: &str) -> Result<(), A
         })
 }
 
-/// Deletes a release container through `orbit-incus`: stops it if running, detaches its `shared` volume device
-/// (`orbit-incus` refuses to delete an instance while a custom volume is attached), then deletes it.
-fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(), ActionError> {
+/// Deletes a release container through `orbit-incus`: stops it if running, detaches any custom volume
+/// devices (`orbit-incus` refuses to delete an instance while a custom volume is attached), then deletes it.
+pub(super) fn delete_container(
+    socket: Option<&str>,
+    project: &str,
+    name: &str,
+) -> Result<(), ActionError> {
     let read = orbit_incus::instance_read(&InstanceQuery {
         socket: Socket::from(socket),
         ..InstanceQuery::new(project, name, 30).map_err(incus::incus_error)?
@@ -413,7 +431,12 @@ fn delete_container(socket: Option<&str>, project: &str, name: &str) -> Result<(
         })
         .map_err(incus::incus_error)?;
     }
-    for device in ["shared", instances::PKG_CACHE_DEVICE] {
+    for device in [
+        "shared",
+        "workspace",
+        "workspace-stage",
+        instances::PKG_CACHE_DEVICE,
+    ] {
         orbit_incus::device_ensure(&DeviceRequest {
             project: project.into(),
             instance: name.into(),
@@ -485,14 +508,49 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, ActionError> {
     let volume = volume_name(id);
     // Its data goes with the Instance; no snapshot or backup of it is ever taken.
     orbit_incus::volume_ensure(&VolumeRequest {
-        project,
-        pool,
+        project: project.clone(),
+        pool: pool.clone(),
         name: volume.clone(),
         state: State::Absent,
         timeout_ms: 300_000,
         ..VolumeRequest::default()
     })
     .map_err(incus::incus_error)?;
+    // Clean up any split-deploy staging or per-release CoW workspace volumes for this Instance.
+    let stage_vol = super::split::staging_volume_name(id);
+    let ws_prefix = format!("workspace-{id}-");
+    orbit_incus::volume_ensure(&VolumeRequest {
+        project: project.clone(),
+        pool: pool.clone(),
+        name: stage_vol,
+        state: State::Absent,
+        with_snapshots: true,
+        timeout_ms: 300_000,
+        ..VolumeRequest::default()
+    })
+    .map_err(incus::incus_error)?;
+    for vol in Local::default()
+        .volume_names(&project, &pool, Instant::now() + Duration::from_secs(60))
+        .map_err(incus::incus_error)?
+    {
+        if vol.starts_with(&ws_prefix) {
+            orbit_incus::volume_ensure(&VolumeRequest {
+                project: project.clone(),
+                pool: pool.clone(),
+                name: vol,
+                state: State::Absent,
+                with_snapshots: true,
+                timeout_ms: 300_000,
+                ..VolumeRequest::default()
+            })
+            .map_err(incus::incus_error)?;
+        }
+    }
+    // Withdraw any private-LAN firewall rules opened for this Instance's split worker services.
+    crate::executor::firewall::remove_lan_peers_with_prefix(
+        s,
+        &super::split::split_lan_peer_prefix(id),
+    )?;
     // Its sites answer 503 until the Gateway withdraws them; the node forgets the release.
     let caddy = crate::executor::roles::caddy::node(s);
     orbit_caddy::block_on(caddy.switch_release(id, None))??;
@@ -669,8 +727,16 @@ impl<'a> Node<'a> {
         lock(&self.paths.private.join("lock"))
     }
 
-    fn s(&self) -> &Settings {
+    pub(super) fn s(&self) -> &Settings {
         &self.ctx.roles
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn project_name(&self) -> &str {
+        &self.project
     }
 
     fn plan(&self) -> Result<&'a ReleaseParams, ActionError> {
@@ -678,11 +744,11 @@ impl<'a> Node<'a> {
             .ok_or_else(|| "this action has no release plan".into())
     }
 
-    fn prep(&self) -> String {
+    pub(super) fn prep(&self) -> String {
         prep_name(self.id)
     }
 
-    fn name(&self, sha: &str) -> String {
+    pub(super) fn name(&self, sha: &str) -> String {
         release_name(self.id, sha)
     }
 
@@ -698,26 +764,57 @@ impl<'a> Node<'a> {
         self.paths.private.join(format!("{}.json", self.name(sha)))
     }
 
-    fn web_unit(&self) -> String {
+    pub(super) fn web_unit(&self) -> String {
         format!("{}-frankenphp.service", self.s().prefix)
     }
 
+    /// Worker-side `instance.release_read`: reports `{live, old, artifact, exposed_services}` from
+    /// `inventory.json`, `live` symlink, and `<container>.json` without checking Caddy upstreams.
+    pub(super) fn worker_readback(&mut self) -> Result<Value, ActionError> {
+        let inventory = Releases::inventory(self)?;
+        if Releases::live_link(self)?.as_deref() != inventory.live.as_deref().map(short) {
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "the node's live link changed",
+            ));
+        }
+        let (artifact, exposed_services) = match &inventory.live {
+            Some(live) => {
+                let record = Releases::record(self, live)?;
+                let artifact = match record.as_ref() {
+                    Some(rec) => Some(rec.artifact.clone()),
+                    None => Some(Releases::artifact(self, live)?),
+                };
+                let exposed = record.map(|rec| rec.exposed_services).unwrap_or_default();
+                (artifact, exposed)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(json!({
+            "live": inventory.live,
+            "old": inventory.old,
+            "artifact": artifact,
+            "exposed_services": exposed_services,
+        }))
+    }
+
     /// Writes the Gateway's `.env` into the live release and refreshes its runtime (Orbit's production `env:sync`): when
-    /// the release caches its configuration, `php artisan config:cache` again as `agent`; then the web server reloads
-    /// (a fresh PHP worker reads the new values), and the running Processes in `restart` restart. Answers the live commit,
-    /// whether the cache was built, and the restarted units.
+    /// the release caches its configuration, `php artisan config:cache` again as `agent`; when `role` is not
+    /// [`ReleaseRole::Worker`], the web server reloads (a fresh PHP worker reads the new values); and the running
+    /// Processes in `restart` restart. Answers the live commit, whether the cache was built, and the restarted units.
     pub fn sync_environment(
         &mut self,
         lock: Lock,
         application: &str,
         environment: &str,
         restart: &[String],
+        role: ReleaseRole,
     ) -> Result<Value, ActionError> {
         self.sync_environment_with(
             lock,
             super::super::ensure_live_awake,
             Self::status,
-            |node, name| node.refresh_environment(name, application, environment, restart),
+            |node, name| node.refresh_environment(name, application, environment, restart, role),
         )
     }
 
@@ -756,8 +853,8 @@ impl<'a> Node<'a> {
         application: &str,
         environment: &str,
         restart: &[String],
+        role: ReleaseRole,
     ) -> Result<(bool, Vec<String>), ActionError> {
-        use orbit_proto::release_limits as limits;
         let failed =
             |stage| ActionError::coded("env.runtime_refresh_failed", format_args!("{stage}"));
         let client = Local::default();
@@ -776,60 +873,17 @@ impl<'a> Node<'a> {
             Ok(Some(info)) if info.kind == FileKind::File => true,
             _ => return Err(check_cache()),
         };
-        let run = |cwd, secs, argv: &[&str]| {
-            incus::exec_private(&client, &self.project, name, cwd, secs, argv)
-        };
-        if cache {
-            run(
-                application,
-                limits::CONFIG_CACHE.as_secs(),
-                &[
-                    "runuser",
-                    "-u",
-                    "agent",
-                    "--",
-                    "php",
-                    "artisan",
-                    "config:cache",
-                    "--no-interaction",
-                ],
-            )
-            .map_err(|_| failed("cannot rebuild the release configuration cache"))?;
-        }
-        run(
-            "/",
-            limits::WEB_RELOAD.as_secs(),
-            &["systemctl", "reload-or-restart", &self.web_unit()],
+        refresh_environment_commands(
+            application,
+            &self.web_unit(),
+            cache,
+            restart,
+            role,
+            |cwd, secs, argv| incus::exec_private(&client, &self.project, name, cwd, secs, argv),
         )
-        .map_err(|_| failed("cannot reload the release web server"))?;
-        let mut restarted = Vec::new();
-        for unit in restart {
-            let active = run(
-                "/",
-                limits::UNIT_CHECK.as_secs(),
-                &["systemctl", "is-active", unit],
-            )
-            .is_ok_and(|o| o.trim_ascii() == b"active");
-            if !active {
-                continue;
-            }
-            run(
-                "/",
-                limits::UNIT_RESTART.as_secs(),
-                &["systemctl", "restart", unit],
-            )
-            .map_err(|_| {
-                ActionError::coded(
-                    "env.runtime_refresh_failed",
-                    format_args!("cannot restart {unit}"),
-                )
-            })?;
-            restarted.push(unit.clone());
-        }
-        Ok((cache, restarted))
     }
 
-    fn sh(
+    pub(super) fn sh(
         &self,
         name: &str,
         secs: u64,
@@ -841,34 +895,60 @@ impl<'a> Node<'a> {
         Ok(exec(&self.project, name, secs, &argv)?)
     }
 
-    fn config_set(&self, name: &str, pairs: &[(&str, &str)]) -> Result<(), ActionError> {
+    pub(super) fn config_set(&self, name: &str, pairs: &[(&str, &str)]) -> Result<(), ActionError> {
         config_ensure_pairs(None, &self.project, name, pairs)
     }
 
-    fn status(&self, name: &str) -> Result<Option<String>, ActionError> {
+    pub(super) fn status(&self, name: &str) -> Result<Option<String>, ActionError> {
         Ok(incus::instance(&self.project, name)?.map(|c| c.status))
     }
 
     /// Starts `name` (masking `systemd-networkd-wait-online.service` if stopped) and waits for its systemd; `degraded` counts as up.
-    fn start(&self, name: &str) -> Result<(), ActionError> {
+    pub(super) fn start(&self, name: &str) -> Result<(), ActionError> {
         Ok(start_container(&self.project, name, None)?)
     }
 
-    /// The `.env`, FrankenPHP's configuration and unit, the Processes and the Schedules' timers (installed stopped and
-    /// disabled) in `name`. Answers the units and whether each runs in the live release.
-    fn install(&self, name: &str) -> Result<Vec<Unit>, ActionError> {
-        let p = self.plan()?;
+    /// Atomically updates `<production>/<id>/live` symlink without touching Caddy.
+    pub(super) fn set_live_link(&self, live: Option<&str>) -> Result<(), ActionError> {
+        let path = self.paths.root.join("live");
+        match live {
+            None => match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove the live link: {e}").into()),
+            },
+            Some(sha) => {
+                let next = self.paths.root.join(".live.next");
+                let _ = fs::remove_file(&next);
+                symlink(self.name(sha), &next).map_err(|e| format!("link: {e}"))?;
+                fs::rename(&next, &path).map_err(|e| format!("link: {e}"))?;
+            }
+        }
+        Ok(File::open(&self.paths.root)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?)
+    }
+
+    /// Installs `Access`, `.env`, FrankenPHP Caddyfile, and `orbit-frankenphp.service` into `name`
+    /// (without Processes or Schedules). Used by both combined `install` and split web deploys.
+    pub(super) fn install_web_in(
+        &self,
+        name: &str,
+        access_cfg: &super::super::attach::Access,
+        application: &str,
+        environment: &str,
+        web: &Web,
+    ) -> Result<(), ActionError> {
         let s = self.s();
-        // The attachments' access first, so the release reaches its servers once `.env` names them.
-        attach::converge(s, self.id, &self.project, name, &p.access)?;
+        attach::converge(s, self.id, &self.project, name, access_cfg)?;
         push_file(
             &self.project,
             name,
-            &format!("{}/.env", p.application),
+            &format!("{application}/.env"),
             AGENT_UID,
             APP_GID,
             "0640",
-            p.environment.as_bytes(),
+            environment.as_bytes(),
         )?;
         let rt = super::super::runtime(&self.project, name)?;
         let path = instances::path_for(s, &rt);
@@ -886,7 +966,7 @@ impl<'a> Node<'a> {
             0,
             0,
             "0644",
-            render::web_config(&p.web, &proxy, render::Mode::Production)?.as_bytes(),
+            render::web_config(web, &proxy, render::Mode::Production)?.as_bytes(),
         )?;
         let web_unit_changed = incus::push_file_changed(
             &self.project,
@@ -895,13 +975,76 @@ impl<'a> Node<'a> {
             0,
             0,
             "0644",
-            render::web_unit(&n, &p.web).as_bytes(),
+            render::web_unit(&n, web).as_bytes(),
         )?;
-        // Preparation never starts FrankenPHP itself (its ZFS clones boot fresh systemd), so only a
-        // reawakened live/old container needs daemon-reload when the unit file changed.
+        // Preparation never starts FrankenPHP itself (its clones boot fresh systemd), so only a
+        // live/old/web release container needs daemon-reload when the unit file changed.
         if web_unit_changed && name != self.prep() {
             exec(&self.project, name, 60, &["systemctl", "daemon-reload"])?;
         }
+        Ok(())
+    }
+
+    /// Installs `Access`, `.env`, Processes, and Schedules into `name` while skipping FrankenPHP
+    /// Caddyfile & `orbit-frankenphp.service`. Used by split worker preparation.
+    pub(super) fn install_worker_in(
+        &self,
+        name: &str,
+        access_cfg: &super::super::attach::Access,
+        application: &str,
+        environment: &str,
+        processes: &[Value],
+        schedules: &[orbit_proto::ScheduleDefinition],
+    ) -> Result<Vec<Unit>, ActionError> {
+        let s = self.s();
+        attach::converge(s, self.id, &self.project, name, access_cfg)?;
+        push_file(
+            &self.project,
+            name,
+            &format!("{application}/.env"),
+            AGENT_UID,
+            APP_GID,
+            "0640",
+            environment.as_bytes(),
+        )?;
+        let rt = super::super::runtime(&self.project, name)?;
+        let path = instances::path_for(s, &rt);
+        let container = Container::new(self.project.clone(), name.to_owned());
+        let installed =
+            processes::install_release_definitions(self.ctx, &container, self.id, processes)?;
+        let mut units = Vec::new();
+        for (spec, done) in processes
+            .iter()
+            .zip(installed["installed"].as_array().into_iter().flatten())
+        {
+            units.push(Unit {
+                name: done["unit"].as_str().unwrap_or_default().to_owned(),
+                running: spec["start"].as_bool() == Some(true),
+            });
+        }
+        let timers = schedules::install_release_definitions(
+            &self.project,
+            name,
+            &s.prefix,
+            &path,
+            schedules,
+        )?;
+        units.extend(
+            timers
+                .into_iter()
+                .map(|(name, running)| Unit { name, running }),
+        );
+        Ok(units)
+    }
+
+    /// The `.env`, FrankenPHP's configuration and unit, the Processes and the Schedules' timers (installed stopped and
+    /// disabled) in `name`. Answers the units and whether each runs in the live release.
+    fn install(&self, name: &str) -> Result<Vec<Unit>, ActionError> {
+        let p = self.plan()?;
+        let s = self.s();
+        self.install_web_in(name, &p.access, &p.application, &p.environment, &p.web)?;
+        let rt = super::super::runtime(&self.project, name)?;
+        let path = instances::path_for(s, &rt);
         let container = Container::new(self.project.clone(), name.to_owned());
         let installed =
             processes::install_release_definitions(self.ctx, &container, self.id, &p.processes)?;
@@ -934,33 +1077,30 @@ impl<'a> Node<'a> {
 
     /// Brings `sha` from the node's mirror into preparation's workspace, as Orbit's guest checkout: fresh index, every
     /// untracked file but the warm dependency folders gone, a hard reset to the commit.
-    fn checkout(&mut self, sha: &str) -> Result<(), ActionError> {
+    pub(super) fn checkout_for(
+        &mut self,
+        sha: &str,
+        repository_url: &str,
+        branch: &str,
+        source_token: Option<&str>,
+        application: &str,
+    ) -> Result<(), ActionError> {
         let pending_fetch = self.pending_fetch.take();
-        let p = self.plan()?;
         let mirror = mirror(self.s(), self.id);
         let fetched = match pending_fetch {
             Some(handle) => handle.join().map_err(|_| {
                 ActionError::coded("deployment.fetch_failed", "fetch thread panicked")
             })?,
-            None => fetch(
-                &mirror,
-                &p.repository_url,
-                &p.branch,
-                true,
-                p.source_token.as_deref(),
-            ),
+            None => fetch(&mirror, repository_url, branch, true, source_token),
         };
         let head = fetched
             .map_err(|e| ActionError::coded("deployment.fetch_failed", format_args!("{e}")))?
             .ok_or("the origin has no such branch")?;
-        let refname = format!("refs/heads/{}", p.branch);
-        if !mirror_has_first_parent(&mirror, &p.branch, sha)? {
+        let refname = format!("refs/heads/{branch}");
+        if !mirror_has_first_parent(&mirror, branch, sha)? {
             return Err(ActionError::coded(
                 "deployment.commit_not_on_branch",
-                format_args!(
-                    "{sha} is not on {}'s first-parent chain (head {head})",
-                    p.branch
-                ),
+                format_args!("{sha} is not on {branch}'s first-parent chain (head {head})"),
             ));
         }
         let prep = self.prep();
@@ -1003,8 +1143,7 @@ impl<'a> Node<'a> {
             let _ = fs::remove_file(&bundle);
             pushed?;
         }
-        let rel = p
-            .application
+        let rel = application
             .strip_prefix(WORKSPACE)
             .map(|r| r.trim_start_matches('/'))
             .unwrap_or_default();
@@ -1015,7 +1154,7 @@ impl<'a> Node<'a> {
             WORKSPACE,
             600,
             &[],
-            &["bash", "-euc", script, "bash", &p.branch, sha, rel],
+            &["bash", "-euc", script, "bash", branch, sha, rel],
         );
         if needs_bundle {
             incus::remove_file(&self.project, &prep, "/tmp/release.bundle")?;
@@ -1025,10 +1164,25 @@ impl<'a> Node<'a> {
         })
     }
 
-    /// Each shared path becomes a link into the volume, seeded once from the checkout; a Laravel application with a
-    /// shared `storage` gets `public/storage`, as Orbit's `link_public_storage`.
-    fn shared_links(&self) -> Result<(), ActionError> {
+    fn checkout(&mut self, sha: &str) -> Result<(), ActionError> {
         let p = self.plan()?;
+        self.checkout_for(
+            sha,
+            &p.repository_url,
+            &p.branch,
+            p.source_token.as_deref(),
+            &p.application,
+        )
+    }
+
+    /// Each shared path becomes a link into `/srv/shared`, seeded once from the checkout; a Laravel
+    /// application with a shared `storage` gets `public/storage`, as Orbit's `link_public_storage`.
+    pub(super) fn shared_links_in(
+        &self,
+        container: &str,
+        application: &str,
+        shared_paths: &[String],
+    ) -> Result<(), ActionError> {
         let script = r#"app=$1; shift
 install -d -o agent -g www-data -m 2770 /srv/shared
 setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX /srv/shared
@@ -1042,26 +1196,232 @@ if [ -f "$app/artisan" ] && [ -d "$app/public" ] && [ -L "$app/storage" ] && [ !
   install -d -o agent -g www-data "$app/storage/app/public"
   ln -s ../storage/app/public "$app/public/storage"; chown -h agent:www-data "$app/public/storage"
 fi"#;
-        let mut args = vec![p.application.as_str()];
-        args.extend(p.shared_paths.iter().map(String::as_str));
-        self.sh(&self.prep(), 300, script, &args).map(drop)
+        let mut args = vec![application];
+        args.extend(shared_paths.iter().map(String::as_str));
+        self.sh(container, 300, script, &args).map(drop)
     }
 
-    /// Probes the release at `address` with each Route's `Host` until three rounds in a row answer an exact 200, within
-    /// 60 seconds and 5 seconds per request (Orbit's readiness probe, through [`orbit_host::probe`]).
-    fn probe(&self, address: &str) -> Result<(), ActionError> {
+    fn shared_links(&self) -> Result<(), ActionError> {
         let p = self.plan()?;
+        self.shared_links_in(&self.prep(), &p.application, &p.shared_paths)
+    }
+
+    pub(super) fn wake_preparation_for(
+        &mut self,
+        op: &str,
+        repository_url: &str,
+        branch: &str,
+        source_token: Option<&str>,
+        runtime: Option<&instances::Selection>,
+    ) -> Result<(), ActionError> {
+        if self.pending_fetch.is_none() {
+            let mirror = mirror(self.s(), self.id);
+            let url = repository_url.to_owned();
+            let branch = branch.to_owned();
+            let token = source_token.map(str::to_owned);
+            self.pending_fetch = Some(std::thread::spawn(move || {
+                fetch(&mirror, &url, &branch, true, token.as_deref())
+            }));
+        }
+        let prep = self.prep();
+        let pool = instances::pool(self.s(), FLAVOR);
+        let resumed = match self.status(&prep)?.as_deref() {
+            Some("Frozen" | "Stopped" | "Running") => {
+                match super::super::power::resume_preparation(self.s(), self.id) {
+                    Ok(receipt) => {
+                        tracing::info!(
+                            instance = self.id,
+                            restore = %receipt.restore,
+                            pages_read = receipt.pages_read,
+                            restore_us = receipt.restore_us,
+                            total_us = receipt.total_us,
+                            "resumed preparation container"
+                        );
+                        true
+                    }
+                    Err(error) if error == "instance.container_stopped" => false,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            _ => false,
+        };
+        let pkg_cache = instances::pkg_cache_volume(self.s());
+        instances::ensure_pkg_cache_volume_for_pool(None, &self.project, &pool, &pkg_cache, false)?;
+        instances::ensure_prepare_profile(None, &self.project, &pool, &pkg_cache)?;
+        ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
+            Ok(create_from_image(
+                self.s(),
+                FLAVOR,
+                &prep,
+                Some(vec!["default".into(), instances::PREPARE_PROFILE.into()]),
+            )
+            .map(drop)?)
+        })?;
+        let selection = runtime
+            .cloned()
+            .unwrap_or_else(instances::default_selection);
+        super::super::record_selection(self.s(), FLAVOR, &self.project, &prep, &selection)?;
+        if !resumed {
+            start_container(&self.project, &prep, None)?;
+        }
+        instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
+        instances::prepare_pkg_cache(&self.project, &prep);
+        Ok(())
+    }
+
+    pub(super) fn run_step_for(
+        &self,
+        container: &str,
+        instance_name: &str,
+        application: &str,
+        mount: StepMount,
+        step: &Step,
+    ) -> Result<(), ActionError> {
+        super::super::step_command::StepCommand {
+            id: self.id,
+            instance_name: Some(instance_name),
+            application,
+            dev_env: None,
+            pkg_cache: mount == StepMount::WithPkgCache,
+        }
+        .run(
+            &self.project,
+            container,
+            step.timeout_seconds,
+            &step.command,
+        )
+        .map_err(|error| error.to_string().into())
+    }
+
+    pub(super) fn digest_for(&self, application: &str) -> Result<String, ActionError> {
+        let name = self.prep();
+        let rel = application
+            .strip_prefix(WORKSPACE)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or_default();
+        let hex = self.sh(&name, 600, DIGEST_SCRIPT, &[WORKSPACE, rel])?;
+        Ok(format!("sha256:{}", hex.trim()))
+    }
+
+    pub(super) fn clone_candidate_for(
+        &self,
+        sha: &str,
+        op: &str,
+        artifact: &str,
+    ) -> Result<(), ActionError> {
+        let prep = self.prep();
+        let name = self.name(sha);
+        let seal = format!("built-{op}");
+        let target = format!("instance-{}", self.id);
+        let identity = [
+            (format!("{KEY}target"), target.as_str()),
+            (format!("{KEY}operation"), op),
+            (format!("{KEY}commit"), sha),
+            (format!("{KEY}artifact"), artifact),
+        ];
+        if incus::instance(&self.project, &name)?.is_none() {
+            let held = incus::instance(&self.project, &prep)?.ok_or_else(|| {
+                ActionError::coded("deployment.selection_invalid", "preparation is gone")
+            })?;
+            if !held.snapshots.contains(&seal) {
+                if held.status != "Running"
+                    || held
+                        .config
+                        .get(&format!("{KEY}operation"))
+                        .map(String::as_str)
+                        != Some(op)
+                {
+                    return Err(ActionError::coded(
+                        "deployment.selection_invalid",
+                        "preparation changed",
+                    ));
+                }
+                let pairs: Vec<(&str, &str)> =
+                    identity.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                self.config_set(&prep, &pairs)?;
+                snapshot(&self.project, &prep, &seal, orbit_incus::State::Present)?;
+            }
+            clone_release_from_snapshot(None, &self.project, &prep, &seal, &name)?;
+        }
+        let held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
+        check_candidate_identity(&held, &identity)?;
+        if held.config.get(&format!("{KEY}role")).map(String::as_str) != Some("candidate") {
+            self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
+        }
+        if held.status != "Running" {
+            ensure_release_isolated_from_pkg_cache(None, &self.project, &name)?;
+            let first_start = !held.config.contains_key("volatile.last_state.power");
+            if first_start {
+                own_machine_id(&self.project, &name)?;
+            }
+            start_container(&self.project, &name, first_start.then_some(prep.as_str()))?;
+        }
+        if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
+            snapshot(&self.project, &prep, &seal, orbit_incus::State::Absent)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ready_check_in(
+        &self,
+        sha: &str,
+        application: &str,
+        check_links: LinkCheck,
+        health_path: &str,
+        routes: &[super::RouteSpec],
+    ) -> Result<String, ActionError> {
+        let name = self.name(sha);
+        let web = self.web_unit();
+        let check_flag = match check_links {
+            LinkCheck::Verify => "1",
+            LinkCheck::Skip => "0",
+        };
+        if let Err(err) = self.sh(
+            &name,
+            120,
+            READY_CHECK_SCRIPT,
+            &[sha, application, check_flag, &web],
+        ) {
+            let text = err.to_string();
+            if text.contains("READY_ERR:revision") {
+                return Err(ActionError::coded(
+                    "deployment.selection_invalid",
+                    "different revision in the candidate",
+                ));
+            }
+            if text.contains("READY_ERR:storage_link") {
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    "the candidate's public storage link does not resolve",
+                ));
+            }
+            if text.contains("READY_ERR:php_ext") {
+                return Err(ActionError::coded(
+                    "deployment.not_ready",
+                    "the release loads PCOV or the PHP Data Bridge",
+                ));
+            }
+            if text.contains("READY_ERR:web_inactive") {
+                wait_active(&self.project, &name, std::slice::from_ref(&web))
+                    .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
+            } else {
+                return Err(err);
+            }
+        }
+        let ip = address(&self.project, &name)?;
+        pin_address(None, &self.project, &name, &ip)?;
         probe_ready(
             &orbit_host::NodeSystem::new(),
-            address,
-            &p.health_path,
-            &p.routes,
+            &ip,
+            health_path,
+            routes,
             Duration::from_secs(60),
-        )
+        )?;
+        Ok(ip)
     }
 
     /// The Fleet Root CA certificate a check of the Instance's private Routes trusts, when it has one.
-    fn fleet_root(&self, routes: &[super::RouteSpec]) -> Option<String> {
+    pub(super) fn fleet_root(&self, routes: &[super::RouteSpec]) -> Option<String> {
         if !routes.iter().any(|r| r.publication == "private") {
             return None;
         }
@@ -1071,6 +1431,71 @@ fi"#;
     fn unit_names(units: &[Unit]) -> Vec<String> {
         units.iter().map(|u| u.name.clone()).collect()
     }
+}
+
+/// Runs the container commands of `instance.release_environment` once `.env` has been written and
+/// `config.php` presence has been checked. Extracted so unit tests can assert that
+/// [`ReleaseRole::Worker`] skips reloading FrankenPHP while still restarting Processes.
+fn refresh_environment_commands(
+    application: &str,
+    web_unit: &str,
+    cache: bool,
+    restart: &[String],
+    role: ReleaseRole,
+    mut run: impl FnMut(&str, u64, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(bool, Vec<String>), ActionError> {
+    use orbit_proto::release_limits as limits;
+    let failed = |stage| ActionError::coded("env.runtime_refresh_failed", format_args!("{stage}"));
+    if cache {
+        run(
+            application,
+            limits::CONFIG_CACHE.as_secs(),
+            &[
+                "runuser",
+                "-u",
+                "agent",
+                "--",
+                "php",
+                "artisan",
+                "config:cache",
+                "--no-interaction",
+            ],
+        )
+        .map_err(|_| failed("cannot rebuild the release configuration cache"))?;
+    }
+    if role != ReleaseRole::Worker {
+        run(
+            "/",
+            limits::WEB_RELOAD.as_secs(),
+            &["systemctl", "reload-or-restart", web_unit],
+        )
+        .map_err(|_| failed("cannot reload the release web server"))?;
+    }
+    let mut restarted = Vec::new();
+    for unit in restart {
+        let active = run(
+            "/",
+            limits::UNIT_CHECK.as_secs(),
+            &["systemctl", "is-active", unit],
+        )
+        .is_ok_and(|o| o.trim_ascii() == b"active");
+        if !active {
+            continue;
+        }
+        run(
+            "/",
+            limits::UNIT_RESTART.as_secs(),
+            &["systemctl", "restart", unit],
+        )
+        .map_err(|_| {
+            ActionError::coded(
+                "env.runtime_refresh_failed",
+                format_args!("cannot restart {unit}"),
+            )
+        })?;
+        restarted.push(unit.clone());
+    }
+    Ok((cache, restarted))
 }
 
 fn readiness_probe_order(
@@ -1158,6 +1583,71 @@ fn probe_ready(
     Err(ActionError::coded(
         "deployment.not_ready",
         format_args!("the candidate gave no three exact 200s within 60s ({last})"),
+    ))
+}
+
+/// Probes each Route through the node's Caddy until `rounds` consecutive rounds answer HTTP 200
+/// within `window`, at most 5 seconds per request.
+pub(super) fn probe_public_rounds(
+    system: &impl orbit_host::System,
+    routes: &[super::RouteSpec],
+    port: u16,
+    health_path: &str,
+    ca: Option<&str>,
+    rounds: u32,
+    window: Duration,
+) -> Result<(), ActionError> {
+    let deadline = system.now() + window;
+    let mut streak = 0_u32;
+    let mut last = String::new();
+    while system.now() < deadline {
+        let mut round_ok = true;
+        for r in routes {
+            let route_ca = if r.publication == "private" {
+                let Some(root) = ca else {
+                    return Err(ActionError::coded(
+                        "deployment.not_ready",
+                        format_args!("{} answered 000 through Caddy", r.domain),
+                    ));
+                };
+                Some(root)
+            } else {
+                None
+            };
+            let left_ms =
+                u64::try_from(deadline.saturating_duration_since(system.now()).as_millis())
+                    .unwrap_or(u64::MAX);
+            if left_ms == 0 {
+                round_ok = false;
+                break;
+            }
+            let order = public_probe_order(
+                &r.domain,
+                port,
+                health_path,
+                route_ca,
+                ProbeStatus::Exact(200),
+                left_ms.min(5_000),
+            );
+            if let Err(failure) = orbit_host::probe_once(system, &order) {
+                last = format!("{} ({})", r.domain, failure.detail);
+                round_ok = false;
+                break;
+            }
+        }
+        streak = if round_ok { streak + 1 } else { 0 };
+        if streak >= rounds {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(system.now());
+        if left.is_zero() {
+            break;
+        }
+        system.sleep(Duration::from_millis(if round_ok { 50 } else { 250 }).min(left));
+    }
+    Err(ActionError::coded(
+        "deployment.not_ready",
+        format_args!("the public site did not give {rounds} exact 200s through Caddy ({last})"),
     ))
 }
 
@@ -1337,69 +1827,14 @@ impl Releases for Node<'_> {
     }
 
     fn wake_preparation(&mut self) -> Result<(), ActionError> {
-        // Overlap the origin GitHub fetch with waking/booting the preparation container.
-        if self.pending_fetch.is_none()
-            && let Some(p) = self.plan
-        {
-            let mirror = mirror(self.s(), self.id);
-            let url = p.repository_url.clone();
-            let branch = p.branch.clone();
-            let token = p.source_token.clone();
-            self.pending_fetch = Some(std::thread::spawn(move || {
-                fetch(&mirror, &url, &branch, true, token.as_deref())
-            }));
-        }
-        let prep = self.prep();
-        let op = self.operation()?;
-        let pool = instances::pool(self.s(), FLAVOR);
-        // Always pass an existing preparation container through `resume_preparation` so a host reboot that left it
-        // Stopped (or an interrupted unfreeze that left it Running) discards stale `limits.json`/`plan.json` instead
-        // of failing later `park_preparation` calls with `stale_limits`.
-        let resumed = match self.status(&prep)?.as_deref() {
-            Some("Frozen" | "Stopped" | "Running") => {
-                match super::super::power::resume_preparation(self.s(), self.id) {
-                    Ok(receipt) => {
-                        tracing::info!(
-                            instance = self.id,
-                            restore = %receipt.restore,
-                            pages_read = receipt.pages_read,
-                            restore_us = receipt.restore_us,
-                            total_us = receipt.total_us,
-                            "resumed preparation container"
-                        );
-                        true
-                    }
-                    Err(error) if error == "instance.container_stopped" => false,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            _ => false,
-        };
-        let pkg_cache = instances::pkg_cache_volume(self.s());
-        instances::ensure_pkg_cache_volume_for_pool(None, &self.project, &pool, &pkg_cache, false)?;
-        instances::ensure_prepare_profile(None, &self.project, &pool, &pkg_cache)?;
-        ensure_preparation_container(None, &self.project, &pool, self.id, op, || {
-            Ok(create_from_image(
-                self.s(),
-                FLAVOR,
-                &prep,
-                Some(vec!["default".into(), instances::PREPARE_PROFILE.into()]),
-            )
-            .map(drop)?)
-        })?;
-        if let Some(p) = self.plan {
-            let selection = p
-                .runtime
-                .clone()
-                .unwrap_or_else(instances::default_selection);
-            super::super::record_selection(self.s(), FLAVOR, &self.project, &prep, &selection)?;
-        }
-        if !resumed {
-            start_container(&self.project, &prep, None)?;
-        }
-        instances::converge_vp_home(&self.s().prefix, &self.project, &prep)?;
-        instances::prepare_pkg_cache(&self.project, &prep);
-        Ok(())
+        let p = self.plan()?;
+        self.wake_preparation_for(
+            &p.operation,
+            &p.repository_url,
+            &p.branch,
+            p.source_token.as_deref(),
+            p.runtime.as_ref(),
+        )
     }
 
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, ActionError> {
@@ -1476,32 +1911,17 @@ impl Releases for Node<'_> {
     fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), ActionError> {
         let container = release.map_or_else(|| self.prep(), |sha| self.name(sha));
         let p = self.plan()?;
-        super::super::step_command::StepCommand {
-            id: self.id,
-            instance_name: Some(&p.instance_name),
-            application: &p.application,
-            dev_env: None,
-            pkg_cache: release.is_none(),
-        }
-        .run(
-            &self.project,
-            &container,
-            step.timeout_seconds,
-            &step.command,
-        )
-        .map_err(|error| error.to_string().into())
+        let mount = if release.is_none() {
+            StepMount::WithPkgCache
+        } else {
+            StepMount::ReleaseOnly
+        };
+        self.run_step_for(&container, &p.instance_name, &p.application, mount, step)
     }
 
     fn digest(&mut self) -> Result<String, ActionError> {
-        let name = self.prep();
-        let rel = self
-            .plan()?
-            .application
-            .strip_prefix(WORKSPACE)
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or_default();
-        let hex = self.sh(&name, 600, DIGEST_SCRIPT, &[WORKSPACE, rel])?;
-        Ok(format!("sha256:{}", hex.trim()))
+        let app = self.plan()?.application.clone();
+        self.digest_for(&app)
     }
 
     fn build_bytes(&mut self) -> Result<u64, ActionError> {
@@ -1521,63 +1941,9 @@ impl Releases for Node<'_> {
     }
 
     fn clone_candidate(&mut self, artifact: &str) -> Result<(), ActionError> {
-        let sha = self.sha()?;
-        let op = self.operation()?;
-        let prep = self.prep();
-        let name = self.name(sha);
-        let seal = format!("built-{op}");
-        let target = format!("instance-{}", self.id);
-        let identity = [
-            (format!("{KEY}target"), target.as_str()),
-            (format!("{KEY}operation"), op),
-            (format!("{KEY}commit"), sha),
-            (format!("{KEY}artifact"), artifact),
-        ];
-        if incus::instance(&self.project, &name)?.is_none() {
-            let held = incus::instance(&self.project, &prep)?.ok_or_else(|| {
-                ActionError::coded("deployment.selection_invalid", "preparation is gone")
-            })?;
-            if !held.snapshots.contains(&seal) {
-                if held.status != "Running"
-                    || held
-                        .config
-                        .get(&format!("{KEY}operation"))
-                        .map(String::as_str)
-                        != Some(op)
-                {
-                    return Err(ActionError::coded(
-                        "deployment.selection_invalid",
-                        "preparation changed",
-                    ));
-                }
-                let pairs: Vec<(&str, &str)> =
-                    identity.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                self.config_set(&prep, &pairs)?;
-                snapshot(&self.project, &prep, &seal, orbit_incus::State::Present)?;
-            }
-            clone_release_from_snapshot(None, &self.project, &prep, &seal, &name)?;
-        }
-        let held = incus::instance(&self.project, &name)?.ok_or("the candidate is gone")?;
-        check_candidate_identity(&held, &identity)?;
-        if held.config.get(&format!("{KEY}role")).map(String::as_str) != Some("candidate") {
-            self.config_set(&name, &[(&format!("{KEY}role"), "candidate")])?;
-        }
-        if held.status != "Running" {
-            // Structurally enforce and verify `["default"]` profile and zero `pkg-cache` mounts
-            // even when retrying after a partial clone.
-            ensure_release_isolated_from_pkg_cache(None, &self.project, &name)?;
-            let first_start = !held.config.contains_key("volatile.last_state.power");
-            if first_start {
-                own_machine_id(&self.project, &name)?;
-            }
-            // Restricted Incus projects can drop the snapshot's on-disk ID map when copying it.
-            start_container(&self.project, &name, first_start.then_some(prep.as_str()))?;
-        }
-        // The copy owns its root disk now: the seal goes, also on a resumed run.
-        if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
-            snapshot(&self.project, &prep, &seal, orbit_incus::State::Absent)?;
-        }
-        Ok(())
+        let sha = self.sha()?.to_owned();
+        let op = self.operation()?.to_owned();
+        self.clone_candidate_for(&sha, &op, artifact)
     }
 
     fn candidate_access(&mut self, sha: &str) -> Result<(), ActionError> {
@@ -1655,46 +2021,12 @@ impl Releases for Node<'_> {
 
     fn ready(&mut self, sha: &str, check_links: bool) -> Result<String, ActionError> {
         let p = self.plan()?;
-        let name = self.name(sha);
-        let web = self.web_unit();
-        let check_flag = if check_links { "1" } else { "0" };
-        if let Err(err) = self.sh(
-            &name,
-            120,
-            READY_CHECK_SCRIPT,
-            &[sha, &p.application, check_flag, &web],
-        ) {
-            let text = err.to_string();
-            if text.contains("READY_ERR:revision") {
-                return Err(ActionError::coded(
-                    "deployment.selection_invalid",
-                    "different revision in the candidate",
-                ));
-            }
-            if text.contains("READY_ERR:storage_link") {
-                return Err(ActionError::coded(
-                    "deployment.not_ready",
-                    "the candidate's public storage link does not resolve",
-                ));
-            }
-            if text.contains("READY_ERR:php_ext") {
-                return Err(ActionError::coded(
-                    "deployment.not_ready",
-                    "the release loads PCOV or the PHP Data Bridge",
-                ));
-            }
-            if text.contains("READY_ERR:web_inactive") {
-                wait_active(&self.project, &name, std::slice::from_ref(&web))
-                    .map_err(|e| ActionError::coded("deployment.not_ready", format_args!("{e}")))?;
-            } else {
-                return Err(err);
-            }
-        }
-        let ip = address(&self.project, &name)?;
-        // The release switch sends this address to Caddy. Reserve it on the bridge so it survives a reboot.
-        pin_address(None, &self.project, &name, &ip)?;
-        self.probe(&ip)?;
-        Ok(ip)
+        let check = if check_links {
+            LinkCheck::Verify
+        } else {
+            LinkCheck::Skip
+        };
+        self.ready_check_in(sha, &p.application, check, &p.health_path, &p.routes)
     }
 
     fn capture_work(&mut self, sha: &str) -> Result<Vec<UnitState>, ActionError> {
@@ -1727,23 +2059,7 @@ impl Releases for Node<'_> {
             caddy.switch_release(self.id, upstream.map(orbit_caddy::Dial::http)),
         )??;
         // The release journal restores the previous route and link together if publishing this link fails.
-        let path = self.paths.root.join("live");
-        match live {
-            None => match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("remove the live link: {e}").into()),
-            },
-            Some(sha) => {
-                let next = self.paths.root.join(".live.next");
-                let _ = fs::remove_file(&next);
-                symlink(self.name(sha), &next).map_err(|e| format!("link: {e}"))?;
-                fs::rename(&next, &path).map_err(|e| format!("link: {e}"))?;
-            }
-        }
-        Ok(File::open(&self.paths.root)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| e.to_string())?)
+        self.set_live_link(live)
     }
 
     fn set_autostart(&mut self, sha: &str, on: bool) -> Result<(), ActionError> {
@@ -2032,23 +2348,9 @@ fn mirror_holds(
 
 /// Stamp written at the root of a stripped production workspace (when `.git` is absent)
 /// so readiness verification can confirm the deployed commit.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "written by split-deploy workspace staging in the next slice"
-    )
-)]
 pub(crate) const ORBIT_RELEASE_STAMP_FILE: &str = ".orbit-release";
 
 /// Formats the `.orbit-release` stamp written into a stripped production workspace.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "written by split-deploy workspace staging in the next slice"
-    )
-)]
 pub(crate) fn format_release_stamp(commit: &str, instance_id: u64) -> String {
     format!("commit={commit}\ninstance_id={instance_id}\n")
 }
@@ -2708,6 +3010,70 @@ mod tests {
             result,
             json!({"live": commit, "runtime": "uncached", "restarted": []})
         );
+    }
+
+    #[test]
+    fn refresh_environment_worker_role_skips_frankenphp_reload_and_restarts_processes() {
+        let restart = vec![
+            "orbit-process-1-horizon.service".to_owned(),
+            "orbit-process-2-ssr.service".to_owned(),
+        ];
+
+        // Worker role: runs config:cache (when cached), skips FrankenPHP reload, restarts active processes.
+        let mut worker_calls: Vec<Vec<String>> = Vec::new();
+        let (cached, restarted) = refresh_environment_commands(
+            "/srv/workspace",
+            "orbit-frankenphp.service",
+            true,
+            &restart,
+            ReleaseRole::Worker,
+            |_cwd, _secs, argv| {
+                worker_calls.push(argv.iter().map(|s| (*s).to_owned()).collect());
+                if argv.get(1) == Some(&"is-active") {
+                    Ok(b"active\n".to_vec())
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .unwrap();
+        assert!(cached);
+        assert_eq!(restarted, restart);
+        assert!(
+            !worker_calls
+                .iter()
+                .any(|c| c.iter().any(|a| a == "orbit-frankenphp.service")),
+            "worker role must never reload FrankenPHP: {worker_calls:?}"
+        );
+        assert!(
+            worker_calls
+                .iter()
+                .any(|c| c.iter().any(|a| a == "config:cache")),
+            "worker role should still rebuild config:cache: {worker_calls:?}"
+        );
+
+        // Combined and Web roles still reload FrankenPHP.
+        for role in [ReleaseRole::Combined, ReleaseRole::Web] {
+            let mut calls: Vec<Vec<String>> = Vec::new();
+            refresh_environment_commands(
+                "/srv/workspace",
+                "orbit-frankenphp.service",
+                false,
+                &[],
+                role,
+                |_cwd, _secs, argv| {
+                    calls.push(argv.iter().map(|s| (*s).to_owned()).collect());
+                    Ok(Vec::new())
+                },
+            )
+            .unwrap();
+            assert!(
+                calls.iter().any(|c| {
+                    c == &vec!["systemctl", "reload-or-restart", "orbit-frankenphp.service"]
+                }),
+                "{role:?} must reload FrankenPHP: {calls:?}"
+            );
+        }
     }
 
     #[test]

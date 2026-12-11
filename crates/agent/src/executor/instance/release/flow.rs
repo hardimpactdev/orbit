@@ -76,6 +76,9 @@ pub struct Record {
     pub artifact: String,
     pub units: Vec<Unit>,
     pub build_bytes: u64,
+    /// Internal LAN services (SSR / Nightwatch) exposed by a split worker release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_services: Vec<orbit_proto::production::ExposedService>,
 }
 
 /// One Operation's `operation.json`. Every flag is set once its phase step finished.
@@ -719,6 +722,7 @@ fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, A
         artifact: j.artifact.clone().ok_or("no artifact")?,
         units: j.units.clone(),
         build_bytes: j.build_bytes,
+        exposed_services: Vec::new(),
     };
     m.save_record(&j.sha, &record)?;
     m.save_inventory(&Inventory {

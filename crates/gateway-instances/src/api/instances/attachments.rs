@@ -91,6 +91,20 @@ async fn settled_application(state: &AppState, i: &Instance) -> ApiResult<String
             format!("node {} of instance {} is offline", i.node, i.id),
         )
     })?;
+    if let Some(worker) = i.worker_node.as_deref() {
+        let Some(w) = crate::db::get_node(worker).await? else {
+            return Err(ApiError::conflict(
+                "env.owner_unavailable",
+                format!("worker node {worker} of instance {} is offline", i.id),
+            ));
+        };
+        crate::api::require_online_at_request(state, &w, || {
+            ApiError::conflict(
+                "env.owner_unavailable",
+                format!("worker node {worker} of instance {} is offline", i.id),
+            )
+        })?;
+    }
     if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
@@ -263,8 +277,11 @@ async fn database_add(
             None => None,
         };
         if let Some(server) = &server {
-            crate::api::require_access(&state, &caller, &Scope::Nodes(&[&i.node, &server.node]))
-                .await?;
+            let mut nodes: Vec<&str> = vec![&i.node, &server.node];
+            if let Some(worker) = i.worker_node.as_deref() {
+                nodes.push(worker);
+            }
+            crate::api::require_access(&state, &caller, &Scope::Nodes(&nodes)).await?;
         }
         let application = settled_application(&state, &i).await?;
         let d = database
@@ -525,8 +542,11 @@ async fn websocket_add(
         let i = find(&id).await?;
         let listener = websocket_listener(&i).await?;
         if let Some(listener) = &listener {
-            crate::api::require_access(&state, &caller, &Scope::Nodes(&[&i.node, &listener.node]))
-                .await?;
+            let mut nodes: Vec<&str> = vec![&i.node, &listener.node];
+            if let Some(worker) = i.worker_node.as_deref() {
+                nodes.push(worker);
+            }
+            crate::api::require_access(&state, &caller, &Scope::Nodes(&nodes)).await?;
         }
         let application = settled_application(&state, &i).await?;
         let values = attach::reverb_values(&a, &state.domain_suffix);

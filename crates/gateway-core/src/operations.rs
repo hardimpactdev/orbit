@@ -117,6 +117,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::VPN_CONVERGE
         | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY
+        | action::INSTANCE_SPLIT_WORKER_PREPARE
+        | action::INSTANCE_SPLIT_WEB_DEPLOY
         | action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
@@ -124,6 +126,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
+        | action::INSTANCE_SPLIT_WORKER_CUTOVER
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
         action::INSTANCE_TASK_EXPORT => orbit_proto::instance_publish::EXPORT_TIMEOUT,
         action::INSTANCE_TASK_MERGE_BASE => Duration::from_mins(5),

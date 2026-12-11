@@ -15,7 +15,9 @@ use crate::operations::JobError;
 
 use super::instances::{application, load, render_env};
 use crate::db::{instances::Instance, projects::Project};
+use crate::split_services;
 use orbit_proto::action;
+use orbit_proto::production::ReleaseRole;
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
@@ -336,10 +338,82 @@ async fn sync_environment_with(
     })
     .map(|p| json!({"process_id": p.id, "name": p.name}))
     .collect();
+    let app = application(i, p);
+    if let Some(worker_node) = i.worker_node.as_deref() {
+        require_online(state, worker_node).await?;
+        let peers = split_services::resolve_split_peers(&i.node, worker_node).await?;
+        let prefix = step.unwrap_or("env-sync");
+        let read_step = format!("{prefix}-worker-read");
+        let exposed = split_services::read_worker_exposed_services(
+            state,
+            i.id,
+            worker_node,
+            Some(&read_step),
+        )
+        .await?;
+        let web_env = split_services::web_environment(
+            &i.environment,
+            i.id,
+            &state.domain_suffix,
+            peers.worker_peer_v4,
+            &exposed,
+        );
+        let web_params = json!({
+            "flavor": "production",
+            "role": ReleaseRole::Web,
+            "instance_id": i.id,
+            "application": app,
+            "environment": render_env(&web_env),
+            "restart": [],
+        });
+        let worker_params = json!({
+            "flavor": "production",
+            "role": ReleaseRole::Worker,
+            "instance_id": i.id,
+            "application": app,
+            "environment": render_env(&i.environment),
+            "restart": restart,
+        });
+        let web_step = format!("{prefix}-web");
+        let worker_step = format!("{prefix}-worker");
+        let web_out = super::send_step(
+            state,
+            &i.node,
+            action::INSTANCE_RELEASE_ENVIRONMENT,
+            &web_step,
+            web_params,
+        )
+        .await?;
+        let worker_out = super::send_step(
+            state,
+            worker_node,
+            action::INSTANCE_RELEASE_ENVIRONMENT,
+            &worker_step,
+            worker_params,
+        )
+        .await?;
+        let runtime = if web_out["runtime"] == "refreshed" || worker_out["runtime"] == "refreshed" {
+            "refreshed"
+        } else {
+            "uncached"
+        };
+        let live = if web_out["live"].is_null() {
+            &worker_out["live"]
+        } else {
+            &web_out["live"]
+        };
+        return Ok(json!({
+            "instance_id": i.id,
+            "live": live,
+            "runtime": runtime,
+            "restarted": worker_out["restarted"],
+            "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        }));
+    }
     let params = json!({
         "flavor": "production",
         "instance_id": i.id,
-        "application": application(i, p),
+        "application": app,
         "environment": render_env(&i.environment),
         "restart": restart,
     });

@@ -1,0 +1,958 @@
+//! End-to-end fake-agent integration tests for split worker/web production Instances:
+//! clone, 4-stage Btrfs deploy (with 2 GiB web host admission, dual runtime converge, &
+//! SSR/Nightwatch LAN bridging), web deploy failure recovery (`abort_candidate`), paired
+//! zero-transfer rollback, dual-node `env:sync`, dual-node attachments, and dual-node destroy.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use orbit_proto::action;
+use serde_json::{Map, Value, json};
+
+use crate::api::instances::tests::instance_on;
+use crate::api::tests::{call, finished, state};
+use crate::bus::fake::{Agent, Run};
+use crate::db::{
+    self, databases as ddb,
+    instances::{self as idb, status},
+    processes::{self as pdb, NewProcess},
+    schedules as sdb,
+};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+const WORKER_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 10);
+const WEB_LAN: Ipv4Addr = Ipv4Addr::new(192, 168, 6, 12);
+const COMMIT_1: &str = "1111111111111111111111111111111111111111";
+const COMMIT_2: &str = "2222222222222222222222222222222222222222";
+
+#[derive(Default)]
+struct SplitFakeState {
+    web_live: Option<String>,
+    web_old: Option<String>,
+    worker_live: Option<String>,
+    worker_old: Option<String>,
+    worker_exposed_by_commit: HashMap<String, Value>,
+    fail_web_commit: Option<String>,
+}
+
+fn make_split_agent(fail_web_commit: Option<&str>) -> Arc<Agent> {
+    let shared = Arc::new(Mutex::new(SplitFakeState {
+        fail_web_commit: fail_web_commit.map(str::to_owned),
+        ..Default::default()
+    }));
+    Agent::new_with_node(move |node, kind, params| {
+        let mut st = shared.lock().expect("split fake state");
+        match kind {
+            action::INSTANCE_SOURCE_READ => Ok(json!({
+                "branch": "main",
+                "commit": COMMIT_1,
+                "dirty": false,
+            })),
+            action::INSTANCE_CREATE => Ok(json!({
+                "volume": format!("instance-{}-shared", params["instance_id"]),
+                "folder": format!("/var/lib/orbit/production/{}", params["instance_id"]),
+            })),
+            action::INSTANCE_CAPACITY_READ => {
+                if node == "web" {
+                    // Simulate a 2 GiB web node with 808 MiB MemAvailable and (when a live
+                    // release is running) a 160 MiB resident live container + 64 MiB reclaimable
+                    // file cache on a 5 GiB release pool. Full build admission (`need_build`)
+                    // rejects this host, while `need_web` admits it cleanly!
+                    let live_mem = st.web_live.as_ref().map(|_| {
+                        json!({
+                            "current": 224 * MIB,
+                            "active_file": 40 * MIB,
+                            "inactive_file": 24 * MIB,
+                            "swap": 0,
+                        })
+                    });
+                    Ok(json!({
+                        "mem_available": 808 * MIB,
+                        "pool": {"total": 5 * GIB, "used": 2 * GIB},
+                        "preparation": null,
+                        "live": live_mem,
+                        "live_build_bytes": st.web_live.as_ref().map(|_| 256 * MIB),
+                    }))
+                } else {
+                    Ok(json!({
+                        "mem_available": 16 * GIB,
+                        "pool": {"total": 100 * GIB, "used": 20 * GIB},
+                        "preparation": null,
+                        "live": null,
+                        "live_build_bytes": null,
+                    }))
+                }
+            }
+            action::NODE_CONVERGE => Ok(json!({"roles": {"app-prod": {"status": "ok"}}})),
+            action::INCUS_PEER_CLIENT_IDENTITY => Ok(json!({
+                "certificate_pem": "-----BEGIN CERTIFICATE-----\nWORKER\n-----END CERTIFICATE-----\n",
+                "fingerprint": "a".repeat(64),
+            })),
+            action::INCUS_PEER_TRUST_ENSURE => Ok(json!({
+                "https_address": params["bind_address"],
+                "server_cert_pem": "-----BEGIN CERTIFICATE-----\nWEB\n-----END CERTIFICATE-----\n",
+                "server_cert_fingerprint": "b".repeat(64),
+            })),
+            action::INSTANCE_SPLIT_WORKER_PREPARE => {
+                let commit = params["commit"].as_str().unwrap_or(COMMIT_1).to_owned();
+                let id = params["instance_id"].as_u64().unwrap_or(1);
+                st.worker_exposed_by_commit
+                    .insert(commit.clone(), params["exposed_services"].clone());
+                Ok(json!({
+                    "container": format!("instance-{id}-{}", &commit[..12]),
+                    "artifact": format!("sha256:{}", &commit[..12]),
+                    "build_bytes": 128 * MIB,
+                    "staging_volume": format!("workspace-stage-{id}"),
+                    "snapshot": &commit[..12],
+                    "exposed_services": params["exposed_services"],
+                    "units": [{"name": "orbit-process-1-ssr.service", "running": true}],
+                    "best_effort_failed": [],
+                    "phases": {"build": {"state": "done", "seconds": 0.1}},
+                }))
+            }
+            action::INSTANCE_SPLIT_WORKER_CUTOVER => {
+                let phase = params["phase"].as_str().unwrap_or("");
+                let commit = params["commit"].as_str().unwrap_or("").to_owned();
+                match phase {
+                    "quiesce_previous" => Ok(json!({
+                        "previous_work": [
+                            {"name": "orbit-process-1-horizon.service", "active": true, "enabled": true},
+                            {"name": "orbit-schedule-1.timer", "active": true, "enabled": true}
+                        ]
+                    })),
+                    "rollback_prepare" => {
+                        let exposed = st
+                            .worker_exposed_by_commit
+                            .get(&commit)
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        Ok(json!({
+                            "exposed_services": exposed,
+                            "previous_work": [
+                                {"name": "orbit-process-1-horizon.service", "active": true, "enabled": true}
+                            ],
+                            "units": [{"name": "orbit-process-1-ssr.service", "running": true}],
+                        }))
+                    }
+                    "activate_candidate" => {
+                        let prev = st.worker_live.replace(commit.clone());
+                        if prev.as_deref() != Some(commit.as_str()) {
+                            st.worker_old = prev;
+                        }
+                        Ok(json!({
+                            "live": st.worker_live,
+                            "old": st.worker_old,
+                            "units": params["units"],
+                        }))
+                    }
+                    "abort_candidate" => Ok(json!({
+                        "aborted": true,
+                        "restored": st.worker_live,
+                    })),
+                    other => Err(orbit_proto::ActionError::from(format!(
+                        "unexpected cutover phase {other}"
+                    ))),
+                }
+            }
+            action::INSTANCE_SPLIT_WEB_DEPLOY => {
+                let commit = params["commit"].as_str().unwrap_or(COMMIT_1).to_owned();
+                if st.fail_web_commit.as_deref() == Some(commit.as_str()) {
+                    return Err(orbit_proto::ActionError::coded(
+                        "deployment.not_ready",
+                        "public HTTPS /up returned 502",
+                    ));
+                }
+                let id = params["instance_id"].as_u64().unwrap_or(1);
+                let prev = st.web_live.replace(commit.clone());
+                if prev.as_deref() != Some(commit.as_str()) {
+                    st.web_old = prev;
+                }
+                Ok(json!({
+                    "action": params["action"],
+                    "container": format!("instance-{id}-{}", &commit[..12]),
+                    "address": "10.253.0.42",
+                    "artifact": params["artifact"].as_str().unwrap_or("sha256:web"),
+                    "build_bytes": params["build_bytes"].as_u64().unwrap_or(0),
+                    "live": st.web_live,
+                    "old": st.web_old,
+                    "best_effort_failed": [],
+                    "phases": {"switch": {"state": "done", "seconds": 0.1}},
+                }))
+            }
+            action::INSTANCE_RELEASE_READ => {
+                if node == "worker" || params.get("role").and_then(Value::as_str) == Some("worker")
+                {
+                    let exposed = st
+                        .worker_live
+                        .as_ref()
+                        .and_then(|sha| st.worker_exposed_by_commit.get(sha).cloned())
+                        .unwrap_or_else(|| json!([]));
+                    Ok(json!({
+                        "live": st.worker_live,
+                        "old": st.worker_old,
+                        "artifact": st.worker_live.as_ref().map(|c| format!("sha256:{}", &c[..12])),
+                        "exposed_services": exposed,
+                    }))
+                } else {
+                    Ok(json!({
+                        "live": st.web_live,
+                        "old": st.web_old,
+                        "address": st.web_live.as_ref().map(|_| "10.253.0.42"),
+                        "artifact": st.web_live.as_ref().map(|c| format!("sha256:{}", &c[..12])),
+                    }))
+                }
+            }
+            action::INSTANCE_RELEASE_ENVIRONMENT => {
+                let restarted: Vec<String> = params["restart"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| {
+                        Some(format!(
+                            "orbit-process-{}-{}.service",
+                            p["process_id"].as_i64()?,
+                            p["name"].as_str()?
+                        ))
+                    })
+                    .collect();
+                let live = if node == "worker" {
+                    st.worker_live.clone()
+                } else {
+                    st.web_live.clone()
+                };
+                Ok(json!({
+                    "live": live,
+                    "runtime": "refreshed",
+                    "restarted": restarted,
+                }))
+            }
+            action::INSTANCE_CONNECTION_ENVIRONMENT => Ok(json!({
+                "environment": {
+                    "status": "changed",
+                    "written": ["DB_HOST"],
+                    "added": [],
+                    "kept": [],
+                    "unchanged": [],
+                    "removed": []
+                },
+                "access": {
+                    "changed": true,
+                    "acl": true,
+                    "hosts": true,
+                    "endpoints": params["access"]["endpoints"].as_array().map_or(0, Vec::len)
+                },
+                "restarted": [],
+            })),
+            action::INSTANCE_DESTROY => Ok(json!({
+                "removed": [],
+                "volume": format!("instance-{}-shared", params["instance_id"]),
+            })),
+            _ => Ok(json!({"state": "active"})),
+        }
+    })
+}
+
+fn record_runtime_converge<'a>(
+    state: &'a crate::AppState,
+    node: &'a str,
+    _arriving: Option<&'a orbit_proto::runtimes::Selection>,
+) -> futures::future::BoxFuture<'a, crate::operations::JobResult> {
+    Box::pin(async move {
+        let step = format!("runtimes-{node}");
+        crate::operations::send_step(
+            state,
+            node,
+            action::NODE_CONVERGE,
+            &step,
+            json!({"roles": ["app-prod"]}),
+        )
+        .await
+    })
+}
+
+fn split_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+                .with_agent(make_split_agent(None)),
+        );
+        s.hooks.converge_runtimes = Some(record_runtime_converge);
+    })
+}
+
+fn split_failing_web_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.bus = Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix)
+                .with_agent(make_split_agent(Some(COMMIT_2))),
+        );
+    })
+}
+
+async fn setup_split_nodes(agent: &Agent) {
+    let now = Utc::now();
+    for (node, role, lan) in [
+        ("dev", "app-dev", None),
+        ("web", "app-prod", Some(WEB_LAN)),
+        ("worker", "app-prod", Some(WORKER_LAN)),
+    ] {
+        db::insert_node(node, "h", &[], now).await.unwrap();
+        db::set_role(node, role, "active", now).await.unwrap();
+        if let Some(ip) = lan {
+            db::node_settings::set_lan_ip(node, Some(ip)).await.unwrap();
+        }
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+}
+
+async fn setup_split_instance() -> i64 {
+    let now = Utc::now();
+    let id = instance_on("web", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_worker_node(id, Some("worker"), now).await.unwrap();
+    idb::set_production(id, id, "main", COMMIT_1, now)
+        .await
+        .unwrap();
+    let mut env = Map::new();
+    env.insert("APP_ENV".into(), json!("production"));
+    env.insert("INERTIA_SSR_URL".into(), json!("http://127.0.0.1:13920"));
+    idb::set_environment(id, &env, now).await.unwrap();
+
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "shop.orbit".into(),
+            publication: "private".into(),
+            node: "web".into(),
+            instance_id: Some(id),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    id
+}
+
+async fn add_split_processes(instance_id: i64) -> (i64, i64, i64) {
+    let now = Utc::now();
+    let make = |name: &str, command: Value| {
+        let mut spec = Map::new();
+        spec.insert("command".into(), command);
+        NewProcess {
+            node: "worker".into(),
+            instance_id: Some(instance_id),
+            project_process_id: None,
+            name: name.into(),
+            runtime: "systemd".into(),
+            spec,
+            desired_state: "running".into(),
+        }
+    };
+    let horizon = pdb::insert_process(&make("horizon", json!(["php", "artisan", "horizon"])), now)
+        .await
+        .unwrap();
+    let ssr = pdb::insert_process(
+        &make("ssr", json!(["php", "artisan", "inertia:start-ssr"])),
+        now,
+    )
+    .await
+    .unwrap();
+    let nw = pdb::insert_process(
+        &make("nightwatch", json!(["php", "artisan", "nightwatch:agent"])),
+        now,
+    )
+    .await
+    .unwrap();
+    for p in [&horizon, &ssr, &nw] {
+        pdb::set_state(p.id, "active", Some("running"), Some("active"), now)
+            .await
+            .unwrap();
+    }
+    (horizon.id, ssr.id, nw.id)
+}
+
+fn find_runs<'a>(runs: &'a [Run], node: &str, kind: &str) -> Vec<&'a Run> {
+    runs.iter()
+        .filter(|r| r.node == node && r.kind == kind)
+        .collect()
+}
+
+async fn wait_op(s: &orbit_gateway_core::testing::TestState, accepted: &Value) -> Value {
+    let id = accepted["data"]["id"].as_str().expect("operation id");
+    finished(s, id).await
+}
+
+#[laravel::test(app = split_app)]
+async fn split_clone_creates_both_nodes_keeps_route_on_web_and_schedules_on_worker(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let candidate_id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let candidate = idb::get(candidate_id).await.unwrap().unwrap();
+    idb::set_container(
+        candidate_id,
+        "instance-1",
+        "10.253.0.10",
+        "main",
+        COMMIT_1,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    sdb::save_project_schedule(
+        &sdb::ProjectSchedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_id: candidate.project_id,
+            name: "nightly".into(),
+            environments: vec!["production".into()],
+            spec: sdb::ProjectScheduleSpec {
+                calendar: "daily".into(),
+                command: "php artisan schedule:run".into(),
+                timeout_seconds: 60,
+            },
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{candidate_id}/clone"),
+        Some(json!({
+            "node": "web",
+            "worker_node": "worker",
+            "name": "production",
+            "domain": "shop.orbit"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let worker_creates = find_runs(&runs, "worker", action::INSTANCE_CREATE);
+    let web_creates = find_runs(&runs, "web", action::INSTANCE_CREATE);
+    assert_eq!(
+        worker_creates.len(),
+        1,
+        "worker must receive INSTANCE_CREATE"
+    );
+    assert_eq!(web_creates.len(), 1, "web must receive INSTANCE_CREATE");
+    assert_eq!(worker_creates[0].params["flavor"], "production");
+    assert_eq!(web_creates[0].params["flavor"], "production");
+
+    let prod_id = op["result"]["instance_id"].as_i64().unwrap();
+    let prod = idb::get(prod_id).await.unwrap().unwrap();
+    assert_eq!(prod.node, "web");
+    assert_eq!(prod.worker_node.as_deref(), Some("worker"));
+    assert_eq!(prod.effective_worker_node(), "worker");
+
+    let routes = db::routes::for_instance(prod_id).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].node, "web");
+    assert_eq!(routes[0].status, "active");
+
+    let schedules = sdb::for_instance(prod_id).await.unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].instance_id, Some(prod_id));
+}
+
+#[laravel::test(app = split_app)]
+async fn split_deploy_orchestrates_dual_capacity_peer_trust_lan_bridging_and_slot_alternation(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let (_horizon_id, ssr_id, nw_id) = add_split_processes(id).await;
+
+    // First deploy (COMMIT_1 -> Primary slot).
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let seq: Vec<(&str, &str)> = runs
+        .iter()
+        .map(|r| (r.node.as_str(), r.kind.as_str()))
+        .collect();
+    assert_eq!(
+        seq,
+        vec![
+            ("worker", action::INSTANCE_CAPACITY_READ),
+            ("web", action::INSTANCE_CAPACITY_READ),
+            ("worker", action::NODE_CONVERGE),
+            ("web", action::NODE_CONVERGE),
+            ("worker", action::INCUS_PEER_CLIENT_IDENTITY),
+            ("web", action::INCUS_PEER_TRUST_ENSURE),
+            ("worker", action::INSTANCE_SPLIT_WORKER_PREPARE),
+            ("worker", action::INSTANCE_SPLIT_WORKER_CUTOVER),
+            ("web", action::INSTANCE_SPLIT_WEB_DEPLOY),
+            ("worker", action::INSTANCE_SPLIT_WORKER_CUTOVER),
+            ("web", action::INSTANCE_RELEASE_READ),
+        ],
+        "unexpected split deploy action sequence: {seq:?}"
+    );
+
+    // Peer trust coordinates.
+    let trust = &runs[5].params;
+    assert_eq!(trust["bind_address"], format!("{WEB_LAN}:8444"));
+    assert_eq!(trust["peer_source_ip"], WORKER_LAN.to_string());
+    assert_eq!(trust["client_name"], "orbit-peer-worker");
+
+    // Worker prepare payload: SSR port 13920 parsed from INERTIA_SSR_URL + Nightwatch 2407.
+    let wp = &runs[6].params;
+    assert_eq!(
+        wp["push_target"]["target_base_url"],
+        format!("https://{WEB_LAN}:8444")
+    );
+    assert_eq!(wp["push_target"]["target_project"], "orbit-releases");
+    assert_eq!(wp["push_target"]["target_pool"], "orbit-releases");
+    assert!(
+        wp["environment"]
+            .as_str()
+            .unwrap()
+            .contains("INERTIA_SSR_URL=http://127.0.0.1:13920"),
+        "worker env keeps original localhost SSR URL"
+    );
+    let exposed = wp["exposed_services"].as_array().unwrap();
+    assert_eq!(exposed.len(), 2);
+    let expected_ssr_port =
+        crate::split_services::ssr_host_port(id, crate::split_services::ServiceSlot::Primary);
+    let expected_nw_port = crate::split_services::nightwatch_host_port(
+        id,
+        crate::split_services::ServiceSlot::Primary,
+    );
+    assert_eq!(exposed[0]["kind"], "ssr");
+    assert_eq!(exposed[0]["container_port"], 13_920);
+    assert_eq!(exposed[0]["host_port"], expected_ssr_port);
+    assert_eq!(exposed[0]["listen_ip"], WORKER_LAN.to_string());
+    assert_eq!(exposed[0]["web_peer_ip"], WEB_LAN.to_string());
+    assert_eq!(
+        exposed[0]["unit_name"],
+        format!("orbit-process-{ssr_id}-ssr.service")
+    );
+    assert_eq!(exposed[1]["kind"], "nightwatch");
+    assert_eq!(exposed[1]["container_port"], 2_407);
+    assert_eq!(exposed[1]["host_port"], expected_nw_port);
+    assert_eq!(
+        exposed[1]["unit_name"],
+        format!("orbit-process-{nw_id}-nightwatch.service")
+    );
+
+    // Cutover phases: quiesce_previous before web deploy, activate_candidate after.
+    assert_eq!(runs[7].params["phase"], "quiesce_previous");
+    assert_eq!(runs[9].params["phase"], "activate_candidate");
+
+    // Web deploy payload: hostname-based INERTIA_SSR_URL, bundle flag, timeout, Nightwatch IP:port,
+    // plus Access endpoints and /etc/hosts entry.
+    let wd = &runs[8].params;
+    assert_eq!(wd["action"], "deploy");
+    assert_eq!(wd["staging_volume"], format!("workspace-stage-{id}"));
+    assert_eq!(wd["snapshot"], &COMMIT_1[..12]);
+    let web_env_text = wd["environment"].as_str().unwrap();
+    assert!(
+        web_env_text.contains(&format!(
+            "INERTIA_SSR_URL=http://worker-{id}.orbit:{expected_ssr_port}"
+        )),
+        "{web_env_text}"
+    );
+    assert!(
+        web_env_text.contains("INERTIA_SSR_ENSURE_BUNDLE_EXISTS=false"),
+        "{web_env_text}"
+    );
+    assert!(
+        web_env_text.contains("INERTIA_SSR_TIMEOUT=2"),
+        "{web_env_text}"
+    );
+    assert!(
+        web_env_text.contains(&format!(
+            "NIGHTWATCH_INGEST_URI={WORKER_LAN}:{expected_nw_port}"
+        )),
+        "{web_env_text}"
+    );
+    assert_eq!(
+        wd["access"]["hosts"],
+        json!([{"address": WORKER_LAN.to_string(), "name": format!("worker-{id}.orbit")}])
+    );
+    assert_eq!(
+        wd["access"]["endpoints"],
+        json!([
+            {"address": WORKER_LAN.to_string(), "port": expected_ssr_port},
+            {"address": WORKER_LAN.to_string(), "port": expected_nw_port}
+        ])
+    );
+
+    // Final DB state.
+    let updated = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(updated.release_live.as_deref(), Some(COMMIT_1));
+    assert_eq!(updated.address.as_deref(), Some("10.253.0.42"));
+    assert_eq!(
+        updated.container.as_deref(),
+        Some(format!("instance-{id}-{}", &COMMIT_1[..12]).as_str())
+    );
+
+    // Second deploy (COMMIT_2) runs while live web container holds 160 MiB on the 808 MiB
+    // MemAvailable 2 GiB web host (proving need_web admission!) and alternates to Secondary slot!
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op2 = wait_op(&s, &body).await;
+    assert_eq!(op2["status"], "succeeded", "{op2}");
+
+    let runs2 = agent.runs();
+    let wp2 = find_runs(&runs2, "worker", action::INSTANCE_SPLIT_WORKER_PREPARE)[1];
+    let expected_ssr_slot2 =
+        crate::split_services::ssr_host_port(id, crate::split_services::ServiceSlot::Secondary);
+    assert_eq!(
+        wp2.params["exposed_services"][0]["host_port"],
+        expected_ssr_slot2
+    );
+    assert_ne!(expected_ssr_slot2, expected_ssr_port);
+}
+
+#[laravel::test(app = split_failing_web_app)]
+async fn split_deploy_web_failure_aborts_worker_candidate_and_preserves_live(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    // First deploy (COMMIT_1) succeeds.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    let runs_before = agent.runs().len();
+
+    // Second deploy (COMMIT_2) fails during web deploy -> gateway runs abort_candidate on worker!
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "failed", "{op}");
+    assert_eq!(op["error_code"], "deployment.not_ready", "{op}");
+
+    let runs = agent.runs();
+    let second_runs = &runs[runs_before..];
+    let cutovers = find_runs(second_runs, "worker", action::INSTANCE_SPLIT_WORKER_CUTOVER);
+    assert_eq!(
+        cutovers.len(),
+        2,
+        "expected quiesce_previous + abort_candidate"
+    );
+    assert_eq!(cutovers[0].params["phase"], "quiesce_previous");
+    assert_eq!(cutovers[1].params["phase"], "abort_candidate");
+    assert_eq!(cutovers[1].params["action"], "deploy");
+    assert_eq!(cutovers[1].params["previous"], COMMIT_1);
+    assert!(
+        cutovers[1].params["previous_work"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty()),
+        "abort_candidate must restore quiesced worker units"
+    );
+
+    // Previous live stays intact in DB.
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_1));
+}
+
+#[laravel::test(app = split_app)]
+async fn split_rollback_transfers_zero_volumes_and_reuses_old_worker_service_ports(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    // Deploy COMMIT_1 (Primary) then COMMIT_2 (Secondary) so COMMIT_1 is retained `old`.
+    for commit in [COMMIT_1, COMMIT_2] {
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{id}/deploy"),
+            Some(json!({"commit": commit})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = wait_op(&s, &body).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    let runs_before = agent.runs().len();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/rollback"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let rb_runs = &runs[runs_before..];
+    let seq: Vec<(&str, &str)> = rb_runs
+        .iter()
+        .map(|r| (r.node.as_str(), r.kind.as_str()))
+        .collect();
+    assert_eq!(
+        seq,
+        vec![
+            ("worker", action::INSTANCE_SPLIT_WORKER_CUTOVER),
+            ("web", action::INSTANCE_SPLIT_WEB_DEPLOY),
+            ("worker", action::INSTANCE_SPLIT_WORKER_CUTOVER),
+            ("web", action::INSTANCE_RELEASE_READ),
+        ],
+        "rollback must never touch peer trust or worker_prepare (zero volume transfer): {seq:?}"
+    );
+    let old_ssr_port =
+        crate::split_services::ssr_host_port(id, crate::split_services::ServiceSlot::Primary);
+    assert_eq!(rb_runs[0].params["phase"], "rollback_prepare");
+    assert_eq!(rb_runs[0].params["commit"], COMMIT_1);
+    assert_eq!(rb_runs[1].params["action"], "rollback");
+    assert_eq!(rb_runs[1].params["commit"], COMMIT_1);
+    assert!(
+        rb_runs[1].params["environment"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "INERTIA_SSR_URL=http://worker-{id}.orbit:{old_ssr_port}"
+            )),
+        "web rollback must wire old worker's exact SSR port"
+    );
+    assert_eq!(rb_runs[2].params["phase"], "activate_candidate");
+
+    let current = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(current.release_live.as_deref(), Some(COMMIT_1));
+    assert_eq!(current.release_old.as_deref(), Some(COMMIT_2));
+}
+
+#[laravel::test(app = split_app)]
+async fn split_env_sync_targets_web_with_overrides_and_worker_with_original_env_and_restarts(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    let runs_before = agent.runs().len();
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/environment/sync"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let sync_runs = &runs[runs_before..];
+    let web_syncs = find_runs(sync_runs, "web", action::INSTANCE_RELEASE_ENVIRONMENT);
+    let worker_syncs = find_runs(sync_runs, "worker", action::INSTANCE_RELEASE_ENVIRONMENT);
+    assert_eq!(web_syncs.len(), 1);
+    assert_eq!(worker_syncs.len(), 1);
+
+    let ssr_port =
+        crate::split_services::ssr_host_port(id, crate::split_services::ServiceSlot::Primary);
+    let nw_port = crate::split_services::nightwatch_host_port(
+        id,
+        crate::split_services::ServiceSlot::Primary,
+    );
+    assert_eq!(web_syncs[0].params["role"], "web");
+    assert_eq!(web_syncs[0].params["restart"], json!([]));
+    let web_env = web_syncs[0].params["environment"].as_str().unwrap();
+    assert!(web_env.contains(&format!(
+        "INERTIA_SSR_URL=http://worker-{id}.orbit:{ssr_port}"
+    )));
+    assert!(web_env.contains("INERTIA_SSR_ENSURE_BUNDLE_EXISTS=false"));
+    assert!(web_env.contains(&format!("NIGHTWATCH_INGEST_URI={WORKER_LAN}:{nw_port}")));
+
+    assert_eq!(worker_syncs[0].params["role"], "worker");
+    assert_eq!(
+        worker_syncs[0].params["restart"].as_array().unwrap().len(),
+        3
+    );
+    let worker_env = worker_syncs[0].params["environment"].as_str().unwrap();
+    assert!(worker_env.contains("INERTIA_SSR_URL=http://127.0.0.1:13920"));
+}
+
+#[laravel::test(app = split_app)]
+async fn split_database_attachment_and_destroy_both_fan_out_to_web_and_worker(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_split_nodes(agent).await;
+
+    // Add a database node and managed database to attach.
+    let now = Utc::now();
+    db::insert_node("db-1", "h", &[], now).await.unwrap();
+    db::set_role("db-1", "database", "active", now)
+        .await
+        .unwrap();
+    let server_id = ddb::upsert_server("pg-main", "pgsql", "db-1", "18", 5432, now)
+        .await
+        .unwrap()
+        .unwrap();
+    ddb::set_server_active(server_id, "10.0.0.50", None, now)
+        .await
+        .unwrap();
+    let db_id = ddb::insert_database(
+        &ddb::NewDatabase {
+            slug: "shop-db",
+            driver: "pgsql",
+            server_id,
+            database: "shop_prod",
+            locale: None,
+            username: "shop_user",
+            password: "secret-password",
+            acl_rules: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ddb::set_database_status(db_id, "active", now)
+        .await
+        .unwrap();
+
+    let id = setup_split_instance().await;
+    let _ = add_split_processes(id).await;
+
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/deploy"),
+        Some(json!({"commit": COMMIT_1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(wait_op(&s, &body).await["status"], "succeeded");
+    let runs_after_deploy = agent.runs().len();
+
+    // Attach database -> hits BOTH web (preserving worker-<id>.orbit SSR + NW access) and worker!
+    let (status, body) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/instances/{id}/database-connections/shop-db"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs = agent.runs();
+    let attach_runs = &runs[runs_after_deploy..];
+    let web_conn = find_runs(attach_runs, "web", action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let worker_conn = find_runs(
+        attach_runs,
+        "worker",
+        action::INSTANCE_CONNECTION_ENVIRONMENT,
+    );
+    assert_eq!(web_conn.len(), 1);
+    assert_eq!(worker_conn.len(), 1);
+    assert_eq!(web_conn[0].params["role"], "web");
+    assert_eq!(worker_conn[0].params["role"], "worker");
+
+    let ssr_port =
+        crate::split_services::ssr_host_port(id, crate::split_services::ServiceSlot::Primary);
+    let nw_port = crate::split_services::nightwatch_host_port(
+        id,
+        crate::split_services::ServiceSlot::Primary,
+    );
+    assert_eq!(
+        web_conn[0].params["access"]["hosts"],
+        json!([{"address": WORKER_LAN.to_string(), "name": format!("worker-{id}.orbit")}])
+    );
+    assert_eq!(
+        web_conn[0].params["access"]["endpoints"],
+        json!([
+            {"address": "10.0.0.50", "port": 5432},
+            {"address": WORKER_LAN.to_string(), "port": ssr_port},
+            {"address": WORKER_LAN.to_string(), "port": nw_port}
+        ])
+    );
+    assert_eq!(
+        worker_conn[0].params["access"]["endpoints"],
+        json!([{"address": "10.0.0.50", "port": 5432}])
+    );
+
+    // Destroy -> withdraws routes on web and sends INSTANCE_DESTROY to BOTH web and worker!
+    let (status, body) = call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let op = wait_op(&s, &body).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let runs_after = agent.runs();
+    let web_destroy = find_runs(&runs_after, "web", action::INSTANCE_DESTROY);
+    let worker_destroy = find_runs(&runs_after, "worker", action::INSTANCE_DESTROY);
+    assert_eq!(web_destroy.len(), 1);
+    assert_eq!(worker_destroy.len(), 1);
+    assert_eq!(web_destroy[0].params["flavor"], "production");
+    assert_eq!(worker_destroy[0].params["flavor"], "production");
+    assert!(idb::get(id).await.unwrap().is_none());
+}

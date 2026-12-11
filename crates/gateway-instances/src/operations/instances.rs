@@ -20,7 +20,7 @@ use orbit_extension::DatabaseCredentialTarget;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, load_step, record_step, require_online, send_action};
+use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
 use std::collections::BTreeSet;
 
 use super::attach;
@@ -959,6 +959,9 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
         let (i, p) = load(id).await?;
         require_online(&state, &i.node).await?;
+        if let Some(worker_node) = i.worker_node.as_deref() {
+            require_online(&state, worker_node).await?;
+        }
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.
@@ -979,7 +982,30 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             }
             json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown})
         };
-        let out = send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await?;
+        let out = if let Some(worker_node) = i.worker_node.as_deref() {
+            let mut web_out = send_step(
+                &state,
+                &i.node,
+                action::INSTANCE_DESTROY,
+                "destroy-web",
+                params.clone(),
+            )
+            .await?;
+            let worker_out = send_step(
+                &state,
+                worker_node,
+                action::INSTANCE_DESTROY,
+                "destroy-worker",
+                params,
+            )
+            .await?;
+            if let Some(obj) = web_out.as_object_mut() {
+                obj.insert("worker".into(), worker_out);
+            }
+            web_out
+        } else {
+            send_action(&state, &i.node, action::INSTANCE_DESTROY, params).await?
+        };
         for extension in crate::extensions::registry().iter() {
             extension.teardown_instance(id).await.map_err(|error| {
                 JobError::from_parts(error.message, Some(error.code.to_owned()), None)

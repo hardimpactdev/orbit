@@ -38,6 +38,9 @@ pub fn instance_of(kind: &str, params: &Value) -> Option<u64> {
             | action::INSTANCE_TASK_VERIFY
             | action::INSTANCE_TASK_MERGE_BASE
             | action::INSTANCE_DEPLOY
+            | action::INSTANCE_SPLIT_WORKER_PREPARE
+            | action::INSTANCE_SPLIT_WEB_DEPLOY
+            | action::INSTANCE_SPLIT_WORKER_CUTOVER
             | action::INSTANCE_DESTROY
             | action::INSTANCE_ROLLBACK
             | action::INSTANCE_SETUP
@@ -157,6 +160,15 @@ mod tests {
             Some(7)
         );
         assert_eq!(instance_of(action::INSTANCE_ROLLBACK, &i), Some(7));
+        assert_eq!(
+            instance_of(action::INSTANCE_SPLIT_WORKER_PREPARE, &i),
+            Some(7)
+        );
+        assert_eq!(instance_of(action::INSTANCE_SPLIT_WEB_DEPLOY, &i), Some(7));
+        assert_eq!(
+            instance_of(action::INSTANCE_SPLIT_WORKER_CUTOVER, &i),
+            Some(7)
+        );
         // Power, transfer and Schedule changes hold the Instance too, so a visit's wake never runs beside an export.
         for kind in [
             action::INSTANCE_SLEEP,
