@@ -146,6 +146,116 @@ fn timeout_kills_a_grandchild_that_outlives_its_parent() {
     assert!(gone(ids[0]), "grandchild survived");
 }
 
+fn spawn_setsid_grandchild() -> std::io::Result<()> {
+    // SAFETY: `fork` is async-signal-safe in this post-fork child.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: the grandchild is not a process group leader (the child is), so `setsid`
+        // moves it into a new session and process group.
+        if unsafe { libc::setsid() } < 0 {
+            // SAFETY: terminate the grandchild immediately without running destructors.
+            unsafe { libc::_exit(1) };
+        }
+        // SAFETY: `getpid` is always safe and async-signal-safe.
+        let self_pid = unsafe { libc::getpid() };
+        let mut buf = [0_u8; 32];
+        let mut pos = buf.len();
+        pos -= 1;
+        buf[pos] = b'\n';
+        let mut n = u64::try_from(self_pid).unwrap_or(0);
+        if n == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+                n /= 10;
+            }
+        }
+        let slice = &buf[pos..];
+        // SAFETY: `slice` points to initialized stack bytes of length `slice.len()`.
+        let _ = unsafe {
+            libc::write(
+                libc::STDOUT_FILENO,
+                slice.as_ptr().cast::<libc::c_void>(),
+                slice.len(),
+            )
+        };
+        // Exec `sleep 30` so every `O_CLOEXEC` descriptor inherited from the test process (including std's
+        // spawn error pipe and parallel tests' pipes) closes immediately, leaving only this child's stdio pipes open.
+        let argv = [
+            c"sleep".as_ptr(),
+            c"30".as_ptr(),
+            std::ptr::null::<libc::c_char>(),
+        ];
+        // SAFETY: `c"/bin/sleep"` and `argv` are valid null-terminated strings and null-terminated argv list.
+        unsafe { libc::execv(c"/bin/sleep".as_ptr(), argv.as_ptr()) };
+        // SAFETY: fallback path if `/bin/sleep` is absent on the host.
+        unsafe { libc::execv(c"/usr/bin/sleep".as_ptr(), argv.as_ptr()) };
+        // SAFETY: exit immediately if neither sleep binary could be executed.
+        unsafe { libc::_exit(127) };
+    }
+    Ok(())
+}
+
+struct KillOnDrop(libc::pid_t);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: terminate the detached grandchild spawned by this test.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn timeout_returns_promptly_when_a_setsid_grandchild_holds_stdout_open() {
+    // The child forks a grandchild that leaves the process group with `setsid()`, holds the inherited
+    // stdout/stderr pipes open, and the child exits immediately. `wait_for()` observes `Event::Exited` before
+    // timing out; `finish()` must preserve that state and return after `KILL_GRACE` instead of hanging until
+    // the detached grandchild exits.
+    let mut command = BoundedCommand::new("true", Duration::from_millis(200));
+    // SAFETY: `spawn_setsid_grandchild` calls only async-signal-safe POSIX functions without touching heap state.
+    unsafe {
+        command.pre_exec(spawn_setsid_grandchild);
+    }
+
+    let started = Instant::now();
+    let error = command
+        .run()
+        .expect_err("detached setsid grandchild holds stdout open past timeout");
+    let elapsed = started.elapsed();
+
+    let ids = pids(&error.partial().expect("partial output").stdout);
+    assert_eq!(
+        ids.len(),
+        1,
+        "expected setsid grandchild pid in partial stdout: {ids:?}"
+    );
+    let grandchild = ids[0];
+    let guard = KillOnDrop(grandchild);
+
+    assert!(error.is_timeout(), "{error:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "finish hung waiting on setsid grandchild: {elapsed:?}"
+    );
+    // SAFETY: signal 0 checks that the setsid grandchild is still alive outside the killed group.
+    let still_alive = unsafe { libc::kill(grandchild, 0) } == 0;
+    assert!(
+        still_alive,
+        "grandchild {grandchild} should have survived SIGKILL to the child's process group"
+    );
+    drop(guard);
+    assert!(
+        gone(grandchild),
+        "grandchild {grandchild} did not exit after cleanup"
+    );
+}
+
 #[test]
 fn a_past_deadline_never_starts_the_program() {
     let mut command = sh("echo ran", Duration::from_secs(10));
@@ -172,7 +282,9 @@ fn output_past_the_cap_is_truncated_without_deadlock() {
         "head -c 524288 /dev/zero; head -c 524288 /dev/zero >&2; echo done >&2",
         Duration::from_secs(20),
     );
-    command.output_limit(16 * 1024);
+    command
+        .output_limit(16 * 1024)
+        .on_overflow(Overflow::Truncate);
     let out = command.run().expect("runs");
     assert!(out.success());
     assert_eq!(out.stdout.len(), 16 * 1024);
@@ -186,7 +298,10 @@ fn separate_caps_apply_per_stream() {
         "printf 0123456789; printf abcdef >&2",
         Duration::from_secs(5),
     );
-    command.stdout_limit(4).stderr_limit(100);
+    command
+        .stdout_limit(4)
+        .stderr_limit(100)
+        .on_overflow(Overflow::Truncate);
     let out = command.run().expect("runs");
     assert_eq!(out.stdout, b"0123");
     assert!(out.stdout_truncated);
@@ -195,13 +310,14 @@ fn separate_caps_apply_per_stream() {
 }
 
 #[test]
-fn overflow_kill_stops_the_group() {
+fn overflow_kill_is_the_default_and_stops_the_group() {
+    assert_eq!(Overflow::default(), Overflow::Kill);
     let started = Instant::now();
     let mut command = sh(
         "echo $$; while :; do head -c 65536 /dev/zero; done",
         Duration::from_secs(30),
     );
-    command.output_limit(16 * 1024).on_overflow(Overflow::Kill);
+    command.output_limit(16 * 1024);
     let error = command.run().expect_err("overflows");
     assert!(matches!(error, Error::OutputLimit(_)), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(5));

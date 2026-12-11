@@ -537,7 +537,10 @@ mod tests {
             .put("remove-op.0", action::NODE_REMOVE, &res)
             .unwrap();
         assert_eq!(
-            journal.get("remove-op.0").and_then(|entry| entry.result),
+            journal
+                .get("remove-op.0")
+                .unwrap()
+                .and_then(|entry| entry.result),
             Some(res)
         );
         let follow_up = Order::sealed(
@@ -610,7 +613,7 @@ mod tests {
         // The still-running agent can still journal new results and open sealed orders.
         let seal = credentials::seal_key(&f.seal_path).unwrap();
         let journal = Journal::open(&f.plan.journal).unwrap();
-        assert!(journal.get("setup-op.0").is_some());
+        assert!(journal.get("setup-op.0").unwrap().is_some());
         journal
             .put(
                 "retry-op.0",

@@ -46,9 +46,9 @@ const CHUNK: usize = 64 * 1024;
 #[non_exhaustive]
 pub enum Overflow {
     /// Keep the first bytes up to the cap, drain and drop the rest, and mark the stream truncated.
-    #[default]
     Truncate,
     /// Kill the process group and fail with [`Error::OutputLimit`].
+    #[default]
     Kill,
 }
 
@@ -235,7 +235,7 @@ impl Drop for BoundedCommand {
 impl BoundedCommand {
     /// A run of `program` (a path, or a name looked up on `PATH`) that is stopped after `timeout`. The child inherits the
     /// caller's environment and folder until the builder changes them; its output is captured up to
-    /// [`DEFAULT_OUTPUT_LIMIT`] each.
+    /// [`DEFAULT_OUTPUT_LIMIT`] each, and output past a cap fails with [`Error::OutputLimit`] by default.
     pub fn new(program: impl AsRef<OsStr>, timeout: Duration) -> Self {
         Self {
             command: Command::new(program),
@@ -244,7 +244,7 @@ impl BoundedCommand {
             stdin: None,
             stdout: Sink::Capture(DEFAULT_OUTPUT_LIMIT),
             stderr: Sink::Capture(DEFAULT_OUTPUT_LIMIT),
-            overflow: Overflow::Truncate,
+            overflow: Overflow::Kill,
             cancel: None,
             sensitive: false,
         }
@@ -354,7 +354,7 @@ impl BoundedCommand {
         self
     }
 
-    /// What happens to output past a cap. [`Overflow::Truncate`] by default.
+    /// What happens to output past a cap. [`Overflow::Kill`] by default.
     pub fn on_overflow(&mut self, overflow: Overflow) -> &mut Self {
         self.overflow = overflow;
         self
@@ -477,8 +477,12 @@ impl BoundedCommand {
         }
         watch_exit(group, events);
 
-        let stop = self.wait_for(&inbox, deadline, open);
-        let status = finish(&mut child, group, &inbox, stop, open)?;
+        let mut state = WatchState {
+            exited: false,
+            open,
+        };
+        let stop = self.wait_for(&inbox, deadline, &mut state);
+        let status = finish(&mut child, group, &inbox, stop, &mut state)?;
         let partial = Partial {
             stdout: stdout.take(),
             stderr: stderr.take(),
@@ -508,11 +512,10 @@ impl BoundedCommand {
         &self,
         inbox: &Receiver<Event>,
         deadline: Option<Instant>,
-        mut open: usize,
+        state: &mut WatchState,
     ) -> Option<Stop> {
-        let mut exited = false;
         loop {
-            if exited && open == 0 {
+            if state.exited && state.open == 0 {
                 return None;
             }
             if self.cancelled() {
@@ -528,15 +531,26 @@ impl BoundedCommand {
                 wait = wait.min(CANCEL_POLL);
             }
             match inbox.recv_timeout(wait) {
-                Ok(Event::Exited) => exited = true,
-                Ok(Event::Closed) => open = open.saturating_sub(1),
+                Ok(Event::Exited) => state.exited = true,
+                Ok(Event::Closed) => state.open = state.open.saturating_sub(1),
                 Ok(Event::Overflow) => return Some(Stop::Overflow),
                 Err(RecvTimeoutError::Timeout) => {}
                 // Every sender is gone: nothing is left to wait for.
-                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    state.exited = true;
+                    state.open = 0;
+                    return None;
+                }
             }
         }
     }
+}
+
+/// Progress of the child and its captured pipes across `wait_for` and `finish`.
+#[derive(Debug, Clone, Copy)]
+struct WatchState {
+    exited: bool,
+    open: usize,
 }
 
 /// Why a run was stopped.
@@ -574,17 +588,16 @@ fn finish(
     group: libc::pid_t,
     inbox: &Receiver<Event>,
     stop: Option<Stop>,
-    open: usize,
+    state: &mut WatchState,
 ) -> Result<ExitStatus, Error> {
     if stop.is_some() {
         // SAFETY: `kill` takes plain integers. The child is not reaped, so the group id is still its own.
         unsafe { libc::kill(-group, libc::SIGKILL) };
-        // Wait for the watcher's exit event, and give the pipes a moment to close now that the group is gone.
-        let grace = Instant::now() + KILL_GRACE;
-        let mut exited = false;
-        let mut open = open;
-        while !exited || open > 0 {
-            let wait = if exited {
+        // Wait for the watcher's exit event if `wait_for` did not already observe it, and give the pipes a moment
+        // to close now that the group is gone.
+        let mut grace = state.exited.then(|| Instant::now() + KILL_GRACE);
+        while !state.exited || state.open > 0 {
+            let wait = if let Some(grace) = grace {
                 let now = Instant::now();
                 if now >= grace {
                     break;
@@ -594,8 +607,11 @@ fn finish(
                 Duration::MAX
             };
             match inbox.recv_timeout(wait) {
-                Ok(Event::Exited) => exited = true,
-                Ok(Event::Closed) => open = open.saturating_sub(1),
+                Ok(Event::Exited) => {
+                    state.exited = true;
+                    grace.get_or_insert_with(|| Instant::now() + KILL_GRACE);
+                }
+                Ok(Event::Closed) => state.open = state.open.saturating_sub(1),
                 Ok(Event::Overflow) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }

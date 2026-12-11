@@ -257,3 +257,92 @@ async fn shutdown_ends_the_loop() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn an_upgraded_connect_tunnel_holds_its_slot_until_it_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local addr");
+    let limits = Limits::new(1, Duration::from_secs(5)).with_upgrades();
+    tokio::spawn(serve_with_slot(
+        listener,
+        limits,
+        |_: &TcpStream, _: &std::net::SocketAddr| Some(()),
+        |(), slot: Slot| {
+            hyper::service::service_fn(move |req: Request<Incoming>| {
+                let slot = slot.clone();
+                async move {
+                    if req.method() == hyper::Method::CONNECT {
+                        let upgrade = hyper::upgrade::on(req);
+                        tokio::spawn(async move {
+                            let _slot = slot;
+                            if let Ok(upgraded) = upgrade.await {
+                                let mut io = TokioIo::new(upgraded);
+                                let mut buf = [0_u8; 4];
+                                if io.read_exact(&mut buf).await.is_ok() {
+                                    let _ = io.write_all(b"pong").await;
+                                    // Hold the tunnel open until the client closes it.
+                                    let mut drain = [0_u8; 16];
+                                    while let Ok(n) = io.read(&mut drain).await {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        return Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())));
+                    }
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                }
+            })
+        },
+        std::future::pending(),
+    ));
+
+    // Open a CONNECT tunnel on the single available slot and confirm the upgrade is active.
+    let mut tunnel = TcpStream::connect(address).await.expect("connect tunnel");
+    tunnel
+        .write_all(b"CONNECT target:443 HTTP/1.1\r\nHost: target:443\r\n\r\n")
+        .await
+        .expect("write CONNECT");
+    let mut headers = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !headers.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), tunnel.read(&mut byte))
+            .await
+            .expect("CONNECT response timed out")
+            .expect("read CONNECT response");
+        assert_ne!(n, 0, "unexpected EOF before CONNECT headers finished");
+        headers.push(byte[0]);
+    }
+    let header_text = String::from_utf8_lossy(&headers);
+    assert!(header_text.starts_with("HTTP/1.1 200"), "{header_text}");
+
+    // Round-trip bytes through the upgraded tunnel so hyper's HTTP/1 phase is definitely complete.
+    tunnel.write_all(b"ping").await.expect("write ping");
+    let mut reply = [0_u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut reply))
+        .await
+        .expect("pong timed out")
+        .expect("read pong");
+    assert_eq!(&reply, b"pong");
+
+    // While the upgraded tunnel stays open, a second client must wait for the single slot.
+    let waiting = tokio::spawn(answer(
+        TcpStream::connect(address).await.expect("connect second"),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !waiting.is_finished(),
+        "second client was served while an upgraded CONNECT tunnel still held the only slot"
+    );
+
+    // Closing the tunnel frees the slot and lets the waiting client proceed.
+    drop(tunnel);
+    let response = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("waiting client timed out after tunnel closed")
+        .expect("waiting task panicked");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("ok"), "{response}");
+}
