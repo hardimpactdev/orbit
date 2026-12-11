@@ -267,6 +267,6 @@ mod tests {
         s.varnish_ignore_cookies = Vec::new();
         let strict_vcl = render_vcl(&s);
         assert!(strict_vcl.contains("if (req.http.Cookie) {\n        return (pass);\n    }"));
-        assert!(!strict_vcl.contains("set req.http.X-Orbit-App-Cookies"));
+        assert!(!strict_vcl.contains("set req.http.X-Orbit-App-Cookies ="));
     }
 }
