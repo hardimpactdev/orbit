@@ -3300,6 +3300,7 @@ dependencies = [
  "hickory-server",
  "libc",
  "orbit-atomic-file",
+ "orbit-command",
  "orbit-firewall",
  "orbit-host",
  "orbit-proto",

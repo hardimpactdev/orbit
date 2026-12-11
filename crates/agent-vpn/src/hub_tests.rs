@@ -261,6 +261,19 @@ fn a_failed_new_interface_leaves_no_new_file() {
 }
 
 #[test]
+fn a_failed_initial_hub_setup_deletes_the_newly_created_link() {
+    let f = Fixture::new("orbit");
+    f.kernel.fail("configure");
+    let err = converge(&f.host, &input(two())).unwrap_err();
+    assert!(
+        err.starts_with("vpn.hub_apply_failed: configure_device"),
+        "{err}"
+    );
+    assert!(!f.kernel.exists("orbit"));
+    assert!(!f.exists("wireguard/orbit.conf"));
+}
+
+#[test]
 fn a_foreign_link_with_the_name_is_never_replaced() {
     let f = Fixture::new("orbit");
     f.kernel

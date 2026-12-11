@@ -72,6 +72,7 @@ struct State {
     next_index: u32,
     log: Vec<String>,
     failures: Vec<String>,
+    cascade_delete_secondaries: bool,
 }
 
 /// An in-memory kernel.
@@ -96,6 +97,19 @@ impl FakeKernel {
 
     pub fn unfail(&self, operation: &str) {
         self.state().failures.retain(|f| f != operation);
+    }
+
+    /// Simulates Linux `promote_secondaries = 0`: deleting the first IPv4 address in a subnet
+    /// also drops any later IPv4 addresses in that same subnet on the link.
+    pub fn cascade_delete_secondaries(&self, enabled: bool) {
+        self.state().cascade_delete_secondaries = enabled;
+    }
+
+    /// Marks an existing link administratively down (`IFF_UP` cleared).
+    pub fn set_down(&self, name: &str) {
+        if let Some(link) = self.state().links.iter_mut().find(|l| l.name == name) {
+            link.up = false;
+        }
     }
 
     /// The operations so far, such as `configure orbit peers=2 key`. No key appears in it.
@@ -343,9 +357,21 @@ impl KernelWg for FakeKernel {
             "delete_address",
             format!("address del {address} {index}"),
         )?;
-        link_mut(&mut state, index)?
-            .addresses
-            .retain(|a| *a != address);
+        let cascade = state.cascade_delete_secondaries;
+        let link = link_mut(&mut state, index)?;
+        let subnet = address.network();
+        let is_primary_v4 = matches!(address.addr, IpAddr::V4(_))
+            && link
+                .addresses
+                .iter()
+                .find(|a| matches!(a.addr, IpAddr::V4(_)) && a.network() == subnet)
+                == Some(&address);
+        if cascade && is_primary_v4 {
+            link.addresses
+                .retain(|a| !(matches!(a.addr, IpAddr::V4(_)) && a.network() == subnet));
+        } else {
+            link.addresses.retain(|a| *a != address);
+        }
         Ok(())
     }
 
@@ -528,7 +554,7 @@ case "$1" in
     default-route)
         if [ "$#" = 2 ]; then printf 'Link 9 (%s): %s\n' "$2" "$(cat "$R/default-route" 2>/dev/null || echo yes)"
         else echo "$3" > "$R/default-route"; fi ;;
-    revert) rm -f "$R/dns" "$R/domain" "$R/default-route" ;;
+    revert) [ ! -e "$S/revert-failure" ] || exit 1; rm -f "$R/dns" "$R/domain" "$R/default-route" ;;
     query)
         name=$3
         for d in $(cat "$R/domain" 2>/dev/null); do
@@ -659,6 +685,15 @@ impl Fixture {
 
     pub fn flag(&self, name: &str) {
         self.write(&format!("state/{name}"), "");
+    }
+
+    /// Installs an extra executable stub tool in the sandbox `bin` folder and waits until it is runnable.
+    pub fn add_stub(&self, name: &str, script: &str) {
+        let path = self.root.join("bin").join(name);
+        fs::write(&path, script).expect("write WireGuard stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("make WireGuard stub executable");
+        runnable(&path);
     }
 
     pub fn unflag(&self, name: &str) {

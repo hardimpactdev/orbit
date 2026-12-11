@@ -173,7 +173,9 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
         }
         None => {
             if host.dns_link().exists() {
-                peer_dns::revert(host);
+                if !peer_dns::revert(host) {
+                    return Err("wireguard.peer_dns_apply_failed".into());
+                }
                 remove(&host.dns_link()).map_err(|_| "wireguard.peer_dns_apply_failed")?;
             }
             json!(null)
@@ -229,6 +231,10 @@ pub(super) fn observe(host: &Host) -> Option<WireGuardPeerState> {
         || host.address().ok().flatten() != Some(input.address)
         || !unit::matches(host)
     {
+        return None;
+    }
+    let link = host.kernel.link(&host.interface).ok()??;
+    if !link.up {
         return None;
     }
     let device = host.kernel.device(&host.interface).ok()??;

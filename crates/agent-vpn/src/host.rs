@@ -6,12 +6,20 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command as Process, Stdio},
     sync::Arc,
     time::Duration,
 };
 
+use orbit_command::{BoundedCommand, Overflow};
 use zeroize::Zeroizing;
+
+/// Default time limit for system tools (`systemctl`, `sysctl`, `resolvectl`, `apparmor_parser`).
+const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on captured stdout per tool invocation; overflow kills the process group.
+const TOOL_OUTPUT_LIMIT: usize = 1024 * 1024;
+/// Fixed PATH passed after `env_clear` so system tools and test stubs resolve standard utilities
+/// cleanly without inheriting caller environment variables.
+const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 use super::kernel::{IpNet, KernelWg, Key};
 use super::keys;
@@ -129,9 +137,13 @@ impl Host {
         }
     }
 
-    pub fn tool(&self, name: &str) -> Process {
-        let mut command = Process::new(self.program(name));
-        command.stdin(Stdio::null());
+    fn command(&self, name: &str, timeout: Duration) -> BoundedCommand {
+        let mut command = BoundedCommand::new(self.program(name), timeout);
+        command
+            .env_clear()
+            .env("PATH", CLEAN_PATH)
+            .output_limit(TOOL_OUTPUT_LIMIT)
+            .on_overflow(Overflow::Kill);
         command
     }
 
@@ -142,35 +154,34 @@ impl Host {
 
     /// Whether a tool exits 0. Its output is discarded.
     pub fn succeeds(&self, name: &str, arguments: &[&str]) -> bool {
-        self.tool(name)
-            .args(arguments)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        let mut command = self.command(name, TOOL_TIMEOUT);
+        command.args(arguments).discard_stdout().discard_stderr();
+        command.run().is_ok_and(|output| output.success())
     }
 
     /// A tool's standard output without trailing newlines, when it exits 0.
     pub fn read(&self, name: &str, arguments: &[&str]) -> Option<String> {
-        captured(self.tool(name).args(arguments))
+        self.read_bounded(TOOL_TIMEOUT, name, arguments)
     }
 
-    /// Like [`Host::read`], under `timeout --kill-after=<kill>s <seconds>s`.
+    /// Like [`Host::read`], with an explicit time limit.
     pub fn read_bounded(
         &self,
-        seconds: u32,
-        kill: u32,
+        timeout: Duration,
         name: &str,
         arguments: &[&str],
     ) -> Option<String> {
-        captured(
-            Process::new("/usr/bin/timeout")
-                .arg(format!("--kill-after={kill}s"))
-                .arg(format!("{seconds}s"))
-                .arg(self.program(name))
-                .args(arguments)
-                .stdin(Stdio::null()),
-        )
+        let mut command = self.command(name, timeout);
+        command.args(arguments).discard_stderr();
+        let output = command.run().ok()?;
+        if !output.success() {
+            return None;
+        }
+        let mut text = output.stdout_lossy();
+        while text.ends_with('\n') {
+            text.pop();
+        }
+        Some(text)
     }
 
     /// The interface's first IPv4 address with its prefix, read over netlink.
@@ -231,18 +242,6 @@ impl Host {
     pub fn publish(&self, path: &Path, content: &[u8], mode: u32) -> io::Result<bool> {
         orbit_atomic_file::Publish::new(mode).write_if_changed(path, content)
     }
-}
-
-fn captured(command: &mut Process) -> Option<String> {
-    let output = command.stderr(Stdio::null()).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    while text.ends_with('\n') {
-        text.pop();
-    }
-    Some(text)
 }
 
 /// `rm -f`: a missing file is fine.
