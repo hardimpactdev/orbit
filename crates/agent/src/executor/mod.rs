@@ -506,7 +506,7 @@ pub(crate) mod tests {
         std::fs::write(format!("{marks}/vpn"), b"").unwrap();
         let node = json!({
             "address": "10.6.0.5/24",
-            "hub": {"public_key": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH=", "endpoint": "vpn.example:51820", "allowed_ips": "10.6.0.0/24"},
+            "hub": {"public_key": "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=", "endpoint": "vpn.example:51820", "allowed_ips": "10.6.0.0/24"},
             "dns": null
         });
         let res = dispatch(&ctx, &req_with("node.wireguard_converge", node));

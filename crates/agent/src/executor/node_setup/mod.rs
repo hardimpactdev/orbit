@@ -41,7 +41,8 @@ use super::Context;
 use fleet_root_ca::FleetRootCa;
 
 /// Orbit's base apt packages (`NodeBootstrapPackageCatalog::forNode`, without `ufw`: Orbit enforces firewall
-/// policy directly via netlink nftables in `orbit-firewall`).
+/// policy directly via netlink nftables in `orbit-firewall`, and without `wireguard`: the agent drives the kernel's
+/// WireGuard over netlink, so no node needs `wireguard-tools`).
 pub const BASE_PACKAGES: &[&str] = &[
     "ca-certificates",
     "curl",
@@ -49,7 +50,6 @@ pub const BASE_PACKAGES: &[&str] = &[
     "libnss-resolve",
     "openssh-client",
     "sudo",
-    "wireguard",
 ];
 
 /// Supported Ubuntu release codenames (`UbuntuRelease::supportedCodenames`).

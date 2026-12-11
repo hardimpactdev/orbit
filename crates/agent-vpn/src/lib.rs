@@ -6,6 +6,10 @@
 //!   its split DNS ([`peer`], [`peer_dns`]). A node without its private key gets a new key pair and reports the public
 //!   key.
 //!
+//! The interface is the Linux kernel's own WireGuard, driven over netlink ([`netlink`]): no `wg`, `wg-quick` or
+//! `wireguard-tools`. A change applies in place, so neither a converge nor an agent restart drops the tunnel. The
+//! `orbit-vpn@<interface>` unit brings it back at boot (`orbit-agent wireguard-up`).
+//!
 //! The interface, its files and its unit take the name prefix, which defaults to `orbit`. Use a separate prefix
 //! on a shared node to keep the other installation’s WireGuard interface intact.
 
@@ -21,14 +25,21 @@
     )
 )]
 
+mod boot;
+mod config;
 pub mod dns;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture;
 mod host;
 mod hub;
+pub mod kernel;
+mod keys;
+mod live;
 mod net;
+pub mod netlink;
 mod peer;
 mod peer_dns;
+mod unit;
 mod zone;
 
 use std::net::IpAddr;
@@ -73,14 +84,15 @@ impl HubInput {
     }
 }
 
-/// Gets the node's WireGuard host after checking the Linux interface name.
-pub fn host(prefix: &str) -> Result<Host, String> {
-    if !net::valid_interface(prefix) {
+/// Gets the node's WireGuard host after checking the Linux interface name. `prefix` names the agent installation the
+/// boot unit runs.
+pub fn host(interface: &str, prefix: &str) -> Result<Host, String> {
+    if !net::valid_interface(interface) {
         return Err(format!(
-            "wireguard.interface_invalid: {prefix:?} is longer than a Linux interface name"
+            "wireguard.interface_invalid: {interface:?} is longer than a Linux interface name"
         ));
     }
-    Ok(Host::system(prefix))
+    Ok(Host::system(interface, prefix))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(params: &Value, code: &str) -> Result<T, String> {
@@ -94,17 +106,26 @@ fn locked<T>(host: &Host, run: impl FnOnce() -> Result<T, String>) -> Result<T, 
     run()
 }
 
+/// Marks the boot unit active once the lock is released: its `wireguard-up` takes the lock and applies the same file
+/// in place.
+fn activated(host: &Host, mut out: Value, code: &str) -> Result<Value, String> {
+    let started = unit::activate(host).map_err(|error| format!("{code}: {error}"))?;
+    out["unit"]["started"] = json!(started);
+    Ok(out)
+}
+
 /// Converges the hub and applies its transport firewall settings under the WireGuard lock.
 pub fn converge_hub(
     host: &Host,
     input: &HubInput,
     configure_firewall: impl FnOnce(TransportPorts) -> Result<(), String>,
 ) -> Result<Value, String> {
-    locked(host, || {
+    let out = locked(host, || {
         hub::converge(host, &input.wireguard, || {
             configure_firewall(input.transport_ports)
         })
-    })
+    })?;
+    activated(host, out, "vpn.hub_start_failed")
 }
 
 /// Decodes and validates a node's tunnel and split DNS settings.
@@ -118,12 +139,24 @@ pub fn parse_peer(params: &Value) -> Result<PeerInput, String> {
 pub fn converge_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<Value, String> {
     let digest = wireguard_peer_input_digest(params)
         .map_err(|_| "wireguard.input_invalid: could not hash the peer input")?;
-    locked(host, || peer::converge(host, input, digest))
+    let out = locked(host, || peer::converge(host, input, digest))?;
+    activated(host, out, "wireguard.peer_start_failed")
 }
 
-/// Reads the peer input currently applied on this node.
-pub fn observe(prefix: &str) -> Option<WireGuardPeerState> {
-    peer::observe(&Host::system(prefix))
+/// Reads the peer input currently applied on this node's `interface`, for the agent installed under `prefix`.
+pub fn observe(interface: &str, prefix: &str) -> Option<WireGuardPeerState> {
+    peer::observe(&Host::system(interface, prefix))
+}
+
+/// `orbit-agent wireguard-up`: applies the stored interface, key and split DNS to the kernel in place.
+pub fn wireguard_up(host: &Host) -> Result<Value, String> {
+    locked(host, || boot::up(host))
+}
+
+/// `orbit-agent wireguard-down`: reverts the link's split DNS and deletes the link. It takes no lock: it runs when the
+/// unit stops, also while hub removal holds the lock and stops the unit.
+pub fn wireguard_down(host: &Host) -> Result<Value, String> {
+    boot::down(host)
 }
 
 /// Stops the hub and its DNS and deletes their files. The key stays unless `purge`.

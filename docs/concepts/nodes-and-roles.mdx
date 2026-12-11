@@ -115,7 +115,7 @@ A **role** is a named responsibility assigned to a node. A single machine can ho
 | `app-prod` | Hosts production [Instances](/concepts/production-instances). Prepares the release container host (restricted `orbit-releases` project, storage pool with ZFS ARC cap on ZFS pools, bridge, `orbit-proxy.service` egress proxy, IPv4/MAC NIC filtering behind the default-reject guard ACL), the web proxy, and the shared production PHP runtime. |
 | `database` | Runs managed [database servers](/concepts/databases) on the node. |
 | `websocket` | Runs the realtime [websocket](/concepts/websockets) server (one Reverb server per `websocket` node) and the web proxy. |
-| `vpn` | Runs the fleet's [WireGuard hub and private DNS](/concepts/vpn). Installs `wireguard-tools`; hub and peer convergence are carried out by the node agent (Gateway VPN endpoints are being built). |
+| `vpn` | Runs the fleet's [WireGuard hub and private DNS](/concepts/vpn). Installs no package: the node agent drives the kernel's WireGuard over netlink and carries out hub and peer convergence (Gateway VPN endpoints are being built). |
 | `ingress` | Runs the public edge web proxy for [Routes](/concepts/routes). |
 
 Manage roles on an existing node with:

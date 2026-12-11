@@ -2,8 +2,8 @@
 //! (`apps/agent/src/commands/wireguard.rs`). The hub file follows `WireGuardServerConfigRenderer`.
 //!
 //! The Gateway sends the whole peer list. The agent keeps its own private key, writes the persisted configuration
-//! (every peer, so a reboot brings them back), keeps IPv4 forwarding on, and changes the running interface with
-//! `wg set` peer by peer: only what differs, so other peers keep their tunnel.
+//! (every peer, so a reboot brings them back through `orbit-vpn@<interface>`), keeps IPv4 forwarding on, and changes
+//! the kernel's interface in place over netlink: only what differs, so other peers keep their tunnel.
 
 use std::{collections::BTreeSet, fs, net::Ipv4Addr, num::NonZeroU16};
 
@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::host::{self, Host, is_key};
+use super::live::{self, Desired};
 use super::net::{Cidr, valid_name};
+use super::{keys, unit};
 
 /// One peer of the hub: a node (prod nodes included) or another WireGuard member.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -40,13 +42,16 @@ impl Input {
         if self.peers.len() > MAX_PEERS {
             return Err(invalid("too many peers"));
         }
-        let mut keys = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         for peer in &self.peers {
             if !valid_name(&peer.name) {
                 return Err(invalid(&format!("peer name {:?}", peer.name)));
             }
-            if !is_key(&peer.public_key) || !keys.insert(peer.public_key.as_str()) {
+            if !is_key(&peer.public_key)
+                || keys::decode_public(&peer.public_key).is_none()
+                || !seen.insert(peer.public_key.as_str())
+            {
                 return Err(invalid(&format!("public_key of {}", peer.name)));
             }
             if peer.address == self.address.ip
@@ -60,15 +65,13 @@ impl Input {
     }
 }
 
-/// The persisted hub file. It holds no key: `PostUp` loads it from the key file.
-pub fn render(host: &Host, input: &Input) -> String {
+/// The persisted hub file. It holds no key and no hook: the boot unit loads the key from the key file.
+pub fn render(input: &Input) -> String {
     let mut peers = input.peers.clone();
     peers.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
     let mut out = format!(
-        "# Managed by Orbit.\n[Interface]\nAddress = {}\nListenPort = {}\n{}\n",
-        input.address,
-        input.listen_port,
-        host::key_hook(host)
+        "# Managed by Orbit.\n[Interface]\nAddress = {}\nListenPort = {}\n",
+        input.address, input.listen_port,
     );
     for peer in peers {
         out.push_str(&format!(
@@ -87,6 +90,41 @@ fn forwarding_file(host: &Host) -> std::path::PathBuf {
 
 const FORWARDING: &[u8] = b"net.ipv4.ip_forward=1\n";
 
+/// The interface the hub input wants.
+fn desired(input: &Input) -> Desired {
+    Desired {
+        addresses: host::addresses(input.address),
+        listen_port: Some(input.listen_port.get()),
+        peers: input
+            .peers
+            .iter()
+            .filter_map(|peer| {
+                Some(live::Peer {
+                    public_key: keys::decode_public(&peer.public_key)?,
+                    endpoint: Vec::new(),
+                    keepalive: 0,
+                    allowed_ips: vec![super::kernel::IpNet {
+                        addr: peer.address.into(),
+                        prefix: 32,
+                    }],
+                })
+            })
+            .collect(),
+    }
+}
+
+fn names(input: &Input, keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|key| {
+            input
+                .peers
+                .iter()
+                .find(|peer| &peer.public_key == key)
+                .map_or_else(|| key.clone(), |peer| peer.name.clone())
+        })
+        .collect()
+}
+
 /// Applies the WireGuard hub and updates the firewall once the configured listener is live.
 pub fn converge(
     host: &Host,
@@ -94,7 +132,7 @@ pub fn converge(
     listener_ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<Value, String> {
     input.validate()?;
-    let (public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
+    let (private_key, public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
     if input.peers.iter().any(|p| p.public_key == public_key) {
         return Err("vpn.input_invalid: a peer has the hub's own key".into());
     }
@@ -120,40 +158,50 @@ pub fn converge(
     let config = host.config();
     let backup = host.path(&format!(".{}.conf.rollback", host.interface));
     let previous = fs::read(&config).ok();
-    let rendered = render(host, input);
     let config_changed = host
-        .publish_private(&config, rendered.as_bytes())
+        .publish_private(&config, render(input).as_bytes())
         .map_err(|_| "vpn.hub_install_failed")?;
-    if config_changed {
-        if let Some(bytes) = &previous {
-            host.publish_private(&backup, bytes)
-                .map_err(|_| "vpn.hub_install_failed")?;
-        }
-        if !host.succeeds("wg-quick", &["strip", &config.to_string_lossy()]) {
-            restore(host, previous.as_deref());
-            return Err("vpn.hub_config_invalid".into());
-        }
+    if config_changed && let Some(bytes) = &previous {
+        host.publish_private(&backup, bytes)
+            .map_err(|_| "vpn.hub_install_failed")?;
     }
 
-    let live = match apply_live(host, input, &public_key) {
-        Ok(live) => live,
+    let applied = match live::apply(
+        host.kernel.as_ref(),
+        &host.interface,
+        &private_key,
+        &desired(input),
+    ) {
+        Ok(applied) => applied,
         Err(error) => {
             if config_changed {
                 restore(host, previous.as_deref());
             }
-            return Err(error);
+            return Err(format!("vpn.hub_apply_failed: {error}"));
         }
     };
     let _ = host::remove(&backup);
+    let unit = unit::ensure(host).map_err(|error| format!("vpn.hub_start_failed: {error}"))?;
+    let apparmor_removed = unit::remove_legacy_apparmor(host).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not remove Orbit's legacy wg-quick AppArmor rules");
+        false
+    });
     listener_ready()?;
 
     // Every recorded peer must be loaded (`node-converge-hub-peers.yml`: `vpn.hub_peer_missing`).
     let loaded: BTreeSet<String> = host
-        .read("wg", &["show", &host.interface, "peers"])
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_string)
-        .collect();
+        .kernel
+        .device(&host.interface)
+        .ok()
+        .flatten()
+        .map(|device| {
+            device
+                .peers
+                .iter()
+                .map(|p| keys::encode(&p.public_key))
+                .collect()
+        })
+        .unwrap_or_default();
     let wanted: BTreeSet<String> = input.peers.iter().map(|p| p.public_key.clone()).collect();
     if loaded != wanted {
         return Err("vpn.hub_peer_missing".into());
@@ -165,13 +213,20 @@ pub fn converge(
         "key_created": key_created,
         "config_changed": config_changed,
         "forwarding_changed": forwarding_changed,
-        "started": live.started,
-        "restarted": live.restarted,
+        "started": applied.created,
+        "address_changed": applied.addresses_changed(),
+        "unit": {
+            "name": host.service(),
+            "file_changed": unit.file_changed,
+            "enabled": unit.enabled,
+            "legacy_disabled": unit.legacy_disabled,
+        },
+        "legacy_apparmor_removed": apparmor_removed,
         "peers": {
-            "added": live.added,
-            "changed": live.changed,
-            "removed": live.removed,
-            "unchanged": live.unchanged,
+            "added": names(input, &applied.added),
+            "changed": names(input, &applied.changed),
+            "removed": applied.removed,
+            "unchanged": applied.unchanged,
         },
     }))
 }
@@ -190,95 +245,17 @@ fn restore(host: &Host, previous: Option<&[u8]>) {
     let _ = host::remove(&backup);
 }
 
-#[derive(Default)]
-struct Live {
-    started: bool,
-    restarted: bool,
-    added: Vec<String>,
-    changed: Vec<String>,
-    removed: Vec<String>,
-    unchanged: usize,
-}
-
-/// Starts the hub, or changes the running one to the input without dropping a peer that stays.
-fn apply_live(host: &Host, input: &Input, public_key: &str) -> Result<Live, String> {
-    let service = host.service();
-    let mut live = Live::default();
-    if !host.succeeds("systemctl", &["enable", &service]) {
-        return Err("vpn.hub_start_failed".into());
-    }
-    if !host::active(host) {
-        if !host.succeeds("systemctl", &["start", &service]) || !host::active(host) {
-            return Err("vpn.hub_start_failed".into());
-        }
-        live.started = true;
-        live.added = input.peers.iter().map(|p| p.name.clone()).collect();
-        return Ok(live);
-    }
-
-    // A changed hub address needs wg-quick to set it up again; every peer reconnects.
-    let address = host.address().map_err(|error| {
-        format!(
-            "vpn.hub_apply_failed: read the live WireGuard address: {}",
-            error.detail
-        )
-    })?;
-    if address.as_ref() != Some(&input.address) {
-        if !host.succeeds("systemctl", &["restart", &service]) || !host::active(host) {
-            return Err("vpn.hub_start_failed".into());
-        }
-        live.restarted = true;
-        live.added = input.peers.iter().map(|p| p.name.clone()).collect();
-        return Ok(live);
-    }
-
-    let wg = |args: &[&str]| -> Result<(), String> {
-        let mut all = vec!["set", host.interface.as_str()];
-        all.extend_from_slice(args);
-        if host.succeeds("wg", &all) {
-            Ok(())
-        } else {
-            Err("vpn.hub_apply_failed".into())
-        }
-    };
-    let device = host.device().ok_or("vpn.hub_apply_failed")?;
-    if device.public_key.as_deref() != Some(public_key) {
-        wg(&["private-key", &host.key().to_string_lossy()])?;
-    }
-    if device.listen_port != input.listen_port.get() {
-        wg(&["listen-port", &input.listen_port.to_string()])?;
-    }
-
-    let current = device.peers;
-    for peer in &input.peers {
-        let wanted = format!("{}/32", peer.address);
-        match current.get(&peer.public_key) {
-            Some(allowed) if *allowed == wanted => live.unchanged += 1,
-            found => {
-                wg(&["peer", &peer.public_key, "allowed-ips", &wanted])?;
-                if found.is_some() {
-                    live.changed.push(peer.name.clone());
-                } else {
-                    live.added.push(peer.name.clone());
-                }
-            }
-        }
-    }
-    let wanted: BTreeSet<&str> = input.peers.iter().map(|p| p.public_key.as_str()).collect();
-    for key in current.keys() {
-        if !wanted.contains(key.as_str()) {
-            wg(&["peer", key, "remove"])?;
-            live.removed.push(key.clone());
-        }
-    }
-    Ok(live)
-}
-
-/// Stops and disables the hub and deletes its files; the key goes only with `purge`. Answers whether a hub file was
-/// there.
+/// Stops and disables the hub, deletes its interface and its files; the key goes only with `purge`. Answers whether a
+/// hub file was there.
 pub fn remove(host: &Host, purge: bool) -> bool {
     let had = host.config().exists();
-    host.succeeds("systemctl", &["disable", "--now", &host.service()]);
+    unit::remove(host);
+    if let Err(error) = live::delete(host.kernel.as_ref(), &host.interface) {
+        tracing::warn!(%error, "could not delete the WireGuard hub interface");
+    }
+    if let Err(error) = unit::remove_legacy_apparmor(host) {
+        tracing::warn!(%error, "could not remove Orbit's legacy wg-quick AppArmor rules");
+    }
     let _ = host::remove(&host.config());
     let _ = host::remove(&forwarding_file(host));
     if purge {

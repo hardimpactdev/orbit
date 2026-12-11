@@ -10,19 +10,22 @@ test-util = ["dep:uuid"]
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-atomic-file = { path = "../atomic-file" }
 async-trait = "0.1"
+base64.workspace = true
+curve25519-dalek = "4"
 hickory-server = { version = "0.26.4", default-features = false }
 libc.workspace = true
 orbit-firewall = { path = "../firewall" }
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }
 regex.workspace = true
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["fs", "net", "rand"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
 tracing.workspace = true
 uuid = { workspace = true, optional = true }
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 uuid.workspace = true

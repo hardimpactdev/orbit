@@ -97,7 +97,7 @@ sequenceDiagram
       B->>N: Pull node.setup order
       Note over N: Run node.setup<br/>OS check · base packages · host trust · harden SSH
       %%> What it does:
-      %%> - checks `/etc/os-release` (supported Ubuntu codename) and account/sudoers path safety, installs Orbit base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `wireguard`, narrowly suspending owned route-all DNS if needed), ensures `login_user`'s `.ssh`/`.orbit`/sudoers, and when `harden_ssh` is `true`, closes root SSH login with rollback checks
+      %%> - checks `/etc/os-release` (supported Ubuntu codename) and account/sudoers path safety, installs Orbit base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, narrowly suspending owned route-all DNS if needed), ensures `login_user`'s `.ssh`/`.orbit`/sudoers, and when `harden_ssh` is `true`, closes root SSH login with rollback checks
       %%> - after installing the base packages, installs the Fleet Root CA in the Linux system trust store when provided
       N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
       B-->>GW: Deliver receipt
@@ -122,7 +122,7 @@ sequenceDiagram
         Note over N: Install role software<br/>OS check · idempotent steps · digest
         %%> What it does:
         %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`)
-        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime, Mailpit; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `vpn`: `wireguard-tools`; `ingress`: Caddy; `gateway`: no extra node software)
+        %%> - runs idempotent steps to install what the role needs (`app-dev`: Incus container host with ZFS child-dataset pool `<parent>/<pool>` or nested btrfs pool, ZFS ARC cap, standalone `orbit-proxy.service` egress proxy as `orbit-proxy`, IPv4/MAC NIC filtering behind default-reject guard ACL, Caddy with loopback HTTP forwarding when `caddy_http_port != 80`, shared runtime, Mailpit; `app-prod`: Incus container host, egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy and the Reverb container; `vpn`: no package; `ingress`: Caddy; `gateway`: no extra node software)
         %%> - sends JetStream progress acks while running, writes the step plan digest to the role mark after success, and journals the result
         N-->>B: Publish receipt<br/>orbit.agent.{node}.receipts
         B-->>GW: Deliver receipt

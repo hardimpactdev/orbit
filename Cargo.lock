@@ -3293,6 +3293,8 @@ name = "orbit-agent-vpn"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "curve25519-dalek",
  "hickory-server",
  "libc",
  "orbit-atomic-file",
@@ -3307,6 +3309,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

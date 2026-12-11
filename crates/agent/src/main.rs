@@ -155,10 +155,13 @@ impl Config {
 fn main() -> anyhow::Result<std::process::ExitCode> {
     use tracing_subscriber::prelude::*;
     let args: Vec<_> = std::env::args_os().collect();
-    if args
-        .get(1)
-        .is_some_and(|mode| mode == "wireguard-bootstrap")
-    {
+    let wireguard = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
+        matches!(
+            *mode,
+            "wireguard-bootstrap" | "wireguard-up" | "wireguard-down"
+        )
+    });
+    if let Some(mode) = wireguard {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -166,7 +169,12 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             )
             .with_writer(std::io::stderr)
             .init();
-        executor::vpn::wireguard_bootstrap(&args[2..]).map_err(anyhow::Error::msg)?;
+        match mode {
+            "wireguard-up" => executor::vpn::wireguard_up_command(&args[2..]),
+            "wireguard-down" => executor::vpn::wireguard_down_command(&args[2..]),
+            _ => executor::vpn::wireguard_bootstrap(&args[2..]),
+        }
+        .map_err(anyhow::Error::msg)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
 

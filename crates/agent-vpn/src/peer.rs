@@ -1,9 +1,9 @@
 //! A node's own WireGuard tunnel to the hub, restored by node converge. Port of the old agent's
-//! `apps/agent/src/commands/wireguard_peer.rs` (`prepare_key`, `validate`, `render`, `activate`) with the restore of
-//! `wireguard.rs` (`activate`).
+//! `apps/agent/src/commands/wireguard_peer.rs` (`prepare_key`, `validate`, `render`, `activate`).
 //!
 //! The node keeps its private key. A node whose key file is missing gets a new key pair here and reports only the
-//! public key (this replaces Orbit's `node:agent:rekey`); the Gateway then sends the hub the new key.
+//! public key (this replaces Orbit's `node:agent:rekey`); the Gateway then sends the hub the new key. The tunnel is the
+//! kernel's WireGuard interface, changed in place over netlink, so neither a converge nor an agent restart drops it.
 
 use std::fs;
 
@@ -12,8 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::host::{self, Host, is_key, remove};
+use super::kernel::IpNet;
+use super::keys;
+use super::live::{self, Desired};
 use super::net::Cidr;
 use super::peer_dns::{self, Policy};
+use super::unit;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Hub {
@@ -36,7 +40,7 @@ pub struct Input {
 impl Input {
     pub fn validate(&self) -> Result<(), String> {
         let invalid = |what: &str| Err(format!("wireguard.input_invalid: {what}"));
-        if !is_key(&self.hub.public_key) {
+        if !is_key(&self.hub.public_key) || keys::decode_public(&self.hub.public_key).is_none() {
             return invalid("hub.public_key");
         }
         if !valid_endpoint(&self.hub.endpoint) {
@@ -65,24 +69,16 @@ fn valid_endpoint(endpoint: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
 }
 
-/// The persisted peer file. It holds no key: `PostUp` loads it from the key file.
-pub fn render(host: &Host, input: &Input) -> String {
-    let mut out = format!(
-        "# Managed by Orbit.\n[Interface]\nAddress = {}\n{}\n",
+/// The persisted peer file. It holds no key and no hook: the boot unit loads the key from the key file and the DNS
+/// policy from the marker.
+pub fn render(input: &Input) -> String {
+    format!(
+        "# Managed by Orbit.\n[Interface]\nAddress = {}\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = 25\n",
         input.address,
-        host::key_hook(host)
-    );
-    if let Some(dns) = &input.dns {
-        out.push_str(&peer_dns::post_up(dns));
-        out.push('\n');
-    }
-    out.push_str(&format!(
-        "\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}\nPersistentKeepalive = 25\n",
         input.hub.public_key,
         input.hub.endpoint,
         network(input.hub.allowed_ips)
-    ));
-    out
+    )
 }
 
 /// The network address of a prefix: `10.6.0.0/24` for `10.6.0.5/24`.
@@ -94,6 +90,25 @@ fn network(cidr: Cidr) -> Cidr {
     }
 }
 
+/// The interface the peer input wants, with the hub's endpoint resolved.
+fn desired(host: &Host, input: &Input) -> Result<Desired, String> {
+    let endpoint = host
+        .resolve(&input.hub.endpoint, 1)
+        .map_err(|error| format!("wireguard.peer_endpoint_unresolved: {error}"))?;
+    let hub = keys::decode_public(&input.hub.public_key)
+        .ok_or("wireguard.input_invalid: hub.public_key")?;
+    Ok(Desired {
+        addresses: host::addresses(input.address),
+        listen_port: None,
+        peers: vec![live::Peer {
+            public_key: hub,
+            endpoint,
+            keepalive: 25,
+            allowed_ips: vec![IpNet::from(network(input.hub.allowed_ips))],
+        }],
+    })
+}
+
 /// `node.wireguard_converge`.
 pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Value, String> {
     input.validate()?;
@@ -103,7 +118,7 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
             input.address.ip,
         ));
     }
-    let (public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
+    let (private_key, public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
     if public_key == input.hub.public_key {
         return Err("wireguard.input_invalid: hub.public_key is this node's own key".into());
     }
@@ -113,47 +128,28 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
         // Without a resolver off the tunnel, every public name would fail while the hub is down.
         return Err("wireguard.peer_dns_uplink_missing".into());
     }
+    let desired = desired(host, input)?;
 
-    peer_dns::ensure_apparmor(host)
-        .map_err(|error| format!("wireguard.peer_apparmor_failed: {error}"))?;
     let config = host.config();
     let previous = fs::read(&config).ok();
-    let rendered = render(host, input);
     let config_changed = host
-        .publish_private(&config, rendered.as_bytes())
+        .publish_private(&config, render(input).as_bytes())
         .map_err(|_| "wireguard.peer_config_failed")?;
-    if config_changed && !host.succeeds("wg-quick", &["strip", &config.to_string_lossy()]) {
-        put_back(host, previous.as_deref());
-        return Err("wireguard.peer_config_invalid".into());
-    }
-
-    let service = host.service();
-    let was_active = host::active(host);
-    let mut restarted = false;
-    if config_changed || !was_active {
-        let same_address = was_active && host.address().ok().flatten() == Some(input.address);
-        let reloaded = same_address
-            && host.succeeds("systemctl", &["enable", &service])
-            && host.succeeds("systemctl", &["reload", &service])
-            && host::active(host);
-        let started = reloaded
-            || (host.succeeds("systemctl", &["enable", &service])
-                && host.succeeds(
-                    "systemctl",
-                    &[if was_active { "restart" } else { "start" }, &service],
-                )
-                && host::active(host));
-        if !started {
+    let applied = match live::apply(
+        host.kernel.as_ref(),
+        &host.interface,
+        &private_key,
+        &desired,
+    ) {
+        Ok(applied) => applied,
+        Err(error) => {
             put_back(host, previous.as_deref());
-            if was_active {
-                host.succeeds("systemctl", &["restart", &service]);
-            } else {
-                host.succeeds("systemctl", &["stop", &service]);
+            if error.step == "key_mismatch" {
+                return Err("wireguard.peer_key_mismatch".into());
             }
-            return Err("wireguard.peer_start_failed".into());
+            return Err(format!("wireguard.peer_start_failed: {error}"));
         }
-        restarted = !reloaded;
-    }
+    };
 
     let dns = match &input.dns {
         Some(policy) => {
@@ -176,36 +172,27 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
             })
         }
         None => {
-            let had = host.dns_link().exists();
-            if had {
-                host.succeeds("resolvectl", &["revert", &host.interface]);
+            if host.dns_link().exists() {
+                peer_dns::revert(host);
                 remove(&host.dns_link()).map_err(|_| "wireguard.peer_dns_apply_failed")?;
             }
             json!(null)
         }
     };
 
-    // A new key reaches the running tunnel without a restart, as the hub loads its key.
-    let live_key = |host: &Host| host.device().and_then(|d| d.public_key);
-    if live_key(host).as_deref() != Some(public_key.as_str())
-        && (!host.succeeds(
-            "wg",
-            &[
-                "set",
-                &host.interface,
-                "private-key",
-                &host.key().to_string_lossy(),
-            ],
-        ) || live_key(host).as_deref() != Some(public_key.as_str()))
-    {
-        return Err("wireguard.peer_key_mismatch".into());
-    }
-    let applied = WireGuardPeerState {
+    let unit =
+        unit::ensure(host).map_err(|error| format!("wireguard.peer_start_failed: {error}"))?;
+    let apparmor_removed = unit::remove_legacy_apparmor(host).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not remove Orbit's legacy wg-quick AppArmor rules");
+        false
+    });
+
+    let applied_state = WireGuardPeerState {
         input_digest,
         public_key,
     };
     // The hub still needs the public key if the local state record cannot be saved.
-    let saved = serde_json::to_vec(&(&applied, input))
+    let saved = serde_json::to_vec(&(&applied_state, input))
         .map_err(std::io::Error::other)
         .and_then(|record| host.publish_private(&host.peer_input(), &record));
     if let Err(error) = saved {
@@ -213,32 +200,43 @@ pub fn converge(host: &Host, input: &Input, input_digest: String) -> Result<Valu
     }
     Ok(json!({
         "interface": host.interface,
-        "public_key": applied.public_key,
+        "public_key": applied_state.public_key,
         "key_created": key_created,
         "config_changed": config_changed,
-        "restarted": restarted,
+        "started": applied.created,
+        "key_changed": applied.key_changed,
+        "address_changed": applied.addresses_changed(),
+        "peer_changed": !applied.added.is_empty() || !applied.changed.is_empty() || !applied.removed.is_empty(),
+        "unit": {
+            "name": host.service(),
+            "file_changed": unit.file_changed,
+            "enabled": unit.enabled,
+            "legacy_disabled": unit.legacy_disabled,
+        },
+        "legacy_apparmor_removed": apparmor_removed,
         "dns": dns,
     }))
 }
 
-/// Reports an applied input while the files, tunnel and resolver still agree with it.
+/// Reports an applied input while the files, unit, tunnel and resolver still agree with it.
 pub(super) fn observe(host: &Host) -> Option<WireGuardPeerState> {
     let record = fs::read(host.peer_input()).ok()?;
     let (applied, input): (WireGuardPeerState, Input) = serde_json::from_slice(&record).ok()?;
     input.validate().ok()?;
     let config = fs::read(host.config()).ok()?;
-    if config != render(host, &input).as_bytes()
+    if config != render(&input).as_bytes()
         || !host.key().is_file()
-        || !peer_dns::apparmor_matches(host)
         || host.address().ok().flatten() != Some(input.address)
+        || !unit::matches(host)
     {
         return None;
     }
-    let device = host.device()?;
-    let allowed = network(input.hub.allowed_ips).to_string();
-    if device.public_key.as_deref() != Some(&applied.public_key)
+    let device = host.kernel.device(&host.interface).ok()??;
+    let hub = keys::decode_public(&input.hub.public_key)?;
+    let allowed = vec![IpNet::from(network(input.hub.allowed_ips))];
+    if device.public_key.map(|key| keys::encode(&key)).as_deref() != Some(&applied.public_key)
         || device.peers.len() != 1
-        || device.peers.get(&input.hub.public_key) != Some(&allowed)
+        || device.peer(&hub).map(|peer| &peer.allowed_ips) != Some(&allowed)
         || input
             .dns
             .as_ref()
@@ -249,7 +247,7 @@ pub(super) fn observe(host: &Host) -> Option<WireGuardPeerState> {
     Some(applied)
 }
 
-/// Puts the previous peer file back after a failed start.
+/// Puts the previous peer file back after a failed change.
 fn put_back(host: &Host, previous: Option<&[u8]>) {
     match previous {
         Some(bytes) => {

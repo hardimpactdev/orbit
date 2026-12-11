@@ -111,7 +111,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         runtimes: Some(s.runtimes().digest()),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
-        wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface()),
+        wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         instance_power: match instance_power(s) {
             Ok(power) => power,

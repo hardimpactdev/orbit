@@ -1,101 +1,511 @@
-//! A sandbox `/etc/wireguard` with stub tools, after the old agent's `wireguard_tests.rs` and `peer_dns_tests.rs`
-//! fixtures. The stub `systemctl` keeps the unit's state in files and loads the interface from the configuration the
-//! way wg-quick does (peers, port, address, `PostUp` hooks); the stub `wg` keeps live peers per key; the stub
+//! A sandbox `/etc/wireguard` with an in-memory kernel and stub tools. [`FakeKernel`] keeps links, addresses, routes and
+//! WireGuard devices the way the kernel does (a change without a private key keeps the key; peer flags as
+//! `WG_CMD_SET_DEVICE` applies them). The stub `systemctl` keeps each unit's enabled and active state in files; the stub
 //! `resolvectl` keeps each setting of the link in a file. Every stub logs its arguments.
 
 use std::{
-    fs,
+    collections::BTreeMap,
+    fs, io,
+    net::{IpAddr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use super::host::Host;
+use super::kernel::{DeviceConfig, DeviceState, IpNet, KernelWg, Key, Link, PeerState, Route};
+use super::keys;
 
-/// The stub `wg genkey` key and the public key the stub `wg pubkey` derives from it.
-pub const PRIVATE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
-pub const PUBLIC: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-/// A second key pair, for a node whose key file already exists.
-pub const OTHER_PRIVATE: &str = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=";
-pub const OTHER_PUBLIC: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=";
+/// The key the sandbox's key maker returns for a new key.
+pub const PRIVATE: &str = "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA=";
+/// A second private key, for a node whose key file already exists.
+pub const OTHER_PRIVATE: &str = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=";
+
+/// The public key of a base64 private key.
+pub fn public_of(private: &str) -> String {
+    keys::encode(&keys::public(
+        &keys::decode(private).expect("a fixture key"),
+    ))
+}
+
+/// The public key of [`PRIVATE`].
+pub fn public() -> String {
+    public_of(PRIVATE)
+}
+
+/// The public key of [`OTHER_PRIVATE`].
+pub fn other_public() -> String {
+    public_of(OTHER_PRIVATE)
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakePeer {
+    preshared_key: Option<Key>,
+    endpoint: Option<SocketAddr>,
+    keepalive: u16,
+    allowed_ips: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeDevice {
+    private_key: Option<Key>,
+    listen_port: u16,
+    peers: BTreeMap<Key, FakePeer>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeLink {
+    index: u32,
+    name: String,
+    kind: Option<String>,
+    up: bool,
+    mtu: u32,
+    addresses: Vec<IpNet>,
+    routes: Vec<Route>,
+    device: Option<FakeDevice>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    links: Vec<FakeLink>,
+    next_index: u32,
+    log: Vec<String>,
+    failures: Vec<String>,
+}
+
+/// An in-memory kernel.
+#[derive(Debug, Default)]
+pub struct FakeKernel {
+    state: Mutex<State>,
+}
+
+fn failed(what: &str) -> io::Error {
+    io::Error::other(format!("{what} failed (fixture)"))
+}
+
+impl FakeKernel {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("fake kernel lock")
+    }
+
+    /// Makes every later call of `operation` fail, such as `configure` or `create_wireguard`.
+    pub fn fail(&self, operation: &str) {
+        self.state().failures.push(operation.into());
+    }
+
+    pub fn unfail(&self, operation: &str) {
+        self.state().failures.retain(|f| f != operation);
+    }
+
+    /// The operations so far, such as `configure orbit peers=2 key`. No key appears in it.
+    pub fn log(&self) -> Vec<String> {
+        self.state().log.clone()
+    }
+
+    pub fn clear_log(&self) {
+        self.state().log.clear();
+    }
+
+    /// Adds a link that is not WireGuard, or a WireGuard link set up by someone else.
+    pub fn add_link(&self, name: &str, kind: Option<&str>, addresses: &[&str]) -> u32 {
+        let mut state = self.state();
+        state.next_index += 1;
+        let index = state.next_index + 1;
+        state.links.push(FakeLink {
+            index,
+            name: name.into(),
+            kind: kind.map(String::from),
+            up: true,
+            mtu: 1420,
+            addresses: addresses
+                .iter()
+                .map(|a| a.parse().expect("an address"))
+                .collect(),
+            routes: Vec::new(),
+            device: (kind == Some("wireguard")).then(FakeDevice::default),
+        });
+        index
+    }
+
+    /// What `wg-quick up` leaves behind: a running WireGuard link with its address, key, port and peers.
+    pub fn add_wg_quick_interface(
+        &self,
+        name: &str,
+        address: &str,
+        private: &str,
+        listen_port: u16,
+        peers: &[(&str, Option<&str>, u16, &[&str])],
+    ) {
+        self.add_link(name, Some("wireguard"), &[address]);
+        let mut state = self.state();
+        let link = state
+            .links
+            .iter_mut()
+            .find(|l| l.name == name)
+            .expect("the link just made");
+        let device = link.device.as_mut().expect("a WireGuard device");
+        device.private_key = Some(*keys::decode(private).expect("a fixture key"));
+        device.listen_port = listen_port;
+        for (key, endpoint, keepalive, ips) in peers {
+            device.peers.insert(
+                keys::decode_public(key).expect("a fixture key"),
+                FakePeer {
+                    preshared_key: None,
+                    endpoint: endpoint.map(|e| e.parse().expect("an endpoint")),
+                    keepalive: *keepalive,
+                    allowed_ips: ips
+                        .iter()
+                        .map(|ip| ip.parse().expect("an address"))
+                        .collect(),
+                },
+            );
+        }
+    }
+
+    /// Adds a route through a link, as the host or wg-quick would.
+    pub fn add_host_route(&self, name: &str, destination: &str, protocol: u8) {
+        let mut state = self.state();
+        let link = state
+            .links
+            .iter_mut()
+            .find(|l| l.name == name)
+            .expect("the link");
+        link.routes.push(Route {
+            protocol,
+            ..Route::orbit(destination.parse().expect("a route"))
+        });
+    }
+
+    fn with_link<T>(&self, name: &str, run: impl FnOnce(&FakeLink) -> T) -> Option<T> {
+        self.state().links.iter().find(|l| l.name == name).map(run)
+    }
+
+    pub fn exists(&self, name: &str) -> bool {
+        self.with_link(name, |_| ()).is_some()
+    }
+
+    pub fn index(&self, name: &str) -> Option<u32> {
+        self.with_link(name, |l| l.index)
+    }
+
+    pub fn is_up(&self, name: &str) -> bool {
+        self.with_link(name, |l| l.up).unwrap_or(false)
+    }
+
+    /// The device's private key, base64: the one thing the kernel never answers, which only this fake can show.
+    pub fn private_key(&self, name: &str) -> Option<String> {
+        self.with_link(name, |l| {
+            l.device.as_ref()?.private_key.map(|k| keys::encode(&k))
+        })
+        .flatten()
+    }
+
+    pub fn listen_port(&self, name: &str) -> Option<u16> {
+        self.with_link(name, |l| l.device.as_ref().map(|d| d.listen_port))
+            .flatten()
+    }
+
+    pub fn addresses_of(&self, name: &str) -> Vec<String> {
+        self.with_link(name, |l| {
+            l.addresses.iter().map(ToString::to_string).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn routes_of(&self, name: &str) -> Vec<String> {
+        self.with_link(name, |l| {
+            l.routes
+                .iter()
+                .map(|r| format!("{} proto {}", r.destination, r.protocol))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The live peers: key → allowed addresses, space-joined.
+    pub fn peers_of(&self, name: &str) -> Vec<(String, String)> {
+        self.with_link(name, |l| {
+            l.device
+                .as_ref()
+                .map(|d| {
+                    d.peers
+                        .iter()
+                        .map(|(key, peer)| {
+                            let ips: Vec<String> =
+                                peer.allowed_ips.iter().map(ToString::to_string).collect();
+                            (keys::encode(key), ips.join(" "))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn endpoint_of(&self, name: &str, peer: &str) -> Option<SocketAddr> {
+        let key = keys::decode_public(peer)?;
+        self.with_link(name, |l| l.device.as_ref()?.peers.get(&key)?.endpoint)
+            .flatten()
+    }
+
+    fn check(&self, state: &mut State, operation: &str, entry: String) -> io::Result<()> {
+        if state.failures.iter().any(|f| f == operation) {
+            return Err(failed(operation));
+        }
+        state.log.push(entry);
+        Ok(())
+    }
+}
+
+fn link_mut(state: &mut State, index: u32) -> io::Result<&mut FakeLink> {
+    state
+        .links
+        .iter_mut()
+        .find(|l| l.index == index)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))
+}
+
+impl KernelWg for FakeKernel {
+    fn link(&self, name: &str) -> io::Result<Option<Link>> {
+        Ok(self.with_link(name, |l| Link {
+            index: l.index,
+            kind: l.kind.clone(),
+            up: l.up,
+            mtu: l.mtu,
+        }))
+    }
+
+    fn create_wireguard(&self, name: &str, mtu: u32) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "create_wireguard",
+            format!("create {name} mtu {mtu}"),
+        )?;
+        if state.links.iter().any(|l| l.name == name) {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        state.next_index += 1;
+        let index = state.next_index + 1;
+        state.links.push(FakeLink {
+            index,
+            name: name.into(),
+            kind: Some("wireguard".into()),
+            up: false,
+            mtu,
+            addresses: Vec::new(),
+            routes: Vec::new(),
+            device: Some(FakeDevice::default()),
+        });
+        Ok(())
+    }
+
+    fn set_up(&self, index: u32) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(&mut state, "set_up", format!("up {index}"))?;
+        link_mut(&mut state, index)?.up = true;
+        Ok(())
+    }
+
+    fn delete_link(&self, index: u32) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(&mut state, "delete_link", format!("delete {index}"))?;
+        state.links.retain(|l| l.index != index);
+        Ok(())
+    }
+
+    fn addresses(&self, index: u32) -> io::Result<Vec<IpNet>> {
+        let mut state = self.state();
+        let mut out = link_mut(&mut state, index)?.addresses.clone();
+        out.sort();
+        Ok(out)
+    }
+
+    fn add_address(&self, index: u32, address: IpNet) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "add_address",
+            format!("address add {address} {index}"),
+        )?;
+        let link = link_mut(&mut state, index)?;
+        if !link.addresses.contains(&address) {
+            link.addresses.push(address);
+        }
+        Ok(())
+    }
+
+    fn delete_address(&self, index: u32, address: IpNet) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "delete_address",
+            format!("address del {address} {index}"),
+        )?;
+        link_mut(&mut state, index)?
+            .addresses
+            .retain(|a| *a != address);
+        Ok(())
+    }
+
+    fn address_owner(&self, ip: IpAddr, except: &str) -> io::Result<Option<String>> {
+        Ok(self
+            .state()
+            .links
+            .iter()
+            .find(|l| l.name != except && l.addresses.iter().any(|a| a.addr == ip))
+            .map(|l| l.name.clone()))
+    }
+
+    fn routes(&self, index: u32) -> io::Result<Vec<Route>> {
+        let mut state = self.state();
+        let mut out = link_mut(&mut state, index)?.routes.clone();
+        out.sort();
+        Ok(out)
+    }
+
+    fn add_route(&self, index: u32, route: &Route) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "add_route",
+            format!("route add {} {index}", route.destination),
+        )?;
+        let taken = state
+            .links
+            .iter()
+            .any(|l| l.routes.iter().any(|r| r.destination == route.destination));
+        if taken {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        link_mut(&mut state, index)?.routes.push(*route);
+        Ok(())
+    }
+
+    fn delete_route(&self, index: u32, route: &Route) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "delete_route",
+            format!("route del {} {index}", route.destination),
+        )?;
+        link_mut(&mut state, index)?
+            .routes
+            .retain(|r| r.destination != route.destination);
+        Ok(())
+    }
+
+    fn device(&self, name: &str) -> io::Result<Option<DeviceState>> {
+        Ok(self
+            .with_link(name, |l| {
+                let device = l.device.as_ref()?;
+                Some(DeviceState {
+                    public_key: device.private_key.map(|k| keys::public(&k)),
+                    has_private_key: device.private_key.is_some(),
+                    listen_port: device.listen_port,
+                    fwmark: 0,
+                    peers: device
+                        .peers
+                        .iter()
+                        .map(|(key, peer)| {
+                            let mut allowed_ips = peer.allowed_ips.clone();
+                            allowed_ips.sort();
+                            PeerState {
+                                public_key: *key,
+                                has_preshared_key: peer.preshared_key.is_some(),
+                                endpoint: peer.endpoint,
+                                keepalive: peer.keepalive,
+                                last_handshake: None,
+                                rx_bytes: 0,
+                                tx_bytes: 0,
+                                allowed_ips,
+                            }
+                        })
+                        .collect(),
+                })
+            })
+            .flatten())
+    }
+
+    fn configure(&self, name: &str, config: &DeviceConfig) -> io::Result<()> {
+        let mut state = self.state();
+        self.check(
+            &mut state,
+            "configure",
+            format!(
+                "configure {name} peers={} key{}",
+                config.peers.len(),
+                config
+                    .listen_port
+                    .map_or_else(String::new, |port| format!(" port={port}"))
+            ),
+        )?;
+        let link = state
+            .links
+            .iter_mut()
+            .find(|l| l.name == name)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
+        let device = link
+            .device
+            .as_mut()
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
+        device.private_key = Some(*config.private_key);
+        if let Some(port) = config.listen_port {
+            device.listen_port = port;
+        }
+        for change in &config.peers {
+            if change.remove {
+                device.peers.remove(&change.public_key);
+                continue;
+            }
+            if change.update_only && !device.peers.contains_key(&change.public_key) {
+                continue;
+            }
+            let peer = device.peers.entry(change.public_key).or_default();
+            if change.replace_allowed_ips {
+                peer.allowed_ips.clear();
+            }
+            for ip in &change.allowed_ips {
+                let ip = ip.network();
+                if !peer.allowed_ips.contains(&ip) {
+                    peer.allowed_ips.push(ip);
+                }
+            }
+            if let Some(endpoint) = change.endpoint {
+                peer.endpoint = Some(endpoint);
+            }
+            if let Some(keepalive) = change.keepalive {
+                peer.keepalive = keepalive;
+            }
+            if let Some(psk) = &change.preshared_key {
+                peer.preshared_key = Some(**psk);
+            }
+        }
+        Ok(())
+    }
+}
 
 const SYSTEMCTL: &str = r#"log systemctl "$@"
+U="$S/units"; mkdir -p "$U"
 unit=${@: -1}
 case "$1" in
-    is-active) [ -e "$S/active" ] ;;
-    is-enabled) [ -e "$S/enabled" ] ;;
-    enable) touch "$S/enabled" ;;
-    disable) rm -f "$S/enabled" "$S/active" ;;
-    reload)
-        [ -e "$S/active" ] || exit 1
-        [ ! -e "$S/start-failure" ] || exit 1
-        conf="$WG/$IF.conf"
-        "$BIN/wg-quick" strip "$conf" > /dev/null || exit 1
-        rm -rf "$S/peers"; mkdir -p "$S/peers"
-        key=""
-        while IFS= read -r line; do
-            case "$line" in
-                "PublicKey = "*) key=${line#PublicKey = } ;;
-                "AllowedIPs = "*) printf '%s\n' "${line#AllowedIPs = }" > "$S/peers/$key" ;;
-            esac
-        done < "$conf" ;;
-    start|restart)
-        [ ! -e "$S/start-failure" ] || exit 1
-        conf="$WG/$IF.conf"
-        "$BIN/wg-quick" strip "$conf" > /dev/null || exit 1
-        rm -rf "$S/peers"; mkdir -p "$S/peers"; rm -f "$S/live-key"
-        sed -n 's/^ListenPort = //p' "$conf" > "$S/port"
-        sed -n 's/^Address = //p' "$conf" > "$S/address"
-        key=""
-        while IFS= read -r line; do
-            case "$line" in
-                "PublicKey = "*) key=${line#PublicKey = } ;;
-                "AllowedIPs = "*) printf '%s\n' "${line#AllowedIPs = }" > "$S/peers/$key" ;;
-            esac
-        done < "$conf"
-        export WG_QUICK_HOOK=1
-        while IFS= read -r hook; do
-            eval "${hook//%i/$IF}"
-        done < <(sed -n 's/^PostUp = //p' "$conf")
-        touch "$S/active" ;;
-    stop) rm -f "$S/active" ;;
+    daemon-reload) touch "$S/daemon-reloaded" ;;
+    is-active) [ -e "$U/$unit.active" ] ;;
+    is-enabled) [ -e "$U/$unit.enabled" ] ;;
+    enable) [ ! -e "$S/enable-failure" ] || exit 1; touch "$U/$unit.enabled" ;;
+    disable)
+        rm -f "$U/$unit.enabled"
+        if [ "$2" = --now ]; then rm -f "$U/$unit.active"; fi ;;
+    start) [ ! -e "$S/start-failure" ] || exit 1; touch "$U/$unit.active" ;;
+    stop) rm -f "$U/$unit.active" ;;
     *) exit 1 ;;
 esac"#;
-
-const WG_QUICK: &str = r#"log wg-quick "$@"
-[ "$1" = strip ] || exit 1
-! grep -q INVALID "$2""#;
 
 const APPARMOR_PARSER: &str = r#"log apparmor_parser "$@"
 [ "$1" = -r ] && [ "$2" = "$AA/wg-quick" ] || exit 1
-[ -f "$AA/local/wg-quick" ] && [ ! -e "$S/apparmor-reload-failure" ] || exit 1
+[ ! -e "$S/apparmor-reload-failure" ] || exit 1
 touch "$S/apparmor-loaded""#;
-
-const WG: &str = r#"log wg "$@"
-pub() { case "$1" in BBBB*) echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= ;; CCCC*) echo DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD= ;; *) return 1 ;; esac; }
-case "$1" in
-    genkey) echo BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB= ;;
-    pubkey) pub "$(cat)" ;;
-    show)
-        [ -e "$S/active" ] || exit 1
-        case "$3" in
-            public-key) [ -e "$S/live-key" ] && pub "$(cat "$S/live-key")" ;;
-            listen-port) cat "$S/port" ;;
-            peers) for f in "$S/peers"/*; do [ -e "$f" ] && echo "${f##*/}"; done; true ;;
-            allowed-ips) for f in "$S/peers"/*; do [ -e "$f" ] && printf '%s\t%s\n' "${f##*/}" "$(cat "$f")"; done; true ;;
-            *) exit 1 ;;
-        esac ;;
-    set)
-        [ ! -e "$S/set-failure" ] || exit 1
-        case "$3" in
-            private-key) cp "$4" "$S/live-key" ;;
-            listen-port) echo "$4" > "$S/port" ;;
-            peer)
-                if [ "$5" = remove ]; then rm -f "$S/peers/$4"; else echo "$6" > "$S/peers/$4"; fi ;;
-            *) exit 1 ;;
-        esac ;;
-    *) exit 1 ;;
-esac"#;
 
 const SYSCTL: &str = r#"log sysctl "$@"
 case "$1" in
@@ -103,14 +513,6 @@ case "$1" in
     -w) echo 1 > "$S/forward" ;;
     *) exit 1 ;;
 esac"#;
-
-const IP: &str = r#"log ip "$@"
-if [ "$#" = 4 ]; then
-    [ ! -e "$S/other-addresses" ] || cat "$S/other-addresses"
-    [ -e "$S/active" ] || exit 0
-fi
-[ -e "$S/active" ] || exit 1
-printf '9: %s    inet %s scope global %s\n' "$IF" "$(cat "$S/address")" "$IF""#;
 
 const RESOLVECTL: &str = r#"log resolvectl "$@"
 R="$S/resolver"; mkdir -p "$R"
@@ -124,9 +526,6 @@ case "$1" in
         if [ "$#" = 2 ]; then printf 'Link 9 (%s): %s\n' "$2" "$(cat "$R/domain" 2>/dev/null)"
         else shift 2; echo "$*" > "$R/domain"; fi ;;
     default-route)
-        if [ "${WG_QUICK_HOOK:-}" = 1 ] && [ -f "$AA/wg-quick" ]; then
-            [ -e "$S/apparmor-loaded" ] || exit 1
-        fi
         if [ "$#" = 2 ]; then printf 'Link 9 (%s): %s\n' "$2" "$(cat "$R/default-route" 2>/dev/null || echo yes)"
         else echo "$3" > "$R/default-route"; fi ;;
     revert) rm -f "$R/dns" "$R/domain" "$R/default-route" ;;
@@ -160,9 +559,13 @@ fn runnable(path: &Path) {
     panic!("{} stays busy", path.display());
 }
 
+/// The address every endpoint name resolves to in the sandbox.
+pub const RESOLVED: &str = "192.0.2.1";
+
 pub struct Fixture {
     pub root: PathBuf,
     pub host: Host,
+    pub kernel: Arc<FakeKernel>,
 }
 
 impl Drop for Fixture {
@@ -171,27 +574,46 @@ impl Drop for Fixture {
     }
 }
 
+fn sandbox_resolve(endpoint: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| io::Error::other("no port"))?;
+    if host.starts_with("unresolvable") {
+        return Err(io::Error::other("name does not resolve (fixture)"));
+    }
+    let port: u16 = port.parse().map_err(io::Error::other)?;
+    Ok(vec![SocketAddr::new(
+        RESOLVED.parse().expect("an address"),
+        port,
+    )])
+}
+
 impl Fixture {
     pub fn new(interface: &str) -> Self {
         let root = std::env::temp_dir().join(format!("orbit-vpn-{}", uuid::Uuid::new_v4()));
-        for dir in ["wireguard", "bin", "state", "sysctl", "apparmor.d"] {
+        for dir in [
+            "wireguard",
+            "bin",
+            "state",
+            "sysctl",
+            "apparmor.d",
+            "systemd",
+        ] {
             fs::create_dir_all(root.join(dir)).expect("create WireGuard fixture directory");
         }
         let header = format!(
-            "#!/bin/bash\nset -eu\nS='{s}'\nWG='{wg}'\nAA='{aa}'\nBIN='{bin}'\nIF='{interface}'\nPATH=\"$BIN:$PATH\"\nlog() {{ printf '%s\\n' \"$*\" >> '{log}'; }}\n",
+            "#!/bin/bash\nset -eu\nS='{s}'\nAA='{aa}'\nIF='{interface}'\nlog() {{ printf '%s\\n' \"$*\" >> '{log}'; }}\n",
             s = root.join("state").display(),
-            wg = root.join("wireguard").display(),
             aa = root.join("apparmor.d").display(),
-            bin = root.join("bin").display(),
             log = root.join("commands.log").display(),
         );
         for (name, body) in [
             ("systemctl", SYSTEMCTL),
-            ("wg-quick", WG_QUICK),
             ("apparmor_parser", APPARMOR_PARSER),
-            ("wg", WG),
             ("sysctl", SYSCTL),
-            ("ip", IP),
             ("resolvectl", RESOLVECTL),
         ] {
             let path = root.join("bin").join(name);
@@ -201,21 +623,33 @@ impl Fixture {
             runnable(&path);
         }
         let _ = fs::remove_file(root.join("commands.log"));
+        let kernel = Arc::new(FakeKernel::default());
         let host = Host {
             wireguard: root.join("wireguard"),
             sysctl: root.join("sysctl"),
             apparmor: root.join("apparmor.d"),
+            systemd: root.join("systemd"),
             interface: interface.into(),
+            agent: PathBuf::from("/opt/orbit-agent/current/bin/orbit-agent"),
             lock: root.join("wireguard.lock"),
             bin: Some(root.join("bin")),
             lock_wait: Duration::from_millis(200),
+            kernel: kernel.clone(),
+            resolver: Arc::new(sandbox_resolve),
+            keygen: Arc::new(|| {
+                keys::decode(PRIVATE).ok_or_else(|| io::Error::other("fixture key"))
+            }),
+            resolve_attempts: 1,
         };
-        let fixture = Self { root, host };
+        let fixture = Self { root, host, kernel };
         fixture.write("state/uplink", "192.0.2.53\n");
         fixture
     }
 
     pub fn write(&self, path: &str, content: &str) {
+        if let Some(parent) = self.root.join(path).parent() {
+            fs::create_dir_all(parent).expect("create WireGuard fixture directory");
+        }
         fs::write(self.root.join(path), content).expect("write WireGuard fixture state");
     }
 
@@ -235,25 +669,34 @@ impl Fixture {
         Path::new(&self.root.join(path)).exists()
     }
 
-    /// The live peers: key → allowed addresses.
+    /// Marks a unit enabled or active in the stub `systemctl`.
+    pub fn unit(&self, unit: &str, enabled: bool, active: bool) {
+        for (on, suffix) in [(enabled, "enabled"), (active, "active")] {
+            let path = format!("state/units/{unit}.{suffix}");
+            if on {
+                self.write(&path, "");
+            } else {
+                let _ = fs::remove_file(self.root.join(path));
+            }
+        }
+    }
+
+    pub fn unit_enabled(&self, unit: &str) -> bool {
+        self.exists(&format!("state/units/{unit}.enabled"))
+    }
+
+    pub fn unit_active(&self, unit: &str) -> bool {
+        self.exists(&format!("state/units/{unit}.active"))
+    }
+
+    /// The live peers of the fixture's interface: key → allowed addresses.
     pub fn live_peers(&self) -> Vec<(String, String)> {
-        let mut peers: Vec<(String, String)> = fs::read_dir(self.root.join("state/peers"))
-            .map(|dir| {
-                dir.map(|e| {
-                    let e = e.expect("read WireGuard fixture directory entry");
-                    (
-                        e.file_name().to_string_lossy().into_owned(),
-                        fs::read_to_string(e.path())
-                            .expect("read WireGuard fixture state")
-                            .trim()
-                            .to_string(),
-                    )
-                })
-                .collect()
-            })
-            .unwrap_or_default();
-        peers.sort();
-        peers
+        self.kernel.peers_of(&self.host.interface)
+    }
+
+    /// The private key the interface runs, base64.
+    pub fn live_private_key(&self) -> Option<String> {
+        self.kernel.private_key(&self.host.interface)
     }
 
     pub fn commands(&self) -> Vec<String> {
@@ -265,5 +708,11 @@ impl Fixture {
 
     pub fn clear_log(&self) {
         self.write("commands.log", "");
+        self.kernel.clear_log();
+    }
+
+    /// The legacy AppArmor rules older agents appended to `local/wg-quick`.
+    pub fn legacy_apparmor_block() -> String {
+        super::unit::legacy_apparmor_block()
     }
 }

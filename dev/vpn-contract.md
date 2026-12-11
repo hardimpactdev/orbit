@@ -2,13 +2,15 @@
 
 The Gateway owns peer records, hub settings, and the desired private DNS zone. The agent owns the WireGuard interface and DNS listener. User docs are in `docs/concepts/vpn.mdx`.
 
-Both actions use sealed orders on `<prefix>.agent.<node>.orders`. An agent returns its result in the receipt. Each action has the 30-minute role timeout because the first run can install WireGuard tools. Receipts carry public keys only.
+Both actions use sealed orders on `<prefix>.agent.<node>.orders`. An agent returns its result in the receipt. Each action has the 30-minute role timeout. Receipts carry public keys only.
 
-Names: the interface, `/etc/wireguard/<prefix>.{conf,key,dns-link}`, `wg-quick@<prefix>.service`, `/etc/sysctl.d/90-<prefix>-wireguard-forwarding.conf` and `/run/lock/<prefix>-wireguard.lock` take `ORBIT_NAME_PREFIX`. The prefix must fit a Linux interface name (15 bytes), else `wireguard.interface_invalid`. The zone lives in `<state>/vpn/dns.json`.
+The agent drives the Linux kernel's own WireGuard over netlink (`crates/agent-vpn/src/netlink.rs`): rtnetlink for the link, its addresses and routes, and the `wireguard` generic netlink family for the device. No `wg`, `wg-quick` or `wireguard-tools` runs, and no node installs them. Every change applies in place, so a converge or an agent restart never drops the tunnel, and every device change carries the private key, so a reload can no longer leave the interface without one.
+
+Names: the interface, `/etc/wireguard/<prefix>.{conf,key,dns-link}`, `orbit-vpn@<prefix>.service`, `/etc/sysctl.d/90-<prefix>-wireguard-forwarding.conf` and `/run/lock/<prefix>-wireguard.lock` take the interface name (`ORBIT_WIREGUARD_INTERFACE`, defaulting to `ORBIT_NAME_PREFIX`). The prefix must fit a Linux interface name (15 bytes), else `wireguard.interface_invalid`. The zone lives in `<state>/vpn/dns.json`.
 
 ## `role.add` / `role.remove` with `vpn`
 
-`vpn` is now in `orbit_proto::ROLES`, so the Gateway admits it. `role.add` installs `wireguard-tools`. `role.remove` stops and disables the hub, deletes its file, the forwarding file and the zone, and stops the DNS server; `purge: true` also deletes the hub key. The output gains `"vpn": {"hub_stopped", "dns_withdrawn"}`.
+`vpn` is now in `orbit_proto::ROLES`, so the Gateway admits it. `role.add` installs no package. `role.remove` disables and stops the hub's boot unit, deletes its interface, its file, the forwarding file and the zone, and stops the DNS server; `purge: true` also deletes the hub key. The output gains `"vpn": {"hub_stopped", "dns_withdrawn"}`.
 
 ## `vpn.converge` (the vpn node only)
 
@@ -44,14 +46,15 @@ Build the zone with Orbit's rules (`DevelopmentDnsConfigRenderer`, `ClusterRoute
 Output:
 
 ```json
-{"wireguard": {"interface", "public_key", "key_created", "config_changed", "forwarding_changed", "started", "restarted",
+{"wireguard": {"interface", "public_key", "key_created", "config_changed", "forwarding_changed", "started", "address_changed",
+               "unit": {"name", "file_changed", "enabled", "legacy_disabled", "started"}, "legacy_apparmor_removed",
                "peers": {"added": [name], "changed": [name], "removed": [public key], "unchanged": n}},
  "dns": {"listen", "records", "suffixes", "digest", "changed"}}
 ```
 
 Record `wireguard.public_key` as the hub's key: peers need it. `key_created: true` means the hub had no key; every peer then needs `node.wireguard_converge` with the new key. `dns.digest` is the SHA-256 of the saved zone file.
 
-Errors: `vpn.input_invalid`, `vpn.dns_zone_invalid`, `vpn.role_missing`, `vpn.forwarding_failed`, `vpn.hub_install_failed`, `vpn.hub_config_invalid`, `vpn.hub_start_failed`, `vpn.hub_apply_failed` (the previous hub file is back; a repeat applies the rest), `vpn.hub_peer_missing`, `vpn.dns_save_failed`, `vpn.dns_listen_failed`, `wireguard.key_failed`, `wireguard.busy`, `wireguard.interface_invalid`.
+Errors: `vpn.input_invalid`, `vpn.dns_zone_invalid`, `vpn.role_missing`, `vpn.forwarding_failed`, `vpn.hub_install_failed`, `vpn.hub_start_failed` (the boot unit could not be installed, enabled or started), `vpn.hub_apply_failed` (a netlink change failed; the previous hub file is back; a repeat applies the rest), `vpn.hub_peer_missing`, `vpn.dns_save_failed`, `vpn.dns_listen_failed`, `wireguard.key_failed`, `wireguard.busy`, `wireguard.interface_invalid`.
 
 ## `node.wireguard_converge` (every other node, a node converge phase)
 
@@ -67,12 +70,18 @@ This phase of `node.converge` repairs managed Linux peers after the hub has conv
 ```
 
 - `dns` is the split DNS policy, rendered as `PeerDnsPolicy` does it: the VPN domain, `orbit`, every Cluster and Node TLD and every private Route domain outside them; lowercase, 1 to 512. `null` leaves the node's resolver alone and removes an earlier policy. `check` is optional: it needs public DNS on the node.
-- Output: `{"interface", "public_key", "key_created", "config_changed", "restarted", "dns": {"server", "domains", "changed", "checked"} | null}`.
+- Output: `{"interface", "public_key", "key_created", "config_changed", "started", "key_changed", "address_changed", "peer_changed", "unit": {"name", "file_changed", "enabled", "legacy_disabled", "started"}, "legacy_apparmor_removed", "dns": {"server", "domains", "changed", "checked"} | null}`.
 - **Rekey.** `key_created: true` means the key file was missing: the node made a new pair and runs it. The Gateway records `public_key` as the node's key and sends `vpn.converge` to the hub. Until then the node's tunnel is down. This replaces `node:agent:rekey`.
-- Errors: `wireguard.input_invalid`, `wireguard.node_is_hub`, `wireguard.key_failed`, `wireguard.peer_dns_uplink_missing`, `wireguard.peer_config_failed`, `wireguard.peer_config_invalid`, `wireguard.peer_start_failed` (previous file back), `wireguard.peer_dns_apply_failed`, `wireguard.peer_key_mismatch`, `dns.private_unresolved`, `dns.private_not_on_link`, `dns.public_unresolved`, `dns.public_on_link`, `wireguard.busy`, `wireguard.interface_invalid`.
+- Errors: `wireguard.input_invalid`, `wireguard.node_is_hub`, `wireguard.key_failed`, `wireguard.peer_dns_uplink_missing`, `wireguard.peer_endpoint_unresolved`, `wireguard.peer_config_failed`, `wireguard.peer_start_failed` (previous file back), `wireguard.peer_dns_apply_failed`, `wireguard.peer_key_mismatch`, `dns.private_unresolved`, `dns.private_not_on_link`, `dns.public_unresolved`, `dns.public_on_link`, `wireguard.busy`, `wireguard.interface_invalid`.
 
 Order for a new node: `node.wireguard_converge` (learn its key) → `vpn.converge` on the hub with the new peer. Order for a new hub: `vpn.converge` with the peers (learn the hub key) → `node.wireguard_converge` on every node.
 
+## Boot unit and the move off `wg-quick`
+
+Both actions install `/etc/systemd/system/orbit-vpn@<interface>.service` (`Type=oneshot`, `RemainAfterExit=yes`, after `network-online.target`, wanted by `multi-user.target`). Its `ExecStart` is `/opt/<prefix>-agent/current/bin/orbit-agent wireguard-up --interface <interface>`: it applies `<interface>.conf`, `<interface>.key` and the `<interface>.dns-link` marker (through `resolvectl`) in place. `ExecStop` runs `wireguard-down`, which reverts the link's DNS and deletes the link. The unit is keyed by the interface, so two installations that share one interface share one unit. The agent unit and the native metrics exporter order themselves `After=orbit-vpn@<interface>.service`.
+
+`<interface>.conf` keeps the `wg-quick` layout without hooks or keys. On a host an older agent set up, the action changes the running interface in place, enables `orbit-vpn@<interface>`, and disables `wg-quick@<interface>` without stopping it: stopping it would run `wg-quick down` and cut the node off. It also removes Orbit's old rules from `/etc/apparmor.d/local/wg-quick` and leaves other local rules in place.
+
 ## Linux proof in a fan-out clone
 
-Build the Gateway and Linux agent from the same commit and install them only in the clone. Use test data for a hub, a managed Linux peer, a peer without a registered Node, and split DNS overrides. Converge the test hub, inspect its live peers with `wg show orbit peers`, and query exact, suffix, and LAN override answers from different test peers. Update a peer endpoint or routing domain and verify the peer applies it. Rekey a test peer and verify the new public key reaches the hub. Switch and withdraw Cluster DNS and verify answers after each acknowledgment. Check that changing one peer leaves the hub interface and other tunnels up.
+Build the Gateway and Linux agent from the same commit and install them only in the clone. Use test data for a hub, a managed Linux peer, a peer without a registered Node, and split DNS overrides. Converge the test hub, inspect its live peers through `wireguard.device.read` or `vpn-show`, and query exact, suffix, and LAN override answers from different test peers. Update a peer endpoint or routing domain and verify the peer applies it. Rekey a test peer and verify the new public key reaches the hub. Switch and withdraw Cluster DNS and verify answers after each acknowledgment. Check that changing one peer leaves the hub interface and other tunnels up.
