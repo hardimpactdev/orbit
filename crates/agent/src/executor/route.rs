@@ -139,28 +139,46 @@ pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
                 async move {
                     let name = ServerName::try_from(probe.domain.clone())
                         .map_err(|_| "route.input_invalid: invalid probe name")?;
-                    tokio::time::timeout(Duration::from_secs(8), async {
-                        let stream = tokio::net::TcpStream::connect(&probe.address).await?;
-                        let source = stream.local_addr()?.ip().to_canonical();
-                    if !probe.allowed_sources.is_empty() && !probe.allowed_sources.contains(&source) {
-                        return Err(std::io::Error::other(format!("the Router uses {source}, which is outside its recorded LAN and WireGuard addresses")));
+                    let mut refused = None;
+                    let probed = tokio::time::timeout(Duration::from_secs(8), async {
+                        loop {
+                            let stream = tokio::net::TcpStream::connect(&probe.address).await?;
+                            let source = stream.local_addr()?.ip().to_canonical();
+                            if !probe.allowed_sources.is_empty()
+                                && !probe.allowed_sources.contains(&source)
+                            {
+                                return Err(std::io::Error::other(format!(
+                                    "the Router uses {source}, which is outside its recorded LAN and WireGuard addresses"
+                                )));
+                            }
+                            match client.connect(name.clone(), stream).await {
+                                Ok(_) => return Ok::<_, std::io::Error>(()),
+                                // Caddy obtains a newly served name's certificate just after the load, never
+                                // during a handshake: try again until it holds one.
+                                Err(error) => {
+                                    refused = Some(error);
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                    let fail = |why: String| {
+                        format!(
+                            "route.probe_failed: {} at {}: {why}",
+                            probe.domain, probe.address
+                        )
+                    };
+                    match probed {
+                        Ok(result) => result.map_err(|e| fail(e.to_string())),
+                        Err(_) => Err(match refused {
+                            Some(error) => fail(error.to_string()),
+                            None => format!(
+                                "route.probe_failed: {} at {} timed out",
+                                probe.domain, probe.address
+                            ),
+                        }),
                     }
-                    client.connect(name, stream).await?;
-                        Ok::<_, std::io::Error>(())
-                    })
-                    .await
-                    .map_err(|_| {
-                        format!(
-                            "route.probe_failed: {} at {} timed out",
-                            probe.domain, probe.address
-                        )
-                    })?
-                    .map_err(|e| {
-                        format!(
-                            "route.probe_failed: {} at {}: {e}",
-                            probe.domain, probe.address
-                        )
-                    })
                 }
             })
             .buffer_unordered(16);

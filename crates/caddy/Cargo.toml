@@ -14,7 +14,6 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = { workspace = true, optional = true }

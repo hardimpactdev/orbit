@@ -23,18 +23,17 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proxy {
     pub domain: String,
-    /// The member or old Orbit HTTPS listener.
+    /// The member's HTTPS listener.
     pub upstream: String,
-    /// For forwarding under `old.<tld>`, the suffix to append to the complete hostname prefix.
-    pub forward_tld: Option<String>,
 }
 
 impl Proxy {
+    /// The Host and TLS server name the Router sends the member.
     pub fn upstream_name(&self) -> String {
-        match &self.forward_tld {
-            Some(tld) => format!("{{http.regexp.old_orbit.1}}.{tld}"),
-            None if self.domain.starts_with("*.") => "{http.request.host}".into(),
-            None => self.domain.clone(),
+        if self.domain.starts_with("*.") {
+            "{http.request.host}".into()
+        } else {
+            self.domain.clone()
         }
     }
 }
@@ -56,12 +55,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_orbit_rewrites_host_and_sni_to_the_original_name() {
-        let proxy = Proxy {
-            domain: "*.old.test".into(),
-            upstream: "192.168.6.20:443".into(),
-            forward_tld: Some("test".into()),
+    fn a_wildcard_proxy_sends_the_requested_name() {
+        let proxy = |domain: &str| Proxy {
+            domain: domain.into(),
+            upstream: "10.0.0.4:8443".into(),
         };
-        assert_eq!(proxy.upstream_name(), "{http.regexp.old_orbit.1}.test");
+        assert_eq!(proxy("shop.prod").upstream_name(), "shop.prod");
+        assert_eq!(proxy("*.prod").upstream_name(), "{http.request.host}");
     }
 }

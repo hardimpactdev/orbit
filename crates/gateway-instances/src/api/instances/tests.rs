@@ -710,7 +710,6 @@ async fn create_classifies_instance_routes_using_the_nodes_cluster_tld(app: Appl
         &db::clusters::Fields {
             name: "dev".into(),
             tld: Some("test".into()),
-            old_orbit_upstream: None,
         },
         now,
     )

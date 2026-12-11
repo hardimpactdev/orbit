@@ -297,21 +297,6 @@ def start_tls_fixture(run, node, purpose, port, prepare):
     return directory
 
 
-@registry.step('legacy_tls_backend', ('setup', 'act'), set(), set(), lock='global')
-def legacy_tls_backend(run, _args):
-    authority = '/var/lib/orbit/caddy/orbit-ca'
-    start_tls_fixture(
-        run, 'app-prod', 'legacy', 28443,
-        "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc "
-        "-subj /CN=deep.app.s5-proof -addext subjectAltName=DNS:deep.app.s5-proof "
-        "-keyout server.key -out server.csr && "
-        f"openssl x509 -req -in server.csr -CA {authority}/intermediate.crt "
-        f"-CAkey {authority}/intermediate.key -set_serial 1 -days 1 -copy_extensions copy -out server.crt && "
-        f"cat {authority}/intermediate.crt >> server.crt",
-    )
-    return []
-
-
 @registry.step('clone_vpn_enroll', ('setup',), set(), set(), lock='global')
 def clone_vpn_enroll(run, _args):
     """Enroll the disposable app-dev guest as the VPN hub for a routing case."""

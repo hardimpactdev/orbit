@@ -3348,7 +3348,6 @@ dependencies = [
  "orbit-host",
  "orbit-proto",
  "rcgen",
- "regex",
  "reqwest",
  "rustls",
  "serde",

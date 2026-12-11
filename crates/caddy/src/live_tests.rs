@@ -287,6 +287,57 @@ async fn release_switch_and_switch_back_patch_the_published_routes_after_an_agen
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_release_switch_patches_the_metrics_listener_and_keeps_the_cache_true() {
+    let live = Live::start().await;
+    live.caddy
+        .reconcile(vec![production(5, "shop.orbit", 12)], &[])
+        .await
+        .unwrap();
+    live.caddy
+        .set_metrics_listener(Some(crate::MetricsListener {
+            scraper: std::net::Ipv4Addr::LOCALHOST,
+            port: crate::live_test_support::free_port(),
+        }))
+        .await
+        .unwrap();
+    let metrics_paths = async || -> Vec<Value> {
+        let routes: Vec<Value> = live
+            .caddy
+            .admin()
+            .get("apps/http/servers/orbit_metrics/routes")
+            .await
+            .unwrap();
+        routes
+            .iter()
+            .filter_map(|route| route["match"][0]["path"][0].as_str().map(|p| json!(p)))
+            .collect()
+    };
+    assert_eq!(metrics_paths().await, [json!("/metrics")]);
+
+    let dial = Dial::http("127.0.0.2:8080");
+    assert_eq!(
+        live.caddy.switch_release(12, Some(dial)).await.unwrap(),
+        Applied::Patched
+    );
+    assert_eq!(
+        metrics_paths().await,
+        [json!("/metrics"), json!("/frankenphp/12")]
+    );
+    // The cached configuration is what Caddy serves, so a converge of the same sites changes nothing.
+    assert_eq!(
+        live.caddy
+            .reconcile(vec![production(5, "shop.orbit", 12)], &[])
+            .await
+            .unwrap(),
+        Applied::Unchanged
+    );
+
+    live.caddy.switch_release(12, None).await.unwrap();
+    assert_eq!(metrics_paths().await, [json!("/metrics")]);
+}
+
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_release_switch_refuses_a_missing_caddy_route_without_changing_other_routes() {
     let live = Live::start().await;
     let (blue, green) = (backend("blue").await, backend("green").await);
@@ -907,11 +958,11 @@ async fn listener_withdrawal_cannot_succeed_without_the_admin_socket() {
     assert_eq!(State::read(&path).unwrap(), before);
 }
 
-/// Configure two managed Caddies with distinct intermediates under the imported RSA root.
-/// The upstream only serves the original hosts, so the Router must rewrite both Host and SNI.
+/// Configure two managed Caddies with distinct intermediates under the imported RSA root. The Router proxies only the
+/// member names it is given and obtains no certificate for any other name.
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_CADDY"]
-async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_root() {
+async fn cluster_router_proxies_only_its_member_names_under_the_imported_root() {
     use orbit_proto::cluster::{Config, Configure, Proxy};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
@@ -948,21 +999,15 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
         live.caddy.set_base(base);
         live.caddy.bootstrap(true).await.unwrap();
     }
-    let backend = backend("older Orbit").await;
+    let backend = backend("member").await;
     old.caddy
-        .reconcile(
-            vec![
-                dev(1, "legacy.test", backend),
-                dev(2, "task-x.dlf.test", backend),
-            ],
-            &[],
-        )
+        .reconcile(vec![dev(1, "shop.prod", backend)], &[])
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        old.certificate("legacy.test").await;
-        old.certificate("task-x.dlf.test").await;
-    })
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        old.certificate("shop.prod"),
+    )
     .await
     .unwrap();
     let input = Configure {
@@ -972,14 +1017,12 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
             router_sources: vec!["10.44.0.0/24".into()],
             proxies: vec![
                 Proxy {
-                    domain: "*.old.test".into(),
+                    domain: "shop.prod".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
-                    forward_tld: Some("test".into()),
                 },
                 Proxy {
                     domain: "local.orbit".into(),
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
-                    forward_tld: None,
                 },
             ],
         }),
@@ -991,6 +1034,13 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
         .reconcile(vec![dev(3, "local.orbit", backend)], &[])
         .await
         .unwrap();
+    // Caddy obtains the certificates of the names it serves just after the load, never during a handshake.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        router.certificate("shop.prod").await;
+        router.certificate("local.orbit").await;
+    })
+    .await
+    .unwrap();
     let port = router.caddy.base().https_port;
     let request = |host: &str| {
         let mut curl = Command::new("curl");
@@ -1012,18 +1062,20 @@ async fn cluster_forwards_legacy_names_at_multiple_depths_under_the_imported_roo
         ]);
         curl
     };
-    for host in ["legacy.old.test", "task-x.dlf.old.test", "local.orbit"] {
+    for host in ["shop.prod", "local.orbit"] {
         let answer = request(host).output().await.unwrap();
         assert!(
             answer.status.success(),
             "{host}: {}",
             String::from_utf8_lossy(&answer.stderr)
         );
-        assert_eq!(answer.stdout, b"older Orbit");
+        assert_eq!(answer.stdout, b"member");
     }
-    let outside = request("task-x.dlf.test").output().await.unwrap();
-    assert_eq!(outside.status.code(), Some(35), "{:?}", outside);
-    serves(router.http, "task-x.dlf.old.test", 308, "").await;
+    // No certificate on demand: a name the Router does not serve fails the TLS handshake.
+    for host in ["anything.old.test", "other.prod"] {
+        let outside = request(host).output().await.unwrap();
+        assert_eq!(outside.status.code(), Some(35), "{host}: {outside:?}");
+    }
 
     router
         .caddy
@@ -1235,7 +1287,6 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                 proxies: vec![Proxy {
                     domain: "shop-omega.prod".into(),
                     upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
-                    forward_tld: None,
                 }],
             }),
         })
@@ -1251,6 +1302,13 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         .reconcile(vec![public_site], &[])
         .await
         .unwrap();
+    // Caddy obtains the certificates of the names it serves just after the load, never during a handshake.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        member.certificate("shop-omega.prod").await;
+        router.certificate("shop.example.orbit").await;
+    })
+    .await
+    .unwrap();
 
     let port = router.caddy.base().https_port;
     let answer = Command::new("curl")

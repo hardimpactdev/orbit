@@ -216,7 +216,6 @@ async fn cluster_dns_switch_waits_for_the_hub_and_withdraw_restores_the_zone(app
         &db::clusters::Fields {
             name: "Lab".into(),
             tld: Some("test".into()),
-            old_orbit_upstream: None,
         },
         Utc::now(),
     )

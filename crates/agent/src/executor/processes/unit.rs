@@ -690,6 +690,9 @@ pub(super) fn backup_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(format!(".{unit}.backup"))
 }
 
+/// A Process unit file's mode: root-only, so the app account cannot read where its environment files are.
+pub const UNIT_MODE: u32 = 0o600;
+
 /// Writes a candidate unit that `systemd-analyze verify` accepts, unless the Process's unit
 /// already has `content`.
 pub fn stage<P: Programs, F: Files>(
@@ -714,7 +717,7 @@ pub fn stage<P: Programs, F: Files>(
         .map_err(|error| io_fail("prepare-unit-candidate", error))?;
     let candidate = candidate_path(node, unit);
     node.files
-        .write_root(&candidate, content, 0o644)
+        .write_root(&candidate, content, UNIT_MODE)
         .map_err(|error| io_fail("stage-unit", error))?;
     let candidate_text = candidate.display().to_string();
     let verified = node.run("systemd-analyze", &["verify", &candidate_text]);
@@ -792,6 +795,13 @@ impl<P: Programs, F: Files> Node<P, F> {
         Ok(())
     }
 
+    /// Whether `unit` is enabled and whether it is active.
+    fn service_state(&mut self, unit: &str) -> (bool, bool) {
+        let enabled = self.run("systemctl", &["is-enabled", "--quiet", unit]).ok();
+        let active = self.run("systemctl", &["is-active", "--quiet", unit]).ok();
+        (enabled, active)
+    }
+
     fn desired_state(&mut self, unit: &str, desired: Desired) -> Output {
         if desired == Desired::Stopped {
             return self.run("systemctl", &["disable", "--now", unit]);
@@ -818,6 +828,8 @@ pub fn activate<P: Programs, F: Files>(
     desired: Desired,
 ) -> Result<Activated, ProcessError> {
     let path = node.units.join(unit);
+    // What a failed replacement puts back: the replaced unit's enablement and whether it ran.
+    let mut previous = None;
     match change {
         Change::Reload => {
             node.must(
@@ -829,6 +841,7 @@ pub fn activate<P: Programs, F: Files>(
         }
         Change::Replace | Change::Create => {
             if change == Change::Replace {
+                previous = Some(node.service_state(unit));
                 let backup = backup_path(node, unit);
                 node.files
                     .copy_preserving(&path, &backup)
@@ -854,17 +867,22 @@ pub fn activate<P: Programs, F: Files>(
             }
             node.restore_unit(unit, change)?;
         }
-        if change == Change::Replace {
-            let arguments: &[&str] = match desired {
-                Desired::Stopped => &["disable", "--now", unit],
-                Desired::Running => &["enable", "--now", unit],
-            };
+        if let Some((enabled, active)) = previous {
+            let verb = if enabled { "enable" } else { "disable" };
             node.must(
                 "systemctl",
-                arguments,
+                &[verb, unit],
                 "restore-service-state",
                 rollback_failed,
             )?;
+            if active {
+                node.must(
+                    "systemctl",
+                    &["start", unit],
+                    "restore-service-state",
+                    rollback_failed,
+                )?;
+            }
         }
         let step = match desired {
             Desired::Running => "start",

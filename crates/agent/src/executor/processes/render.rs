@@ -5,7 +5,11 @@
 //! `quote_argument`). In Orbit the agent renders, because it carries out the whole
 //! `process.create` action. A unit in an Instance container gets the lines of Orbit's
 //! `SystemdProcessRenderer` for a container target: the app account's group and umask, its
-//! home, the container's `PATH`, and the application's `.env` as an optional environment file.
+//! home, the container's `PATH`, and the application's `.env` as optional environment values.
+//!
+//! systemd reads `EnvironmentFile=` as root and follows links. The app account owns the workspace and could point its
+//! `.env` at another Process's root-only environment file, so a container unit never names the `.env` there: the
+//! unit starts [`DOTENV_LOADER`] as its own account, which reads the `.env` and then runs the command.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -56,6 +60,32 @@ pub struct Files {
     /// environment is a new file and the unit that names it is a new unit.
     pub environment: Option<(String, String)>,
 }
+
+/// Loads the application's `.env` (`$1`) as the unit's account, then runs the command (`$2...`). It reads what
+/// systemd's `EnvironmentFile=` reads: `NAME=value` lines, `#` and `;` comments, one pair of surrounding quotes, and the
+/// last value of a name. A name the unit already sets keeps its value, so the `.env` stays below the Process's own
+/// values and `instance.env`. A missing or unreadable file sets nothing.
+pub const DOTENV_LOADER: &str = concat!(
+    "__orbit_file=$1; shift; __orbit_ours=' '; ",
+    "if [ -r \"$__orbit_file\" ]; then __orbit_cr=$(printf '\\r'); ",
+    "while IFS= read -r __orbit_line || [ -n \"$__orbit_line\" ]; do ",
+    "__orbit_line=${__orbit_line%\"$__orbit_cr\"}; ",
+    "__orbit_line=${__orbit_line#\"${__orbit_line%%[![:space:]]*}\"}; ",
+    "case $__orbit_line in ''|[!A-Za-z_]*) continue;; *=*) ;; *) continue;; esac; ",
+    "__orbit_key=${__orbit_line%%=*}; ",
+    "__orbit_key=${__orbit_key%\"${__orbit_key##*[![:space:]]}\"}; ",
+    "case $__orbit_key in ''|*[!A-Za-z0-9_]*) continue;; esac; ",
+    "case $__orbit_ours in *\" $__orbit_key \"*) ;; ",
+    "*) eval \"[ -z \\\"\\${$__orbit_key+set}\\\" ]\" || continue; ",
+    "__orbit_ours=\"$__orbit_ours$__orbit_key \";; esac; ",
+    "__orbit_value=${__orbit_line#*=}; ",
+    "__orbit_value=${__orbit_value#\"${__orbit_value%%[![:space:]]*}\"}; ",
+    "case $__orbit_value in ",
+    "\\\"*\\\"|\\'*\\') __orbit_value=${__orbit_value#?}; __orbit_value=${__orbit_value%?};; ",
+    "*) __orbit_value=${__orbit_value%\"${__orbit_value##*[![:space:]]}\"};; esac; ",
+    "export \"$__orbit_key=$__orbit_value\"; ",
+    "done < \"$__orbit_file\"; fi; exec \"$@\""
+);
 
 /// The restart policy when the Process names none.
 pub const DEFAULT_RESTART_POLICY: &str = "always";
@@ -113,8 +143,8 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     {
         return bad("the working directory is an absolute path");
     }
-    // systemd reads `EnvironmentFile=` as root before it drops to `User=`: only a file in the
-    // Instance's workspace, never one on the node, so no Process reads root-only secrets.
+    // Only a file in the Instance's workspace, never one on the node. The unit reads it as its own
+    // account ([`DOTENV_LOADER`]), so a link there never reaches a root-only file.
     match (&spec.environment_file, &spec.placement) {
         (None, _) => {}
         (Some(_), Placement::Node) => return bad("a node Process has no environment file"),
@@ -196,19 +226,20 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
             directive_path(home)
         );
     }
-    if let Some(file) = &spec.environment_file {
-        let _ = writeln!(content, "EnvironmentFile=-{}", directive_path(file));
-    }
     if let Some((path, _)) = &environment {
         let _ = writeln!(content, "EnvironmentFile={}", directive_path(path));
     }
     if let Some(file) = &spec.instance_env {
         let _ = writeln!(content, "EnvironmentFile=-{}", directive_path(file));
     }
-    let command = spec
-        .command
-        .iter()
-        .map(|arg| quote_argument(arg))
+    let loader = spec
+        .environment_file
+        .as_deref()
+        .map(|file| ["/bin/sh", "-c", DOTENV_LOADER, "orbit-dotenv", file].map(quote_argument));
+    let command = loader
+        .into_iter()
+        .flatten()
+        .chain(spec.command.iter().map(|arg| quote_argument(arg)))
         .collect::<Vec<_>>()
         .join(" ");
     let _ = write!(
@@ -373,11 +404,14 @@ mod tests {
              WorkingDirectory=/srv/workspace\n\
              Environment=HOME=/var/www\nEnvironment=PATH=/opt/php/bin:/usr/bin:/bin\n\
              Environment=NODE_USE_SYSTEM_CA=1\n\
-             EnvironmentFile=-/srv/workspace/.env\n\
              EnvironmentFile=/etc/orbit/processes/8/DIGEST.env\n\
-             ExecStart=\"/opt/php/bin/php\" \"artisan\" \"queue:work\"\nRestart=always\nRestartSec=2\n\n\
+             ExecStart=\"/bin/sh\" \"-c\" \"LOADER\" \"orbit-dotenv\" \"/srv/workspace/.env\" \
+             \"/opt/php/bin/php\" \"artisan\" \"queue:work\"\nRestart=always\nRestartSec=2\n\n\
              [Install]\nWantedBy=multi-user.target\n"
+                .replace("\"LOADER\"", &quote_argument(DOTENV_LOADER))
         );
+        // systemd never reads the app account's `.env` as root.
+        assert!(!files.content.contains("EnvironmentFile=-/srv/workspace"));
         // The values stay in the root-only file, as on the node.
         assert!(path.starts_with("/etc/orbit/processes/8/"));
         assert!(env.contains("DATA="));
@@ -416,6 +450,54 @@ mod tests {
         s.placement = Placement::Node;
         s.user = "orbit".into();
         assert!(render(&s, "orbit", "/e").is_err());
+    }
+
+    /// The loader reads the `.env` as the unit's account the way `EnvironmentFile=` does, below the unit's own values.
+    #[test]
+    fn the_dotenv_loader_sets_only_what_the_unit_leaves_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(
+            &dotenv,
+            "# comment\n; comment\nAPP_NAME=\"My App\"\r\n  SPACED = padded value  \n\
+             SINGLE='$NOT_EXPANDED'\nOWN=from-dotenv\nLAST=first\nLAST=second\n\
+             1BAD=x\nexport BAD=x\nBAD-NAME=x\nEMPTY=\nTAIL=no-newline",
+        )
+        .unwrap();
+        let run = |file: &std::path::Path| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", DOTENV_LOADER, "orbit-dotenv"])
+                .arg(file)
+                .arg("/usr/bin/env")
+                .env_clear()
+                .env("OWN", "from-unit")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let env = String::from_utf8(out.stdout).unwrap();
+            env.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .filter(|(k, _)| !matches!(k.as_str(), "PWD" | "SHLVL" | "_" | "OLDPWD"))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            run(&dotenv),
+            BTreeMap::from([
+                ("APP_NAME".into(), "My App".into()),
+                ("SPACED".into(), "padded value".into()),
+                ("SINGLE".into(), "$NOT_EXPANDED".into()),
+                ("OWN".into(), "from-unit".into()),
+                ("LAST".into(), "second".into()),
+                ("EMPTY".into(), String::new()),
+                ("TAIL".into(), "no-newline".into()),
+            ])
+        );
+        // No `.env` sets nothing and still runs the command.
+        assert_eq!(
+            run(&dir.path().join("missing")),
+            BTreeMap::from([("OWN".into(), "from-unit".into())])
+        );
     }
 
     /// A changed environment is a new file, and so a new unit; the same values are the same file.

@@ -15,6 +15,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/clusters/dev/router"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Sync or async**: Returns `200 OK` if no Router was assigned or Cluster is inactive, or `202 Accepted` with an Operation ID when withdrawing routes.
+- **Recovery**: A Cluster stuck in `activating` or `deactivating` (for example, after its Router died) accepts a forced unset. The Operation opens member access, withdraws private DNS and every Router best-effort, and leaves the Cluster inactive without a Router. An offline Router does not block the unset.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `cluster-router-unset`.
 
 ## Error codes

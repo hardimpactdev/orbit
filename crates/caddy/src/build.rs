@@ -15,9 +15,9 @@ use orbit_proto::ingress::RestrictedProxy;
 use super::config::{
     Admin, AdminConfig, Apps, AutomaticHttps, Automation, CertificateAuthority, Config, FileCaPool,
     Handler, HeaderOperations, Http, Issuer, KeepAlive, Log, Logging, Matcher, Metrics,
-    NetworkProxy, Pki, Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, Regexp, RemoteIp,
-    ResponseMatcher, ReverseProxy, Route, Server, SniMatcher, Storage, Tls, TlsConnectionPolicy,
-    Transport, TransportTls, TrustedProxies, Upstream,
+    NetworkProxy, Pki, Policy, ProxyHeaders, ProxyResponse, ProxyRewrite, RemoteIp,
+    ResponseMatcher, ReverseProxy, Route, Server, Storage, Tls, Transport, TransportTls,
+    TrustedProxies, Upstream,
 };
 use super::site::{Dial, Publication, Site};
 use super::state::{Authority, Listener, MetricsListener, State};
@@ -94,7 +94,6 @@ pub fn config(base: &Base, state: &State) -> Config {
     let mut loopback = Vec::new();
     let mut private = Vec::new();
     let mut public = Vec::new();
-    let mut legacy_tls = Vec::new();
     let authority = base.root_sha256.as_ref().map_or_else(
         || AUTHORITY.to_owned(),
         |hash| format!("{AUTHORITY}-{hash}"),
@@ -146,42 +145,18 @@ pub fn config(base: &Base, state: &State) -> Config {
             });
         }
     }
-    for (id, cluster) in &state.clusters {
-        for (index, proxy) in cluster.proxies.iter().enumerate() {
-            if let Some(authority) = &base.authority {
-                if proxy.forward_tld.is_none() && local_domains.contains(proxy.domain.as_str()) {
+    if let Some(authority) = &base.authority {
+        for (id, cluster) in &state.clusters {
+            for (index, proxy) in cluster.proxies.iter().enumerate() {
+                // A transfer onto the Router installs the local site before its proxy is withdrawn.
+                if local_domains.contains(proxy.domain.as_str()) {
                     continue;
                 }
-                let forward = proxy.forward_tld.as_ref().map(|tld| Regexp {
-                    name: Some("old_orbit".into()),
-                    pattern: format!(
-                        r"(?i)^([a-z0-9-]+(?:\.[a-z0-9-]+)*)\.old\.{}\.?$",
-                        regex::escape(tld)
-                    ),
-                });
-                let matcher = if let Some(forward) = forward {
-                    legacy_tls.push(TlsConnectionPolicy {
-                        matches: SniMatcher::SniRegexp(Regexp {
-                            name: None,
-                            pattern: forward.pattern.clone(),
-                        }),
-                    });
-                    let matcher = Matcher {
-                        vars_regexp: BTreeMap::from([("{http.request.host}".into(), forward)]),
-                        ..Matcher::default()
-                    };
-                    // Automatic HTTPS only discovers Host matchers when building redirects.
-                    loopback.push(legacy_redirect(matcher.clone(), base.https_port));
-                    matcher
-                } else {
-                    private.push(proxy.domain.clone());
-                    host(&proxy.domain)
-                };
+                private.push(proxy.domain.clone());
                 https.push(cluster_route(
                     *id,
                     index,
                     proxy,
-                    matcher,
                     &cluster.router_sources,
                     authority,
                 ));
@@ -194,13 +169,6 @@ pub fn config(base: &Base, state: &State) -> Config {
         Some(_) => 1,
         None => 2,
     });
-    let has_legacy = !legacy_tls.is_empty();
-    if has_legacy && !(private.is_empty() && public.is_empty()) {
-        legacy_tls.insert(
-            0,
-            tls_names(private.iter().chain(&public).cloned().collect()),
-        );
-    }
     let checks_peer = sites.iter().any(|site| site.authorization.is_some());
     let mut trusted_sources: BTreeSet<String> = state
         .clusters
@@ -223,7 +191,6 @@ pub fn config(base: &Base, state: &State) -> Config {
             routes: https,
             trusted_proxies_strict,
             trusted_proxies: trusted.clone(),
-            tls_connection_policies: legacy_tls,
         },
     );
     if !loopback.is_empty() {
@@ -235,31 +202,24 @@ pub fn config(base: &Base, state: &State) -> Config {
                 routes: loopback,
                 trusted_proxies_strict,
                 trusted_proxies: trusted,
-                tls_connection_policies: Vec::new(),
             },
         );
     }
 
     if let Some(listener) = &state.websocket.listener {
         private.push(listener.hostname.clone());
-        let mut server = listener_server(listener);
-        if has_legacy {
-            server
-                .tls_connection_policies
-                .push(tls_names(vec![listener.hostname.clone()]));
-        }
-        servers.insert(WEBSOCKET.to_owned(), server);
+        servers.insert(WEBSOCKET.to_owned(), listener_server(listener));
     }
     if let Some(listener) = state.metrics_listener {
         servers.insert(METRICS.to_owned(), metrics_server(state, listener));
     }
-    // Public names first: a private wildcard never takes a public name it covers.
+    // Public names first: a private wildcard never takes a public name it covers. Both policies name every subject
+    // they cover, so a client can never make Caddy obtain a certificate for a name the node does not serve.
     let mut policies = Vec::new();
     if !public.is_empty() {
         policies.push(Policy {
             subjects: public,
             issuers: vec![Issuer::Acme { ca: LETS_ENCRYPT }],
-            on_demand: false,
         });
     }
     if !private.is_empty() {
@@ -268,18 +228,6 @@ pub fn config(base: &Base, state: &State) -> Config {
             issuers: vec![Issuer::Internal {
                 ca: authority.clone(),
             }],
-            on_demand: !state.clusters.is_empty(),
-        });
-    }
-    if has_legacy {
-        // Caddy's certificate policies only take host patterns. The TLS listeners above
-        // limit this final policy to the legacy namespace with their SNI matchers.
-        policies.push(Policy {
-            subjects: Vec::new(),
-            issuers: vec![Issuer::Internal {
-                ca: authority.clone(),
-            }],
-            on_demand: true,
         });
     }
 
@@ -318,41 +266,10 @@ pub fn config(base: &Base, state: &State) -> Config {
     }
 }
 
-fn tls_names(names: Vec<String>) -> TlsConnectionPolicy {
-    TlsConnectionPolicy {
-        matches: SniMatcher::Sni(names),
-    }
-}
-
-fn legacy_redirect(matcher: Matcher, https_port: u16) -> Route {
-    let port = if https_port == 443 {
-        String::new()
-    } else {
-        format!(":{https_port}")
-    };
-    Route {
-        matches: vec![matcher],
-        handle: vec![Handler::StaticResponse {
-            status_code: Some(308),
-            abort: false,
-            headers: BTreeMap::from([(
-                "Location".into(),
-                vec![format!(
-                    "https://{{http.request.host}}{port}{{http.request.uri}}"
-                )],
-            )]),
-            body: None,
-        }],
-        terminal: true,
-        ..Route::default()
-    }
-}
-
 fn cluster_route(
     id: i64,
     index: usize,
     proxy: &orbit_proto::cluster::Proxy,
-    matcher: Matcher,
     sources: &[String],
     authority: &Authority,
 ) -> Route {
@@ -391,7 +308,7 @@ fn cluster_route(
     }));
     Route {
         id: Some(format!("cluster-{id}-{index}")),
-        matches: vec![matcher],
+        matches: vec![host(&proxy.domain)],
         handle: vec![Handler::Subroute {
             routes: vec![
                 refuse_sources(ranges, None),
@@ -432,6 +349,7 @@ fn metrics_server(state: &State, listener: MetricsListener) -> Server {
                     upstreams: vec![Upstream {
                         dial: format!("{ip}:{port}"),
                     }],
+                    transport: Some(transport(false, false)),
                     ..ReverseProxy::default()
                 })),
             ],
@@ -454,7 +372,6 @@ fn metrics_server(state: &State, listener: MetricsListener) -> Server {
         routes,
         trusted_proxies: None,
         trusted_proxies_strict: None,
-        tls_connection_policies: Vec::new(),
     }
 }
 
@@ -554,16 +471,27 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     };
     let mut routes = Vec::new();
     if site.publication == Publication::Private {
-        let scopes = state.clusters.values();
-        let member = scopes
-            .clone()
-            .map(|c| &c.member_sources)
-            .find(|s| !s.is_empty());
-        let router = scopes.map(|c| &c.router_sources).find(|s| !s.is_empty());
-        let sources = member.or_else(|| router.filter(|_| site.domain.ends_with(".prod")));
-        if let Some(sources) = sources {
+        // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
+        let union = |sources: fn(&orbit_proto::cluster::Config) -> &Vec<String>| {
+            let mut all: Vec<String> = Vec::new();
+            for source in state.clusters.values().flat_map(sources) {
+                if !all.contains(source) {
+                    all.push(source.clone());
+                }
+            }
+            all
+        };
+        let member = union(|c| &c.member_sources);
+        let router = union(|c| &c.router_sources);
+        let mut sources = if !member.is_empty() {
+            member
+        } else if site.domain.ends_with(".prod") {
+            router
+        } else {
+            Vec::new()
+        };
+        if !sources.is_empty() {
             // The release switch probes the same HTTPS site from its own node.
-            let mut sources = sources.clone();
             sources.extend(["127.0.0.0/8".into(), "::1".into()]);
             routes.push(refuse_sources(sources, Some(421)));
         }
@@ -624,7 +552,7 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
 /// Caddy's forward_auth expansion. Only a successful check continues to the application proxy.
 fn authorize(auth: &orbit_proto::ingress::Authorization) -> Handler {
     let dial = Dial::http(auth.gateway.to_string());
-    let mut transport = transport(&dial, false);
+    let mut transport = transport(dial.tls, false);
     transport.response_header_timeout = Some(3_000_000_000);
     Handler::ReverseProxy(Box::new(ReverseProxy {
         upstreams: vec![Upstream { dial: dial.address }],
@@ -666,7 +594,7 @@ fn cluster_upstream<'a>(state: &'a State, host: &str) -> Option<&'a str> {
         .clusters
         .values()
         .flat_map(|cluster| cluster.proxies.iter())
-        .find(|proxy| proxy.forward_tld.is_none() && proxy.domain == host)
+        .find(|proxy| proxy.domain == host)
         .map(|proxy| proxy.upstream.as_str())
 }
 
@@ -678,7 +606,7 @@ fn proxy(
     authority: Option<&Authority>,
     restricted: Option<&RestrictedProxy>,
 ) -> Handler {
-    let mut transport = transport(dial, true);
+    let mut transport = transport(dial.tls, true);
     let mut dial_address = dial.address.clone();
     let server_name = restricted.map(|policy| policy.tls_server_name.as_str());
     let mut request = HeaderOperations {
@@ -729,7 +657,7 @@ fn proxy(
     }))
 }
 
-fn transport(dial: &Dial, long: bool) -> Transport {
+fn transport(tls: bool, long: bool) -> Transport {
     Transport {
         protocol: "http".into(),
         network_proxy: NetworkProxy {
@@ -737,7 +665,7 @@ fn transport(dial: &Dial, long: bool) -> Transport {
         },
         read_timeout: long.then_some(HOUR),
         response_header_timeout: long.then_some(HOUR),
-        tls: dial.tls.then(TransportTls::default),
+        tls: tls.then(TransportTls::default),
         keep_alive: None,
     }
 }
@@ -777,6 +705,7 @@ fn listener_server(listener: &Listener) -> Server {
                             upstreams: vec![Upstream {
                                 dial: format!("127.0.0.1:{}", listener.upstream),
                             }],
+                            transport: Some(transport(false, false)),
                             ..ReverseProxy::default()
                         }))],
                         ..Route::default()
@@ -788,7 +717,6 @@ fn listener_server(listener: &Listener) -> Server {
         }],
         trusted_proxies: None,
         trusted_proxies_strict: None,
-        tls_connection_policies: Vec::new(),
     }
 }
 

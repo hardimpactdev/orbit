@@ -200,19 +200,10 @@ impl Plan {
                 config.proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
-                    forward_tld: None,
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
             probes.push(probe(domain, &local, &[]));
-        }
-        if let Some(old) = &self.cluster.old_orbit {
-            config.proxies.push(Proxy {
-                domain: old.domain.clone(),
-                upstream: old.upstream.clone(),
-                forward_tld: self.cluster.tld.clone(),
-            });
-            probes.push(probe(&old.domain, &local, &[]));
         }
         Ok((config, probes))
     }
@@ -258,6 +249,18 @@ async fn configure(state: &AppState, id: i64, node: &str, config: Option<Config>
         uuid::Uuid::new_v4().to_string(),
     )
     .await
+}
+
+/// Withdraws a leaving Router's Cluster configuration once DNS and the members no longer depend on it. A dead or
+/// unreachable Router must not wedge the Cluster, so a failure is a warning in the Operation's result.
+async fn withdraw_router(state: &AppState, id: i64, node: &str, config: Option<Config>) -> Value {
+    match configure(state, id, node, config).await {
+        Ok(_) => json!({"node": node}),
+        Err(error) => {
+            tracing::warn!(cluster = id, node, %error, "the leaving Cluster Router kept its configuration");
+            json!({"node": node, "error": error.to_string()})
+        }
+    }
 }
 
 pub use orbit_gateway_core::operations::cluster_routes::RouteChanges;
@@ -471,13 +474,7 @@ async fn finish_cutover(
     } else {
         Value::Null
     };
-    if let Some(old) = old {
-        let config = plan.routes_on(&old.name).then(|| Config {
-            member_sources: sources([router]),
-            ..Config::default()
-        });
-        configure(state, c.id, &old.name, config).await?;
-    }
+    // Lock the members onto the new Router first: the retiring Router then reaches nothing it still proxies.
     filters(
         state,
         plan,
@@ -485,15 +482,68 @@ async fn finish_cutover(
         &sources([router]),
     )
     .await?;
+    let withdrawn = match old {
+        Some(old) => {
+            let config = plan.routes_on(&old.name).then(|| Config {
+                member_sources: sources([router]),
+                ..Config::default()
+            });
+            withdraw_router(state, c.id, &old.name, config).await
+        }
+        None => Value::Null,
+    };
     record(c, Some(&router.name), Some("active"), None, State::Active).await?;
-    Ok(
-        json!({"router": router.name, "dns": dns, "withdrawn": old_name.map(|node| json!({"node": node}))}),
-    )
+    Ok(json!({"router": router.name, "dns": dns, "withdrawn": withdrawn}))
+}
+
+/// Withdraws the Cluster's DNS answers and every member's and Router's configuration. Members must answer; the
+/// `routers` are withdrawn last and best-effort.
+async fn release(state: &AppState, plan: &Plan, routers: &[&str]) -> Result<Vec<Value>, JobError> {
+    let c = &plan.cluster;
+    if plan.uses_dns() {
+        vpn::cluster_dns_withdraw(state, c.id).await?;
+        grace().await;
+    }
+    for node in plan
+        .nodes
+        .keys()
+        .filter(|node| !routers.contains(&node.as_str()) && plan.routes_on(node))
+    {
+        configure(state, c.id, node, None).await?;
+    }
+    let mut withdrawn = Vec::new();
+    for router in routers {
+        withdrawn.push(withdraw_router(state, c.id, router, None).await);
+    }
+    Ok(withdrawn)
+}
+
+/// A forced Router unset of a Cluster stuck in `activating` or `deactivating` (a dead Router): opens the members,
+/// withdraws DNS and every Router, and leaves the Cluster inactive without a Router.
+async fn recover(state: &AppState, plan: &Plan, router: &Node) -> JobResult {
+    let c = &plan.cluster;
+    if plan.uses_dns() {
+        vpn::cluster_dns_ready().await?;
+    }
+    let mut routers = vec![router.name.as_str()];
+    if let Some(retiring) = c.retiring_router.as_deref().filter(|r| *r != router.name) {
+        routers.push(retiring);
+    }
+    let withdrawn = cancel::settling(async {
+        filters(state, plan, &routers, &[]).await?;
+        release(state, plan, &routers).await
+    })
+    .await?;
+    record(c, None, None, None, State::Inactive).await?;
+    Ok(json!({"router": null, "withdrawn": withdrawn}))
 }
 
 async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) -> JobResult {
     let c = &plan.cluster;
-    if matches!(change, Change::Deactivate) {
+    if matches!(change, Change::Unset) && stuck(c) {
+        return recover(state, plan, router).await;
+    }
+    let withdrawn = if matches!(change, Change::Deactivate) {
         if plan.uses_dns() {
             vpn::cluster_dns_ready().await?;
         }
@@ -529,25 +579,12 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
             )
             .await?;
         }
-        cancel::settling(async {
-            if plan.uses_dns() {
-                vpn::cluster_dns_withdraw(state, c.id).await?;
-                grace().await;
-            }
-            for node in plan
-                .nodes
-                .keys()
-                .filter(|node| *node != &router.name && plan.routes_on(node))
-            {
-                configure(state, c.id, node, None).await?;
-            }
-            configure(state, c.id, &router.name, None).await?;
-            Ok::<_, JobError>(())
-        })
-        .await?;
+        let mut released = cancel::settling(release(state, plan, &[&router.name])).await?;
+        released.pop().unwrap_or(Value::Null)
     } else {
-        configure(state, c.id, &router.name, None).await?;
-    }
+        // A forced unset: the Router may be gone.
+        withdraw_router(state, c.id, &router.name, None).await
+    };
     let remains = matches!(change, Change::Deactivate).then_some(router.name.as_str());
     let state_after = if remains.is_some() {
         State::Inactive
@@ -555,7 +592,15 @@ async fn withdraw(state: &AppState, plan: &Plan, router: &Node, change: Change) 
         c.state
     };
     record(c, remains, remains.map(|_| "active"), None, state_after).await?;
-    Ok(json!({"router": remains, "withdrawn": {"node": router.name}}))
+    Ok(json!({"router": remains, "withdrawn": withdrawn}))
+}
+
+/// Whether the Cluster is stuck between Routers: only a forced unset may then clear its Router.
+pub fn stuck(cluster: &Cluster) -> bool {
+    matches!(
+        cluster.router_status.as_deref(),
+        Some("activating" | "deactivating")
+    )
 }
 
 pub async fn job(state: AppState, id: i64, node: String, change: Change) -> JobResult {

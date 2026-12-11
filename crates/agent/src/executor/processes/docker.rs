@@ -508,7 +508,7 @@ pub fn create(
 ) -> Result<Value, ProcessError> {
     let (repository, digest) = input.validate()?;
     let name = input.container(place.prefix)?;
-    owned(engine, &name, input.process_id)?;
+    let existed = owned(engine, &name, input.process_id)?.is_some();
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
@@ -539,9 +539,18 @@ pub fn create(
             ..Timing::DEFAULT
         };
         if let Err(error) = check::check(&mut container, &check::Clock::new(), timing) {
-            if let Some(parked) = parked {
-                parked.restore().map_err(|c| docker_failed("restore", c))?;
+            // The unready container goes: a replaced one comes back, a new one is removed with its environment file.
+            let undone = match parked {
+                Some(parked) => parked.restore().map_err(|c| docker_failed("restore", c)),
+                None if !existed => engine
+                    .remove(&name, input.process_id)
+                    .map_err(|c| docker_failed("remove", c)),
+                None => Ok(()),
+            };
+            if let Some(s) = staged {
+                s.discard(place.environment_dir, input.process_id);
             }
+            undone?;
             return Err(docker_failed("readiness", error));
         }
     }
@@ -1233,6 +1242,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["outcome"], "unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_container_that_never_gets_ready_is_removed_with_its_environment_file() {
+        let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
+        let (prefix, env) = place(&dir);
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        world.failing_health.borrow_mut().push("redis-cli".into());
+        let mut unready = input(OLD);
+        unready.startup = Some(orbit_proto::docker::DockerStartup {
+            command: None,
+            files: BTreeMap::new(),
+            host_network: false,
+            host_inspection: None,
+        });
+        unready.health_check = Some(
+            serde_json::from_value(json!({
+                "command": ["redis-cli", "ping"], "timeout_seconds": 1
+            }))
+            .unwrap(),
+        );
+        let error = create(&engine, &place, &unready).unwrap_err();
+        assert!(error.to_string().contains("readiness"), "{error}");
+        assert!(world.container.borrow().is_none());
+        assert!(
+            world
+                .log
+                .borrow()
+                .contains(&"remove orbit-process-7-redis".to_string())
+        );
+        assert!(env_files(&dir, 7).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

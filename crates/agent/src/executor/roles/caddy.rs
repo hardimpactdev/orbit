@@ -684,6 +684,8 @@ mod tests {
         assert!(!unit.contains("--environ"));
         assert!(!unit.contains("ExecReload"));
         assert!(!unit.contains("EnvironmentFile"));
+        // Every node's Caddy comes back after a crash or an out-of-memory kill.
+        assert!(unit.contains("Restart=on-failure\nRestartSec=2\n"));
         assert!(steps.contains(&Step::Service {
             unit: "orbit-caddy.service".into(),
             restart_when: vec![binary, "/etc/systemd/system/orbit-caddy.service".into()],

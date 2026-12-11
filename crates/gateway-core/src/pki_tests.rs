@@ -666,7 +666,6 @@ async fn renewal_drops_a_former_clusters_names_and_keeps_fleet_routes_valid(
         &db::clusters::Fields {
             name: "Lab".into(),
             tld: Some("test".into()),
-            old_orbit_upstream: None,
         },
         now,
     )

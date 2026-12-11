@@ -56,8 +56,8 @@ async fn cluster_crud_validates_and_preserves_a_partial_update(app: Application)
         json!({"name": "lab", "tld": "-x"}),
         json!({"name": "lab", "tld": "orbit"}),
         json!({"name": "lab", "tld": 3}),
-        json!({"name": "lab", "old_orbit_upstream": "192.168.6.20:443"}),
-        json!({"name": "lab", "tld": "test", "old_orbit_upstream": "http://user:password@x:443"}),
+        // The legacy forwarding upstream is gone.
+        json!({"name": "lab", "tld": "test", "old_orbit_upstream": "192.168.6.20:443"}),
         json!({"name": "lab", "state": "active"}),
     ] {
         refuse(
@@ -79,17 +79,11 @@ async fn cluster_crud_validates_and_preserves_a_partial_update(app: Application)
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let lab = create(
-        &s,
-        json!({"name": " Lab ", "tld": " TEST ", "old_orbit_upstream": "192.168.6.20:443"}),
-    )
-    .await;
+    let lab = create(&s, json!({"name": " Lab ", "tld": " TEST "})).await;
     assert_eq!(lab["name"], "Lab");
+    assert_eq!(lab["tld"], "test");
     assert_eq!(lab["state"], "inactive");
-    assert_eq!(
-        lab["old_orbit"],
-        json!({"domain": "*.old.test", "upstream": "192.168.6.20:443"})
-    );
+    assert!(lab.get("old_orbit").is_none());
     assert_eq!(lab["nodes"], json!([]));
     let edge = create(&s, json!({"name": "Edge", "tld": ""})).await;
     assert_eq!(edge["tld"], Value::Null);
@@ -121,7 +115,7 @@ async fn cluster_crud_validates_and_preserves_a_partial_update(app: Application)
         &s,
         Method::PATCH,
         path,
-        Some(json!({"tld": null})),
+        Some(json!({"old_orbit_upstream": null})),
         StatusCode::UNPROCESSABLE_ENTITY,
         "validation.failed",
     )
@@ -138,7 +132,7 @@ async fn cluster_crud_validates_and_preserves_a_partial_update(app: Application)
 
     let (status, renamed) = call(&s, Method::PATCH, path, Some(json!({"name": "Lab 2"}))).await;
     assert_eq!(status, StatusCode::OK, "{renamed}");
-    assert_eq!(renamed["data"]["old_orbit"], lab["old_orbit"]);
+    assert_eq!(renamed["data"]["tld"], lab["tld"]);
     let (status, unchanged) = call(&s, Method::PATCH, path, Some(json!({"name": "Lab 2"}))).await;
     assert_eq!(status, StatusCode::OK, "{unchanged}");
     assert_eq!(unchanged["meta"]["skipped"], "cluster.update_unchanged");

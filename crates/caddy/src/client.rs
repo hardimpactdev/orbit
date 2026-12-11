@@ -101,6 +101,21 @@ impl Admin {
         .map(drop)
     }
 
+    /// `PATCH /config/<path>`: replaces the existing value at `path`.
+    pub async fn patch_config<T: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        value: &T,
+    ) -> Result<(), AdminError> {
+        self.send(
+            Method::PATCH,
+            &format!("/config/{path}"),
+            Some((json(value)?, false)),
+        )
+        .await
+        .map(drop)
+    }
+
     /// Reads an installed Route object by its Caddy ID.
     pub async fn route(&self, id: &str) -> Result<super::config::Route, AdminError> {
         let body = self.send(Method::GET, &format!("/id/{id}"), None).await?;
@@ -114,7 +129,6 @@ impl Admin {
     }
 
     /// `GET /config/<path>` read as `T`.
-    #[cfg(test)]
     pub async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, AdminError> {
         let body = self
             .send(Method::GET, &format!("/config/{path}"), None)

@@ -362,7 +362,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
                 vec![o.path.clone()]
             }
             Step::Link { path, .. } => vec![path.clone()],
-            Step::InstanceHost(host) => vec![unit_file(&host.egress.unit)],
+            Step::InstanceHost(host) => host.egress.restart_paths("/etc/systemd/system"),
             _ => Vec::new(),
         })
         .collect()
@@ -427,7 +427,7 @@ fn instance_host_drift(
     }
 
     let proxy_unit_path = format!("{unit_dir}/{}", host.egress.unit);
-    let proxy_restart = vec![proxy_unit_path.clone()];
+    let proxy_restart = host.egress.restart_paths(unit_dir);
     if !facts
         .units
         .get(&host.egress.unit)
@@ -1194,9 +1194,12 @@ mod tests {
             vec![format!("file {}", proxy_unit_file.display())]
         );
 
-        // Watched paths include the proxy unit file.
+        // Watched paths include the proxy unit file and the agent's `current` link.
         let paths = watched_paths(&[Step::InstanceHost(host.clone())]);
-        assert_eq!(paths, vec![unit_file(&host.egress.unit)]);
+        assert_eq!(
+            paths,
+            vec![unit_file(&host.egress.unit), host.egress.current.clone()]
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
