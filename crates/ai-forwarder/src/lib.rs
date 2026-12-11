@@ -15,7 +15,7 @@ use hyper::{Method, Uri};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-pub use files::{LEGACY_MODEL_ENV, MODEL_ENV, model_files};
+pub use files::{CODEX_CONFIG, LEGACY_MODEL_ENV, MODEL_ENV, model_files};
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
@@ -153,10 +153,26 @@ pub enum Route<'a> {
     Gemini(&'a str),
 }
 
-/// Admits exact model API paths and queries, including Claude Code's fixed beta query.
+/// Codex asks for its catalogue with one `client_version=<major>.<minor>.<patch>` query.
+fn codex_catalogue_query(query: &str) -> bool {
+    query
+        .strip_prefix("client_version=")
+        .is_some_and(|version| {
+            let parts: Vec<&str> = version.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|part| {
+                    (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+}
+
+/// Admits exact model API paths and queries, including Claude Code's fixed beta query and Codex's catalogue query.
 pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
     match (method, uri.path(), uri.query()) {
         (&Method::GET, "/v1/models", None) => Some(Route::Models),
+        (&Method::GET, "/v1/models", Some(query)) if codex_catalogue_query(query) => {
+            Some(Route::Models)
+        }
         (&Method::POST, "/v1/messages" | "/v1/messages/count_tokens", None | Some("beta=true"))
         | (
             &Method::POST,
@@ -179,5 +195,41 @@ pub fn route<'a>(method: &Method, uri: &'a Uri) -> Option<Route<'a>> {
             Some(Route::Gemini(model))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::{Method, Uri};
+
+    use super::{Route, route};
+
+    fn models(uri: &'static str) -> bool {
+        route(&Method::GET, &Uri::from_static(uri)) == Some(Route::Models)
+    }
+
+    #[test]
+    fn model_discovery_admits_codex_catalogue_query() {
+        assert!(models("/v1/models"));
+        assert!(models("/v1/models?client_version=0.177.1"));
+    }
+
+    #[test]
+    fn model_discovery_refuses_other_queries() {
+        for uri in [
+            "/v1/models?",
+            "/v1/models?client_version=",
+            "/v1/models?client_version=0.177",
+            "/v1/models?client_version=0.177.1.2",
+            "/v1/models?client_version=0.177.1-alpha",
+            "/v1/models?client_version=0.177.1&client_version=0.177.1",
+            "/v1/models?client_version=0..1",
+            "/v1/models?limit=5",
+            "/v1/models?client_version=0.177.1&x=1",
+        ] {
+            assert!(!models(uri), "{uri}");
+        }
+        let post = Uri::from_static("/v1/models?client_version=0.177.1");
+        assert_eq!(route(&Method::POST, &post), None);
     }
 }

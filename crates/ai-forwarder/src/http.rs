@@ -18,7 +18,6 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use orbit_http1_server::Limits;
-use serde::{Deserialize, Serialize};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -185,17 +184,35 @@ fn request_model(body: &[u8]) -> Option<String> {
     model
 }
 
-#[derive(Deserialize, Serialize)]
-struct ModelList {
-    object: String,
-    data: Vec<ModelEntry>,
-}
+/// The model lists the upstream answers: the `OpenAI` list `data[].id`, and Codex's catalogue `models[].slug` for
+/// `?client_version=`.
+const MODEL_LISTS: [(&str, &str); 2] = [("data", "id"), ("models", "slug")];
 
-#[derive(Deserialize, Serialize)]
-struct ModelEntry {
-    id: String,
-    #[serde(flatten)]
-    metadata: serde_json::Map<String, serde_json::Value>,
+/// Keeps the entries of an upstream model list whose model `allowed` accepts, and every other field as it came. Refuses a
+/// body that is not a JSON object with at least one list from [`MODEL_LISTS`], or whose list holds an entry without its
+/// model name.
+fn filter_models(body: &[u8], allowed: impl Fn(&str) -> bool) -> Option<Vec<u8>> {
+    let mut list: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).ok()?;
+    let mut found = false;
+    for (field, name) in MODEL_LISTS {
+        let Some(entries) = list.get_mut(field) else {
+            continue;
+        };
+        let entries = entries.as_array_mut()?;
+        let models = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(&allowed)
+            })
+            .collect::<Option<Vec<bool>>>()?;
+        let mut keep = models.into_iter();
+        entries.retain(|_| keep.next().unwrap_or(false));
+        found = true;
+    }
+    found.then(|| serde_json::to_vec(&list).ok()).flatten()
 }
 
 /// The bridge HTTP server. The published policy is withdrawn on NATS disconnect.
@@ -351,24 +368,21 @@ impl Forwarder {
         let Ok(body) = Limited::new(body, MAX_JSON).collect().await else {
             return refusal(StatusCode::BAD_GATEWAY, "invalid_model_list");
         };
-        let Ok(mut list) = serde_json::from_slice::<ModelList>(&body.to_bytes()) else {
-            return refusal(StatusCode::BAD_GATEWAY, "invalid_model_list");
-        };
-        {
+        let filtered = {
             let current = self.snapshot.borrow();
             let Some(snapshot) = current.as_ref() else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
             };
-            list.data.retain(|entry| {
-                snapshot.guards.allows(container, &entry.id)
+            filter_models(&body.to_bytes(), |model| {
+                snapshot.guards.allows(container, model)
                     && task_models
                         .as_ref()
-                        .is_none_or(|models| models.contains(&entry.id))
-            });
-        }
-        match serde_json::to_vec(&list) {
-            Ok(body) => json(StatusCode::OK, body.into()),
-            Err(_) => refusal(StatusCode::BAD_GATEWAY, "invalid_model_list"),
+                        .is_none_or(|models| models.contains(model))
+            })
+        };
+        match filtered {
+            Some(body) => json(StatusCode::OK, body.into()),
+            None => refusal(StatusCode::BAD_GATEWAY, "invalid_model_list"),
         }
     }
 }
@@ -383,7 +397,9 @@ mod tests {
     use orbit_http1_server::Limits;
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{json, read_request_body, request_model};
+    use serde_json::{Value, json as value};
+
+    use super::{filter_models, json, read_request_body, request_model};
 
     async fn write_all_raw(stream: &TcpStream, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -522,5 +538,55 @@ mod tests {
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    fn filtered(body: &Value, allowed: &[&str]) -> Option<Value> {
+        let body = serde_json::to_vec(body).expect("JSON");
+        filter_models(&body, |model| allowed.contains(&model))
+            .map(|kept| serde_json::from_slice(&kept).expect("filtered JSON"))
+    }
+
+    #[test]
+    fn filter_models_keeps_allowed_openai_entries_with_their_fields() {
+        let list = value!({"object": "list", "data": [
+            {"id": "gpt-6.3-astra", "owned_by": "openai"},
+            {"id": "claude-x", "owned_by": "anthropic"},
+        ]});
+        assert_eq!(
+            filtered(&list, &["gpt-6.3-astra"]),
+            Some(
+                value!({"object": "list", "data": [{"id": "gpt-6.3-astra", "owned_by": "openai"}]})
+            )
+        );
+    }
+
+    #[test]
+    fn filter_models_keeps_allowed_codex_catalogue_entries_by_slug() {
+        let catalogue = value!({"models": [
+            {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "priority": 1},
+            {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra", "priority": 2},
+        ]});
+        assert_eq!(
+            filtered(&catalogue, &["gpt-6.3-astra"]),
+            Some(value!({"models": [
+                {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3 Astra", "priority": 1},
+            ]}))
+        );
+        assert_eq!(filtered(&catalogue, &[]), Some(value!({"models": []})));
+    }
+
+    #[test]
+    fn filter_models_refuses_bodies_that_name_no_model_list() {
+        for body in [
+            value!({"object": "list"}),
+            value!({"data": {"id": "x"}}),
+            value!({"models": [{"id": "x"}]}),
+            value!({"data": [{"id": 7}]}),
+            value!({"data": [{"id": "x"}, "y"]}),
+            value!(["x"]),
+        ] {
+            assert_eq!(filtered(&body, &["x"]), None, "{body}");
+        }
+        assert_eq!(filter_models(b"not json", |_| true), None);
     }
 }

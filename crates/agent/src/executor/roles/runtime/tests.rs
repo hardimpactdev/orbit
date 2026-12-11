@@ -82,6 +82,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             pins::NODE.url,
             pins::VP_CLI.url,
             PHPACTOR.url,
+            pins::CODEX.url,
             php.artifact.url,
         ]
     );
@@ -92,7 +93,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
-    assert_eq!(scripts, ["runtime-build", "runtime-php"]);
+    assert_eq!(scripts, ["runtime-build", "runtime-codex", "runtime-php"]);
     let links = links(&steps);
     let r = "/opt/orbit-runtime";
     assert_eq!(
@@ -111,6 +112,15 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
     assert_eq!(
         links[format!("{r}/bin/node").as_str()],
         "../node/current/bin/node"
+    );
+    // Conn finds Codex on the PATH every container's `current/bin` and `bin` give it.
+    assert_eq!(
+        links[format!("{r}/codex/current").as_str()],
+        pins::CODEX_VERSION
+    );
+    assert_eq!(
+        links[format!("{r}/bin/codex").as_str()],
+        "../codex/current/codex"
     );
     // The earlier layout's paths resolve through the view `current` points at.
     let view = Layout::of(&NodeRuntimes::default()).view;
@@ -520,6 +530,7 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         composer: "2.11.4".into(),
         phpactor: "2026.11.22.0".into(),
         vp: "1.10.0".into(),
+        codex: "0.177.1".into(),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
         cache_files: BTreeSet::new(),
@@ -558,6 +569,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "phpactor/2026.1.1.0",
             "vp/1.10.0",
             "vp/1.9.0",
+            "codex/0.177.1",
+            "codex/0.176.0",
+            "codex/0.175.0",
             "vite-plus/11111111111a",
             "vite-plus/22222222222b",
             "vite-plus/33333333333c",
@@ -579,6 +593,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("node/24.24", "24.24.0"),
         ("node/current", "24.24"),
         ("composer/current", "2.11.4"),
+        ("codex/current", "0.177.1"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
     ] {
@@ -605,6 +620,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("php/8.3.1/bin/frankenphp"));
     refs.record_path(&root, &at("bun/1.3.14/bin/bun (deleted)"));
     refs.record_path(&root, &at("bbbbbbbbbbb2/php/8.5/bin/php"));
+    // A Conn Server's Codex still runs the release it started with.
+    refs.record_path(&root, &at("codex/0.176.0/codex"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -630,6 +647,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "composer/current",
         "phpactor/2026.11.22.0",
         "vp/1.10.0",
+        "codex/0.177.1",
+        "codex/current",
+        "codex/0.176.0",
         "vite-plus/11111111111a",
         "vite-plus/22222222222b",
         "aaaaaaaaaaa1",
@@ -653,6 +673,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "composer/2.10.0",
         "phpactor/2026.1.1.0",
         "vp/1.9.0",
+        "codex/0.175.0",
         "vite-plus/33333333333c",
         "ccccccccccc3",
     ] {
@@ -952,4 +973,55 @@ fn refs_from_processes_and_instances_name_minors_patches_views_and_vp_homes() {
     );
     assert_eq!(incus_refs.tool("bun"), BTreeSet::from(["1.3".to_owned()]));
     assert_eq!(incus_refs.vp_home_ids, BTreeSet::from(["vp222".to_owned()]));
+}
+
+/// Runs `runtime-codex.sh` with a stub Codex release: it unpacks once, proves the version without writing into the
+/// release, and refuses an archive that holds another version.
+#[test]
+fn runtime_codex_unpacks_codex_and_proves_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let archive = |name: &str, version: &str| {
+        let src = dir.join(format!("{name}.src"));
+        // Codex writes into its home on start; the stub does too, so a release folder that gains files fails below.
+        write_exec(
+            &src.join("codex-x86_64-unknown-linux-musl"),
+            &format!("#!/bin/sh\nmkdir -p \"$CODEX_HOME/tmp\"\necho codex-cli {version}\n"),
+        );
+        let path = dir.join(name);
+        tar(&["-czf"], &path, &src, ".");
+        path
+    };
+    let good = archive("codex.tar.gz", "0.177.1");
+    let args = [root.to_str().unwrap(), "0.177.1", good.to_str().unwrap()];
+    let out = run_script(CODEX, &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
+    let entries: Vec<_> = fs::read_dir(root.join("codex/0.177.1"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        ["codex"],
+        "the release folder holds the binary alone"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_script(CODEX, &args).stdout).trim(),
+        "unchanged"
+    );
+
+    let wrong = archive("wrong.tar.gz", "0.176.0");
+    let out = run_script(
+        CODEX,
+        &[root.to_str().unwrap(), "0.177.2", wrong.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(!root.join("codex/0.177.2").exists());
+    assert!(!root.join("codex/.0.177.2.stage").exists());
 }

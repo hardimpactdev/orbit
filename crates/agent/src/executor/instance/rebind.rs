@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_model_files_writes_root_owned_0600_env_and_removes_legacy_regular_file() {
+    fn sync_model_files_writes_conn_and_codex_files_and_removes_legacy_env() {
         let fake = orbit_incus::fake::Fake::new();
         let local = orbit_incus::Local::at(&fake.socket());
         fake.insert(
@@ -402,21 +402,25 @@ mod tests {
         let files = orbit_ai_forwarder::model_files(Some(config));
         let env_body = files[0].1.as_ref().unwrap().as_bytes();
         let drop_in_body = files[1].1.as_ref().unwrap().as_bytes();
+        let codex_body = files[2].1.as_ref().unwrap().as_bytes();
 
-        let parents = [
+        let conn_parents: &[&str] = &[
             "%2Fetc",
             "%2Fetc%2Fsystemd",
             "%2Fetc%2Fsystemd%2Fsystem",
             "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d",
         ];
+        let codex_parents: &[&str] = &["%2Fetc", "%2Fetc%2Fcodex"];
         let env_path = "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2Fmodel.env";
         let drop_in_path =
             "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2F90-orbit-model.conf";
+        let codex_path = "%2Fetc%2Fcodex%2Fconfig.toml";
         let legacy_path = "%2Fhome%2Fagent%2F.orbit-model.env";
 
-        for (target, mode, body) in [
-            (env_path, "0600", env_body),
-            (drop_in_path, "0644", drop_in_body),
+        for (target, parents, mode, body) in [
+            (env_path, conn_parents, "0600", env_body),
+            (drop_in_path, conn_parents, "0644", drop_in_body),
+            (codex_path, codex_parents, "0644", codex_body),
         ] {
             // ensure_parents
             for p in parents {
@@ -424,7 +428,7 @@ mod tests {
             }
             // ensure_file: missing leaf + parent dir check
             ex("HEAD", target, &[], b"", missing);
-            ex("HEAD", parents[3], &[], b"", dir);
+            ex("HEAD", parents[parents.len() - 1], &[], b"", dir);
             // publish_file (stopped): leaf stat + put + readback
             ex("HEAD", target, &[], b"", missing);
             ex(

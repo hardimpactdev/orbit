@@ -64,6 +64,15 @@ packages:
       CONN_SERVER:
         url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz
         sha256: 9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08
+  # Codex CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/codex). Conn finds
+  # it on PATH. The static musl build runs on any distribution; its digest is the release asset's.
+  codex:
+    proofs: [agent-execution]
+    version: "0.177.1"
+    artifacts:
+      CODEX:
+        url: https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-x86_64-unknown-linux-musl.tar.gz
+        sha256: 0304e5c3ff83b47a2aa6ba64799b9c5fcbb94ade19c6129afa10b64900e154d5
   # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
   # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
   incus:
