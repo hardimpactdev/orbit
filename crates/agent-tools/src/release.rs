@@ -27,8 +27,8 @@ use super::apt::{Apt, Kind, valid_package};
 use super::{ToolError, ToolInput, process_targets, verify_processes, write_file};
 use crate::agent_install::runtime::sha256_file;
 use crate::check::Revert;
-use crate::tarball::executable;
-pub use crate::tarball::{ReleaseInput, download, unpack};
+use crate::tarball::{Symlinks, executable, unpack};
+pub use crate::tarball::{ReleaseInput, download};
 
 fn valid_version(version: &str) -> bool {
     (1..=64).contains(&version.len())
@@ -261,7 +261,7 @@ pub fn write<S: System>(
         .create(&folder)
         .map_err(|e| failed("version folder", e))?;
     let mut new_folder = Scratch(Some(folder.clone()));
-    let binary = unpack(release, &tarball, &folder)?;
+    let binary = unpack(release, &tarball, &folder, Symlinks::AllowInRoot)?;
     for (name, value) in [
         (".orbit-version", version),
         (".orbit-binary", release.source.as_str()),

@@ -368,7 +368,7 @@ impl Stage {
         let unpacked = self.0.join("unpacked");
         fs::create_dir(&unpacked)
             .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("unpack: {e}")))?;
-        tarball::unpack(release, &file, &unpacked)
+        tarball::unpack(release, &file, &unpacked, tarball::Symlinks::Reject)
     }
 }
 

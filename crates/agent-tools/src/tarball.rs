@@ -123,26 +123,41 @@ pub(crate) fn executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-/// Unpacks `tarball` into `folder` and returns `release.source` in it, which must be an executable file inside
-/// `folder`. Only regular files and directories with relative, `..`-free paths unpack, and the unpacked bytes stay
-/// under [`MAX_UNPACKED_BYTES`].
-pub fn unpack(release: &ReleaseInput, tarball: &Path, folder: &Path) -> Result<PathBuf, ToolError> {
+/// Which symlink entries a tarball may unpack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Symlinks {
+    /// No symlink unpacks (the agent Tool).
+    Reject,
+    /// A relative symlink unpacks when its target stays inside the unpacked folder (the `release` Tool Manager).
+    AllowInRoot,
+}
+
+/// Unpacks `tarball` into `folder` and returns `release.source` in it, which must be an executable file that resolves
+/// inside `folder`. Only regular files, directories and (as `symlinks` allows) in-folder relative symlinks unpack, all
+/// with relative, `..`-free paths, and the unpacked bytes stay under [`MAX_UNPACKED_BYTES`].
+pub fn unpack(
+    release: &ReleaseInput,
+    tarball: &Path,
+    folder: &Path,
+    symlinks: Symlinks,
+) -> Result<PathBuf, ToolError> {
     let mismatch = |what: String| ToolError::new("tool.release_layout_mismatch", what);
-    extract(tarball, folder, MAX_UNPACKED_BYTES)
+    extract(tarball, folder, MAX_UNPACKED_BYTES, symlinks)
         .map_err(|e| mismatch(format!("the tarball does not unpack: {e}")))?;
     let binary = folder.join(&release.source);
-    if !executable(&binary) {
-        return Err(mismatch(format!(
-            "the tarball has no executable {}",
-            release.source
-        )));
-    }
-    let inside = fs::canonicalize(&binary)
-        .and_then(|binary| Ok(binary.starts_with(fs::canonicalize(folder)?)))
-        .unwrap_or(false);
+    let resolved = fs::canonicalize(&binary)
+        .map_err(|_| mismatch(format!("the tarball has no executable {}", release.source)))?;
+    let inside = fs::canonicalize(folder)
+        .is_ok_and(|folder| resolved.starts_with(&folder) && resolved != folder);
     if !inside {
         return Err(mismatch(format!(
             "{} resolves outside the unpacked tarball",
+            release.source
+        )));
+    }
+    if !executable(&resolved) {
+        return Err(mismatch(format!(
+            "the tarball has no executable {}",
             release.source
         )));
     }
@@ -154,9 +169,58 @@ const MAX_UNPACKED_BYTES: u64 = 2 * MAX_TARBALL_BYTES;
 /// The most entries a tarball may hold.
 const MAX_ENTRIES: usize = 100_000;
 
-/// Unpacks the `.tar.gz` `tarball` into the empty folder `folder`: regular files (mode masked to 0755 at most) and
-/// directories only, every path relative and free of `..`, and at most `max_bytes` of file content in all.
-fn extract(tarball: &Path, folder: &Path, max_bytes: u64) -> io::Result<()> {
+/// The symlink target `target` of the link at `relative`, as a path relative to the folder, or `None` when it is not a
+/// safe in-folder target. A target is relative, may start with `..` parts (each must stay inside the folder) and then
+/// holds only plain names: a `..` after a name would resolve through whatever that name later becomes.
+fn safe_link_target(relative: &Path, target: &Path) -> Option<PathBuf> {
+    let mut resolved: Vec<_> = relative
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .collect();
+    let mut named = false;
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if !named => {
+                resolved.pop()?;
+            }
+            Component::Normal(_) => {
+                named = true;
+                resolved.push(component);
+            }
+            _ => return None,
+        }
+    }
+    (named && !resolved.is_empty()).then(|| resolved.iter().collect())
+}
+
+/// Refuses `relative` when it, or any folder on the way to it, is already a symlink in `folder`, so no entry is
+/// written through a link.
+fn refuse_through_symlink(folder: &Path, relative: &Path) -> io::Result<()> {
+    let mut walked = folder.to_path_buf();
+    for part in relative.components() {
+        walked.push(part);
+        match fs::symlink_metadata(&walked) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("entry {} passes through a symlink", relative.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks the `.tar.gz` `tarball` into the empty folder `folder`: regular files (mode masked to 0755 at most),
+/// directories and, when `symlinks` allows, relative symlinks that stay inside `folder`; every path relative and free
+/// of `..`, no entry written through a symlink, and at most `max_bytes` of file content in all. Hardlinks, devices
+/// and FIFOs never unpack.
+fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) -> io::Result<()> {
     let refuse = |what: String| Err(io::Error::new(io::ErrorKind::InvalidData, what));
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(tarball)?));
     let mut left = max_bytes;
@@ -175,8 +239,35 @@ fn extract(tarball: &Path, folder: &Path, max_bytes: u64) -> io::Result<()> {
             }
         }
         let kind = entry.header().entry_type();
+        if kind != tar::EntryType::XGlobalHeader {
+            refuse_through_symlink(folder, &relative)?;
+        }
         match kind {
             tar::EntryType::XGlobalHeader => continue,
+            tar::EntryType::Symlink if symlinks == Symlinks::AllowInRoot => {
+                if relative.as_os_str().is_empty() {
+                    return refuse(format!("entry {} has no name", path.display()));
+                }
+                let target = entry.link_name()?.map(std::borrow::Cow::into_owned);
+                let Some(target) = target else {
+                    return refuse(format!("symlink {} has no target", path.display()));
+                };
+                if safe_link_target(&relative, &target).is_none() {
+                    return refuse(format!(
+                        "symlink {} points to {}, outside the folder",
+                        path.display(),
+                        target.display()
+                    ));
+                }
+                let link = folder.join(&relative);
+                if let Some(parent) = link.parent() {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(parent)?;
+                }
+                std::os::unix::fs::symlink(&target, &link)?;
+            }
             tar::EntryType::Directory => {
                 if relative.as_os_str().is_empty() {
                     continue;
@@ -274,7 +365,13 @@ mod tests {
     fn unpacks_files_and_folders() {
         let dir = scratch();
         let tarball = archive(&dir, |b| file(b, "pkg/orbit-agent", b"agent"));
-        let binary = unpack(&release("pkg/orbit-agent"), &tarball, &dir.join("out")).unwrap();
+        let binary = unpack(
+            &release("pkg/orbit-agent"),
+            &tarball,
+            &dir.join("out"),
+            Symlinks::Reject,
+        )
+        .unwrap();
         assert_eq!(fs::read(&binary).unwrap(), b"agent");
         assert_eq!(
             fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
@@ -294,7 +391,13 @@ mod tests {
             b.append_link(&mut header, "orbit-agent", "/usr/bin/true")
                 .unwrap();
         });
-        let error = unpack(&release("orbit-agent"), &tarball, &dir.join("out")).unwrap_err();
+        let error = unpack(
+            &release("orbit-agent"),
+            &tarball,
+            &dir.join("out"),
+            Symlinks::Reject,
+        )
+        .unwrap_err();
         assert_eq!(error.code, "tool.release_layout_mismatch");
         assert!(error.detail.contains("Symlink"), "{}", error.detail);
         assert!(fs::symlink_metadata(dir.join("out/orbit-agent")).is_err());
@@ -311,7 +414,7 @@ mod tests {
             b.append_link(&mut header, "orbit-agent", "../../etc/passwd")
                 .unwrap();
         });
-        assert!(extract(&tarball, &dir.join("out"), 1 << 20).is_err());
+        assert!(extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::Reject).is_err());
 
         // A raw header lets a `..` path through the builder's own check.
         let tarball = archive(&dir, |b| {
@@ -323,7 +426,7 @@ mod tests {
             header.set_cksum();
             b.append(&header, &b"x"[..]).unwrap();
         });
-        let error = extract(&tarball, &dir.join("out"), 1 << 20).unwrap_err();
+        let error = extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::Reject).unwrap_err();
         assert!(error.to_string().contains("leaves the folder"), "{error}");
         assert!(!dir.join("escaped-ag").exists());
         fs::remove_dir_all(dir).unwrap();
@@ -336,12 +439,139 @@ mod tests {
             file(b, "a", &[0; 600]);
             file(b, "b", &[0; 600]);
         });
-        let error = extract(&tarball, &dir.join("out"), 1000).unwrap_err();
+        let error = extract(&tarball, &dir.join("out"), 1000, Symlinks::Reject).unwrap_err();
         assert!(
             error.to_string().contains("more than 1000 bytes"),
             "{error}"
         );
-        assert!(extract(&tarball, &dir.join("out"), 1200).is_ok());
+        assert!(extract(&tarball, &dir.join("out"), 1200, Symlinks::Reject).is_ok());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn link(builder: &mut tar::Builder<flate2::write::GzEncoder<fs::File>>, name: &str, to: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder.append_link(&mut header, name, to).unwrap();
+    }
+
+    #[test]
+    fn reject_mode_refuses_even_a_safe_internal_symlink() {
+        let dir = scratch();
+        let tarball = archive(&dir, |b| {
+            file(b, "lib/tool", b"tool");
+            link(b, "bin/tool", "../lib/tool");
+        });
+        let error = unpack(
+            &release("lib/tool"),
+            &tarball,
+            &dir.join("out"),
+            Symlinks::Reject,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "tool.release_layout_mismatch");
+        assert!(error.detail.contains("Symlink"), "{}", error.detail);
+        assert!(fs::symlink_metadata(dir.join("out/bin/tool")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allow_in_root_accepts_a_safe_internal_symlink() {
+        let dir = scratch();
+        let tarball = archive(&dir, |b| {
+            file(b, "lib/tool", b"tool");
+            link(b, "bin/tool", "../lib/tool");
+        });
+        let binary = unpack(
+            &release("bin/tool"),
+            &tarball,
+            &dir.join("out"),
+            Symlinks::AllowInRoot,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&binary).unwrap(), b"tool");
+        assert_eq!(
+            fs::read_link(dir.join("out/bin/tool")).unwrap(),
+            Path::new("../lib/tool")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allow_in_root_refuses_escaping_symlinks() {
+        for target in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "../../outside",
+            "lib/../../outside",
+            "lib/../tool",
+        ] {
+            let dir = scratch();
+            let tarball = archive(&dir, |b| link(b, "bin/tool", target));
+            let error =
+                extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).unwrap_err();
+            assert!(error.to_string().contains("symlink"), "{target}: {error}");
+            assert!(fs::symlink_metadata(dir.join("out/bin/tool")).is_err());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn allow_in_root_refuses_writing_through_a_symlinked_folder() {
+        let dir = scratch();
+        fs::create_dir_all(dir.join("out/real")).unwrap();
+        let tarball = archive(&dir, |b| {
+            link(b, "via", "real");
+            file(b, "via/evil", b"x");
+        });
+        let error =
+            extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).unwrap_err();
+        assert!(
+            error.to_string().contains("passes through a symlink"),
+            "{error}"
+        );
+        assert!(!dir.join("out/real/evil").exists());
+
+        let tarball = archive(&dir, |b| {
+            link(b, "dir", "real");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            b.append_data(&mut header, "dir/", std::io::empty())
+                .unwrap();
+        });
+        fs::remove_file(dir.join("out/via")).unwrap();
+        fs::remove_file(dir.join("out/dir")).ok();
+        assert!(extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allow_in_root_still_refuses_hardlinks_and_devices() {
+        for kind in [
+            tar::EntryType::Link,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+            tar::EntryType::Fifo,
+        ] {
+            let dir = scratch();
+            let tarball = archive(&dir, |b| {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                if kind == tar::EntryType::Link {
+                    b.append_link(&mut header, "x", "y").unwrap();
+                } else {
+                    b.append_data(&mut header, "x", std::io::empty()).unwrap();
+                }
+            });
+            assert!(
+                extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).is_err(),
+                "{kind:?}"
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
