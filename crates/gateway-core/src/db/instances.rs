@@ -524,6 +524,24 @@ pub async fn restricted_guest(id: i64) -> Result<bool> {
     )
 }
 
+/// Records the `VMPal` template a macOS Instance is cloned from.
+pub async fn set_vm_template(id: i64, template: &str) -> Result<()> {
+    sql("INSERT INTO instance_vm_templates (instance_id, template) VALUES (?1, ?2)")?
+        .bind(id)
+        .bind(template)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The `VMPal` template of a macOS Instance; none for a Linux Instance.
+pub async fn vm_template(id: i64) -> Result<Option<String>> {
+    sql("SELECT template FROM instance_vm_templates WHERE instance_id = ?1")?
+        .bind(id)
+        .scalar::<String>()
+        .await
+}
+
 pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE instances SET status = ?2, updated_at = ?3 WHERE id = ?1")?
         .bind(id)

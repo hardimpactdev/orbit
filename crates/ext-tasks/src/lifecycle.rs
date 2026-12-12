@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     SLUG, check,
     model::{AttentionReason, TaskStatus},
-    publish,
+    publish, runner,
     store::{self, Row},
     tasks, workflow,
 };
@@ -142,10 +142,15 @@ pub(crate) async fn start(
     start: Start,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
-    check_start(
-        &group(id).await?,
-        store::task_instance(id).await?.and_then(|i| i.instance_id),
-    )?;
+    let task = group(id).await?;
+    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
+    check_start(&task, instance)?;
+    // A task that already has its Instance no longer needs its runner node to take a new one.
+    if instance.is_none()
+        && let Some(runner) = runner::effective(&task).await?
+    {
+        runner::admit(&host, &runner).await?;
+    }
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         PROVISION,
@@ -363,8 +368,9 @@ enum Provisioned {
 
 async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let (project, binding) = tasks::transaction(async {
+    let (project, binding, runner) = tasks::transaction(async {
         let task = group(id).await?;
+        let runner = runner::effective(&task).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
         let binding = if let Some(binding) = binding {
@@ -383,7 +389,7 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task.project_id, binding))
+        Ok((task.project_id, binding, runner))
     })
     .await?;
     // A start without a policy keeps the one its waiting start stored.
@@ -409,11 +415,13 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
             "The provisioned task Instance is no longer active.",
         ));
     }
+    let name = binding.name;
     let cloned = host
         .instance_clone(RestrictedClone {
             project,
-            name: binding.name,
+            name: name.clone(),
             files: receipt_files(),
+            runner: runner.as_ref().map(runner::Runner::target),
         })
         .await;
     let (instance, operation) = match cloned {
@@ -437,7 +445,12 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
                 message: refusal.message,
             }));
         }
-        Err(refusal) => return Err(refusal),
+        Err(refusal) => {
+            if runner.is_some() {
+                release_refused(host, id, project, &name).await?;
+            }
+            return Err(refusal);
+        }
     };
     wait(host, operation).await?;
     let policy = match policy {
@@ -453,6 +466,22 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
     .await?;
     crate::relay::changed(host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
+/// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
+/// whose Instance an earlier attempt made stays for the retry or the cancel.
+async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> HostResult<()> {
+    if host.restricted_instance(project, name).await?.is_some() {
+        return Ok(());
+    }
+    tasks::transaction(async {
+        if store::release_reservation(id).await? {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// A start that went through clears an earlier resumed start's failure.

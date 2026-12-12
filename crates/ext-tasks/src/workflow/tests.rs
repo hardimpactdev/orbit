@@ -208,6 +208,7 @@ async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             deliverables: None,
             issue: None,
             pr_mode: None,
+            runner: None,
             ready_at: None,
         },
         Utc::now(),

@@ -68,6 +68,8 @@ pub(crate) struct Row {
     pub deliverables: Option<Vec<Deliverable>>,
     pub issue: Option<i64>,
     pub pr_mode: Option<String>,
+    /// The task's own macOS runner; none inherits its Project's.
+    pub runner: Option<crate::runner::Runner>,
     pub attention: Option<Attention>,
     pub ready_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
@@ -101,6 +103,7 @@ fn row(r: &SqlRow) -> Result<Row> {
             .transpose()?,
         issue: r.try_get(8)?,
         pr_mode: r.try_get(17)?,
+        runner: crate::runner::Runner::from_columns(r.try_get(18)?, r.try_get(19)?),
         attention,
         ready_at: opt_time(r, 12)?,
         started_at: opt_time(r, 13)?,
@@ -115,7 +118,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template \
              FROM tasks ",
             $tail
         ))
@@ -187,14 +190,15 @@ pub(crate) struct New<'a> {
     pub deliverables: Option<&'a [Deliverable]>,
     pub issue: Option<i64>,
     pub pr_mode: Option<crate::publish::Mode>,
+    pub runner: Option<&'a crate::runner::Runner>,
     pub ready_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
-             created_at, updated_at, pr_mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11) RETURNING id",
+             created_at, updated_at, pr_mode, runner_node, runner_template)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.parent.map(|(p, _)| p))
@@ -207,6 +211,8 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
     .bind(new.pr_mode.map(crate::publish::Mode::as_str))
+    .bind(new.runner.map(|r| r.node.as_str()))
+    .bind(new.runner.map(|r| r.vm_template.as_str()))
     .insert_returning_id()
     .await?;
     id.ok_or_else(|| laravel::Error::msg("the task insert returned no id").into())
@@ -215,7 +221,8 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 /// Writes the fields `task:update` changes.
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7, pr_mode = ?8
+        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7, pr_mode = ?8,
+            runner_node = ?9, runner_template = ?10
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -226,6 +233,8 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
     .bind(r.pr_mode.as_deref())
+    .bind(r.runner.as_ref().map(|r| r.node.as_str()))
+    .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .update()
     .await?;
     Ok(())
@@ -453,6 +462,18 @@ pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
         .statement()
         .await?;
     Ok(())
+}
+
+/// Gives back the name a start reserved when core refused the copy before any Instance existed, so the task is
+/// configurable again and no reservation outlives the refusal. Returns whether a reservation went.
+pub(crate) async fn release_reservation(task: i64) -> Result<bool> {
+    Ok(
+        sql("DELETE FROM task_instances WHERE task_id = ?1 AND instance_id IS NULL")?
+            .bind(task)
+            .update()
+            .await?
+            > 0,
+    )
 }
 
 /// Records that a start was requested, before it asks for its copy: a copy-admission signal that comes before the

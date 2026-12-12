@@ -3565,6 +3565,17 @@
                     "additionalProperties": false,
                     "description": "Requires the Tasks extension. Omitted members keep their current values. Use null to reset to the defaults."
                   },
+                  "task_runner": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/TaskRunner"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Requires the Tasks extension. The macOS runner the Project's tasks start on, checked when it is set (`422 validation.failed`: an unknown node, a node that is not macOS, or a template that is not a plain name). null clears it, so tasks clone the Project's default on a Linux node again."
+                  },
                   "mail": {
                     "$ref": "#/components/schemas/DevelopmentMail"
                   },
@@ -19206,6 +19217,17 @@
                     },
                     "maxItems": 50,
                     "description": "Subtasks of a new task. Use this field only when the task has no deliverables of its own."
+                  },
+                  "runner": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/TaskRunner"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). Omit or send null to use the Project's `task_runner`."
                   }
                 },
                 "additionalProperties": false,
@@ -19736,7 +19758,17 @@
             }
           },
           "422": {
-            "description": "Invalid task ID (`validation_failed`).",
+            "description": "Invalid task ID (`validation_failed`), or the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The task's macOS runner node is offline (`node.unavailable`; `details.node` names it). Nothing was reserved.",
             "content": {
               "application/json": {
                 "schema": {
@@ -20030,6 +20062,17 @@
                     "type": "integer",
                     "minimum": 1,
                     "description": "The new subtask position. Positions start at 1."
+                  },
+                  "runner": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/TaskRunner"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). null clears it so the Project's `task_runner` applies."
                   }
                 },
                 "additionalProperties": false,
@@ -23167,6 +23210,17 @@
           },
           "task_orchestration": {
             "$ref": "#/components/schemas/TaskOrchestration"
+          },
+          "task_runner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskRunner"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present on project:show and project:update while the Tasks extension is enabled: the Project's macOS runner, or null."
           },
           "mail": {
             "$ref": "#/components/schemas/DevelopmentMail"
@@ -28088,6 +28142,17 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "runner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskRunner"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
           }
         }
       },
@@ -28469,6 +28534,36 @@
             "format": "date-time"
           }
         }
+      },
+      "TaskRunner": {
+        "type": "object",
+        "required": [
+          "node",
+          "vm_template"
+        ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "description": "A macOS node, by name. It needs no app-dev role; it must exist and run macOS (`422 validation.failed` with `details.node` otherwise), and be online when a task starts (`503 node.unavailable`)."
+          },
+          "vm_template": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._][A-Za-z0-9._-]*$",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            },
+            "description": "The VMPal template on the node that each task Instance is cloned from copy-on-write. A name only, never a path, a command or a flag: it does not start with `-` (`422 validation.failed` otherwise)."
+          }
+        },
+        "additionalProperties": false,
+        "description": "A macOS runner target: the macOS node and VMPal template a task's Instance runs on, instead of a clone of the Project's Linux `default` on an app-dev node."
       }
     }
   }

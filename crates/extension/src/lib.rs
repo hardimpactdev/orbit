@@ -45,9 +45,10 @@ pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
     DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput, OperationStatus,
-    PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone, ReviewedPullRequest, RouteCreate,
-    RouteFacts, RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, Transactions,
+    HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts, OperationOutput,
+    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
+    ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
+    StartProcess, TaskPullRequest, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]

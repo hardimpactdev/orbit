@@ -23,6 +23,7 @@ mod pricing;
 mod publish;
 mod receipt;
 mod relay;
+mod runner;
 mod store;
 mod tasks;
 mod workflow;
@@ -143,6 +144,7 @@ impl Extension for Tasks {
             TaskOrchestration::NAME,
             check::SETTING,
             publish::PROJECT_SETTING,
+            runner::PROJECT_SETTING,
         ]
     }
 
@@ -158,6 +160,10 @@ impl Extension for Tasks {
                 (
                     check::SETTING.to_owned(),
                     json!(check::command(project).await?),
+                ),
+                (
+                    runner::PROJECT_SETTING.to_owned(),
+                    runner::view(runner::project(project).await?.as_ref()),
                 ),
             ]))
         })
@@ -178,6 +184,9 @@ impl Extension for Tasks {
             }
             if let Some(value) = changes.get(check::SETTING) {
                 check::set_command(project, value).await?;
+            }
+            if let Some(value) = changes.get(runner::PROJECT_SETTING) {
+                runner::set_project(project, value).await?;
             }
             Ok(())
         })
@@ -382,6 +391,7 @@ mod tests {
                 deliverables: None,
                 issue: None,
                 pr_mode: None,
+                runner: None,
                 ready_at: None,
             },
             Utc::now(),
