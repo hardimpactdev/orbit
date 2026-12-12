@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% command: instance:promote
+  %% kind: instance.promote
+  %% deviation: new in Orbit: makes a staged nested default the Project's default, or brings back the default a promotion replaced (the rollback); Gateway records only, no node action and no Operation
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>GW: instance:promote<br/>POST /api/v1/instances/{instance}/promote
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/promote` with no body
+  Note over GW: Check the Instance<br/>staged or replaced default · seed · branch · busy
+  %%> Requirements:
+  %%> - WireGuard peer identity and node access (`403`), and the Instance (`404 not_found`)
+  %%> - a development Instance that is the Project's staged default (`instance:create` with `stage: "default"`) or the default the Project's last promotion replaced (`409 instance.promote_unsupported`)
+  %%> - `active` with a seed: its create or deploy took the seed after its fleet phase proved its fleet (`409 instance.default_seed_in_flight`)
+  %%> - it follows the Project's default branch (`409 instance.promote_branch_mismatch`)
+  %%> - no other Instance is named `default-{id}`, the name the replaced default takes (`409 instance.promote_name_conflict`)
+  %%> - no lifecycle Operation runs on it or on the Project's current default, a deploy queued behind copies of its seed included (`409 operation.target_busy`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409
+  else promoted
+    GW->>D: Swap the default in one transaction<br/>instances · instance_nested · project_previous_defaults
+    %%> What it does:
+    %%> - renames the current default `default-{id}` and records it as the Project's previous default, with its seed, so its copies keep their source and a rollback promotes it again
+    %%> - renames the Instance `default` and clears its staged mark; new copies of the Project come from its seed, nested copies of a nested default
+    %%> - plain copies of the previous default stay plain and keep running; the previous default is not destroyed while they remain (`409 instance.default_has_copies`)
+    %%> - copies being created keep cloning, and holding the seed of, the default they were recorded with; a retried create of such a copy does the same, so a promotion never moves a seed hold
+    %%> - Routes stay with their Instances; automatic deployment stays with its Instance too, so it is enabled on the new default separately (`instance:auto-deploy:enable`)
+    %%> - Processes do not change: the staged default already runs the Project's development Processes as the default, and the replaced default keeps its own as a copy does
+    D-->>GW: Promoted Instance
+    %%> After it commits:
+    %%> - sends enabled extensions the typed signal that copy admission for the Project may have reopened, because the default whose seed gate held new copies (for example after a failed refresh) is no longer the default; the tasks extension rechecks its requested, waiting task starts through normal copy admission (a cancelled start, a start that already ended and other `todo` tasks are left alone)
+    GW-->>C: 200 OK<br/>the Instance · default · nested · previous_default
+  end

@@ -10,7 +10,7 @@ cases:
   - id: unknown-node-and-invalid-settings-refused
     batch: enrolled-nodes
     covers: [refused, not-found, validation]
-    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields.
+    summary: PATCH /api/v1/nodes/{node}/settings returns 404 for unknown nodes and 422 validation.failed for unknown or malformed setting fields (a nested_fleet that is not a boolean and a nested_fleet_source in the default project included).
     act:
       - api:
           method: PATCH
@@ -31,6 +31,16 @@ cases:
           method: PATCH
           path: nodes/app-dev/settings
           body: {release_pool_size: 536870912}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {nested_fleet: "yes"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {nested_fleet_source: "default/orbit-base"}
           expect: {status: 422, code: validation.failed, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}

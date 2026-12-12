@@ -363,7 +363,12 @@ async fn process_target(
     p: &Project,
     for_create: bool,
 ) -> Result<jobs::InstanceTarget, String> {
-    let role = if i.is_default() {
+    // A staged default runs its Processes as the default it will become.
+    let staged = crate::db::nested_fleets::instance(i.id)
+        .await
+        .map_err(|e| e.to_string())?
+        == Some(true);
+    let role = if i.is_default() || staged {
         jobs::InstanceRole::Default
     } else {
         jobs::InstanceRole::Copy
@@ -393,6 +398,43 @@ pub fn web(i: &Instance, p: &Project) -> Value {
         Value::Null,
         |root| json!({"root": root, "application": application(i, p)}),
     )
+}
+
+/// The fleet a nested Instance's create and deploy carry: its Project's; none for a plain Instance, whatever its Project
+/// says.
+pub(super) async fn nested_fleet(
+    i: &Instance,
+    p: &Project,
+) -> Result<Option<orbit_proto::nested_fleet::NestedFleet>, JobError> {
+    if crate::db::nested_fleets::instance(i.id)
+        .await
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(crate::db::nested_fleets::get(p.id).await.map_err(db_err)?)
+}
+
+/// Where a staged default comes from: its node's `nested_fleet_source` pair, as `{project, instance}`.
+async fn stage_source(node: &str) -> Result<Value, JobError> {
+    let n = crate::db::get_node(node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| {
+            JobError::coded(
+                "instance.host_unavailable",
+                format_args!("node {node} is gone"),
+            )
+        })?;
+    let source = n.settings.nested_fleet_source.as_deref().ok_or_else(|| {
+        JobError::coded(
+            "instance.nested_fleet_source_missing",
+            format_args!("node {node} names no nested_fleet_source to stage a default from"),
+        )
+    })?;
+    let (project, instance) = source.split_once('/').unwrap_or_default();
+    Ok(json!({"project": project, "instance": instance}))
 }
 
 /// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
@@ -456,7 +498,19 @@ async fn create_phases(
             let runtime = runtime_selection(&i).await?;
             crate::operations::ensure_runtimes(state, &i.node).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
+            let nested = nested_fleet(&i, &p).await?;
+            let candidate = crate::db::nested_fleets::instance(i.id)
+                .await
+                .map_err(db_err)?
+                == Some(true);
+            let adopt = if candidate {
+                Some(stage_source(&i.node).await?)
+            } else {
+                None
+            };
             let params = json!({
+                "nested": nested,
+                "adopt": adopt,
                 "instance_id": i.id,
                 "instance_name": i.name,
                 "repository_url": p.repository_url,
@@ -470,7 +524,8 @@ async fn create_phases(
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
                 "dev_env": {"domain": instance_domain(&i).await?},
-                "seed": i.is_default(),
+                // A staged default takes its seed as the default does.
+                "seed": i.is_default() || candidate,
                 "php_index": php_index_policy(&i, &p),
                 "seed_archive": seed_archive,
                 "agent_home_files": files,
@@ -918,6 +973,7 @@ async fn deploy_default(
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
                 "attachments": deploy_attachments(state, &i).await?,
+                "nested": nested_fleet(&i, &p).await?,
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
@@ -992,7 +1048,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             let teardown = crate::db::steps::teardown_steps(p.id)
                 .await
                 .map_err(db_err)?;
-            if !teardown.is_empty() && i.power == idb::power::ASLEEP {
+            let nested = crate::db::nested_fleets::instance(i.id)
+                .await
+                .map_err(db_err)?
+                .is_some();
+            // A nested Instance's container is stopped through its inner guests before its volume comes off, so a
+            // frozen one is woken first, as one with teardown steps is.
+            if (!teardown.is_empty() || nested) && i.power == idb::power::ASLEEP {
                 match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
                     Ok(()) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
@@ -1000,7 +1062,8 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     Err(e) => return Err(e),
                 }
             }
-            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown})
+            let fleet = nested_fleet(&i, &p).await?;
+            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested, "fleet": fleet})
         };
         let out = if let Some(worker_node) = i.worker_node.as_deref() {
             let mut web_out = send_step(

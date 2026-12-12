@@ -913,12 +913,17 @@ const C3: &str = "3333333333333333333333333333333333333333";
 
 /// The tasks extension on, an app-dev node, and Project `slug`'s active default with seed `C1`. Answers the default
 /// and its Project.
-async fn waiting_fixture(s: &TestState, slug: &str) -> (i64, i64) {
+///
+/// The Project and its tasks are numbered from `ids + 1` ([`ids_from`]): resume workers are keyed by task ID in the
+/// test process, so each resume test takes its own range and a parallel test's task never shares one of its IDs.
+async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
     for extension in ["ai-router", "tasks"] {
         let path = format!("/api/v1/extensions/{extension}/enable");
         let (status, body) = call(s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+    ids_from(ids, "project").await;
+    ids_from(ids, "task").await;
     let now = chrono::Utc::now();
     db::insert_node("dev", "10.44.0.5", &["app-dev".into()], now)
         .await
@@ -934,6 +939,7 @@ async fn waiting_fixture(s: &TestState, slug: &str) -> (i64, i64) {
         .unwrap()
         .unwrap()
         .project_id;
+    assert_eq!(project, ids + 1, "the resume test's own Project ID");
     (default, project)
 }
 
@@ -1063,7 +1069,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     use orbit_extension::OperationStatus;
 
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "refresh").await;
+    let (default, project) = waiting_fixture(&s, "refresh", 1000).await;
     let deploy = running_deploy(default).await;
     let (waiting, untouched, cancelled) = (
         todo_task(&s, project).await,
@@ -1153,7 +1159,7 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
     use laravel::http::client;
 
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "shop").await;
+    let (default, project) = waiting_fixture(&s, "shop", 2000).await;
     orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
         .await;
     let token = || {
@@ -1291,7 +1297,7 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn reversed_timing_and_a_signal_during_the_refusal_still_resume(app: Application) {
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "reverse").await;
+    let (default, project) = waiting_fixture(&s, "reverse", 3000).await;
     db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
         .await
         .unwrap();
@@ -2064,3 +2070,147 @@ mod conn_relay;
 
 #[path = "tasks_publish_tests.rs"]
 mod publish;
+
+/// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
+/// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested
+/// default's refresh failed, so a start waits; rolling back to the plain default it replaced resumes the start, which
+/// clones the reserved name from that default, while a todo task nobody started stays untouched.
+#[laravel::test(app = crate::app::testing)]
+async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Application) {
+    let s = state(&app).await;
+    let (plain, project) = waiting_fixture(&s, "swap", SWAP_IDS).await;
+    let now = chrono::Utc::now();
+    let staged = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: "dev".into(),
+            worker_node: None,
+            name: "swap-base".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .id;
+    db::instances::set_status(staged, "active", now)
+        .await
+        .unwrap();
+    db::instances::set_seed(staged, &format!("seed-{C2}"), C2, now)
+        .await
+        .unwrap();
+    db::nested_fleets::mark(staged, true).await.unwrap();
+    let (status, body) = promote_instance(&s, staged).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The node hosts nested copies, so the start reaches the seed gate: the new default's refresh failed.
+    let settings = orbit_proto::RoleSettings {
+        nested_fleet: Some(true),
+        ..orbit_proto::RoleSettings::default()
+    };
+    db::node_settings::set_settings("dev", &settings)
+        .await
+        .unwrap();
+    s.node_states.record(
+        orbit_proto::state::NodeState {
+            apt_auto_upgrades_disabled: None,
+            fleet_root_ca_sha256: None,
+            reboot_required: false,
+            wireguard_peer: None,
+            instance_power: Default::default(),
+            node: "dev".into(),
+            observed_at: chrono::Utc::now(),
+            tool_names: Default::default(),
+            roles: std::collections::BTreeMap::from([(
+                "app-dev".into(),
+                orbit_proto::state::RoleState {
+                    planned: "p".into(),
+                    applied: Some("p".into()),
+                    drift: vec![],
+                },
+            )]),
+            tools: Default::default(),
+            settings: "s".into(),
+            reserved: Default::default(),
+            role_settings: Some(settings.digest()),
+            pki: None,
+            runtimes: None,
+            bridge_address: None,
+            apt_repositories: Default::default(),
+            firewall: None,
+        },
+        chrono::Utc::now(),
+    );
+    deploy_ends(staged, &running_deploy(staged).await, C3, false).await;
+    let (waiting, untouched) = (todo_task(&s, project).await, todo_task(&s, project).await);
+    assert_eq!(waiting, SWAP_IDS + 1);
+    let result = start_task(&app, &s, &waiting, None).await;
+    assert_eq!(
+        result["waiting"]["code"], "instance.default_seed_in_flight",
+        "{result}"
+    );
+    task_settled(&app, &waiting).await;
+    still_waiting(&s, &waiting).await;
+    let name = reserved(&waiting).await.unwrap();
+    let before = provisions().await;
+
+    // The rollback: the plain default comes back, and its commit sends the signal.
+    let (status, body) = promote_instance(&s, plain).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    task_settled(&app, &waiting).await;
+    assert_eq!(provisions().await, before + 1, "the start resumed once");
+    resumed_into_failed_copy(&s, project, &waiting, &name).await;
+    let copy = db::instances::by_name(project, &name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        copy.source_instance_id,
+        Some(plain),
+        "cloned from the default it found"
+    );
+    let untouched = show(&s, &untouched).await;
+    assert_eq!(untouched["start_waiting"], Value::Null);
+    assert_eq!(reserved(&untouched["id"]).await, None);
+}
+
+async fn promote_instance(s: &TestState, id: i64) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::POST,
+        &format!("/api/v1/instances/{id}/promote"),
+        None,
+    )
+    .await
+}
+
+/// Where [`a_promotion_or_rollback_resumes_starts_its_old_default_held`] numbers its Project and tasks.
+const SWAP_IDS: i64 = 4000;
+
+/// Makes the next `table` row (`project` or `task`) take ID `base + 1`: SQLite gives an `INTEGER PRIMARY KEY` row the
+/// largest ID plus one, so a placeholder at `base` moves every later row past it. The placeholder Project is generic,
+/// and the placeholder task is a backlog task of it, so no start, resume or signal ever reads them.
+async fn ids_from(base: i64, table: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let statement = match table {
+        "project" => db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (?1, 'ids', 'ids-placeholder', 'IDS', 'generic', 'none', ?2, ?2)",
+        ),
+        _ => db::sql(
+            "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
+             VALUES (?1, ?1, 'ids', '', 'backlog', ?2, ?2)",
+        ),
+    };
+    statement
+        .unwrap()
+        .bind(base)
+        .bind(now)
+        .statement()
+        .await
+        .unwrap();
+}

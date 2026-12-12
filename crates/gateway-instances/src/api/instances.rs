@@ -16,6 +16,7 @@ mod mailpit;
 pub mod node_services;
 pub mod power;
 mod production;
+mod promote;
 mod rename;
 pub mod setup;
 pub use orbit_gateway_projects::api::projects::setup_steps;
@@ -79,6 +80,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     node_services::routes(route);
     power::routes(route);
     transfer::routes(route);
+    promote::routes(route);
     rename::routes(route);
     logs::routes(route);
 }
@@ -193,6 +195,7 @@ struct CreateBody {
     databases: Option<Value>,
     php_version: Option<Value>,
     bun_version: Option<Value>,
+    stage: Option<Value>,
 }
 
 struct Create {
@@ -207,6 +210,8 @@ struct Create {
     /// The Instance's PHP and Bun minor overrides; `None` takes the Project's.
     php_version: Option<String>,
     bun_version: Option<String>,
+    /// `stage: "default"`: a nested default staged beside the Project's default, which a promotion makes the default.
+    stage_default: bool,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -365,6 +370,29 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
     let bun_version = e
         .runtime_minor("bun_version", orbit_proto::runtimes::bun(), &b.bun_version)
         .flatten();
+    let stage_default = match &b.stage {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s == "default" => true,
+        Some(_) => {
+            e.add("stage", "must be \"default\" or null");
+            false
+        }
+    };
+    if stage_default {
+        for (field, given) in [
+            ("branch", branch.is_some()),
+            ("domain", domain.is_some()),
+            ("seed_archive", seed_archive.is_some()),
+            ("databases", !databases.is_empty()),
+        ] {
+            if given {
+                e.add(
+                    field,
+                    "a staged default follows the Project's default branch and takes no domain, seed archive or databases",
+                );
+            }
+        }
+    }
     e.finish()?;
     Ok(Create {
         project: project.expect("validated").to_owned(),
@@ -377,6 +405,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         databases,
         php_version,
         bun_version,
+        stage_default,
     })
 }
 
@@ -464,7 +493,8 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
             format!("Instance [{}] is being removed.", existing.name),
         ));
     }
-    let branch_matches = match (&c.branch, existing.name == DEFAULT) {
+    // A default and a staged default follow the Project's default branch.
+    let branch_matches = match (&c.branch, existing.name == DEFAULT || c.stage_default) {
         (Some(b), _) => existing.branch.as_deref() == Some(b.as_str()),
         (None, true) => {
             p.default_branch.is_none() || existing.branch.as_deref() == p.default_branch.as_deref()
@@ -486,6 +516,51 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
 }
 
 /// Checks that a copy's default exists, is active with a seed, is not deploying, and lives on `node`.
+/// The default a create copies: none for the default itself or a staged default ([`ready_default`] otherwise).
+async fn source_default(
+    p: &Project,
+    node: &str,
+    name: &str,
+    stage_default: bool,
+) -> ApiResult<Option<Instance>> {
+    if stage_default {
+        return Ok(None);
+    }
+    ready_default(p, node, name).await
+}
+
+/// A nested Instance's node: its settings name `nested_fleet`, and its newest fresh report shows them applied (the
+/// settings digest it reports is the Gateway's, and its app-dev role applied the steps those settings plan), so the
+/// node's nested project is there.
+fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
+    let unavailable = |why: &str| {
+        ApiError::conflict(
+            "instance.nested_fleet_unavailable",
+            format!(
+                "node {} does not host nested-fleet Instances: {why}",
+                node.name
+            ),
+        )
+    };
+    if !node.settings.hosts_nested_fleet() {
+        return Err(unavailable("its nested_fleet setting is off"));
+    }
+    let report = state
+        .node_states
+        .fresh(&node.name, Utc::now())
+        .ok_or_else(|| unavailable("it has no fresh state report"))?;
+    let app_dev = report.roles.get("app-dev");
+    let applied = report.role_settings.as_deref() == Some(node.settings.digest().as_str())
+        && app_dev.is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()));
+    if applied {
+        Ok(())
+    } else {
+        Err(unavailable(
+            "it has not applied its nested_fleet setting; run node:converge",
+        ))
+    }
+}
+
 async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<Instance>> {
     if name == DEFAULT {
         return Ok(None);
@@ -499,6 +574,28 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             ),
         )
     })?;
+    seed_ready(d, node).await.map(Some)
+}
+
+/// The Instance a retried create clones: the one its record names, whatever the Project's default is now (a promotion
+/// may have renamed it `default-<id>`), held to the same seed rules as [`ready_default`]. None for an Instance that
+/// clones nothing (a default, or a staged default).
+async fn retry_source(existing: &Instance, node: &str) -> ApiResult<Option<Instance>> {
+    let Some(src) = existing.source_instance_id else {
+        return Ok(None);
+    };
+    let d = idb::get(src).await?.ok_or_else(|| {
+        ApiError::conflict(
+            "instance.default_missing",
+            format!("the Instance {src} this copy clones is gone"),
+        )
+    })?;
+    seed_ready(d, node).await.map(Some)
+}
+
+/// `d`'s seed is there and settled, and `d` is on `node`, so a copy may clone it now (`instance.default_seed_in_flight`,
+/// `instance.default_elsewhere`).
+async fn seed_ready(d: Instance, node: &str) -> ApiResult<Instance> {
     let in_flight = |reason: &str, message: &str, more: Value| {
         let mut details =
             json!({"reason": reason, "instance_id": d.id, "seed_commit": d.seed_commit});
@@ -541,7 +638,7 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             format!("copies of the default run on its node {}", d.node),
         ));
     }
-    Ok(Some(d))
+    Ok(d)
 }
 
 /// A copy's `instance.create` holds its default's seed while it runs, so no deploy swaps the seed under it.
@@ -696,6 +793,7 @@ pub async fn clone_restricted(
         // A restricted clone runs its default's minors.
         php_version: seed.php_version,
         bun_version: seed.bun_version,
+        stage_default: false,
     };
     create_instance(state, request, Some(clone.files)).await
 }
@@ -753,6 +851,57 @@ async fn create_instance(
                 "only a Project's default comes from a seed archive",
             ));
         }
+        // Nested-ness belongs to the Instance: a staged default, or a copy of a nested default. Plain Instances stay plain.
+        if c.stage_default && name == DEFAULT {
+            return Err(ApiError::validation(
+                "name",
+                "a staged default keeps its own name until it is promoted",
+            ));
+        }
+        let existing = idb::by_name(p.id, &name).await?;
+        // A retry follows its record: its stage and nesting were fixed when it was made, whatever the default is now.
+        let nested = if let Some(e) = &existing {
+            let mark = db::nested_fleets::instance(e.id).await?;
+            if c.stage_default != (mark == Some(true)) {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "the Instance was made with another stage or nesting",
+                ));
+            }
+            mark.is_some()
+        } else if c.stage_default {
+            if db::nested_fleets::get(p.id).await?.is_none() {
+                return Err(ApiError::conflict(
+                    "project.nested_fleet_required",
+                    format!("project {} has no nested_fleet to stage a default with", p.slug),
+                ));
+            }
+            if let Some(other) = db::nested_fleets::candidate(p.id).await? {
+                return Err(ApiError::conflict(
+                    "instance.default_candidate_exists",
+                    format!("Instance {other} is already the Project's staged default; promote or destroy it first"),
+                ));
+            }
+            true
+        } else {
+            match idb::by_name(p.id, DEFAULT).await? {
+                Some(d) if name != DEFAULT => db::nested_fleets::instance(d.id).await?.is_some(),
+                _ => false,
+            }
+        };
+        // Only a create that starts work needs the node ready: a replay of a running or finished create does not.
+        if nested && existing.is_none() {
+            nested_ready(state, &node)?;
+        }
+        if c.stage_default && existing.is_none() && node.settings.nested_fleet_source.is_none() {
+            return Err(ApiError::conflict(
+                "instance.nested_fleet_source_missing",
+                format!(
+                    "node {} names no nested_fleet_source to stage a default from",
+                    node.name
+                ),
+            ));
+        }
         if c.domain.is_some() && !ops::serves_web(&p) {
             return Err(ApiError::validation(
                 "domain",
@@ -762,7 +911,7 @@ async fn create_instance(
                 ),
             ));
         }
-        if let Some(existing) = idb::by_name(p.id, &name).await? {
+        if let Some(existing) = existing {
             assert_retry(&existing, &p, &node.name, &c)?;
             if idb::restricted_guest(existing.id).await? != files.is_some() {
                 return Err(ApiError::conflict(
@@ -790,8 +939,11 @@ async fn create_instance(
                     {
                         return Ok(CreateOutcome::Replay(existing.id, op));
                     }
-                    let default = ready_default(&p, &node.name, &name).await?;
-                    hold_seed(&mut input, default.as_ref());
+                    if nested {
+                        nested_ready(state, &node)?;
+                    }
+                    let source = retry_source(&existing, &node.name).await?;
+                    hold_seed(&mut input, source.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -833,8 +985,11 @@ async fn create_instance(
                             format!("instance {} is busy", existing.id),
                         ));
                     }
-                    let default = ready_default(&p, &node.name, &name).await?;
-                    hold_seed(&mut input, default.as_ref());
+                    if nested {
+                        nested_ready(state, &node)?;
+                    }
+                    let source = retry_source(&existing, &node.name).await?;
+                    hold_seed(&mut input, source.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -854,7 +1009,7 @@ async fn create_instance(
                 }
             }
         }
-        let default = ready_default(&p, &node.name, &name).await?;
+        let default = source_default(&p, &node.name, &name, c.stage_default).await?;
         check_development_processes(p.id).await?;
         check_create_databases_reachable(&node.name, &c.databases).await?;
         let new = NewInstance {
@@ -863,7 +1018,7 @@ async fn create_instance(
             worker_node: None,
             // The default follows the Project's default branch (the origin's, when the Project names none); a copy
             // its own branch, named after it unless the create names one, as in Orbit.
-            branch: match (&c.branch, name == DEFAULT) {
+            branch: match (&c.branch, name == DEFAULT || c.stage_default) {
                 (Some(b), _) => Some(b.clone()),
                 (None, true) => p.default_branch.clone(),
                 (None, false) => Some(name.clone()),
@@ -882,6 +1037,9 @@ async fn create_instance(
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
+        if nested {
+            db::nested_fleets::mark(instance.id, c.stage_default).await?;
+        }
         if c.php_version.is_some() || c.bun_version.is_some() {
             idb::set_runtime(
                 instance.id,
@@ -993,8 +1151,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let mut items = Vec::with_capacity(rows.len());
     for i in rows {
         let p = project_of(&i).await?;
-        let conn = cdb::get(i.id).await?;
-        items.push(view(i, &p, conn));
+        items.push(full_view(i, &p).await?);
     }
     Ok(page(items, next))
 }
@@ -1006,8 +1163,20 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 async fn record(id: &str) -> ApiResult<Value> {
     let i = find(id).await?;
     let p = project_of(&i).await?;
+    full_view(i, &p).await
+}
+
+/// [`view`] with the Instance's Conn environment and its nested-fleet standing: whether it runs a nested fleet, is the
+/// Project's staged default, or is the default the Project's last promotion replaced.
+async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let conn = cdb::get(i.id).await?;
-    Ok(view(i, &p, conn))
+    let nested = db::nested_fleets::instance(i.id).await?;
+    let previous = db::nested_fleets::previous_default(p.id).await? == Some(i.id);
+    let mut out = view(i, p, conn);
+    out["nested"] = json!(nested.is_some());
+    out["staged_default"] = json!(nested == Some(true));
+    out["previous_default"] = json!(previous);
+    Ok(out)
 }
 
 // ---- destroy ----
@@ -1046,7 +1215,8 @@ pub async fn destroy_instance(state: &AppState, id: i64) -> ApiResult<Option<db:
                 format!("instance {} is {}", i.id, i.status),
             ));
         }
-        if i.is_default() && idb::copies(i.id).await? > 0 {
+        // Also a default a promotion replaced: its copies still start from its seed.
+        if !i.is_production() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
                 "instance.default_has_copies",
                 "destroy the Instances copied from this default first",

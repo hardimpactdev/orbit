@@ -22,6 +22,7 @@ pub mod firewall;
 pub mod github;
 pub mod idempotency;
 pub mod instances;
+pub mod nested_fleets;
 pub mod node_removal;
 pub mod node_services;
 pub mod node_settings;

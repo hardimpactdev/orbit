@@ -82,6 +82,21 @@ pub fn admitted(key: &str, value: &str) -> bool {
     crate::instance::admitted(key, value)
         || (key == "user.orbit.restricted_guest" && value == "true")
         || release_key(key, value)
+        || nesting_key(key, value)
+}
+
+/// The keys that let a nested-fleet Instance run its own Incus: nesting, the two system call interceptions nested
+/// containers need, and the size of its isolated ID map. Only [`config_ensure`] admits them, on an instance that exists: a create or a copy never sets them,
+/// and the node's project refuses them unless it allows nesting.
+fn nesting_key(key: &str, value: &str) -> bool {
+    match key {
+        "security.nesting"
+        | "security.syscalls.intercept.mknod"
+        | "security.syscalls.intercept.setxattr" => value == "true",
+        // An isolated map wide enough for the inner Incus to map its own guests.
+        "security.idmap.size" => crate::instance::count(value),
+        _ => false,
+    }
 }
 
 fn release_key(key: &str, value: &str) -> bool {
@@ -409,5 +424,27 @@ mod tests {
         ] {
             assert_eq!(admitted(key, value), ok, "{key}={value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::admitted;
+
+    /// Only a configuration change of an existing instance turns nesting on; a create or copy still refuses it.
+    #[test]
+    fn nesting_keys_are_admitted_on_config_only_and_only_as_true() {
+        for key in [
+            "security.nesting",
+            "security.syscalls.intercept.mknod",
+            "security.syscalls.intercept.setxattr",
+        ] {
+            assert!(admitted(key, "true"), "{key}");
+            assert!(!admitted(key, "false"), "{key}");
+            assert!(!crate::instance::admitted(key, "true"), "{key}");
+        }
+        assert!(admitted("security.idmap.size", "2000000"));
+        assert!(!admitted("security.idmap.size", "0"));
+        assert!(!admitted("security.privileged", "true"));
     }
 }

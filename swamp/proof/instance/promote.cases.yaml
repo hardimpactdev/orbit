@@ -1,0 +1,37 @@
+# Swamp proof cases for `instance:promote`: a staged nested default becomes the Project's default, or a replaced default
+# comes back.
+command: instance:promote
+chart: instance/promote
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-and-plain-instances-refused
+    batch: service-fleet
+    timeout: 900
+    covers: [refused, not-found, conflict]
+    summary: Promoting an unknown Instance returns 404 not_found; promoting a plain default or its copy returns 409 instance.promote_unsupported; nothing changes and no Operation starts.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: POST
+          path: instances/999999/promote
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/promote"
+          expect: {status: 409, code: instance.promote_unsupported, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.previous_default, equals: false}

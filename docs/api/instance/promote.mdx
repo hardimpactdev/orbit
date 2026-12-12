@@ -1,0 +1,33 @@
+---
+title: "instance:promote"
+sidebarTitle: "instance:promote"
+openapi: "/openapi.json POST /api/v1/instances/{instance}/promote"
+description: "Make a staged nested default the Project's default, or roll back."
+---
+
+Makes the Project's staged default its default, or brings back the default the last promotion replaced.
+
+```sh
+curl -X POST https://gateway.example/api/v1/instances/131/promote
+```
+
+## Behavior
+
+- The Instance must be the Project's staged default (made by [`instance:create`](/api/instance/create) with `stage: "default"`) or the default the Project's last promotion replaced (`409 instance.promote_unsupported`).
+- It must be `active` with a seed (`409 instance.default_seed_in_flight`), follow the Project's default branch (`409 instance.promote_branch_mismatch`), and neither it nor the current default may be busy (`409 operation.target_busy`).  A deploy of the current default queued behind copies counts as busy. Copies being created keep cloning, and holding the seed of, the default they were recorded with.
+- One transaction of Gateway records swaps the default. The current default is renamed `default-<id>` and kept as the previous default, with its seed. The Instance is renamed `default`. No node action runs and no Operation starts.
+- New copies of the Project come from the new default's seed. Copies of a nested default are nested; the previous default's plain copies stay plain and keep running.
+- The previous default is not destroyed while its copies remain (`409 instance.default_has_copies`). To roll back, promote it again.
+- If another Instance is already named `default-<id>`, the name the replaced default would take, the promotion is refused with `409 instance.promote_name_conflict` and nothing changes.
+- Routes stay with their Instances.
+- Once the swap commits, waiting task starts of the Project are checked again through normal copy admission, so a start held by the replaced default's seed (after a failed refresh, say) resumes from the new default. Cancelled starts and `todo` tasks that were never started are left alone.
+- **Automatic deployment does not move with the name.** Enable it on the new default with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable). The replaced default keeps its setting, but it is not deployed while it is not the default.
+- Processes do not change: the staged default already ran the Project's development Processes as the default runs them, and the replaced default keeps running its own, as any copy does.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/promote"></div>
+
+## Response
+
+`200 OK` with the promoted Instance. `default` is `true`, `staged_default` is `false`, and `nested` says whether it runs a nested fleet.

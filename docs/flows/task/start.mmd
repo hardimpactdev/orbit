@@ -42,7 +42,7 @@ sequenceDiagram
       opt copy admission may have reopened
         I-)G: Copy admission may have reopened<br/>Project · after the change commits
         %%> What it does:
-        %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed
+        %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
         %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
         %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
         G->>D: Waits for the task lock<br/>still todo · start still requested

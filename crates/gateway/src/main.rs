@@ -1,5 +1,7 @@
 //! The Orbit Gateway binary.
 
+// The MCP input schemas generated from `docs/openapi.json` are `json!` literals; `node:update`'s nests past the default.
+#![recursion_limit = "256"]
 #![cfg_attr(
     not(test),
     deny(

@@ -109,6 +109,19 @@ See [Production instances](/concepts/production-instances) for the full release 
 | [`instance:show`](/api/instance/show) | Inspect one Instance by ID, including its node, branch, container, address, Route URL, seed, release state, and status. |
 | [`instance:destroy`](/api/instance/destroy) | Withdraw the Instance's Routes and remove its container (or release containers and shared volume), Processes, and service attachments (`instance.destroy` Operation). |
 
+## Nested-fleet defaults
+
+A Project can run its development Instances with an inner Orbit fleet: an inner Gateway and the app nodes it manages, in an Incus that runs inside the Instance. Orbit's own Project uses this. It is opt in per Instance, so a Project's plain Instances never change.
+
+1. On the node, set `nested_fleet: true` and `nested_fleet_source` with [`node:update`](/api/node/update) (`settings`), then run [`node:converge`](/api/node/converge). The node gets a separate Incus project, `<prefix>-nested`, for nested Instances. The shared Instance project keeps its restrictions.
+2. Set the Project's `nested_fleet` with [`project:update`](/api/project/update): the inner Gateway's `api` address and its `nodes`.
+3. Stage a default with [`instance:create`](/api/instance/create) and `stage: "default"`. The staged default is created from the newest matched pair of `nested_fleet_source`: a `base-*` snapshot that both the container and its inner volume hold. Before its seed, the create brings the inner fleet onto the commit and proves it: the inner Gateway runs the commit's build, every node runs the Gateway's agent, one full inner converge follows any change, and every node reports `healthy`. Its seed is a pair: one `seed-<commit>` snapshot of the container and one of its inner volume.
+4. Make it the default with [`instance:promote`](/api/instance/promote). The previous default stays, with its plain copies, as `default-<id>`. Promote it again to roll back. Automatic deployment does not move with the name: enable it on the new default with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable).
+
+The fleet steps run the canonical fan-out tooling the source pair carries: `/usr/local/sbin/orbit-runtime-refresh` and `/usr/local/sbin/fanout-fleet`. A pair made by older tooling fails the fleet check. The source pair must be kept refreshed by that tooling, which also runs the host-side runtime steps. A runtime whose Gateway does not come up with its database and NATS fails the check instead of being seeded. Each step and the whole phase have a bounded budget, and the Gateway waits for a nested create or deploy that much longer.
+
+Copies of a nested default get their own inner volume and run the same fleet check. Deploys check the fleet before each seed retake. A failure keeps the previous pair. A nested Instance does not transfer.
+
 ## Instance setup steps
 
 A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing dependencies, compiling assets, or initializing application state.

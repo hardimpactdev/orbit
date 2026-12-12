@@ -120,6 +120,23 @@ pub struct RoleSettings {
     /// [`DEFAULT_VARNISH_IGNORE_COOKIES`]; `Some([])` passes on every `Cookie` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub varnish_ignore_cookies: Option<Vec<String>>,
+    /// Whether the node's development Instance project admits nested-fleet Instances: containers that run their own
+    /// Incus (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`). Off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_fleet: Option<bool>,
+    /// The matched pair a nested default is staged from on this node, `<project>/<instance>` in its Incus (such as
+    /// `orbit-instances-nested/orbit-base`, which the fan-out tooling keeps). Without it a nested default starts from the
+    /// Instance image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_fleet_source: Option<String>,
+}
+
+impl RoleSettings {
+    /// Whether the node hosts nested-fleet Instances.
+    #[must_use]
+    pub fn hosts_nested_fleet(&self) -> bool {
+        self.nested_fleet == Some(true)
+    }
 }
 
 /// A validation error naming the offending field and why it was refused.
@@ -231,6 +248,15 @@ impl RoleSettings {
             return Err(err(
                 "zfs_arc_max",
                 format!("must be at least {MIN_ZFS_ARC_MAX_BYTES} bytes (64 MiB)"),
+            ));
+        }
+        if let Some(source) = &self.nested_fleet_source
+            && !crate::nested_fleet::valid_source(source)
+        {
+            return Err(err(
+                "nested_fleet_source",
+                "must be <project>/<instance> in the node's Incus, not in the default project"
+                    .to_owned(),
             ));
         }
         if let Some(size) = self.release_pool_size

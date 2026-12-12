@@ -685,7 +685,7 @@ fn container(ctx: &Context, instance_id: u64, production: bool) -> Result<Held, 
         (live.project.clone(), live.name.clone(), Some(live))
     } else {
         (
-            instance::project(&ctx.roles),
+            instance::project_of(&ctx.roles, instance_id)?,
             instance::container_name(instance_id),
             None,
         )
@@ -859,7 +859,10 @@ pub fn logs_call(ctx: &Context, call: &ScheduleLogs) -> Result<ScheduleLogsReply
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| ScheduleError::TargetUnavailable {}.to_string())?
         } else {
-            (instance::project(&ctx.roles), instance::container_name(id))
+            (
+                instance::project_of(&ctx.roles, id)?,
+                instance::container_name(id),
+            )
         };
         running_target(ctx, project, name)
             .map_err(|error| error.to_string())?

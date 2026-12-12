@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use super::incus;
 use super::incus::{exec_private, push_file};
 use super::release;
-use super::{Context, container_name, in_workspace, parse, project};
+use super::{Context, container_name, in_workspace, parse, project_of};
 use crate::executor::roles::{Settings, access};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
@@ -128,7 +128,7 @@ fn target(
 ) -> Result<Option<(String, String, Option<release::Live>)>, orbit_proto::ActionError> {
     match p.flavor.as_deref() {
         None => Ok(Some((
-            project(&ctx.roles),
+            project_of(&ctx.roles, p.instance_id)?,
             container_name(p.instance_id),
             None,
         ))),
@@ -275,7 +275,7 @@ pub(super) fn apply(
     application: &str,
     a: &Attachments,
 ) -> Result<Value, String> {
-    let project = project(s);
+    let project = project_of(s, instance_id)?;
     let reached = converge(s, instance_id, &project, name, &a.access)?;
     let (changed, report) = edit_env(&project, name, application, &a.environment, &[])?;
     let mut environment = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -296,7 +296,7 @@ pub(super) fn withdraw(
     application: &str,
     a: &Attachments,
 ) -> Result<(), String> {
-    let project = project(s);
+    let project = project_of(s, instance_id)?;
     edit_env(&project, name, application, &[], &a.written())?;
     converge(s, instance_id, &project, name, &Access::default()).map(drop)
 }

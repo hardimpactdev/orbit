@@ -1,6 +1,7 @@
 //! `instance.create` and `instance.deploy`: the params, their checks, and the Instance's real container as the
 //! [`Machine`] the phases run on.
 
+use orbit_proto::nested_fleet::NestedFleet;
 use orbit_proto::{ActionError, instance::AgentHomeFile};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,11 +15,11 @@ use super::phases::{self, Machine, Relation, Step, StepFailure, Workspace};
 use super::render::{self, Names, Web};
 use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prepare_seed};
 use super::{
-    AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
-    checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
-    in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, own_machine_id, parse, project,
-    project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
-    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
+    AGENT_UID, CopyFrom, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent,
+    bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
+    git_at, git_error, in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, nested,
+    own_machine_id, parse, project_mailer, pull_file, push_file, remote_head, snapshot,
+    start_container, step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -97,6 +98,13 @@ struct CreateParams {
     /// The PHP and Bun minors the Instance runs with; none runs the default PHP minor and no Bun.
     #[serde(default)]
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Project's fleet: the Instance gets its own inner volume and nesting keys, and its seed is a pair.
+    #[serde(default)]
+    nested: Option<NestedFleet>,
+    /// A nested default staged from the node's matched pair (its newest `base-*` snapshot of both halves) in place of
+    /// the Instance image.
+    #[serde(default)]
+    adopt: Option<nested::Source>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -153,6 +161,15 @@ struct DeployParams {
     /// The PHP and Bun minors the Instance runs with from this deploy on; none keeps what the container records.
     #[serde(default)]
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Project's fleet: the deploy checks it before the seed and retakes the seed as a pair.
+    #[serde(default)]
+    nested: Option<NestedFleet>,
+}
+
+fn check_nested(fleet: &NestedFleet) -> Result<(), ActionError> {
+    fleet
+        .validate()
+        .map_err(|e| ActionError::coded("params.nested", format_args!("{e}")))
 }
 
 fn check_url(url: &str) -> Result<(), ActionError> {
@@ -256,6 +273,24 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if let Some(a) = &p.seed_archive {
         a.check()?;
     }
+    if let Some(fleet) = &p.nested {
+        if p.seed_archive.is_some() {
+            return Err(ActionError::coded(
+                "params.nested",
+                "a seed archive carries no inner volume",
+            ));
+        }
+        check_nested(fleet)?;
+    }
+    if let Some(adopt) = &p.adopt {
+        if p.nested.is_none() || !p.seed || p.source.is_some() || p.seed_archive.is_some() {
+            return Err(ActionError::coded(
+                "params.adopt",
+                "only a nested default that takes the seed is staged from a source pair",
+            ));
+        }
+        adopt.check()?;
+    }
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
@@ -266,7 +301,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if let Some(a) = &p.attachments {
         a.check()?;
     }
-    let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
+    let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url)?;
     m.token = p.source_token;
     m.conn = Some(p.conn);
     m.branch = p.branch;
@@ -280,6 +315,12 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
     m.runtime = Some(p.runtime.unwrap_or_else(instances::default_selection));
+    // A nested-fleet Instance lives in the node's nested project, which admits its nesting keys.
+    if p.nested.is_some() {
+        m.project = super::nested_project(&ctx.roles);
+    }
+    m.nested = p.nested;
+    m.adopt = p.adopt;
     let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
@@ -322,9 +363,13 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if let Some(a) = &p.attachments {
         a.check()?;
     }
-    let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
+    if let Some(fleet) = &p.nested {
+        check_nested(fleet)?;
+    }
+    let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url)?;
     m.token = p.source_token;
     m.deploy_origin = p.origin;
+    m.nested = p.nested;
     m.branch = Some(p.branch.clone());
     m.application = p.application;
     m.web = p.web;
@@ -368,7 +413,7 @@ pub fn setup(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         return Err("params.application must be inside the workspace".into());
     }
     check_steps(&mut p.steps)?;
-    let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new());
+    let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new())?;
     m.application = p.application;
     if !incus::exists(&m.project, &m.name)? {
         return Err(ActionError::coded(
@@ -390,7 +435,7 @@ struct SourceParams {
 /// a production candidate (Orbit's "Check candidate source"). Answers `{branch, commit, dirty}`.
 pub fn source_read(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: SourceParams = parse(params)?;
-    let mut m = Container::new(ctx, p.instance_id, String::new(), String::new());
+    let mut m = Container::new(ctx, p.instance_id, String::new(), String::new())?;
     if !incus::exists(&m.project, &m.name)? {
         return Err(ActionError::coded(
             "instance.candidate_unavailable",
@@ -444,6 +489,12 @@ struct Container<'a> {
     prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
     /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Instance's fleet ([`super::nested`]).
+    nested: Option<NestedFleet>,
+    /// The inner guests the seed take stopped, which start again with the units.
+    stopped_guests: Vec<String>,
+    /// A staged nested default's source pair ([`nested::Source`]).
+    adopt: Option<nested::Source>,
 }
 
 impl Drop for Container<'_> {
@@ -455,12 +506,18 @@ impl Drop for Container<'_> {
 }
 
 impl<'a> Container<'a> {
-    fn new(ctx: &'a Context, id: u64, instance_name: String, url: String) -> Self {
-        Self {
+    /// The Instance's container, in the project it is in ([`super::project_of`]); a create names its own.
+    fn new(
+        ctx: &'a Context,
+        id: u64,
+        instance_name: String,
+        url: String,
+    ) -> Result<Self, ActionError> {
+        Ok(Self {
             ctx,
             id,
             instance_name,
-            project: project(&ctx.roles),
+            project: super::project_of(&ctx.roles, id)?,
             name: container_name(id),
             mirror: mirror(&ctx.roles, id),
             url,
@@ -483,7 +540,49 @@ impl<'a> Container<'a> {
             step_records_pruned: false,
             prefetched: None,
             runtime: None,
+            nested: None,
+            stopped_guests: Vec::new(),
+            adopt: None,
+        })
+    }
+
+    /// Starts `units` again and waits until they are active.
+    fn start_units_again(&self, units: &[String]) -> Result<(), ActionError> {
+        if units.is_empty() {
+            return Ok(());
         }
+        let mut start = vec!["systemctl", "start", "--"];
+        start.extend(units.iter().map(String::as_str));
+        exec(&self.project, &self.name, 120, &start)?;
+        // Review note on Orbit's chart: a unit that fails only on the start after the seed is caught here.
+        Ok(wait_active(&self.project, &self.name, units)?)
+    }
+
+    /// The Instance's inner volume, for a nested-fleet Instance.
+    fn inner(&self) -> Option<nested::Inner> {
+        self.nested.as_ref().map(|_| nested::Inner {
+            project: self.project.clone(),
+            pool: instances::pool(&self.ctx.roles, FLAVOR),
+            id: self.id,
+        })
+    }
+
+    /// Before a nested container's first start (or any start while it is stopped): a default's empty inner volume, the
+    /// volume attached and the nesting keys. A copy's volume came with [`Machine::make_container`].
+    fn prepare_nested(&self) -> Result<(), ActionError> {
+        let (Some(fleet), Some(inner)) = (&self.nested, self.inner()) else {
+            return Ok(());
+        };
+        let stopped =
+            incus::instance(&self.project, &self.name)?.is_some_and(|c| c.status != "Running");
+        if !stopped {
+            return Ok(());
+        }
+        // A copy's and a staged default's volume came with the container; a default from the image gets an empty one.
+        if self.source.is_none() && self.adopt.is_none() {
+            inner.ensure_empty(fleet)?;
+        }
+        inner.configure(&self.name, fleet)
     }
 
     fn worktree_state(&self) -> Result<WorktreeState, ActionError> {
@@ -793,14 +892,54 @@ impl Machine for Container<'_> {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
             }
-            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, None)?,
-            (Some(src), _) => copy_seed(
-                &self.ctx.roles,
-                self.id,
-                &self.name,
-                &container_name(src.instance_id),
-                &src.snapshot,
-            )?,
+            (None, None) => match (&self.adopt, self.inner()) {
+                (Some(src), Some(inner)) => {
+                    let pair = src.newest_pair()?;
+                    // The inner half first: the container's copy names the Instance's own volume.
+                    inner.copy_from_source(src, &pair)?;
+                    copy_seed(
+                        &self.ctx.roles,
+                        &self.project,
+                        self.id,
+                        &self.name,
+                        &CopyFrom {
+                            project: &src.project,
+                            instance: &src.instance,
+                            snapshot: &pair.snapshot,
+                        },
+                        Some(&inner.pool),
+                    )?;
+                    "adopt"
+                }
+                // A nested Instance is a staged default (adopted) or a copy; the nested project has no Instance image.
+                (None, Some(_)) => {
+                    return Err(ActionError::coded(
+                        "instance.nested_source_unpaired",
+                        "a nested Instance is adopted from its node's nested_fleet_source or copied from its default",
+                    ));
+                }
+                _ => create_from_image(&self.ctx.roles, FLAVOR, &self.name, None)?,
+            },
+            (Some(src), _) => {
+                // The inner half first: the container's copy names the copy's own volume.
+                let inner = self.inner();
+                if let Some(inner) = &inner {
+                    inner.copy_from(src.instance_id, &src.snapshot)?;
+                }
+                copy_seed(
+                    &self.ctx.roles,
+                    &self.project,
+                    self.id,
+                    &self.name,
+                    &CopyFrom {
+                        project: &self.project,
+                        instance: &container_name(src.instance_id),
+                        snapshot: &src.snapshot,
+                    },
+                    inner.as_ref().map(|i| i.pool.as_str()),
+                )?;
+                "seed"
+            }
         };
         // A copy carries its default's minors; every container records its own before its first start.
         if let Some(selection) = &self.runtime {
@@ -816,7 +955,13 @@ impl Machine for Container<'_> {
     }
 
     fn start_container(&mut self) -> Result<(), ActionError> {
-        let unshift = self.source.as_ref().map(|s| container_name(s.instance_id));
+        self.prepare_nested()?;
+        // A copy's files and a staged default's still carry their source's ID map.
+        let unshift = match (&self.source, &self.adopt) {
+            (Some(s), _) => Some((self.project.clone(), container_name(s.instance_id))),
+            (None, Some(a)) => Some((a.project.clone(), a.instance.clone())),
+            (None, None) => None,
+        };
         if unshift.is_some() || self.seed_archive.is_some() {
             let present = incus::instance(&self.project, &self.name)?
                 .ok_or_else(|| format!("container {} not found", self.name))?;
@@ -862,7 +1007,11 @@ impl Machine for Container<'_> {
             } else if stopped {
                 super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
             }
-            start_container(&self.project, &self.name, unshift.as_deref())?;
+            start_container(
+                &self.project,
+                &self.name,
+                unshift.as_ref().map(|(p, i)| (p.as_str(), i.as_str())),
+            )?;
             if let Some(files) = &self.agent_home_files {
                 // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
                 super::bootstrap::install(&self.project, &self.name, files)?;
@@ -938,7 +1087,7 @@ impl Machine for Container<'_> {
             None => remote_head(&self.url, self.token.as_deref())?,
         };
         // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
-        let fresh = self.source.is_none() && self.seed_archive.is_none();
+        let fresh = self.source.is_none() && self.seed_archive.is_none() && self.adopt.is_none();
         let fetched = match self.prefetched.take() {
             Some(handle) => handle
                 .join()
@@ -1452,9 +1601,34 @@ fi
     }
 
     fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
-        Ok(incus::instance(&self.project, &self.name)?
+        let container = incus::instance(&self.project, &self.name)?
             .ok_or_else(|| format!("container {} not found", self.name))?
-            .snapshots)
+            .snapshots;
+        let Some(inner) = self.inner() else {
+            return Ok(container);
+        };
+        // What a run cut off between a pair's two halves left is put right first, so the rules see whole pairs only.
+        let volume = inner.snapshots()?;
+        let repair = nested::reconcile(&container, &volume);
+        if repair == nested::Repair::default() {
+            return Ok(nested::paired(container, &volume));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        for (from, to) in &repair.complete {
+            orbit_incus::Local::default()
+                .snapshot_rename(&self.project, &self.name, from, to, deadline)
+                .map_err(incus::incus_error)?;
+        }
+        for name in &repair.drop_container {
+            snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+        }
+        for name in &repair.drop_volume {
+            inner.snapshot_delete(name)?;
+        }
+        let container = incus::instance(&self.project, &self.name)?
+            .ok_or_else(|| format!("container {} not found", self.name))?
+            .snapshots;
+        Ok(nested::paired(container, &inner.snapshots()?))
     }
 
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
@@ -1483,18 +1657,48 @@ fi
             stop.extend(units.iter().map(String::as_str));
             exec(&self.project, &self.name, 120, &stop)?;
         }
+        // A nested seed pair is taken with the inner guests stopped, so the inner Incus's records and its volume agree.
+        if let Some(fleet) = &self.nested {
+            let mut inside = super::fleet::Container {
+                project: &self.project,
+                name: &self.name,
+            };
+            match super::fleet::stop(&mut inside, fleet) {
+                Ok(guests) => self.stopped_guests = guests,
+                Err(e) => {
+                    // No take follows: the units start again before the failure is answered.
+                    return Err(match self.resume_units(&units) {
+                        Ok(()) => e,
+                        Err(r) => ActionError::coded(
+                            e.code(),
+                            format_args!("{e} Starting the units again failed too: {r}"),
+                        ),
+                    });
+                }
+            }
+        }
         Ok(units)
     }
 
     fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError> {
-        if units.is_empty() {
-            return Ok(());
+        // The inner guests and the units both start again; a failure of one never keeps the other stopped.
+        let guests = std::mem::take(&mut self.stopped_guests);
+        let fleet = super::fleet::start(
+            &mut super::fleet::Container {
+                project: &self.project,
+                name: &self.name,
+            },
+            &guests,
+        );
+        let units = self.start_units_again(units);
+        match (fleet, units) {
+            (Ok(()), units) => units,
+            (Err(f), Ok(())) => Err(f),
+            (Err(f), Err(u)) => Err(ActionError::coded(
+                f.code(),
+                format_args!("{f} Starting the units again failed too: {u}"),
+            )),
         }
-        let mut start = vec!["systemctl", "start", "--"];
-        start.extend(units.iter().map(String::as_str));
-        exec(&self.project, &self.name, 120, &start)?;
-        // Review note on Orbit's chart: a unit that fails only on the start after the seed is caught here.
-        Ok(wait_active(&self.project, &self.name, units)?)
     }
 
     fn write_manifest(&mut self, commit: &str) -> Result<(), ActionError> {
@@ -1519,6 +1723,11 @@ fi
     }
 
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
+        // A nested seed's inner half goes first; a container half an earlier run left under this name goes with it.
+        if let Some(inner) = self.inner() {
+            snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+            inner.snapshot_create(name)?;
+        }
         // A seed must never let a copy reuse its default Instance's model credential.
         let env = orbit_ai_forwarder::MODEL_ENV;
         let client = orbit_incus::Local::default();
@@ -1551,6 +1760,12 @@ fi
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
+        // Both halves of an old `to` go before either half moves, so `to` is never a pair of an old and a new half; the
+        // inner half then moves first. A run cut off in between leaves no whole pair under either name, and is retaken.
+        if let Some(inner) = self.inner() {
+            snapshot(&self.project, &self.name, to, orbit_incus::State::Absent)?;
+            inner.snapshot_rename(from, to)?;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         Ok(orbit_incus::Local::default()
             .snapshot_rename(&self.project, &self.name, from, to, deadline)
@@ -1558,7 +1773,28 @@ fi
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
-        Ok(snapshot(&self.project, &self.name, name, orbit_incus::State::Absent).map(drop)?)
+        snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+        if let Some(inner) = self.inner() {
+            inner.snapshot_delete(name)?;
+        }
+        Ok(())
+    }
+
+    fn nested(&self) -> bool {
+        self.nested.is_some()
+    }
+
+    fn check_fleet(&mut self, commit: &str) -> Result<Value, ActionError> {
+        let fleet = self.nested.as_ref().ok_or("not a nested-fleet Instance")?;
+        super::fleet::converge(
+            &mut super::fleet::Container {
+                project: &self.project,
+                name: &self.name,
+            },
+            fleet,
+            commit,
+            &super::fleet::marker(&self.ctx.roles.prefix),
+        )
     }
 }
 

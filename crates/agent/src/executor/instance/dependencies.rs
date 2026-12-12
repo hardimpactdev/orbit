@@ -9,7 +9,7 @@ use orbit_proto::{
     rpc::DependencyScan,
 };
 
-use super::{Context, WORKSPACE, container_name, project, release};
+use super::{Context, WORKSPACE, container_name, project_of, release};
 
 pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<Inventory, String> {
     let (project, name) = if call.production {
@@ -17,7 +17,10 @@ pub(in crate::executor) fn scan(ctx: &Context, call: DependencyScan) -> Result<I
             .map_err(|error| error.to_string())?
             .ok_or("instance.workspace_unavailable: the Instance has no live release")?
     } else {
-        (project(&ctx.roles), container_name(call.instance_id))
+        (
+            project_of(&ctx.roles, call.instance_id)?,
+            container_name(call.instance_id),
+        )
     };
     let client = Local::default();
     let deadline = Instant::now() + Duration::from_secs(8);

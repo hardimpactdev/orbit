@@ -80,7 +80,7 @@ fn in_container(
     ctx: &Context,
     instance_id: u64,
 ) -> Result<Node<Container, Container>, ActionError> {
-    let project = instance::project(&ctx.roles);
+    let project = instance::project_of(&ctx.roles, instance_id)?;
     let name = instance::container_name(instance_id);
     let found = incus::instance(&project, &name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
@@ -276,7 +276,7 @@ fn selection_at(ctx: &Context, at: Where) -> Result<instances::Runtime, ActionEr
     Ok(match at {
         Where::Node => instances::Runtime::Legacy,
         Where::Instance(id) => instance::runtime(
-            &instance::project(&ctx.roles),
+            &instance::project_of(&ctx.roles, id)?,
             &instance::container_name(id),
         )?,
         Where::Release(id) => {

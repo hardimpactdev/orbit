@@ -102,6 +102,26 @@ pub fn project(s: &Settings, flavor: Flavor) -> String {
     }
 }
 
+/// Whether the node's settings name `nested_fleet`.
+pub fn hosts_nested(s: &Settings) -> bool {
+    // The persisted Gateway settings, as [`project`] reads them: an action's settings may not carry them loaded.
+    let read;
+    let rs = match &s.role_settings {
+        Some(rs) => Some(rs),
+        None => {
+            read = s.effective().role_settings;
+            read.as_ref()
+        }
+    };
+    rs.is_some_and(orbit_proto::RoleSettings::hosts_nested_fleet)
+}
+
+/// The Incus project of the node's nested-fleet Instances: `<prefix>-nested`, its own name so it never meets the
+/// fan-out tooling's `<prefix>-instances-nested` or the shared Instance project.
+pub fn nested_project(s: &Settings) -> String {
+    format!("{}-nested", s.prefix)
+}
+
 /// The Incus storage pool the flavor's containers and their snapshots live on. For development
 /// Instances, honors `instance_pool`, else `instance_project`, else `<prefix>-instances`.
 pub fn pool(s: &Settings, flavor: Flavor) -> String {
@@ -787,6 +807,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         guard_acl: access::guard_acl(s),
         allowed_bridge_ports: access::bridge_ports(s, flavor),
         isolated: flavor == Flavor::Development,
+        nested_project: (flavor == Flavor::Development && hosts_nested(s))
+            .then(|| nested_project(s)),
         address_problems: s.address_problems(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
@@ -1382,6 +1404,9 @@ pub struct Host {
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
     pub isolated: bool,
+    /// The node's nested project for nested-fleet Instances (the node's `nested_fleet` setting, development only), made
+    /// beside [`Host::project`] with its own default profile; none on a node that hosts no nested fleet.
+    pub nested_project: Option<String>,
     /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
     /// the drift check names each, and converge retries it.
     pub address_problems: String,
@@ -1415,6 +1440,21 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect()
+}
+
+/// The node's nested project ([`nested_project`]): Orbit's Instance restrictions, plus what a container that runs its
+/// own Incus needs (nesting, the system call interceptions, and the low-level limits such as `limits.memory.swap`). Only
+/// nested-fleet Instances live there; the shared Instance project stays as [`project_config`] makes it.
+pub fn nested_project_config(host: &Host) -> BTreeMap<String, String> {
+    let mut config = project_config(host);
+    for key in [
+        "restricted.containers.nesting",
+        "restricted.containers.interception",
+        "restricted.containers.lowlevel",
+    ] {
+        config.insert(key.to_owned(), "allow".to_owned());
+    }
+    config
 }
 
 /// Builds the [`VolumeRequest`] for the shared package cache custom volume.
@@ -1852,10 +1892,22 @@ pub fn converge_zfs_arc(
 /// with them, each running container whose NIC reserves no address is pinned
 /// ([`pin_running_addresses`]). Answers whether anything changed and each container left unpinned, as a problem that
 /// names it.
+/// The shared project keeps its own restrictions: an `instance_project` named like the nested project would get the
+/// nested project's allowances, so the node refuses to host nested fleets with it, before it changes anything.
+fn nested_project_apart(host: &Host) -> Result<(), String> {
+    match &host.nested_project {
+        Some(nested) if *nested == host.project => Err(format!(
+            "instance_project {nested} is the nested project's name; choose another instance_project or turn nested_fleet off"
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn converge(
     host: &Host,
     dev_addresses: Option<&BTreeMap<String, String>>,
 ) -> Result<(bool, Vec<String>), String> {
+    nested_project_apart(host)?;
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = in_container();
     let mut changes = 0;
@@ -1966,10 +2018,36 @@ pub fn converge(
     std::fs::create_dir_all(&reports).map_err(|e| format!("create {reports}: {e}"))?;
     changes +=
         orbit_incus::profile_ensure(&profile(host, Some(&proxy), dev_pkg_cache)).map_err(incus)?;
-    let (existing, problems) =
+    // The nested project beside it: its own restrictions and the same default profile, without the shared package cache
+    // volume, which lives in the shared project.
+    if let Some(nested) = &host.nested_project {
+        changes += orbit_incus::project_ensure(&ProjectRequest {
+            name: nested.clone(),
+            timeout_ms: 60_000,
+            config: nested_project_config(host),
+            ..ProjectRequest::default()
+        })
+        .map_err(incus)?;
+        let mut nested_host = host.clone();
+        nested_host.project.clone_from(nested);
+        changes += orbit_incus::profile_ensure(&profile(&nested_host, Some(&proxy), false))
+            .map_err(incus)?;
+    }
+    let (existing, mut problems) =
         converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses)?;
     if existing {
         changes += 1;
+    }
+    // Nested Instances get the same container convergence in their own project (without the shared package cache).
+    if let Some(nested) = &host.nested_project {
+        let mut nested_host = host.clone();
+        nested_host.project.clone_from(nested);
+        let (existing, more) =
+            converge_existing_instances(&nested_host, &proxy, false, dev_addresses)?;
+        if existing {
+            changes += 1;
+        }
+        problems.extend(more);
     }
     Ok((changes > 0, problems))
 }
@@ -4228,6 +4306,71 @@ exit 0
         );
         assert_eq!(config["features.networks"], "false");
         assert_eq!(config["restricted.backups"], "allow");
+        assert!(!config.contains_key("restricted.containers.nesting"));
+    }
+
+    /// An action's settings carry no Gateway settings loaded; the node still hosts nested fleets when its persisted
+    /// settings name `nested_fleet`, so a nested Instance's Processes and files are found in the nested project.
+    #[test]
+    fn hosts_nested_reads_the_persisted_settings() {
+        let mut base = settings("orbit");
+        base.state = std::env::temp_dir()
+            .join(format!("orbit-nested-settings-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        assert!(base.role_settings.is_none());
+        assert!(!hosts_nested(&base));
+        base.save_role_settings(&orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        })
+        .unwrap();
+        assert!(
+            base.role_settings.is_none(),
+            "nothing loaded into the action's settings"
+        );
+        assert!(hosts_nested(&base));
+        std::fs::remove_dir_all(&base.state).unwrap();
+    }
+
+    /// A node whose settings name `nested_fleet` gets a separate nested project; the shared Instance project and the
+    /// release project never admit nesting.
+    #[test]
+    fn only_a_nested_fleet_node_gets_a_nested_project_and_the_shared_one_stays_restricted() {
+        let mut s = settings("orbit");
+        s.role_settings = Some(orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        });
+        let host = |s: &Settings, flavor| {
+            let Some(Step::InstanceHost(host)) = install(s, flavor)
+                .into_iter()
+                .find(|st| matches!(st, Step::InstanceHost(_)))
+            else {
+                panic!("no host step")
+            };
+            host
+        };
+        let dev = host(&s, Flavor::Development);
+        assert_eq!(dev.nested_project.as_deref(), Some("orbit-nested"));
+        // A shared project configured with the nested project's name is refused, never given its allowances.
+        let mut clash = dev.clone();
+        clash.project = "orbit-nested".into();
+        let err = nested_project_apart(&clash).unwrap_err();
+        nested_project_apart(&dev).unwrap();
+        assert!(err.contains("nested project's name"), "{err}");
+        assert!(!project_config(&dev).contains_key("restricted.containers.nesting"));
+        let nested = nested_project_config(&dev);
+        assert_eq!(nested["restricted.containers.nesting"], "allow");
+        assert_eq!(nested["restricted.containers.lowlevel"], "allow");
+        assert_eq!(nested["restricted.containers.privilege"], "isolated");
+        assert_eq!(nested["restricted"], "true");
+        assert!(host(&s, Flavor::Production).nested_project.is_none());
+        assert!(
+            host(&settings("orbit"), Flavor::Development)
+                .nested_project
+                .is_none()
+        );
     }
 
     #[test]
@@ -4251,6 +4394,7 @@ exit 0
             guard_acl: "orbit-instances".into(),
             allowed_bridge_ports: [1025, 3128].into(),
             isolated: true,
+            nested_project: None,
             address_problems: s.address_problems(),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), true);
@@ -4330,6 +4474,7 @@ exit 0
         }
         let releases = Host {
             isolated: false,
+            nested_project: None,
             ..host.clone()
         };
         // Production release default profile NEVER mounts the shared cache or exports its env vars,

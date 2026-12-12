@@ -240,6 +240,7 @@
               "api/instance/sleep",
               "api/instance/wake",
               "api/instance/transfer",
+              "api/instance/promote",
               "api/instance/rename",
               "api/instance/logs",
               "api/instance/setup",

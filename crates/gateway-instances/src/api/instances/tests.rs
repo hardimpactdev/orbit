@@ -2083,6 +2083,232 @@ async fn a_create_retry_reads_the_default_s_desired_state_again(app: Application
     );
 }
 
+/// The report a node sends once it applied `settings` (its app-dev role applied what they plan).
+fn applied_report(
+    node: &str,
+    settings: &orbit_proto::RoleSettings,
+    applied: bool,
+) -> orbit_proto::state::NodeState {
+    orbit_proto::state::NodeState {
+        apt_auto_upgrades_disabled: None,
+        fleet_root_ca_sha256: None,
+        reboot_required: false,
+        wireguard_peer: None,
+        instance_power: Default::default(),
+        node: node.into(),
+        observed_at: Utc::now(),
+        tool_names: Default::default(),
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "with-nested".into(),
+                applied: Some(if applied { "with-nested" } else { "before" }.into()),
+                drift: vec![],
+            },
+        )]),
+        tools: Default::default(),
+        settings: "s".into(),
+        reserved: Default::default(),
+        role_settings: Some(settings.digest()),
+        pki: None,
+        runtimes: None,
+        bridge_address: None,
+        apt_repositories: Default::default(),
+        firewall: None,
+    }
+}
+
+/// A staged nested default needs the Project's fleet, a node that applied `nested_fleet` and names a source pair, and its
+/// own name; it never takes a branch, domain, archive or databases. A Project's plain copies stay plain.
+#[laravel::test(app = crate::app::testing)]
+async fn a_staged_default_needs_a_fleet_and_a_node_that_applied_nesting(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "orbit", "laravel-app").await;
+    let stage =
+        json!({"project": "orbit", "node": "dev", "name": "orbit-base", "stage": "default"});
+    let (status, body) = create(&s, stage.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "project.nested_fleet_required");
+
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/projects/orbit",
+        Some(json!({"nested_fleet": {"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    for bad in [
+        json!({"project": "orbit", "node": "dev", "name": "default", "stage": "default"}),
+        json!({"project": "orbit", "node": "dev", "name": "x", "stage": "copy"}),
+        json!({"project": "orbit", "node": "dev", "name": "x", "stage": "default", "branch": "main"}),
+    ] {
+        let (status, body) = create(&s, bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+    }
+    let (_, body) = create(&s, stage.clone()).await;
+    assert_eq!(
+        code(&body),
+        "instance.nested_fleet_unavailable",
+        "setting off"
+    );
+
+    let settings = orbit_proto::RoleSettings {
+        nested_fleet: Some(true),
+        nested_fleet_source: Some("orbit-instances-nested/orbit-base".into()),
+        ..orbit_proto::RoleSettings::default()
+    };
+    db::node_settings::set_settings("dev", &settings)
+        .await
+        .unwrap();
+    let (_, body) = create(&s, stage.clone()).await;
+    assert_eq!(
+        code(&body),
+        "instance.nested_fleet_unavailable",
+        "no report yet"
+    );
+    s.node_states
+        .record(applied_report("dev", &settings, false), Utc::now());
+    let (_, body) = create(&s, stage.clone()).await;
+    assert_eq!(
+        code(&body),
+        "instance.nested_fleet_unavailable",
+        "not applied"
+    );
+    s.node_states
+        .record(applied_report("dev", &settings, true), Utc::now());
+    let (status, body) = create(&s, stage.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    assert_eq!(db::nested_fleets::instance(id).await.unwrap(), Some(true));
+    // Staging clones no default, so it holds no seed.
+    assert!(
+        body["data"]["input"]["seed_instance_id"].is_null(),
+        "{body}"
+    );
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().branch.as_deref(),
+        Some("main")
+    );
+    let (status, body) = create(
+        &s,
+        json!({"project": "orbit", "node": "dev", "name": "other-base", "stage": "default"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_candidate_exists");
+}
+
+/// An active, seeded development Instance of Project `slug` on node `dev`, a copy of `source` when given.
+async fn seeded(slug: &str, name: &str, source: Option<i64>) -> i64 {
+    let p = crate::db::projects::get_project(slug)
+        .await
+        .unwrap()
+        .unwrap();
+    let i = idb::insert(
+        &idb::NewInstance {
+            project_id: p.id,
+            node: "dev".into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: source,
+            environment: serde_json::Map::new(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_status(i.id, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    idb::set_seed(i.id, "seed-c1", "c1", Utc::now())
+        .await
+        .unwrap();
+    i.id
+}
+
+/// Promotion swaps names in one step and keeps the replaced default, with its plain copies, for the rollback; only a
+/// staged default or that replaced default is promoted, and a replaced default with copies is not destroyed.
+#[laravel::test(app = crate::app::testing)]
+async fn a_staged_default_is_promoted_and_the_previous_one_rolls_back(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "orbit", "laravel-app").await;
+    let plain = seeded("orbit", "default", None).await;
+    let copy = seeded("orbit", "feature", Some(plain)).await;
+    let staged = seeded("orbit", "orbit-base", None).await;
+    db::nested_fleets::mark(staged, true).await.unwrap();
+
+    let (status, body) = promote(&s, copy).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.promote_unsupported");
+
+    // The name the replaced default would take is another Instance's: refused, nothing renamed.
+    let squatter = seeded("orbit", &format!("default-{plain}"), Some(plain)).await;
+    let (status, body) = promote(&s, staged).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.promote_name_conflict");
+    assert_eq!(idb::get(plain).await.unwrap().unwrap().name, "default");
+    idb::delete(squatter).await.unwrap();
+
+    let (status, body) = promote(&s, staged).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["name"], "default");
+    assert_eq!(body["data"]["default"], true);
+    assert_eq!(body["data"]["staged_default"], false);
+    assert_eq!(body["data"]["nested"], true);
+    let old = idb::get(plain).await.unwrap().unwrap();
+    assert_eq!(old.name, format!("default-{plain}"));
+    assert_eq!(
+        idb::get(copy).await.unwrap().unwrap().source_instance_id,
+        Some(plain)
+    );
+    assert_eq!(
+        db::nested_fleets::instance(plain).await.unwrap(),
+        None,
+        "the old default stays plain"
+    );
+
+    // A retried create of `default` replays the promoted default as it is, without asking the node to be ready.
+    let (status, body) = create(
+        &s,
+        json!({"project": "orbit", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["data"]["input"]["instance_id"], staged);
+    assert_eq!(body["data"]["status"], "succeeded");
+    assert!(body["data"]["input"]["seed_instance_id"].is_null());
+
+    // Its plain copy still starts from it: the replaced default stays until the copy goes.
+    let (status, body) = call(&s, Method::DELETE, &format!("{I}/{plain}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_has_copies");
+
+    // The rollback.
+    let (status, body) = promote(&s, plain).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["name"], "default");
+    assert_eq!(
+        idb::get(staged).await.unwrap().unwrap().name,
+        format!("default-{staged}")
+    );
+    assert_eq!(
+        db::nested_fleets::previous_default(idb::get(plain).await.unwrap().unwrap().project_id)
+            .await
+            .unwrap(),
+        Some(staged)
+    );
+}
+
+async fn promote(s: &TestState, id: i64) -> (StatusCode, Value) {
+    call(s, Method::POST, &format!("{I}/{id}/promote"), None).await
+}
+
 // ---- the default's seed and its copies ----
 
 const SEED_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2510,4 +2736,58 @@ async fn a_finished_copy_wakes_its_defaults_automatic_deployment(_app: Applicati
     finish(&op).await;
     let woken = WOKEN.lock().unwrap().clone();
     assert!(woken.contains(&41) && woken.contains(&902), "{woken:?}");
+}
+
+/// A promotion never moves a copy's seed hold or bypasses the default's protection: while copies hold the default's seed
+/// and a manual deploy waits behind them, neither the default nor the staged default is promoted past it; once
+/// promoted, a retried create of a copy recorded before still clones and holds the replaced default (now
+/// `default-<id>`), stays plain, and leaves the new default's seed free.
+#[laravel::test(app = crate::app::testing)]
+async fn a_promotion_keeps_each_copys_recorded_source_and_hold(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let p = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let staged = seeded("shop", "shop-base", None).await;
+    assert_eq!(p.default_branch.as_deref(), Some("main"));
+    db::nested_fleets::mark(staged, true).await.unwrap();
+    let copy = seeded("shop", "feature", Some(id)).await;
+    idb::set_status(copy, status::FAILED, Utc::now())
+        .await
+        .unwrap();
+
+    let holding = running_copy(id, 901).await;
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["waits_for_seed"], true);
+    let queued = op_id(&body);
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().name, "default");
+
+    finish(&holding).await;
+    crate::operations::auto_deploy::start_seed_waiting_deploy(&s, id)
+        .await
+        .unwrap();
+    settle(&s, &json!({"id": queued.to_string()})).await;
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature", "branch": "main"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["seed_instance_id"], id);
+    assert_eq!(
+        idb::get(copy).await.unwrap().unwrap().source_instance_id,
+        Some(id)
+    );
+    assert_eq!(db::nested_fleets::instance(copy).await.unwrap(), None);
+    assert!(crate::operations::instances::seed_held(&s, id));
+    assert!(!crate::operations::instances::seed_held(&s, staged));
 }

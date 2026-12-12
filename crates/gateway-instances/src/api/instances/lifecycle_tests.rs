@@ -198,6 +198,25 @@ async fn a_default_with_copies_does_not_transfer(app: Application) {
     assert_eq!(code(&res), "instance.default_has_copies");
 }
 
+/// An export carries the container only, so a nested-fleet Instance, whose fleet lives on its inner volume, stays.
+#[laravel::test(app = crate::app::testing)]
+async fn a_nested_fleet_instance_does_not_transfer(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let d = idb::get(id).await.unwrap().unwrap();
+    db::nested_fleets::mark(d.id, false).await.unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.nested_fleet_transfer_unsupported");
+}
+
 fn transfer_agent_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|kind, _params| match kind {
@@ -1364,4 +1383,48 @@ async fn transfer_rollback_releases_destination_conn_port_even_when_source_resto
         db::conn::held_ports(id).await.unwrap().is_empty(),
         "destination conn_port_reservations must be released once destination is destroyed"
     );
+}
+
+/// A nested Instance's destroy names it nested and carries its Project's fleet, so the agent stops the inner guests and
+/// the container before the inner volume comes off; a plain Instance's carries neither.
+#[laravel::test(app = sleeping_lifecycle_app)]
+async fn a_nested_destroy_carries_the_fleet_for_a_cold_detach(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let fleet: orbit_proto::nested_fleet::NestedFleet = serde_json::from_value(
+        json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev", "app-prod"]}),
+    )
+    .unwrap();
+    for nested in [true, false] {
+        let slug = if nested { "nest" } else { "flat" };
+        let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
+        let i = idb::get(id).await.unwrap().unwrap();
+        if nested {
+            db::nested_fleets::set(i.project_id, Some(&fleet))
+                .await
+                .unwrap();
+            db::nested_fleets::mark(id, false).await.unwrap();
+        }
+        let before = agent.runs().len();
+        let (status, res) =
+            call(&s, Method::DELETE, &format!("/api/v1/instances/{id}"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let runs = agent.runs();
+        let sent = runs[before..]
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_DESTROY)
+            .expect("destroy order");
+        assert_eq!(sent.params["nested"], nested, "{slug}");
+        if nested {
+            assert_eq!(sent.params["fleet"], serde_json::to_value(&fleet).unwrap());
+        } else {
+            assert!(sent.params["fleet"].is_null(), "{}", sent.params);
+        }
+    }
 }

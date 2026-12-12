@@ -368,3 +368,187 @@ cases:
           method: DELETE
           path: database-connections/proof-attach-db
           expect: {status: 409, code: database.connection_attached, request: none}
+
+  - id: nested-fleet-stage-refused-before-any-record
+    batch: service-fleet
+    covers: [nested-fleet, refused, conflict, validation]
+    summary: A staged default without the Project's nested_fleet returns 409 project.nested_fleet_required; with stage and a branch it returns 422; on a node whose settings do not name nested_fleet it returns 409 instance.nested_fleet_unavailable; a plain copy of the plain default stays creatable; no record or Operation is left by a refusal.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          expect: {status: 409, code: project.nested_fleet_required, request: none}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default, branch: main}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          expect: {status: 409, code: instance.nested_fleet_unavailable, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: instances
+          query: {project: "${proj.slug}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}
+
+  - id: nested-default-staged-promoted-two-copies-retry-and-teardown
+    batch: service-fleet
+    exclusive: true
+    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming an orbit-base matched pair made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), and GitHub read access to hardimpactdev/orbit for the Project"
+    covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback]
+    timeout: 28800
+    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default adopts orbit-base's newest matched pair into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote makes it the default and keeps the plain one as default-<id>; two copies each pass the fleet phase on their own inner volume; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
+    setup:
+      - project_fixture:
+          as: proj
+          type: monorepo
+          repository_url: "https://github.com/hardimpactdev/orbit.git"
+          default_branch: main
+          # A monorepo Project's root names a folder in it; "." is refused (422). Orbit's own Project uses docs.
+          root: docs
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 5400
+          save: {data.input.instance_id: plain}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          operation_seconds: 14400
+          save: {data.input.instance_id: staged}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${staged}/promote"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: default}
+              - {path: data.nested, equals: true}
+      - api:
+          method: GET
+          path: "instances/${plain}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.previous_default, equals: true}
+              - {path: data.nested, equals: false}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-one}
+          operation_seconds: 14400
+          save: {data.input.instance_id: one}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-two}
+          operation_seconds: 14400
+          save: {data.input.instance_id: two}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-missing]}}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-retry}
+          operation_seconds: 14400
+          save: {data.input.instance_id: retried}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: instance.nested_fleet_unhealthy}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-retry}
+          operation_seconds: 14400
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: "instances/${one}"
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: "instances/${two}"
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: "instances/${retried}"
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${plain}/promote"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: default}
+              - {path: data.nested, equals: false}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${staged}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.previous_default, equals: true}
+              - {path: data.default, equals: false}

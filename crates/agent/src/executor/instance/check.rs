@@ -13,7 +13,9 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{AGENT_UID, Context, WORKSPACE, container_name, git_at, in_workspace, parse, project};
+use super::{
+    AGENT_UID, Context, WORKSPACE, container_name, git_at, in_workspace, parse, project_of,
+};
 use crate::executor::cancellation;
 
 const OUTPUT_BYTES: usize = 16 * 1024;
@@ -51,7 +53,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         ));
     }
     cancellation::checkpoint()?;
-    let project = project(&ctx.roles);
+    let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     if let Some(round) = &order.merge_round {
         use orbit_git::{Answer, HistoryInput, HistoryQuery, NodeSystem, history_read};
