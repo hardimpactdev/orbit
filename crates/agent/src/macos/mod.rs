@@ -331,7 +331,9 @@ async fn serve(
     ))?);
     let seal_public = seal.public();
 
+    let (connection_tx, connection) = watch::channel((0_u64, false));
     let flag = nats_connected.clone();
+    let connection_ev = connection_tx.clone();
     let sync_ev = Arc::clone(&sync);
     let refresh_ev = refresh_tx.clone();
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
@@ -343,10 +345,12 @@ async fn serve(
             let f = flag.clone();
             let s = Arc::clone(&sync_ev);
             let r = refresh_ev.clone();
+            let c = connection_ev.clone();
             async move {
                 match ev {
                     async_nats::Event::Connected => {
                         f.store(true, Ordering::Relaxed);
+                        orbit_agent::conn_relay::set_connected(&c, true);
                         s.notify_ui();
                         let _ = r.send(RefreshRequest::PolicyAndObserve(
                             host::ScanMode::WithOutdated,
@@ -354,6 +358,7 @@ async fn serve(
                     }
                     async_nats::Event::Disconnected | async_nats::Event::Closed => {
                         f.store(false, Ordering::Relaxed);
+                        orbit_agent::conn_relay::set_connected(&c, false);
                         s.notify_ui();
                     }
                     _ => {}
@@ -368,10 +373,9 @@ async fn serve(
             return Ok(());
         }
     };
-    nats_connected.store(
-        client.connection_state() == async_nats::connection::State::Connected,
-        Ordering::Relaxed,
-    );
+    let connected_now = client.connection_state() == async_nats::connection::State::Connected;
+    nats_connected.store(connected_now, Ordering::Relaxed);
+    orbit_agent::conn_relay::set_connected(&connection_tx, connected_now);
     if let Ok(mut slot) = nats_handle.write() {
         *slot = Some(ipc::NatsHandle {
             client: client.clone(),
@@ -472,12 +476,32 @@ async fn serve(
         }
     });
 
+    // Conn sessions, turns and observations of the task clones, all through this host: the Gateway never connects to a guest.
+    let relay = Arc::new(nats::conn_relay(&ctx).context("build the Conn relay")?);
+    let _conn_events = AbortOnDrop(tokio::spawn({
+        let relay = Arc::clone(&relay);
+        let client = client.clone();
+        let prefix = subject_prefix.clone();
+        let node = node.clone();
+        async move {
+            loop {
+                if let Err(err) = Arc::clone(&relay)
+                    .follow(client.clone(), &prefix, &node, connection.clone())
+                    .await
+                {
+                    tracing::warn!(%err, "Conn relay stopped; retrying");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }));
+
     let _rpc_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
         let seal = Arc::clone(&seal);
-        let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx)));
+        let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx), relay));
         async move {
             loop {
                 if let Err(err) = rpc::serve(

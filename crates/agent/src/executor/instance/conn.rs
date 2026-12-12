@@ -21,6 +21,7 @@ use std::io::{Read, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
+use orbit_agent::conn_guest::{self, IssueParams, issue, session_id, subject, text};
 use orbit_incus::{DeviceRequest, FileOwner, FilePath, Local, LocalCommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -124,16 +125,6 @@ fn label(l: &str) -> bool {
         && !l.starts_with(['-', '.'])
         && l.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
-}
-
-/// A short text the server's CLI takes as one value: no control character and no leading `-`.
-fn text(t: &str) -> bool {
-    (1..=200).contains(&t.len()) && !t.starts_with('-') && !t.chars().any(char::is_control)
-}
-
-/// A session id the server gives: a UUID.
-fn session_id(id: &str) -> bool {
-    id.len() == 36 && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
 /// The unit that runs the server as `agent`.
@@ -596,68 +587,11 @@ fn running(ctx: &Context, id: u64) -> Result<Option<(String, String)>, String> {
     }
 }
 
-/// Revokes, by the CLI, a session an earlier run issued under `subject` and never handed out.
-fn drop_subject(project: &str, name: &str, id: u64, subject: &str) -> Result<(), String> {
-    let list = cli(project, name, id, &["auth", "session", "list", "--json"])?;
-    let sessions: Vec<Value> =
-        serde_json::from_str(&list).map_err(|e| format!("conn.session_failed: list: {e}"))?;
-    for s in sessions
-        .iter()
-        .filter(|s| s["subject"].as_str() == Some(subject))
-    {
-        let sid = s["sessionId"]
-            .as_str()
-            .filter(|i| session_id(i))
-            .ok_or("conn.session_failed: a listed session has no id")?;
-        cli(project, name, id, &["auth", "session", "revoke", sid])?;
-    }
-    Ok(())
-}
-
-/// A session the server issued: its id and token.
-struct Issued {
-    id: String,
-    token: Zeroizing<String>,
-}
-
-fn issue(project: &str, name: &str, id: u64, args: &[&str]) -> Result<Issued, String> {
-    let mut argv = vec!["auth", "session", "issue"];
-    argv.extend_from_slice(args);
-    argv.push("--json");
-    let answer = cli(project, name, id, &argv)?;
-    let doc: Value = serde_json::from_str(&answer)
-        .map_err(|_| "conn.session_failed: the server's answer is not JSON")?;
-    let sid = doc["sessionId"].as_str().filter(|i| session_id(i));
-    let token = doc["token"]
-        .as_str()
-        .filter(|t| !t.is_empty() && t.len() <= 4096 && !t.chars().any(char::is_control));
-    match (sid, token) {
-        (Some(sid), Some(token)) => Ok(Issued {
-            id: sid.to_owned(),
-            token: Zeroizing::new(token.to_owned()),
-        }),
-        _ => Err("conn.session_failed: the server answered no session".into()),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct IssueParams {
-    instance_id: u64,
-    /// The session's subject, one per held session, so a resent order never leaves two.
-    subject: String,
-    /// The client label the server shows, such as `mac via Orbit`.
-    label: String,
-    /// The X25519 key the token is sealed to.
-    seal_to: String,
-}
-
 /// `conn.session_issue`: a session that lasts until revoked, with the server's default scopes. A session an earlier run
 /// left under the same subject goes first. Answers `{session_id, sealed}`, `sealed` holding `{"token"}`.
 pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: IssueParams = parse(params)?;
-    if !subject(&p.subject) || !text(&p.label) || !orbit_proto::seal::contributory(&p.seal_to) {
-        return Err("params: subject, label or seal_to is not valid".into());
-    }
+    p.check()?;
     let _instance = instance_lock::hold(p.instance_id);
     let (project, name) = running(ctx, p.instance_id)?.ok_or_else(|| {
         format!(
@@ -665,24 +599,7 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
             p.instance_id
         )
     })?;
-    drop_subject(&project, &name, p.instance_id, &p.subject)?;
-    let issued = issue(
-        &project,
-        &name,
-        p.instance_id,
-        &[
-            "--label",
-            &p.label,
-            "--subject",
-            &p.subject,
-            "--ttl",
-            "until-revoked",
-        ],
-    )?;
-    let plain = Zeroizing::new(json!({"token": issued.token.as_str()}).to_string());
-    let sealed = orbit_proto::seal::seal(&p.seal_to, plain.as_bytes())
-        .map_err(|e| format!("conn.session_failed: seal: {e}"))?;
-    Ok(json!({"session_id": issued.id, "sealed": sealed}))
+    conn_guest::session_issue(&|args| cli(&project, &name, p.instance_id, args), &p)
 }
 
 #[derive(Debug, Deserialize)]
@@ -691,14 +608,6 @@ struct RevokeParams {
     /// The subjects of the sessions to revoke: the Gateway knows each held session by the subject it issued it under, also
     /// when the issue's answer was lost.
     subjects: Vec<String>,
-}
-
-/// A session subject the Gateway gives: lowercase letters, digits and inner hyphens.
-fn subject(s: &str) -> bool {
-    (1..=80).contains(&s.len())
-        && !s.starts_with('-')
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
 /// `conn.session_revoke`: every session under the subjects revoked through the server's HTTP API, which closes its
@@ -738,7 +647,7 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
     for scope in REVOKER_SCOPES {
         args.extend(["--scope", scope]);
     }
-    let revoker = issue(&project, &name, p.instance_id, &args)?;
+    let revoker = issue(&|a| cli(&project, &name, p.instance_id, a), &args)?;
     let ids: Vec<String> = targets.iter().map(|(_, id)| id.clone()).collect();
     let outcome = revoke_each(at, &revoker.token, &ids);
     // The revoker ends with the call, whatever the revokes did; a failed logout leaves it to its five minutes.
@@ -806,31 +715,16 @@ pub(crate) fn relay_session(
     id: u64,
     access: orbit_agent::conn_relay::Access,
 ) -> Result<orbit_agent::conn_relay::Session, String> {
-    use orbit_agent::conn_relay::{Access, Session};
     let read = incus::read(project, name)?
         .filter(super::github::restricted)
         .ok_or("conn.environment_missing: no restricted Instance on this node")?;
     let address = published_address(&read)
         .ok_or("conn.environment_missing: the Instance publishes no Conn Server")?;
-    let (subject, ttl) = match access {
-        Access::Observe => ("orbit-agent-conn-observe", "1h"),
-        Access::Prompt => ("orbit-agent-conn-prompt", "2m"),
-    };
-    let mut args = vec![
-        "--subject",
-        subject,
-        "--label",
-        "Orbit agent",
-        "--ttl",
-        ttl,
-        "--scope",
-        "orchestration:read",
-    ];
-    if matches!(access, Access::Prompt) {
-        args.extend(["--scope", "orchestration:operate"]);
-    }
-    let Issued { token, .. } = issue(project, name, id, &args)?;
-    Ok(Session::new(format!("http://{address}"), token))
+    conn_guest::relay_session(
+        &|args| cli(project, name, id, args),
+        format!("http://{address}"),
+        access,
+    )
 }
 
 /// Where the container's proxy device publishes the server on the node.

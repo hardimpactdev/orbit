@@ -18,6 +18,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
+use orbit_agent::conn_relay::Relay;
+
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -76,14 +79,31 @@ impl MacContext {
     }
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`).
+/// The Conn relay of a macOS node: its task clones are the guests.
+pub(crate) type MacRelay = Relay<GuestInstances<vmpal::SystemGuest>>;
+
+/// The relay for the clones of `ctx`'s node.
+pub(crate) fn conn_relay(ctx: &MacContext) -> Result<MacRelay, reqwest::Error> {
+    Relay::new(GuestInstances::new(conn_guest(ctx)), vmpal::GUEST_WORKSPACE)
+}
+
+/// The clones as the Conn relay reaches them: through the host's forwards and `vmpal exec` as the `primary_user`.
+fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
+    let primary_user = ctx.primary_user.clone();
+    vmpal::guest(Path::new(&ctx.state_dir), move || {
+        vmpal_run_as(primary_user.as_deref()).map_err(|e| e.message().to_owned())
+    })
+}
+
+/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `task:turn`, `task.metrics`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
+    relay: Arc<MacRelay>,
 }
 
 impl MacRpcHandler {
-    pub fn new(ctx: Arc<MacContext>) -> Self {
-        Self { ctx }
+    pub(crate) fn new(ctx: Arc<MacContext>, relay: Arc<MacRelay>) -> Self {
+        Self { ctx, relay }
     }
 }
 
@@ -197,6 +217,14 @@ impl rpc::Handler for MacRpcHandler {
             }
         }
         Ok(ToolScanReply { managers })
+    }
+
+    async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
+        self.relay.task_turn(call).await
+    }
+
+    async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
+        self.relay.task_metrics(call).await
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -506,6 +534,10 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
         ),
         action::INSTANCE_CREATE => vmpal_result(run_id, ctx, params, vmpal::create),
         action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, params, vmpal::destroy),
+        action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -526,14 +558,24 @@ fn vmpal_run_as(primary_user: Option<&str>) -> Result<Option<u32>, ActionError> 
         .map_err(|err| ActionError::from_parts(err, None, Some("host".into())))
 }
 
+/// `conn.session_issue`: a session of the clone's Conn Server, sealed to the key the order names.
+fn conn_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String> {
+    let p: IssueParams =
+        serde_json::from_value(params.clone()).map_err(|e| format!("invalid params: {e}"))?;
+    p.check()?;
+    let guest = conn_guest(ctx);
+    orbit_agent::conn_guest::session_issue(&|args| guest.cli(p.instance_id, args), &p)
+}
+
 /// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result.
 fn vmpal_result(
     run_id: Uuid,
     ctx: &MacContext,
     params: &Value,
-    run: fn(Option<u32>, &Value) -> Result<Value, ActionError>,
+    run: fn(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
 ) -> ActionResult {
-    match vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, params)) {
+    let state_dir = Path::new(&ctx.state_dir);
+    match vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, state_dir, params)) {
         Ok(output) => ActionResult::success(run_id, output),
         Err(err) => ActionResult::failure(run_id, err),
     }
