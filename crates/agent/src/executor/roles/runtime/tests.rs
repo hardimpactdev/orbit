@@ -135,7 +135,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
     );
     assert_eq!(
         links[format!("{r}/bin/codex").as_str()],
-        "../codex/current/codex"
+        "../codex/current/bin/codex"
     );
     // The earlier layout's paths resolve through the view `current` points at.
     let view = Layout::of(&NodeRuntimes::default()).view;
@@ -1055,25 +1055,50 @@ fn runtime_claude_unpacks_claude_code_and_proves_the_version() {
     assert!(!root.join("claude/.2.1.338.stage").exists());
 }
 
-/// Runs `runtime-codex.sh` with a stub Codex release: it unpacks once, proves the version without writing into the
-/// release, and refuses an archive that holds another version.
+/// Runs `runtime-codex.sh` with a stub Codex package: it unpacks the whole package once, proves the version without
+/// writing into the release, replaces an earlier bare-binary install of the same version, and refuses a package that
+/// lacks the Code Mode host or holds another version.
 #[test]
-fn runtime_codex_unpacks_codex_and_proves_the_version() {
+fn runtime_codex_unpacks_the_package_and_replaces_a_bare_install() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
-    let archive = |name: &str, version: &str| {
+    let archive = |name: &str, version: &str, host: bool| {
         let src = dir.join(format!("{name}.src"));
         // Codex writes into its home on start; the stub does too, so a release folder that gains files fails below.
         write_exec(
-            &src.join("codex-x86_64-unknown-linux-musl"),
+            &src.join("bin/codex"),
             &format!("#!/bin/sh\nmkdir -p \"$CODEX_HOME/tmp\"\necho codex-cli {version}\n"),
         );
+        if host {
+            write_exec(&src.join("bin/codex-code-mode-host"), "#!/bin/sh\n");
+        }
+        write_exec(&src.join("codex-path/rg"), "#!/bin/sh\n");
+        fs::write(src.join("codex-package.json"), "{}\n").unwrap();
         let path = dir.join(name);
         tar(&["-czf"], &path, &src, ".");
         path
     };
-    let good = archive("codex.tar.gz", "0.177.1");
+    let release = root.join("codex/0.177.1");
+    // An earlier install: the bare binary alone, which a running Codex may still use.
+    write_exec(
+        &release.join("codex"),
+        "#!/bin/sh\necho codex-cli 0.177.1\n",
+    );
+
+    let broken = archive("no-host.tar.gz", "0.177.1", false);
+    let out = run_script(
+        CODEX,
+        &[root.to_str().unwrap(), "0.177.1", broken.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(
+        release.join("codex").exists(),
+        "a refused package leaves the earlier install"
+    );
+    assert!(!root.join("codex/.0.177.1.stage").exists());
+
+    let good = archive("codex.tar.gz", "0.177.1", true);
     let args = [root.to_str().unwrap(), "0.177.1", good.to_str().unwrap()];
     let out = run_script(CODEX, &args);
     assert!(
@@ -1082,21 +1107,24 @@ fn runtime_codex_unpacks_codex_and_proves_the_version() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    let entries: Vec<_> = fs::read_dir(root.join("codex/0.177.1"))
+    let mut entries: Vec<_> = fs::read_dir(&release)
         .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
+    entries.sort();
     assert_eq!(
         entries,
-        ["codex"],
-        "the release folder holds the binary alone"
+        ["bin", "codex-package.json", "codex-path"],
+        "the release folder holds the package alone"
     );
+    assert!(release.join("bin/codex-code-mode-host").exists());
+    assert!(!root.join("codex/.0.177.1.old").exists());
     assert_eq!(
         String::from_utf8_lossy(&run_script(CODEX, &args).stdout).trim(),
         "unchanged"
     );
 
-    let wrong = archive("wrong.tar.gz", "0.176.0");
+    let wrong = archive("wrong.tar.gz", "0.176.0", true);
     let out = run_script(
         CODEX,
         &[root.to_str().unwrap(), "0.177.2", wrong.to_str().unwrap()],

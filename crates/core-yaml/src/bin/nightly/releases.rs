@@ -184,7 +184,7 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
             format!("conn-server-{version}-linux-x64.tar.gz")
         })?,
         "codex" => github_release("openai/codex", "rust-v", &current, |_| {
-            "codex-x86_64-unknown-linux-musl.tar.gz".into()
+            "codex-package-x86_64-unknown-linux-musl.tar.gz".into()
         })?,
         "mailpit" => github_release("axllent/mailpit", "v", &current, |_| {
             "mailpit-linux-amd64.tar.gz".into()
