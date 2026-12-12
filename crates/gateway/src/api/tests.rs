@@ -99,23 +99,26 @@ async fn a_refused_transaction_rolls_its_writes_back() {
     assert!(db::get_node("n1").await.unwrap().is_some());
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = zero_timeout)]
 async fn gateway_status_counts_nodes(app: Application) {
     let state = state(&app).await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "a", "host": "h", "wireguard_ip": "10.44.0.40", "ssh_host_fingerprint": FP})),
-    )
-    .await;
-    call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({"name": "b", "host": "h", "wireguard_ip": "10.44.0.41", "ssh_host_fingerprint": FP})),
-    )
-    .await;
+    for (name, ip) in [("a", "10.44.0.40"), ("b", "10.44.0.41")] {
+        let (status, body) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(
+                json!({"name": name, "host": "h", "wireguard_ip": ip, "ssh_host_fingerprint": FP}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        // Bootstrap and timeout cleanup can both clear presence before node.add settles.
+        crate::operations::wait_settled(&state, id, std::time::Duration::from_secs(10))
+            .await
+            .expect("node.add settles before the fixture heartbeat");
+    }
     heartbeat("a").await;
     let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
     assert_eq!(status, StatusCode::OK);
