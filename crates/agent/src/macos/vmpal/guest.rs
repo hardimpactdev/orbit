@@ -22,8 +22,9 @@ use super::ports::Ports;
 pub(crate) const GUEST_CONN_BINARY: &str = "/opt/conn-server/current/conn-server";
 /// The server's state folder in the guest. A clone is one Instance, so it holds one server.
 pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
-/// The task checkout in the guest.
-pub(crate) const GUEST_WORKSPACE: &str = "/Users/Shared/workspace";
+/// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
+/// `/etc/synthetic.conf`.
+pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
 
 /// Where a [`Host`] for the next `vmpal` run comes from. It is asked for every run: the account that owns the VMs can
 /// change while the agent runs.
@@ -191,7 +192,7 @@ mod tests {
                 "orbit-task-7",
                 "--",
                 "/bin/cat",
-                "/Users/Shared/workspace/.git/orbit/receipts/run:thread:3.json"
+                "/srv/workspace/.git/orbit/receipts/run:thread:3.json"
             ]
         );
         host.answer("exec", exit_error("cat: x: No such file or directory"));
