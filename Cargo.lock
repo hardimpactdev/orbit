@@ -3277,6 +3277,7 @@ name = "orbit-agent-tools"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "libc",
  "orbit-atomic-file",
  "orbit-command",
@@ -3286,6 +3287,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tracing",
  "uuid",
 ]

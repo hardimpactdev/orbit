@@ -261,7 +261,7 @@ pub fn write<S: System>(
         .create(&folder)
         .map_err(|e| failed("version folder", e))?;
     let mut new_folder = Scratch(Some(folder.clone()));
-    let binary = unpack(system, release, &tarball, &folder)?;
+    let binary = unpack(release, &tarball, &folder)?;
     for (name, value) in [
         (".orbit-version", version),
         (".orbit-binary", release.source.as_str()),

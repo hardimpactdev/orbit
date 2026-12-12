@@ -94,6 +94,16 @@ pub fn flip(root: &Path, version: &str) -> io::Result<()> {
     fs::File::open(root)?.sync_all()
 }
 
+/// Whether `<root>/<a>` and `<root>/<b>` both exist and are the same folder (same device and inode). On a
+/// case-insensitive file system `V1` and `v1` name one folder; a link can alias one too.
+pub fn same_folder(root: &Path, a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match (fs::metadata(root.join(a)), fs::metadata(root.join(b))) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 /// The SHA-256 of a file, as lowercase hex.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = fs::File::open(path)?;

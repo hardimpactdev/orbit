@@ -310,6 +310,23 @@ fn prepare<S: System>(
             format!("current points at {version} but the agent runs {running}; restart the agent"),
         ));
     }
+    // `runtime::build` replaces `<root>/<version>`: it must never be the running or the current folder under another
+    // name (`V1` for `v1` on case-insensitive APFS, or a link), or the build would delete the way back.
+    for (what, protected) in [
+        ("runs", Some(running.as_str())),
+        ("is current", current.as_deref()),
+    ] {
+        if let Some(protected) = protected
+            && runtime::same_folder(root, version, protected)
+        {
+            return Err(ToolError::new(
+                "tool.agent_version_conflict",
+                format!(
+                    "version {version} names the folder of {protected}, which {what}; pin a version with its own folder"
+                ),
+            ));
+        }
+    }
     let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
     let binary = stage.fetch(system, release)?;
     verify(&binary)?;
@@ -351,7 +368,7 @@ impl Stage {
         let unpacked = self.0.join("unpacked");
         fs::create_dir(&unpacked)
             .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("unpack: {e}")))?;
-        tarball::unpack(system, release, &file, &unpacked)
+        tarball::unpack(release, &file, &unpacked)
     }
 }
 
@@ -496,6 +513,75 @@ pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
     );
     remove_plan(&plan_path(&node.state, plan.id));
     release_swap(plan.id);
+}
+
+/// What an interrupted swap's record says once the agent started again.
+const INTERRUPTED: &str = "tool.agent_swap_interrupted";
+
+/// Settles an install record a swap left at `Swapping`: a reboot during the swap, or a terminal record write that
+/// failed, would otherwise leave it there and the Gateway would ignore it. Call once at agent start, before the first
+/// heartbeat. A swap job that still runs owns the record, so it is left alone. Returns the record written.
+pub fn recover_interrupted(node: &Node) -> Option<InstallRecord> {
+    let running = platform::own_exe()
+        .ok()
+        .and_then(|exe| runtime::version_for_root(&node.runtime, &exe));
+    let record = recover_with(node, running.as_deref(), || platform::swap_running(node))?;
+    platform::swap_recovered(node);
+    tracing::warn!(id = %record.id, outcome = ?record.outcome, "settled an interrupted agent install");
+    Some(record)
+}
+
+fn recover_with(
+    node: &Node,
+    running: Option<&str>,
+    swap_active: impl FnOnce() -> bool,
+) -> Option<InstallRecord> {
+    let path = record_path(&node.state);
+    let record: InstallRecord = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    if record.outcome != InstallOutcome::Swapping || swap_active() {
+        return None;
+    }
+    let settled = if running == Some(record.version.as_str()) {
+        InstallRecord {
+            outcome: InstallOutcome::Installed,
+            error: None,
+            error_code: None,
+            at: Utc::now(),
+            ..record
+        }
+    } else {
+        let runs = running.unwrap_or("an agent outside the agent folder");
+        let mut outcome = InstallOutcome::RolledBack;
+        let mut error =
+            format!("{INTERRUPTED}: interrupted swap recovered on startup; the agent runs {runs}");
+        // The next restart must start the version that runs now, not the unverified one.
+        if let Some(running) = running
+            && runtime::current(&node.runtime).ok().flatten().as_deref() != Some(running)
+            && let Err(err) = runtime::flip(&node.runtime, running)
+        {
+            outcome = InstallOutcome::RollbackFailed;
+            error = format!("{error}; tool.agent_rollback_failed: current is not {running}: {err}");
+        }
+        InstallRecord {
+            outcome,
+            error_code: Some(
+                if outcome == InstallOutcome::RollbackFailed {
+                    "tool.agent_rollback_failed"
+                } else {
+                    INTERRUPTED
+                }
+                .into(),
+            ),
+            error: Some(error),
+            at: Utc::now(),
+            ..record
+        }
+    };
+    if let Err(err) = write_json(&path, &settled) {
+        tracing::error!(%err, "could not settle the interrupted agent install record");
+        return None;
+    }
+    Some(settled)
 }
 
 #[cfg(test)]

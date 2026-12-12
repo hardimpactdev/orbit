@@ -329,6 +329,13 @@ async fn serve() -> anyhow::Result<()> {
         "orbit-agent started"
     );
 
+    // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
+    let install_node = executor::tools::install_node_for(&config.roles, &config.agent_unit);
+    tokio::task::spawn_blocking(move || {
+        orbit_agent_tools::agent_install::recover_interrupted(&install_node)
+    })
+    .await
+    .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
     tokio::spawn(observer::run(

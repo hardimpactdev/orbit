@@ -220,6 +220,11 @@ pub(super) fn swap_ended(plan: &Plan) {
     remove_plist(&plist_path(&plan.state, &format!("{}-install", plan.unit)));
 }
 
+/// Removes an interrupted swap's stale plist.
+pub(super) fn swap_recovered(node: &Node) {
+    remove_plist(&plist_path(&node.state, &node.swap_unit));
+}
+
 /// What `launchctl print system/<label>` says about a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {

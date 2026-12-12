@@ -8,12 +8,14 @@ license.workspace = true
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-command = { path = "../command" }
 chrono.workspace = true
+flate2 = "1"
 libc.workspace = true
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { version = "0.4", default-features = false }
 tracing.workspace = true
 uuid.workspace = true
 

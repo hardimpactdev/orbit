@@ -60,6 +60,10 @@ pub trait Host {
     fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
         Ok(Vec::new())
     }
+    /// Points `current` at `version` ([`runtime::flip`]).
+    fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
+        runtime::flip(root, version)
+    }
     fn now(&self) -> Instant;
     fn sleep(&mut self, duration: Duration);
 }
@@ -139,15 +143,26 @@ pub(super) fn store(plan: &Plan, record: &InstallRecord) {
 }
 
 fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
-    if let Err(err) = runtime::flip(&plan.root, &plan.version) {
-        // The rename did not happen, so the previous version still runs.
-        return (
-            InstallOutcome::RolledBack,
-            Some(orbit_proto::ActionError::coded(
-                "tool.agent_replace_failed",
-                format_args!("flip current: {err}"),
-            )),
-        );
+    if let Err(err) = host.flip(&plan.root, &plan.version) {
+        // The agent was not restarted, so the previous version still runs. The flip may have failed after its rename
+        // (syncing the folder), so `current` must point at `previous` again before the swap reports a rollback.
+        let error = format!("tool.agent_replace_failed: flip current: {err}");
+        return match restore_current(plan, host) {
+            Ok(()) => (
+                InstallOutcome::RolledBack,
+                Some(orbit_proto::ActionError::from(error).with_code("tool.agent_replace_failed")),
+            ),
+            Err(restore) => (
+                InstallOutcome::RollbackFailed,
+                Some(
+                    orbit_proto::ActionError::from(format!(
+                        "{error}; tool.agent_rollback_failed: current is not {}: {restore}",
+                        plan.previous
+                    ))
+                    .with_code("tool.agent_rollback_failed"),
+                ),
+            ),
+        };
     }
     tracing::info!(version = %plan.version, "current flipped; restarting the agent");
     if healthy(plan, host, &plan.version) {
@@ -155,7 +170,7 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
     }
     let error = "tool.agent_health_check_failed: the new agent did not come up and stay active";
     tracing::warn!(previous = %plan.previous, error, "flipping current back");
-    if let Err(err) = runtime::flip(&plan.root, &plan.previous) {
+    if let Err(err) = host.flip(&plan.root, &plan.previous) {
         return (
             InstallOutcome::RollbackFailed,
             Some(
@@ -181,6 +196,21 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
                 .with_code("tool.agent_rollback_failed"),
             ),
         )
+    }
+}
+
+/// Makes `current` point at `plan.previous` when it does not already.
+fn restore_current(plan: &Plan, host: &mut impl Host) -> std::io::Result<()> {
+    if runtime::current(&plan.root)?.as_deref() == Some(plan.previous.as_str()) {
+        return Ok(());
+    }
+    tracing::warn!(previous = %plan.previous, "current moved before the flip failed; pointing it back");
+    let flipped = host.flip(&plan.root, &plan.previous);
+    match runtime::current(&plan.root)? {
+        Some(current) if current == plan.previous => Ok(()),
+        current => Err(flipped
+            .err()
+            .unwrap_or_else(|| std::io::Error::other(format!("current points at {current:?}")))),
     }
 }
 
@@ -288,6 +318,10 @@ mod tests {
         restarts: Vec<String>,
         running_exes: Vec<PathBuf>,
         fail_running_exes: bool,
+        /// Flips to these versions rename `current` and then fail, as a failed folder sync would.
+        flip_fails_after_rename: Vec<String>,
+        /// Flips to these versions fail before the rename.
+        flip_fails: Vec<String>,
     }
 
     impl Fake {
@@ -302,6 +336,8 @@ mod tests {
                 restarts: Vec::new(),
                 running_exes: Vec::new(),
                 fail_running_exes: false,
+                flip_fails_after_rename: Vec::new(),
+                flip_fails: Vec::new(),
             }
         }
 
@@ -347,6 +383,16 @@ mod tests {
                 ));
             }
             Ok(self.running_exes.clone())
+        }
+        fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
+            if self.flip_fails.iter().any(|v| v == version) {
+                return Err(std::io::Error::other("flip refused"));
+            }
+            runtime::flip(root, version)?;
+            if self.flip_fails_after_rename.iter().any(|v| v == version) {
+                return Err(std::io::Error::other("fsync failed"));
+            }
+            Ok(())
         }
         fn now(&self) -> Instant {
             self.start + self.elapsed
@@ -587,6 +633,41 @@ mod tests {
         }
         let mut host = ViaCurrent(Fake::new(&plan, &["v1", "v2"]));
         assert_eq!(run(&plan, &mut host).outcome, InstallOutcome::Installed);
+        clean(&plan);
+    }
+
+    /// A flip that renamed `current` and then failed leaves `current` on `previous` before it reports a rollback; the
+    /// agent is never restarted onto the unverified version.
+    #[test]
+    fn a_flip_that_fails_after_its_rename_restores_previous() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        host.flip_fails_after_rename.push("v2".into());
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_replace_failed")
+        );
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
+        assert!(host.restarts.is_empty());
+        clean(&plan);
+    }
+
+    /// When `current` cannot be pointed back at `previous`, the swap reports a failed rollback.
+    #[test]
+    fn a_flip_that_fails_after_its_rename_and_cannot_restore_reports_rollback_failed() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        host.flip_fails_after_rename.push("v2".into());
+        host.flip_fails.push("v1".into());
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_rollback_failed")
+        );
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
         clean(&plan);
     }
 }

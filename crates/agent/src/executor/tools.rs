@@ -33,11 +33,16 @@ impl Checks for NodeChecks<'_> {
 }
 
 pub fn install_node(ctx: &Context) -> agent_install::Node {
+    install_node_for(&ctx.roles, &ctx.agent_unit)
+}
+
+/// Where the agent Tool lives on a node with `roles` whose agent runs as `agent_unit`.
+pub fn install_node_for(roles: &roles::Settings, agent_unit: &str) -> agent_install::Node {
     agent_install::Node {
-        runtime: PathBuf::from(ctx.roles.agent_folder()),
-        unit: ctx.agent_unit.clone(),
-        state: PathBuf::from(&ctx.roles.state),
-        swap_unit: format!("{}-agent-install", ctx.roles.prefix),
+        runtime: PathBuf::from(roles.agent_folder()),
+        unit: agent_unit.to_owned(),
+        state: PathBuf::from(&roles.state),
+        swap_unit: format!("{}-agent-install", roles.prefix),
     }
 }
 

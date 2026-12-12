@@ -250,6 +250,11 @@ async fn serve(
     wg: wireguard::WireGuardManager,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
+    let install_node = launchd::node(Path::new(&state_dir));
+    tokio::task::spawn_blocking(move || agent_install::recover_interrupted(&install_node))
+        .await
+        .context("settle an interrupted agent install")?;
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());

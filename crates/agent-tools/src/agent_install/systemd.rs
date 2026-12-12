@@ -78,6 +78,9 @@ pub(super) fn swap_host(plan: &Plan) -> System {
 /// systemd collects the transient unit; nothing is left to clean up.
 pub(super) fn swap_ended(_plan: &Plan) {}
 
+/// systemd collects the transient unit of an interrupted swap too.
+pub(super) fn swap_recovered(_node: &Node) {}
+
 /// Sibling egress proxy unit for `<prefix>-agent.service` (`<prefix>-proxy.service`).
 fn proxy_unit_for(agent_unit: &str) -> Option<String> {
     agent_unit

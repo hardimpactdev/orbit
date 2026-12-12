@@ -1172,9 +1172,20 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// The agent Tool's write holds one process-wide lock; tests that reach it take turns so neither sees the other's
+    /// write as a busy install.
+    static AGENT_TOOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn agent_tool_turn() -> std::sync::MutexGuard<'static, ()> {
+        AGENT_TOOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The agent Tool is the core Tool: it cannot be removed, and it is written only by the shared agent install.
     #[test]
     fn the_agent_tool_cannot_be_removed_and_needs_launchd() {
+        let _turn = agent_tool_turn();
         let removed = dispatch_order(
             &ctx(),
             action::TOOL_REMOVE,
@@ -1212,6 +1223,7 @@ mod tests {
     /// The agent Tool comes last in a converge, and a second agent Tool is refused.
     #[test]
     fn converge_runs_the_agent_tool_last_and_once() {
+        let _turn = agent_tool_turn();
         let result = dispatch_order(
             &ctx(),
             action::TOOL_CONVERGE,

@@ -497,3 +497,89 @@ fn active_swap_guard_blocks_concurrent_swap_until_released_or_abandoned() {
     abandon(&b.node, &first, "tool.agent_swap_start_failed", "failed");
     assert_eq!(*active_swap(), None);
 }
+
+/// A pin whose folder is the running folder under another name (`V1` for `v1` on case-insensitive APFS, or a link)
+/// is refused before anything is downloaded or removed.
+#[test]
+fn a_version_aliasing_the_running_folder_never_replaces_it() {
+    let b = Box_::new();
+    // On a case-insensitive file system `V1` is already `v1`; elsewhere a link makes the same alias.
+    if fs::metadata(b.root().join("V1")).is_err() {
+        std::os::unix::fs::symlink("v1", b.root().join("V1")).unwrap();
+    }
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("V1 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let error = prepare(&fake, &b.node, &b.exe(), &tool("V1", &sha), no_check).unwrap_err();
+    assert_eq!(error.code, "tool.agent_version_conflict");
+    assert_eq!(*fake.downloads.borrow(), 0);
+    assert_eq!(
+        fs::read_to_string(runtime::agent(b.root(), "v1")).unwrap(),
+        "v1 binary"
+    );
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+}
+
+fn swapping(b: &Box_, version: &str) -> InstallRecord {
+    fs::create_dir_all(&b.node.state).unwrap();
+    let record = InstallRecord {
+        id: Uuid::new_v4(),
+        version: version.into(),
+        previous: "v1".into(),
+        outcome: InstallOutcome::Swapping,
+        error: None,
+        error_code: None,
+        at: Utc::now(),
+    };
+    write_json(&record_path(&b.node.state), &record).unwrap();
+    record
+}
+
+fn record_of(b: &Box_) -> InstallRecord {
+    serde_json::from_slice(&fs::read(record_path(&b.node.state)).unwrap()).unwrap()
+}
+
+#[test]
+fn an_interrupted_swap_whose_version_runs_is_installed_on_startup() {
+    let b = Box_::new();
+    let record = swapping(&b, "v1");
+    let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert_eq!(settled.outcome, InstallOutcome::Installed);
+    assert_eq!((settled.id, settled.error.as_deref()), (record.id, None));
+    assert_eq!(record_of(&b), settled);
+}
+
+#[test]
+fn an_interrupted_swap_whose_previous_version_runs_is_rolled_back_on_startup() {
+    let b = Box_::new();
+    let binary = b.root().join(".v2");
+    fs::write(&binary, "v2 binary").unwrap();
+    runtime::build(b.root(), "v2", &binary, &[]).unwrap();
+    // The reboot came after the flip: `current` names the unverified version.
+    runtime::flip(b.root(), "v2").unwrap();
+    swapping(&b, "v2");
+    let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert_eq!(settled.outcome, InstallOutcome::RolledBack);
+    assert_eq!(settled.error_code.as_deref(), Some(INTERRUPTED));
+    assert!(
+        settled
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("interrupted swap recovered on startup")
+    );
+    assert_eq!(runtime::current(b.root()).unwrap().as_deref(), Some("v1"));
+    assert_eq!(record_of(&b), settled);
+}
+
+#[test]
+fn a_swap_that_still_runs_keeps_its_record() {
+    let b = Box_::new();
+    let record = swapping(&b, "v2");
+    assert_eq!(recover_with(&b.node, Some("v1"), || true), None);
+    assert_eq!(record_of(&b), record);
+    // A settled record is never touched again.
+    let settled = recover_with(&b.node, Some("v1"), || false).unwrap();
+    assert_eq!(recover_with(&b.node, Some("v1"), || false), None);
+    assert_eq!(record_of(&b), settled);
+}
