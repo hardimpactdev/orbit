@@ -54,7 +54,7 @@ sequenceDiagram
         G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
         %%> What it does:
         %%> - sends core's `instance.create` for the reserved `task-{id}-{uuid}` name on the runner node with the typed `vm_template` (`{ name }`, the Project's VMPal template), never a free-form command or path
-        %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS, is offline, or has no free Conn port `409 instance.host_unavailable` (a macOS node needs no `app-dev` role, as in `instance/create`), a missing or invalid `vm_template` `422 validation.failed`
+        %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS or is offline `409 instance.host_unavailable` (a macOS node needs no `app-dev` role, as in `instance/create`), no free Conn port `409 conn.port_unavailable`, a missing or invalid `vm_template` `422 validation.failed`
         %%> - the Gateway's own pre-check above answers `422 validation.failed` for a non-macOS runner node, while core's refusal is `409 instance.host_unavailable`: the first guards the task's configuration, the second the node's eligibility to host the Instance
         alt core refuses at once
           I--xG: 409 · 422
@@ -64,7 +64,7 @@ sequenceDiagram
           G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
-          %%> - core refusals such as `422 validation.failed` (unknown node, missing or invalid `vm_template`) or `409 instance.host_unavailable` fail `tasks.provision` and are not retried
+          %%> - core refusals fail `tasks.provision` at once and are not retried: `409 instance.host_unavailable` (a node that is not macOS or is offline), `409 conn.port_unavailable` (no free Conn port) and `422 validation.failed` (unknown node, missing or invalid `vm_template`)
         else core admits the copy
           I-->>G: Instance ID · instance.create Operation
           I->>H: Clone the template<br/>VMPal copy-on-write clone · boot · Conn Server
