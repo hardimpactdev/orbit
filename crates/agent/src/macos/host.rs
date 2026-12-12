@@ -10,7 +10,29 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use orbit_proto::state::ToolUpdateState;
 use serde::{Deserialize, Serialize};
+
+/// Whether a macOS Tool scan stays strictly local or also queries upstream registries for newer
+/// versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    LocalOnly,
+    WithOutdated,
+}
+
+/// Result of scanning all supported macOS Tool Managers.
+#[derive(Debug, Clone, Default)]
+pub struct FullToolScan {
+    pub items: Vec<ToolItem>,
+    /// Managers whose installed package list was observed successfully.
+    pub observed_managers: Vec<String>,
+    /// Managers whose upstream outdated check succeeded (`manager -> package -> ToolUpdateState`).
+    ///
+    /// An empty inner map means the manager was checked and had zero outdated packages; a manager
+    /// absent from this map was either not checked (`LocalOnly`) or failed its check.
+    pub tool_updates: BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+}
 
 /// Standard `PATH` including Apple Silicon and Intel Homebrew prefixes.
 pub const BREW_PATH: &str =
@@ -559,31 +581,45 @@ struct BrewOutdatedEntry {
     current_version: String,
 }
 
-pub fn scan_brew_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
+pub fn scan_brew_tools(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Vec<ToolItem>, String> {
     let installed_json = run_output(brew_read_command(
         primary_user,
         &["info", "--installed", "--json=v2"],
     )?)?;
-    let outdated_json = run_output(brew_read_command(
-        primary_user,
-        &["outdated", "--greedy", "--json=v2"],
-    )?)?;
+    let outdated_json = match mode {
+        ScanMode::WithOutdated => run_output(brew_read_command(
+            primary_user,
+            &["outdated", "--greedy", "--json=v2"],
+        )?)?,
+        ScanMode::LocalOnly => r#"{"formulae":[],"casks":[]}"#.to_owned(),
+    };
     parse_brew_tools(&installed_json, &outdated_json)
 }
 
 /// Scans Mac App Store apps via `mas` when installed; returns `Ok(None)` when `mas` is absent.
-pub fn scan_mas_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+pub fn scan_mas_tools(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "mas").is_none() {
         return Ok(None);
     }
     let list_out = run_output(user_command(primary_user, "mas", &["list"])?)?;
-    let outdated_out =
-        run_output(user_command(primary_user, "mas", &["outdated"])?).unwrap_or_default();
+    let outdated_out = match mode {
+        ScanMode::WithOutdated => run_output(user_command(primary_user, "mas", &["outdated"])?)?,
+        ScanMode::LocalOnly => String::new(),
+    };
     Ok(Some(parse_mas_tools(&list_out, &outdated_out)))
 }
 
 /// Scans direct global Composer packages when `composer` is installed; returns `Ok(None)` when absent.
-pub fn scan_composer_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+pub fn scan_composer_tools(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "composer").is_none() {
         return Ok(None);
     }
@@ -592,37 +628,49 @@ pub fn scan_composer_tools(primary_user: Option<&str>) -> Result<Option<Vec<Tool
         "composer",
         &["global", "show", "--direct", "--format=json"],
     )?)?;
-    let outdated_json = run_stdout_lossy(user_command(
-        primary_user,
-        "composer",
-        &["global", "outdated", "--direct", "--format=json"],
-    )?);
+    let outdated_json = match mode {
+        ScanMode::WithOutdated => run_stdout_lossy(user_command(
+            primary_user,
+            "composer",
+            &["global", "outdated", "--direct", "--format=json"],
+        )?),
+        ScanMode::LocalOnly => String::new(),
+    };
     Ok(Some(parse_composer_tools(&show_json, &outdated_json)?))
 }
 
 /// Scans direct global Bun packages when `bun` is installed; returns `Ok(None)` when absent.
-pub fn scan_bun_tools(primary_user: Option<&str>) -> Result<Option<Vec<ToolItem>>, String> {
+pub fn scan_bun_tools(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "bun").is_none() {
         return Ok(None);
     }
     let list_out = run_output(user_command(primary_user, "bun", &["pm", "ls", "-g"])?)?;
-    let outdated_out = run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"])?);
+    let outdated_out = match mode {
+        ScanMode::WithOutdated => {
+            run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"])?)
+        }
+        ScanMode::LocalOnly => String::new(),
+    };
     Ok(Some(parse_bun_tools(&list_out, &outdated_out)))
 }
 
 /// Scans global Vite+ (`vp`) packages when `vp` is installed; returns `Ok(None)` when absent.
 pub fn scan_vp_tools(
     primary_user: Option<&str>,
-    check_outdated: bool,
+    mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "vp").is_none() {
         return Ok(None);
     }
     let list_out = run_output(user_command(primary_user, "vp", &["ls", "-g"])?)?;
-    let outdated_out = if check_outdated {
-        run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"])?)
-    } else {
-        String::new()
+    let outdated_out = match mode {
+        ScanMode::WithOutdated => {
+            run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"])?)
+        }
+        ScanMode::LocalOnly => String::new(),
     };
     Ok(Some(parse_vp_tools(&list_out, &outdated_out)))
 }
@@ -630,7 +678,7 @@ pub fn scan_vp_tools(
 /// Scans Python CLI tools installed via `uv tool` when `uv` is installed; returns `Ok(None)` when absent.
 pub fn scan_uv_tools(
     primary_user: Option<&str>,
-    check_outdated: bool,
+    mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "uv").is_none() {
         return Ok(None);
@@ -642,7 +690,7 @@ pub fn scan_uv_tools(
     )?)?;
     let entries = parse_uv_tool_entries(&list_out);
     let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
-    if check_outdated {
+    if mode == ScanMode::WithOutdated {
         for entry in &entries {
             let Some(venv_dir) = entry.venv_path.as_deref() else {
                 continue;
@@ -678,7 +726,7 @@ pub fn scan_uv_tools(
 /// Scans Rust binaries installed via `cargo install` when `cargo` is installed; returns `Ok(None)` when absent.
 pub fn scan_cargo_tools(
     primary_user: Option<&str>,
-    check_outdated: bool,
+    mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "cargo").is_none() {
         return Ok(None);
@@ -686,7 +734,7 @@ pub fn scan_cargo_tools(
     let list_out = run_output(user_command(primary_user, "cargo", &["install", "--list"])?)?;
     let entries = parse_cargo_entries(&list_out);
     let mut latest_by_crate: BTreeMap<String, String> = BTreeMap::new();
-    if check_outdated {
+    if mode == ScanMode::WithOutdated {
         for entry in &entries {
             if !entry.from_registry {
                 continue;
@@ -707,7 +755,7 @@ pub fn scan_cargo_tools(
 /// Scans global `pnpm` packages when `pnpm` is installed; returns `Ok(None)` when absent.
 pub fn scan_pnpm_tools(
     primary_user: Option<&str>,
-    check_outdated: bool,
+    mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "pnpm").is_none() {
         return Ok(None);
@@ -717,14 +765,13 @@ pub fn scan_pnpm_tools(
         "pnpm",
         &["ls", "-g", "--depth=0", "--json"],
     )?)?;
-    let outdated_json = if check_outdated {
-        run_stdout_lossy(user_command(
+    let outdated_json = match mode {
+        ScanMode::WithOutdated => run_stdout_lossy(user_command(
             primary_user,
             "pnpm",
             &["outdated", "-g", "--format", "json"],
-        )?)
-    } else {
-        String::new()
+        )?),
+        ScanMode::LocalOnly => String::new(),
     };
     Ok(Some(parse_pnpm_tools(&list_json, &outdated_json)?))
 }
@@ -732,7 +779,7 @@ pub fn scan_pnpm_tools(
 /// Scans global `npm` packages when `npm` is installed; returns `Ok(None)` when absent.
 pub fn scan_npm_tools(
     primary_user: Option<&str>,
-    check_outdated: bool,
+    mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
     if find_program_for_user(primary_user, "npm").is_none() {
         return Ok(None);
@@ -746,46 +793,129 @@ pub fn scan_npm_tools(
     if list_json.trim().is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let outdated_json = if check_outdated {
-        run_stdout_lossy(user_command(
+    let outdated_json = match mode {
+        ScanMode::WithOutdated => run_stdout_lossy(user_command(
             primary_user,
             "npm",
             &["outdated", "-g", "--json"],
-        )?)
-    } else {
-        String::new()
+        )?),
+        ScanMode::LocalOnly => String::new(),
     };
     Ok(Some(parse_npm_tools(&list_json, &outdated_json)?))
 }
 
 /// Scans all supported macOS package managers (`brew`, `brew-cask`, `mas`, `composer`, `bun`,
-/// `vp`, `uv`, `cargo`, `pnpm`, `npm`).
-pub fn scan_tools(primary_user: Option<&str>) -> Result<Vec<ToolItem>, String> {
-    let mut items = scan_brew_tools(primary_user)?;
+/// `vp`, `uv`, `cargo`, `pnpm`, `npm`), optionally checking upstream update availability.
+pub fn scan_all_tools(primary_user: Option<&str>, mode: ScanMode) -> Result<FullToolScan, String> {
+    let mut scan = FullToolScan::default();
+    match scan_brew_tools(primary_user, mode) {
+        Ok(brew_items) => {
+            scan.observed_managers.push("brew".into());
+            scan.observed_managers.push("brew-cask".into());
+            if mode == ScanMode::WithOutdated {
+                record_manager_updates(&mut scan.tool_updates, "brew", &brew_items);
+                record_manager_updates(&mut scan.tool_updates, "brew-cask", &brew_items);
+            }
+            scan.items.extend(brew_items);
+        }
+        Err(err) => {
+            if mode == ScanMode::WithOutdated {
+                // Fall back to local-only Homebrew scan if `brew outdated` failed (for example offline).
+                tracing::warn!(%err, "brew outdated check failed; falling back to local inventory");
+                if let Ok(brew_items) = scan_brew_tools(primary_user, ScanMode::LocalOnly) {
+                    scan.observed_managers.push("brew".into());
+                    scan.observed_managers.push("brew-cask".into());
+                    scan.items.extend(brew_items);
+                }
+            } else {
+                tracing::warn!(%err, "brew scan failed");
+            }
+        }
+    }
     let optional_scans = [
-        ("mas", scan_mas_tools(primary_user)),
-        ("composer", scan_composer_tools(primary_user)),
-        ("bun", scan_bun_tools(primary_user)),
-        ("vp", scan_vp_tools(primary_user, true)),
-        ("uv", scan_uv_tools(primary_user, true)),
-        ("cargo", scan_cargo_tools(primary_user, true)),
-        ("pnpm", scan_pnpm_tools(primary_user, true)),
-        ("npm", scan_npm_tools(primary_user, true)),
+        ("mas", scan_mas_tools(primary_user, mode)),
+        ("composer", scan_composer_tools(primary_user, mode)),
+        ("bun", scan_bun_tools(primary_user, mode)),
+        ("vp", scan_vp_tools(primary_user, mode)),
+        ("uv", scan_uv_tools(primary_user, mode)),
+        ("cargo", scan_cargo_tools(primary_user, mode)),
+        ("pnpm", scan_pnpm_tools(primary_user, mode)),
+        ("npm", scan_npm_tools(primary_user, mode)),
     ];
     for (manager, result) in optional_scans {
         match result {
-            Ok(Some(found)) => items.extend(found),
+            Ok(Some(found)) => {
+                scan.observed_managers.push(manager.into());
+                if mode == ScanMode::WithOutdated {
+                    record_manager_updates(&mut scan.tool_updates, manager, &found);
+                }
+                scan.items.extend(found);
+            }
             Ok(None) => {}
-            Err(err) => tracing::warn!(%err, manager, "macOS tool scan failed; skipping"),
+            Err(err) => {
+                tracing::warn!(%err, manager, "macOS tool scan failed; skipping");
+                if mode == ScanMode::WithOutdated
+                    && manager == "mas"
+                    && let Ok(Some(local_mas)) = scan_mas_tools(primary_user, ScanMode::LocalOnly)
+                {
+                    scan.observed_managers.push("mas".into());
+                    scan.items.extend(local_mas);
+                }
+            }
         }
     }
-    items.sort_by(|a, b| {
+    scan.items.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(items)
+    Ok(scan)
+}
+
+fn record_manager_updates(
+    out: &mut BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+    manager: &str,
+    items: &[ToolItem],
+) {
+    let entry = out.entry(manager.to_owned()).or_default();
+    for item in items
+        .iter()
+        .filter(|i| i.manager() == manager && i.outdated)
+    {
+        entry.insert(
+            item.package_key().to_owned(),
+            ToolUpdateState {
+                available_version: Some(item.latest.clone()),
+                needs_quit: item.needs_quit,
+            },
+        );
+    }
+}
+
+/// Overlays cached upstream update availability onto local-only scanned tools so fast refreshes
+/// keep displaying the latest known `available_version`, `outdated`, and `needs_quit` flags.
+pub fn apply_cached_updates(
+    items: &mut [ToolItem],
+    cached: &BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+) {
+    for item in items {
+        let Some(mgr_updates) = cached.get(item.manager()) else {
+            continue;
+        };
+        if let Some(update) = mgr_updates.get(item.package_key())
+            && let Some(available) = update.available_version.as_deref()
+            && available != item.current
+        {
+            item.latest = available.to_owned();
+            item.outdated = true;
+            item.needs_quit = update.needs_quit;
+        } else {
+            item.latest.clone_from(&item.current);
+            item.outdated = false;
+            item.needs_quit = false;
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1566,15 +1696,15 @@ pub fn installed_tool_version(
     package: &str,
 ) -> Option<String> {
     let items = match manager {
-        "brew" | "brew-cask" => scan_brew_tools(primary_user).ok()?,
-        "mas" => scan_mas_tools(primary_user).ok()??,
-        "composer" => scan_composer_tools(primary_user).ok()??,
-        "bun" => scan_bun_tools(primary_user).ok()??,
-        "vp" => scan_vp_tools(primary_user, false).ok()??,
-        "uv" => scan_uv_tools(primary_user, false).ok()??,
-        "cargo" => scan_cargo_tools(primary_user, false).ok()??,
-        "pnpm" => scan_pnpm_tools(primary_user, false).ok()??,
-        "npm" => scan_npm_tools(primary_user, false).ok()??,
+        "brew" | "brew-cask" => scan_brew_tools(primary_user, ScanMode::LocalOnly).ok()?,
+        "mas" => scan_mas_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "composer" => scan_composer_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "bun" => scan_bun_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "vp" => scan_vp_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "uv" => scan_uv_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "cargo" => scan_cargo_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "pnpm" => scan_pnpm_tools(primary_user, ScanMode::LocalOnly).ok()??,
+        "npm" => scan_npm_tools(primary_user, ScanMode::LocalOnly).ok()??,
         _ => return None,
     };
     let expected_kind = match manager {
@@ -1949,7 +2079,7 @@ pub fn upgrade_tool(
             run_output(user_command(
                 primary_user,
                 "composer",
-                &["global", "update", package],
+                &["global", "update", package, "-W"],
             )?)
         }
         "bun" => {
@@ -2639,6 +2769,7 @@ mod tests {
             manager: "uv".into(),
             package: "ansible-core".into(),
             display_name: None,
+            pinned: false,
         }];
         assert_eq!(filter_managed_tools(items.clone(), &managed).len(), 1);
         assert_eq!(

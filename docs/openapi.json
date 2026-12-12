@@ -25793,6 +25793,25 @@
             ],
             "description": "Last reported installed version. For the agent Tool, this is the runtime folder version."
           },
+          "available_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Newer upstream version reported by the node's Tool Manager when an update is available, or null when up to date or not yet checked."
+          },
+          "needs_quit": {
+            "type": "boolean",
+            "description": "True when updating this Tool requires closing a running macOS desktop app."
+          },
+          "updates_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the node last checked upstream update availability for this Tool, or null."
+          },
           "failed_operation": {
             "type": [
               "string",

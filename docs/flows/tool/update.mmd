@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`)
   %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
   %%> Result:
-  %%> - stores the new intent, marks the Tool `updating` and starts a `tool.update` Operation
+  %%> - stores the new intent, marks the Tool `updating`, publishes `tool.updated`, and starts a `tool.update` Operation
   %%> Reserved packages:
   %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused
@@ -44,15 +44,17 @@ sequenceDiagram
       %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
     end
     alt update succeeds
-      Note over GW: Record result<br/>Tool: installed
+      Note over GW: Record result & publish events<br/>Tool: installed · orbit.events.tool.updated
+      %%> Result:
+      %%> - records `installed_version`, clears stale `available_version` when upgraded to or past it, publishes `tool.updated`, and notifies `orbit.agent.{node}.managed.changed`
     else Process check rolled back
-      Note over GW: Restore previous intent<br/>Tool: installed · error_code
+      Note over GW: Restore previous intent<br/>Tool: installed · error_code · tool.updated
       %%> Result:
-      %%> - on `tool.upgrade_rolled_back`, the previous version runs again, so the Gateway puts back the old version and pin with `error_code: tool.upgrade_rolled_back`
+      %%> - on `tool.upgrade_rolled_back`, the previous version runs again, so the Gateway puts back the old version and pin with `error_code: tool.upgrade_rolled_back` and publishes `tool.updated`
     else node offline, agent error, swap failure, or timeout
-      Note over GW: Record failure<br/>Tool: failed · update
+      Note over GW: Record failure<br/>Tool: failed · update · tool.updated
       %%> Result:
-      %%> - the new intent stays recorded, so `node:converge` tries it again
+      %%> - the new intent stays recorded and publishes `tool.updated`, so `node:converge` tries it again
     end
     loop until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use orbit_proto::managed;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +43,26 @@ pub fn config_path(state_dir: &str) -> PathBuf {
 
 pub fn nats_key_path(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("nats.nkey")
+}
+
+pub fn managed_cache_path(state_dir: &str) -> PathBuf {
+    Path::new(state_dir).join("managed-cache.json")
+}
+
+pub fn load_managed_cache(state_dir: &str) -> managed::Inventory {
+    let Ok(bytes) = fs::read(managed_cache_path(state_dir)) else {
+        return managed::Inventory::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Persists the node's last Gateway-managed policy list atomically for offline fallback.
+pub fn save_managed_cache(state_dir: &str, inventory: &managed::Inventory) -> Result<(), String> {
+    let dest = managed_cache_path(state_dir);
+    let body =
+        serde_json::to_vec_pretty(inventory).map_err(|e| format!("encode managed cache: {e}"))?;
+    orbit_atomic_file::publish_file(&dest, &body, 0o600)
+        .map_err(|e| format!("replace {}: {e}", dest.display()))
 }
 
 pub fn load(state_dir: &str) -> anyhow::Result<SavedConfig> {

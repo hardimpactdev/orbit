@@ -38,6 +38,15 @@ pub struct NodeState {
     /// Optional human-readable display names per manager (`mas` → `"1091189122"` → `"Bear"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_names: BTreeMap<String, BTreeMap<String, String>>,
+    /// Observed upstream update availability per checked Tool Manager (`manager` → `package` → state).
+    ///
+    /// A manager key is present only when that manager's update check succeeded; an empty inner map
+    /// means the manager was checked and had no outdated packages.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_updates: BTreeMap<String, BTreeMap<String, ToolUpdateState>>,
+    /// UTC timestamp of the node's latest upstream Tool update availability check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_updates_checked_at: Option<DateTime<Utc>>,
     /// Keyed digest of the agent settings the role steps read (ports, names, proxy).
     pub settings: String,
     /// The apt packages no Tool may install, update, adopt or remove, each with the refusal's code:
@@ -69,6 +78,15 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+}
+
+/// Observed upstream update availability for one installed package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUpdateState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    #[serde(default)]
+    pub needs_quit: bool,
 }
 
 /// Evidence that this node is running the WireGuard peer input it last applied.
@@ -170,6 +188,8 @@ mod tests {
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
             tool_names: BTreeMap::new(),
+            tool_updates: BTreeMap::new(),
+            tool_updates_checked_at: None,
             tools: BTreeMap::from([(
                 "apt".into(),
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),
@@ -270,5 +290,32 @@ mod tests {
         );
         let back: NodeState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn tool_updates_are_optional_and_preserve_empty_checked_managers() {
+        let mut s = state();
+        let older = serde_json::to_value(&s).unwrap();
+        assert!(older.get("tool_updates").is_none());
+        assert!(older.get("tool_updates_checked_at").is_none());
+        assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), s);
+
+        let checked_at = Utc::now();
+        s.tool_updates_checked_at = Some(checked_at);
+        s.tool_updates.insert("brew".into(), BTreeMap::new());
+        s.tool_updates.insert(
+            "brew-cask".into(),
+            BTreeMap::from([(
+                "ghostty".into(),
+                ToolUpdateState {
+                    available_version: Some("1.4.0".into()),
+                    needs_quit: true,
+                },
+            )]),
+        );
+        let back: NodeState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert!(back.tool_updates.contains_key("brew"));
+        assert!(back.tool_updates["brew"].is_empty());
     }
 }

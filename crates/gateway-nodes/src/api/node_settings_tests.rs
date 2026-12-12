@@ -379,6 +379,8 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         node: "beast".into(),
         observed_at: Utc::now(),
         tool_names: Default::default(),
+        tool_updates: Default::default(),
+        tool_updates_checked_at: None,
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
@@ -466,6 +468,8 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         node: "beast".into(),
         observed_at: Utc::now(),
         tool_names: Default::default(),
+        tool_updates: Default::default(),
+        tool_updates_checked_at: None,
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {

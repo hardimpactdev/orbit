@@ -12,18 +12,18 @@ sequenceDiagram
   participant N as Target node<br/>orbit-agent
   N-->>B: Put node state<br/>$KV.orbit_node_state.{node}
   %%> What it carries:
-  %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions
+  %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`, and macOS managers `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm`) with versions, optional display names, and cached update availability
   B-->>GW: Record node state<br/>KV watch · kept in memory
   %%> What it does:
   %%> - the Gateway seeds its view from the `orbit_node_state` bucket (max age 75 s) at start and follows it with a KV watch
   C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
   %%> Request:
-  %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version`, `version_constraint` and `repository`
+  %%> - `node`, `manager` (`apt` on Linux, or `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, `npm` on macOS), `package`, and optional `desired_version`, `version_constraint` and `repository`
   %%> - MCP: `tools/call tool-adopt`
   Note over GW: Validate the request<br/>WireGuard peer · node · package · repository
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`) and known fields (`422 validation_failed`)
-  %%> - the node exists (`404 not_found`); only apt packages (`409 tool.adoption_unsupported`, `409 tool.core`)
+  %%> - the node exists (`404 not_found`); `release` and `agent` packages cannot be adopted (`409 tool.adoption_unsupported`, `409 tool.core`)
   %%> - a named repository exists and is `ready` (`422 tool.repository_missing`, `409 tool.repository_not_ready`)
   Note over GW: Check the newest report<br/>younger than 75 s
   %%> Requirements:
@@ -38,5 +38,6 @@ sequenceDiagram
     Note over GW: Record ownership<br/>Tool: installed · owned
     %%> Result:
     %%> - creates the Tool or updates the existing one; nothing runs on the node and no Operation starts
+    GW-)B: Publish live event & policy notice<br/>orbit.events.tool.{created,updated} · orbit.agent.{node}.managed.changed
     GW-->>C: 201 Created<br/>tool · outcome · agent
   end

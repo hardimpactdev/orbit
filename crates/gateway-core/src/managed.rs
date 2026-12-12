@@ -46,6 +46,7 @@ pub async fn inventory(node: &str) -> db::Result<managed::Inventory> {
             manager: t.manager,
             package: t.package,
             display_name: t.display_name,
+            pinned: t.pinned,
         })
         .collect();
 

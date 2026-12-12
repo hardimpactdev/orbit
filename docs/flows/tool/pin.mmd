@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% command: tool:pin
+  %% kind: tool.pin
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane B icon=cloud pill=bus tone=teal
+  %% lane D icon=server pill=records tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>live events · notices
+  participant D as Database<br/>Gateway records
+  C->>GW: tool:pin<br/>PATCH /api/v1/tools/{tool}
+  %%> Request:
+  %%> - JSON body `{pinned: true | false}` with no unknown fields
+  %%> - MCP: `tools/call tool-pin`
+  Note over GW: Validate and check lock<br/>WireGuard peer · tool · node.busy
+  %%> Requirements:
+  %%> - WireGuard peer identity and node access (`403`)
+  %%> - positive integer `tool` and boolean `pinned` with no unknown fields (`422 validation.failed`)
+  %%> - the Tool exists (`404 not_found`) and no Operation holds its node (`409 node.busy`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+  else allowed
+    GW->>D: Update pinned flag<br/>tools.pinned
+    %%> Result:
+    %%> - sets or clears `pinned` synchronously without starting an Operation or contacting the node
+    GW-->>B: Publish tool.updated & managed.changed<br/>orbit.events.tool.updated · orbit.agent.{node}.managed.changed
+    GW-->>C: 200 Tool<br/>data
+  end

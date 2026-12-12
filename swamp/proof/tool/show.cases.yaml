@@ -32,6 +32,9 @@ cases:
               - {path: data.node, equals: app-dev}
               - {path: data.manager, equals: agent}
               - {path: data.core, equals: true}
+              - {path: data.needs_quit, equals: false}
+              - {path: data.available_version, equals: null}
+              - {path: data.updates_checked_at, equals: null}
               - {path: data.processes, type: array}
     expect:
       - unchanged: {since: act, what: [operations]}

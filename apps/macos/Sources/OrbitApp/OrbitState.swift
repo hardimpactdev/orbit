@@ -11,6 +11,7 @@ final class OrbitState {
     var status: AgentStatus?
     var tools: [ToolItem] = []
     var processes: [ProcessItem] = []
+    var updatesCheckedAt: String?
     var whoami: WhoAmIData?
     var gatewayReachable: Bool?
     var checkError: String?
@@ -24,12 +25,11 @@ final class OrbitState {
 
     let client: AgentClient
     let daemonPlistName = "dev.hardimpact.orbit-agent.plist"
-    private var pollTask: Task<Void, Never>?
-    private var hasScannedOnline = false
+    private var syncTask: Task<Void, Never>?
 
     init(client: AgentClient = AgentClient()) {
         self.client = client
-        startPolling()
+        startSync()
     }
 
     var daemonRunning: Bool { status != nil }
@@ -52,14 +52,37 @@ final class OrbitState {
         return "\(v.majorVersion).\(v.minorVersion)" + (v.patchVersion > 0 ? ".\(v.patchVersion)" : "")
     }
 
-    func startPolling() {
-        guard pollTask == nil else { return }
-        pollTask = Task { [weak self] in
+    /// Maintains one persistent push subscription to `orbit-agent` over local IPC, reconnecting
+    /// automatically if the daemon restarts. Works identically online and offline.
+    func startSync() {
+        guard syncTask == nil else { return }
+        syncTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
-                try? await Task.sleep(for: .seconds(3))
+                guard let self else { return }
+                do {
+                    for try await snap in self.client.subscribeSnapshots() {
+                        self.apply(snap)
+                    }
+                    // Stream ended cleanly (daemon stopped/restarting); reconnect shortly.
+                    self.status = nil
+                } catch {
+                    self.status = nil
+                    self.lastError = error.localizedDescription
+                }
+                try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+
+    private func apply(_ snap: AgentSnapshot) {
+        status = snap.status
+        tools = snap.tools
+        processes = snap.processes
+        updatesCheckedAt = snap.updatesCheckedAt
+        if snap.status.enrolled {
+            hasBeenEnrolled = true
+        }
+        lastError = nil
     }
 
     func refresh() async {
@@ -70,17 +93,8 @@ final class OrbitState {
                 hasBeenEnrolled = true
             }
             lastError = nil
-            if s.online {
-                if !hasScannedOnline {
-                    hasScannedOnline = true
-                    await scanTools()
-                }
-            } else {
-                hasScannedOnline = false
-            }
         } catch {
             status = nil
-            hasScannedOnline = false
             lastError = error.localizedDescription
         }
     }
@@ -114,6 +128,7 @@ final class OrbitState {
             let scan = try await Task.detached { [client] in try client.scanTools(manual: manual) }.value
             tools = scan.tools
             processes = scan.processes
+            updatesCheckedAt = scan.updatesCheckedAt
         } catch {
             lastError = error.localizedDescription
         }

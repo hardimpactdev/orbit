@@ -9,7 +9,7 @@ The Gateway owns intent: which Tools exist, which packages Orbit owns, and which
 
 ## Tool records
 
-Each Tool record holds its node, `manager`, `package`, an optional exact `desired_version`, an optional apt `version_constraint`, the apt `repository` it comes from, a `pinned` flag that opts it out of [node maintenance](/concepts/node-maintenance#per-tool-pinned-opt-out), and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
+Each Tool record holds its node, `manager`, `package`, an optional human-readable `display_name`, an optional exact `desired_version`, an optional apt `version_constraint`, the apt `repository` it comes from, a `pinned` flag that opts it out of [node maintenance](/concepts/node-maintenance#per-tool-pinned-opt-out), observed update availability (`available_version`, `needs_quit`, `updates_checked_at`), and for a release or agent Tool the `release` pin (`url`, `sha256`, `source`, and an optional `unit`). [`tool:list`](/api/tool/list#response) describes every field.
 
 A Tool's `status` follows its last action:
 
@@ -47,9 +47,21 @@ An apt repository record has its own `status`: `adding` while it is published, `
 | `apt` | Debian packages | Ubuntu package name | the Node's package database |
 | `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/orbit/tools/<package>`, linked as `/opt/orbit/tools/bin/<binary>` |
 | `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/orbit-agent/<version>`, with `current` pointing at the version in use |
-| `composer`, `vp`, `brew` | read only | | `/opt/orbit/composer`, `/opt/orbit/vite-plus`, `/home/linuxbrew/.linuxbrew` |
+| `composer`, `vp`, `brew` | read only on Linux; managed on macOS | | `/opt/orbit/composer`, `/opt/orbit/vite-plus`, `/home/linuxbrew/.linuxbrew` on Linux; native user managers on macOS |
+| `brew-cask`, `mas`, `bun`, `uv`, `cargo`, `pnpm`, `npm` | macOS packages | formula, cask, Mac App Store ID, or package name | native macOS tool managers |
 
-[`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never invokes a package manager binary.
+[`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) on Linux and queries installed packages without hitting upstream registries on macOS.
+
+## Live sync and offline behavior
+
+Orbit separates policy from observed host state so clients stay in sync over [live events](/concepts/live-events) while physical macOS workstations stay useful offline.
+
+- **Policy flows down from the Gateway.** The Gateway owns which Tools and Processes are adopted, their `pinned` flags, and any version pins. Whenever policy changes (`tool:adopt`, `tool:pin`, `tool:install`, `tool:update`, `tool:remove`), the Gateway commits the record, publishes `tool.created`, `tool.updated`, or `tool.deleted` to live clients, and sends a node-scoped `orbit.agent.<node>.managed.changed` notice. `orbit-agent` re-fetches its managed inventory and persists a local policy cache on disk.
+- **Observed reality flows up from the Node.** `orbit-agent` reads local CPU, memory, and disk directly from macOS and keeps one observed snapshot of installed versions, `available_version`, `needs_quit`, `updates_checked_at`, and Process state. Fast 30-second node state reports reuse cached update availability without hitting external registries; upstream outdated checks run on startup, every 30 minutes, after any local or Gateway mutation, on policy change, and on manual check.
+- **One local mutation lock, no backfilled Operations.** Local actions from `Orbit.app` (upgrading adopted tools or controlling managed Processes) execute directly in `orbit-agent` behind the same local mutex that serializes incoming Gateway orders, working identically online and offline. They do not create Gateway Operations or backfill `operations` or `activities`. Instead, `orbit-agent` pushes the refreshed snapshot straight to `Orbit.app` over local IPC and reports the new versions upward in node state.
+- **Reconciliation on reconnect.** When the Gateway receives updated observed state from a node, it refreshes only already-adopted Tools (never re-adopting Tools removed while offline), emits `tool.updated` only when a visible field changes (not on no-op check timestamp ticks), and never echoes `managed.changed` back to the node.
+
+<div className="flow-at" data-chart="tool/sync"></div>
 
 ## Ownership
 

@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::wireguard::WireGuardManager;
-use super::{config, host, metrics};
+use super::{config, host, metrics, sync::MacSync};
 use crate::credentials;
 use crate::journal::Journal;
 use crate::orders::{
@@ -33,38 +33,23 @@ pub struct MacContext {
     pub state_dir: String,
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
+    pub sync: Arc<MacSync>,
 }
 
 impl MacContext {
     pub fn build_node_state(&self) -> NodeState {
         let user = self.primary_user.as_deref();
-        let mut items = Vec::new();
-        let mut tools: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        if let Ok(brew_items) = host::scan_brew_tools(user) {
-            tools.insert("brew".into(), BTreeMap::new());
-            tools.insert("brew-cask".into(), BTreeMap::new());
-            items.extend(brew_items);
-        }
-        let optional_scans = [
-            ("mas", host::scan_mas_tools(user)),
-            ("composer", host::scan_composer_tools(user)),
-            ("bun", host::scan_bun_tools(user)),
-            ("vp", host::scan_vp_tools(user, false)),
-            ("uv", host::scan_uv_tools(user, false)),
-            ("cargo", host::scan_cargo_tools(user, false)),
-            ("pnpm", host::scan_pnpm_tools(user, false)),
-            ("npm", host::scan_npm_tools(user, false)),
-        ];
-        for (mgr, scanned) in optional_scans {
-            if let Ok(Some(found)) = scanned {
-                tools.insert(mgr.into(), BTreeMap::new());
-                items.extend(found);
-            }
-        }
-        for (mgr, pkgs) in host::tools_for_node_state(&items) {
+        let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default();
+        let mut tools: BTreeMap<String, BTreeMap<String, String>> = scan
+            .observed_managers
+            .into_iter()
+            .map(|mgr| (mgr, BTreeMap::new()))
+            .collect();
+        for (mgr, pkgs) in host::tools_for_node_state(&scan.items) {
             tools.insert(mgr, pkgs);
         }
-        let tool_names = host::tool_names_for_node_state(&items);
+        let tool_names = host::tool_names_for_node_state(&scan.items);
+        let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -74,6 +59,8 @@ impl MacContext {
             roles: BTreeMap::new(),
             tools,
             tool_names,
+            tool_updates,
+            tool_updates_checked_at,
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
@@ -106,15 +93,16 @@ impl rpc::Handler for MacRpcHandler {
 
     fn tool_scan(&self, _: rpc::ToolScan) -> Result<ToolScanReply, String> {
         let user = self.ctx.primary_user.as_deref();
-        let brew = host::scan_brew_tools(user).map_err(|err| format!("tool.scan_failed: {err}"))?;
-        let mas = host::scan_mas_tools(user).unwrap_or(None);
-        let composer = host::scan_composer_tools(user).unwrap_or(None);
-        let bun = host::scan_bun_tools(user).unwrap_or(None);
-        let vp = host::scan_vp_tools(user, false).unwrap_or(None);
-        let uv = host::scan_uv_tools(user, false).unwrap_or(None);
-        let cargo = host::scan_cargo_tools(user, false).unwrap_or(None);
-        let pnpm = host::scan_pnpm_tools(user, false).unwrap_or(None);
-        let npm = host::scan_npm_tools(user, false).unwrap_or(None);
+        let brew = host::scan_brew_tools(user, host::ScanMode::LocalOnly)
+            .map_err(|err| format!("tool.scan_failed: {err}"))?;
+        let mas = host::scan_mas_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let composer = host::scan_composer_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let bun = host::scan_bun_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let vp = host::scan_vp_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let uv = host::scan_uv_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let cargo = host::scan_cargo_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let pnpm = host::scan_pnpm_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
+        let npm = host::scan_npm_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
         let by_brew = host::tools_for_node_state(&brew);
 
         let mut managers = Vec::with_capacity(10);
@@ -558,6 +546,14 @@ fn journal_dir(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("journal")
 }
 
+/// Returns true when `kind` mutates installed macOS tools and must serialize with local IPC updates.
+fn is_tool_mutation(kind: &str) -> bool {
+    matches!(
+        kind,
+        action::TOOL_INSTALL | action::TOOL_UPDATE | action::TOOL_REMOVE | action::TOOL_CONVERGE
+    )
+}
+
 /// Platform hooks for macOS orders on the shared [`OrderConsumer`].
 struct MacOrderHandler {
     client: async_nats::Client,
@@ -585,6 +581,12 @@ impl OrderHandler for MacOrderHandler {
     ) -> (ActionResult, Option<Self::After>) {
         let ctx = Arc::clone(&self.ctx);
         with_progress_ack(delivery, ack_wait, async move {
+            let mutation_lock = ctx.sync.mutation_lock();
+            let _guard = if is_tool_mutation(&request.kind) {
+                Some(mutation_lock.lock().await)
+            } else {
+                None
+            };
             let kind = request.kind;
             let params = request.params;
             let result = tokio::task::spawn_blocking(move || dispatch_order(&ctx, &kind, &params))
@@ -604,6 +606,17 @@ impl OrderHandler for MacOrderHandler {
         _after: Option<Self::After>,
     ) {
         if fresh {
+            if is_tool_mutation(&order.kind) {
+                let sync = Arc::clone(&self.ctx.sync);
+                let primary_user = self.ctx.primary_user.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync.refresh_observed_blocking(
+                        primary_user.as_deref(),
+                        host::ScanMode::WithOutdated,
+                    )
+                })
+                .await;
+            }
             self.changed.notify_one();
         }
         // Also on a journal answer: an earlier delivery may have run `node.remove` and lost its receipt.
@@ -661,7 +674,8 @@ fn cleanup_and_stop(state_dir: &str) {
     }
     let _ = std::fs::remove_file(config::nats_key_path(state_dir));
     let _ = std::fs::remove_file(credentials::seal_key_path(state_dir));
-    let _ = std::fs::remove_file(Path::new(state_dir).join("config.json"));
+    let _ = std::fs::remove_file(config::config_path(state_dir));
+    let _ = std::fs::remove_file(config::managed_cache_path(state_dir));
     let _ = std::fs::remove_dir_all(journal_dir(state_dir));
     if host::is_root() {
         let _ = Command::new("launchctl")
@@ -679,9 +693,11 @@ mod tests {
     use super::*;
 
     fn ctx() -> MacContext {
+        let state_dir = std::env::temp_dir().display().to_string();
         MacContext {
             node: "mac".into(),
-            state_dir: std::env::temp_dir().display().to_string(),
+            sync: Arc::new(MacSync::new(&state_dir)),
+            state_dir,
             primary_user: None,
             started_at: Utc::now(),
         }

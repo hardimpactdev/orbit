@@ -26,6 +26,9 @@ cases:
               - {path: data.subjects.fleet, matches: "\\.events\\.>$"}
               - {path: data.auth_endpoint, equals: "/api/v1/realtime/auth"}
               - {path: data.events, contains: instance.updated}
+              - {path: data.events, contains: tool.created}
+              - {path: data.events, contains: tool.updated}
+              - {path: data.events, contains: tool.deleted}
       - api:
           method: GET
           path: realtime
