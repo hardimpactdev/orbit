@@ -18,6 +18,19 @@ use tokio::task::JoinSet;
 
 pub use http::Session;
 
+/// Records the NATS connection for [`Relay::follow`]: its generation advances on every change, so a reconnect
+/// that raced a request is seen.
+pub fn set_connected(state: &watch::Sender<(u64, bool)>, connected: bool) {
+    state.send_if_modified(|(generation, now)| {
+        if *now == connected {
+            return false;
+        }
+        *now = connected;
+        *generation += 1;
+        true
+    });
+}
+
 const RETRY: Duration = Duration::from_secs(2);
 const SEEN_EVENTS: usize = 4096;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
@@ -527,6 +540,18 @@ fn wire_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_connection_generation_advances_only_when_the_state_changes() {
+        let (state, seen) = watch::channel((0, false));
+        set_connected(&state, false);
+        assert_eq!(*seen.borrow(), (0, false));
+        set_connected(&state, true);
+        set_connected(&state, true);
+        assert_eq!(*seen.borrow(), (1, true));
+        set_connected(&state, false);
+        assert_eq!(*seen.borrow(), (2, false));
+    }
 
     #[test]
     fn run_ids_are_single_receipt_filename_components() {

@@ -2,6 +2,9 @@
 //!
 //! `ORBIT_TEST_VMPAL_TEMPLATE` names the template (default `mac-base`), `ORBIT_TEST_VMPAL_PORT` the host port to forward.
 //! It runs as the current user, so it needs no root and no `primary_user`.
+//!
+//! `ORBIT_TEST_VMPAL_CONN=1` also round-trips the Conn relay through a throwaway clone: the template (or a staged
+//! copy of it) must carry `conn-server` at the guest contract's paths ([`super::guest`]).
 
 use std::collections::HashSet;
 
@@ -12,7 +15,7 @@ use super::lifecycle::{Host, reconcile_orphans};
 use super::names::clone_name;
 use super::parse::parse_list;
 use super::system::SystemHost;
-use super::{create, destroy};
+use super::{create, destroy, guest};
 
 #[test]
 fn clone_boot_and_destroy_a_real_template() {
@@ -44,7 +47,8 @@ fn clone_boot_and_destroy_a_real_template() {
         "vm_template": {"name": template},
         "conn": {"port": port},
     });
-    let created = create(None, &params);
+    let state = tempfile::tempdir().expect("state folder");
+    let created = create(None, state.path(), &params);
     let output = match created {
         Ok(output) => output,
         Err(error) => {
@@ -67,8 +71,68 @@ fn clone_boot_and_destroy_a_real_template() {
     );
     assert!(listed(&host).contains(&name));
 
-    destroy(None, &json!({"instance_id": instance_id})).expect("destroy");
+    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy");
     assert!(!listed(&host).contains(&name));
     // A second destroy is progress, not an error.
-    destroy(None, &json!({"instance_id": instance_id})).expect("destroy again");
+    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy again");
+}
+
+/// Issues a sealed admin session through `vmpal exec` and reads the server's environment through the forward.
+#[test]
+fn conn_session_round_trips_through_a_real_clone() {
+    use std::io::{Read as _, Write as _};
+
+    use orbit_agent::conn_guest::{Guest as _, IssueParams, session_issue};
+
+    if std::env::var("ORBIT_TEST_VMPAL_CONN").as_deref() != Ok("1") {
+        eprintln!(
+            "skipped: set ORBIT_TEST_VMPAL_CONN=1 to run against a clone that carries conn-server"
+        );
+        return;
+    }
+    let template = std::env::var("ORBIT_TEST_VMPAL_TEMPLATE").unwrap_or_else(|_| "mac-base".into());
+    let port: u16 = std::env::var("ORBIT_TEST_VMPAL_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(48373);
+    let instance_id = 9_100_000_000 + u64::from(std::process::id());
+    let state = tempfile::tempdir().expect("state folder");
+    let params = json!({
+        "instance_id": instance_id,
+        "vm_template": {"name": template},
+        "conn": {"port": port},
+    });
+    create(None, state.path(), &params).expect("create");
+    let guest = guest(state.path(), || Ok(None));
+    let seal = orbit_proto::seal::SealKey::generate();
+    let issue = IssueParams {
+        instance_id,
+        subject: "orbit-live-test".into(),
+        label: "live test".into(),
+        seal_to: seal.public(),
+    };
+    let result = (|| {
+        let answer = session_issue(&|args| guest.cli(instance_id, args), &issue)?;
+        let plain = seal
+            .open_sealed(answer["sealed"].as_str().ok_or("no sealed token")?)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&plain)
+                .is_ok_and(|v| v["token"].is_string())
+        );
+        let origin = guest.origin(instance_id)?;
+        let mut stream = std::net::TcpStream::connect(origin.trim_start_matches("http://"))
+            .map_err(|e| e.to_string())?;
+        stream
+            .write_all(b"GET /.well-known/t3/environment HTTP/1.0\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut reply = String::new();
+        stream
+            .read_to_string(&mut reply)
+            .map_err(|e| e.to_string())?;
+        assert!(reply.contains("environmentId"), "{reply}");
+        Ok::<_, String>(())
+    })();
+    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy");
+    result.expect("conn round trip");
 }

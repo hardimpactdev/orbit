@@ -11,6 +11,7 @@
     )
 )]
 
+pub mod conn_guest;
 pub mod conn_relay;
 
 pub mod dependencies;

@@ -26,6 +26,9 @@ pub(crate) enum VmpalCommand {
     List,
     /// `status <name> --json`.
     Status { name: String },
+    /// `exec <name> -- <argv...>`: one program run in the running guest, its output captured. `argv` carries no
+    /// secret: it lands in the host's process list.
+    Exec { name: String, argv: Vec<String> },
 }
 
 impl VmpalCommand {
@@ -62,6 +65,11 @@ impl VmpalCommand {
             ],
             Self::List => vec!["list".into(), "--json".into()],
             Self::Status { name } => vec!["status".into(), name.clone(), "--json".into()],
+            Self::Exec { name, argv } => ["exec", name, "--"]
+                .into_iter()
+                .map(str::to_owned)
+                .chain(argv.iter().cloned())
+                .collect(),
         }
     }
 }
@@ -173,6 +181,18 @@ mod tests {
             }
             .args(),
             ["clone", "mac-base", "--name", "orbit-task-7"]
+        );
+    }
+
+    #[test]
+    fn exec_passes_the_program_after_a_separator_so_no_argument_is_read_as_a_flag() {
+        assert_eq!(
+            VmpalCommand::Exec {
+                name: "orbit-task-7".into(),
+                argv: vec!["/bin/cat".into(), "--version".into()],
+            }
+            .args(),
+            ["exec", "orbit-task-7", "--", "/bin/cat", "--version"]
         );
     }
 

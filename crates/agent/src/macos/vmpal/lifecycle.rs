@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::cli::VmpalCommand;
 use super::names::{clone_name, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
+use super::ports::MIN_PORT;
 
 /// What one `vmpal` run answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,8 +99,10 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
     };
     validate_template_name(&template.name)?;
     let host_port = params.conn.port;
-    if host_port == 0 {
-        return Err(invalid("conn.port must be a non-zero port"));
+    if host_port < MIN_PORT {
+        return Err(invalid(format!(
+            "conn.port must be {MIN_PORT} or higher: the host binds it without privilege"
+        )));
     }
     let name = clone_name(params.instance_id);
 
@@ -393,7 +396,9 @@ pub(crate) mod fake {
                     ok(&list_of(&names))
                 }
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
-                VmpalCommand::Configure { .. } | VmpalCommand::Start { .. } => ok(""),
+                VmpalCommand::Configure { .. }
+                | VmpalCommand::Start { .. }
+                | VmpalCommand::Exec { .. } => ok(""),
             }
         }
     }
@@ -474,6 +479,7 @@ mod tests {
             order(json!({"vm_template": {"name": "../etc"}})),
             order(json!({"vm_template": {"name": ".."}})),
             order(json!({"conn": {"port": 0}})),
+            order(json!({"conn": {"port": 1023}})),
             order(json!({"conn": {"listen": "10.44.0.5"}})),
             json!({"instance_id": 7, "vm_template": {"name": "mac-base"}, "host_port": 41000}),
             json!({}),
