@@ -2115,6 +2115,8 @@ fn applied_report(
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,
+        tool_updates: Default::default(),
+        tool_updates_checked_at: None,
     }
 }
 
