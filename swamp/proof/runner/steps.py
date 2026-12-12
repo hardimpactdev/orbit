@@ -656,6 +656,94 @@ def node_sh(run, args):
     return failures
 
 
+AGENT_SIGNAL = 'systemctl kill --kill-whom=main --signal={} orbit-agent.service'
+
+
+@registry.step('agent_pause', ('act',), {'on', 'paused'}, lock='global', names_node=True)
+def agent_pause(run, args):
+    """Pause (`paused: true`) or resume (`paused: false`) an inner guest's agent with SIGSTOP and SIGCONT.
+
+    A pause registers its resume with the case's cleanup, so an act that fails before the resume never leaves the
+    agent stopped. The explicit resume finishes that same release: cleanup does not send it again, and a resume that
+    fails stays registered for cleanup to retry.
+    """
+    node = args['on']
+    held = getattr(run, 'paused_agents', None)
+    if held is None:
+        held = run.paused_agents = {}
+    if args['paused']:
+        if node in held and not held[node].stopped:
+            return [f'agent_pause {node}: the agent is already paused']
+        # Registered first: a pause whose reply is lost is still released.
+        held[node] = fleet_module.Background(run.fleet, node, AGENT_SIGNAL.format('CONT'))
+        run.background.append(held[node])
+        done = run.fleet.sh(node, AGENT_SIGNAL.format('STOP'))
+        return [f'agent_pause {node}: pause exited {done.returncode}'] if done.returncode else []
+    release = held.get(node)
+    if release is None or release.stopped:
+        return [f'agent_pause {node}: the agent is not paused']
+    done = run.fleet.sh(node, release.stop_cmd)
+    if done.returncode:
+        return [f'agent_pause {node}: resume exited {done.returncode}']
+    release.stopped = True
+    return []
+
+
+TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n'
+              '**Guardrails:**\n- Must hold: nothing else changes.')
+
+
+@registry.step(
+    'task_fixture',
+    ('setup',),
+    {'as', 'project_id'},
+    {'title'},
+    lock='global',
+    binds=lambda args: (f"{args['as']}.id",),
+)
+def task_fixture(run, args):
+    """Create a `todo` task through POST /api/v1/tasks and cancel it at cleanup, before its Project goes."""
+    body = {
+        'project_id': args['project_id'],
+        'title': str(args.get('title') or f"Proof {args['as']}"),
+        'status': 'todo',
+        'brief': TASK_BRIEF,
+        'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
+    }
+    request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}
+    reply = run.fleet.api(request)
+    record_evidence(run, 'task-fixture', request, reply)
+    task = ((reply.get('body') or {}).get('data') or {}).get('id')
+    if reply['status'] != 201 or task is None:
+        return [f"task_fixture {args['as']}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
+    run.background.append(TaskCleanup(run, task))
+    run.names[f"{args['as']}.id"] = task
+    return []
+
+
+class TaskCleanup:
+    """Cancel a case's task, whatever state the case left it in, so its Project can be removed."""
+
+    def __init__(self, run, task):
+        self.run = run
+        self.task = task
+        self.stopped = False
+
+    def finish(self, _timeout):
+        if self.stopped:
+            return
+        call = {'method': 'POST', 'path': f'/api/v1/tasks/{self.task}/cancel', 'follow': 'data.id', 'seconds': 180}
+        reply = self.run.fleet.api(call)
+        record_evidence(self.run, 'fixture-cleanup', call, reply)
+        status = reply['status']
+        code = ((reply.get('body') or {}).get('error') or {}).get('code')
+        # Gone already, or completed (it no longer holds its Project); a cancelled task cancels again.
+        done = status == 404 or (status == 409 and code == 'tasks.not_cancellable')
+        if not done and (status != 202 or (reply.get('operation') or {}).get('status') != 'succeeded'):
+            raise Infra(f'cancel fixture task {self.task}: HTTP {status}, see receipt')
+        self.stopped = True
+
+
 @registry.step('env_file', ('expect',), {'path'}, {'on', 'container', 'expect'}, lock='read', names_node=True)
 def env_file(run, args):
     """Read safe metadata & sorted key names (never values) of an `.env` file on a node or inside an Instance container."""

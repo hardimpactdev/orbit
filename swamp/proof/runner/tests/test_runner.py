@@ -228,6 +228,67 @@ class CasesValidationTest(unittest.TestCase):
         finally:
             steps.API_UNTIL_INTERVAL = original
 
+    def test_a_failed_act_after_an_agent_pause_still_resumes_it_and_cancels_the_tasks(self):
+        calls = []
+
+        def reply(status, body=None, operation=None):
+            return {'status': status, 'headers': {}, 'request_id': None, 'body': body, 'text': None, 'secs': 0.01,
+                    'operation': operation, 'operation_error': None}
+
+        def route(request):
+            method, path = request.get('method', 'GET'), request['path']
+            calls.append((method, path))
+            if method == 'POST' and path.endswith('/projects'):
+                return reply(201, {'data': {'slug': request['body']['slug'], 'id': 7}})
+            if method == 'POST' and path.endswith('/instances'):
+                return reply(202, {'data': {'id': 'op-create'}}, {'status': 'succeeded'})
+            if method == 'GET' and path.endswith('/instances'):
+                rows = [{'id': 3, 'name': 'default', 'node': 'app-dev', 'project': 'p', 'kind': 'development',
+                         'default': True}]
+                return reply(200, {'data': rows})
+            if method == 'POST' and path.endswith('/tasks'):
+                return reply(201, {'data': {'id': 10 + sum(1 for c in calls if c == ('POST', path))}})
+            if method == 'POST' and path.endswith('/deploy'):
+                return reply(500, {'error': {'code': 'internal'}})
+            if method == 'POST' and path.endswith('/cancel'):
+                return reply(202, {'data': {'id': 'op-cancel'}}, {'status': 'succeeded'})
+            if method == 'GET' and '/projects/' in path:
+                return reply(404)
+            return reply(200, {'data': {}})
+
+        fake = FakeFleet(responses=[route] * 40)
+        loaded = spec_module.load(PROOF_ROOT / 'task' / 'start.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        case = loaded.case('start-waits-for-default-refresh-and-resumes')
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _ = runner.execute(case, fake, loaded, Path(tmp) / 'ev')
+        self.assertEqual(result['verdict'], 'failed', result)
+        signals = [command for node, command, _ in fake.sh_calls if node == 'app-dev']
+        self.assertEqual([c.split('--signal=')[1].split()[0] for c in signals], ['STOP', 'CONT'])
+        cancels = [path for method, path in calls if path.endswith('/cancel')]
+        self.assertEqual(sorted(cancels), ['/api/v1/tasks/11/cancel', '/api/v1/tasks/12/cancel'])
+        # The tasks go before their Project, and nothing after the failed deploy ran.
+        self.assertLess(calls.index(('POST', cancels[-1])), calls.index(next(c for c in calls if '/projects/' in c[1])))
+        self.assertFalse(any(path.endswith('/start') for _, path in calls))
+
+    def test_agent_pause_resumes_once_and_a_failed_resume_is_retried_at_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeFleet(sh_responses=[subprocess.CompletedProcess([], 0, '', '')] * 2)
+            run = runner.Run(fake, None, tmp, target='gateway')
+            self.assertEqual(steps.agent_pause(run, {'on': 'app-dev', 'paused': True}), [])
+            self.assertEqual(steps.agent_pause(run, {'on': 'app-dev', 'paused': False}), [])
+            steps.cleanup(run)
+            self.assertEqual(len(fake.sh_calls), 2, fake.sh_calls)
+            self.assertTrue(steps.agent_pause(run, {'on': 'app-dev', 'paused': False}))
+
+            fake = FakeFleet(sh_responses=[subprocess.CompletedProcess([], 0, '', ''),
+                                           subprocess.CompletedProcess([], 1, '', 'busy')])
+            run = runner.Run(fake, None, tmp, target='gateway')
+            steps.agent_pause(run, {'on': 'app-dev', 'paused': True})
+            self.assertTrue(steps.agent_pause(run, {'on': 'app-dev', 'paused': False}))
+            steps.cleanup(run)
+            self.assertEqual([c.split('--signal=')[1].split()[0] for _, c, _ in fake.sh_calls],
+                             ['STOP', 'CONT', 'CONT'])
+
     def test_read_only_rejects_writes_even_when_no_operation_is_expected(self):
         for method in ('POST', 'put', 'PATCH', 'DELETE'):
             step = spec_module.Step('api', {'method': method, 'path': 'github/app',

@@ -27,32 +27,13 @@ cases:
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
-      - api:
-          method: POST
-          path: tasks
-          body:
-            project_id: "${proj.id}"
-            title: Proof waiting start
-            status: todo
-            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
-            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
-          save: {data.id: task_id}
-          expect: {status: 201, request: none}
-      - api:
-          method: POST
-          path: tasks
-          body:
-            project_id: "${proj.id}"
-            title: Proof untouched todo
-            status: todo
-            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
-            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
-          save: {data.id: untouched_id}
-          expect: {status: 201, request: none}
+      - task_fixture: {as: waiting, project_id: "${proj.id}", title: Proof waiting start}
+      - task_fixture: {as: untouched, project_id: "${proj.id}", title: Proof untouched todo}
     stages:
       - act:
           # The paused agent keeps the default's deploy running, so clone admission refuses the copy.
-          - node_sh: {on: app-dev, cmd: "systemctl kill --kill-whom=main --signal=STOP orbit-agent.service"}
+          # The pause registers its release with cleanup, so a failed step never leaves the agent stopped.
+          - agent_pause: {on: app-dev, paused: true}
           - api:
               method: POST
               path: "instances/${def.id}/deploy"
@@ -63,18 +44,18 @@ cases:
                   - {path: data.kind, equals: instance.deploy}
           - api:
               method: POST
-              path: "tasks/${task_id}/start"
+              path: "tasks/${waiting.id}/start"
               expect:
                 status: 202
                 json:
                   - {path: data.kind, equals: tasks.provision}
                 operation:
                   - {path: status, equals: succeeded}
-                  - {path: result.task_id, equals: "${task_id}"}
+                  - {path: result.task_id, equals: "${waiting.id}"}
                   - {path: result.waiting.code, equals: instance.default_seed_in_flight}
           - api:
               method: POST
-              path: "tasks/${task_id}/start"
+              path: "tasks/${waiting.id}/start"
               expect:
                 status: 202
                 operation:
@@ -83,7 +64,7 @@ cases:
         expect:
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${waiting.id}"
               expect:
                 status: 200
                 request: none
@@ -93,11 +74,11 @@ cases:
                   - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
           - api:
               method: PATCH
-              path: "tasks/${task_id}"
+              path: "tasks/${waiting.id}"
               body: {status: backlog}
               expect: {status: 409, code: tasks.provisioning, request: none}
       - act:
-          - node_sh: {on: app-dev, cmd: "systemctl kill --kill-whom=main --signal=CONT orbit-agent.service"}
+          - agent_pause: {on: app-dev, paused: false}
           - api:
               method: GET
               path: "operations/${deploy_op}"
@@ -109,7 +90,7 @@ cases:
           # The task's own record, not the newest Operation: its resume has cloned the reserved copy.
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${waiting.id}"
               until_seconds: 900
               save: {data.instance_id: task_instance}
               expect:
@@ -126,13 +107,13 @@ cases:
                 status: 200
                 request: none
                 json:
-                  - {path: data.name, contains: "task-${task_id}-"}
+                  - {path: data.name, contains: "task-${waiting.id}-"}
                   - {path: data.status, equals: active}
           # Provisioning only. The implementer's first turn needs a provider the clone may not have; a failed turn
           # shows as turn_failed and is not counted as a successful implementation.
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${waiting.id}"
               expect:
                 status: 200
                 request: none
@@ -142,7 +123,7 @@ cases:
                   - {path: data.status, in: [running, reviewing, waiting_for_review]}
           - api:
               method: GET
-              path: "tasks/${untouched_id}"
+              path: "tasks/${untouched.id}"
               expect:
                 status: 200
                 request: none
@@ -150,21 +131,6 @@ cases:
                   - {path: data.status, equals: todo}
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting, is_null: true}
-          # Both tasks end, so the Project can go at cleanup.
-          - api:
-              method: POST
-              path: "tasks/${task_id}/cancel"
-              expect:
-                status: 202
-                operation:
-                  - {path: status, equals: succeeded}
-          - api:
-              method: POST
-              path: "tasks/${untouched_id}/cancel"
-              expect:
-                status: 202
-                operation:
-                  - {path: status, equals: succeeded}
 
   - id: start-waits-through-a-failed-refresh-and-resumes-on-recovery
     batch: enrolled-nodes
@@ -182,17 +148,7 @@ cases:
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
-      - api:
-          method: POST
-          path: tasks
-          body:
-            project_id: "${proj.id}"
-            title: Proof start after a failed refresh
-            status: todo
-            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
-            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
-          save: {data.id: task_id}
-          expect: {status: 201, request: none}
+      - task_fixture: {as: recovering, project_id: "${proj.id}", title: Proof start after a failed refresh}
     stages:
       - act:
           - api:
@@ -206,17 +162,17 @@ cases:
                   - {path: status, equals: failed}
           - api:
               method: POST
-              path: "tasks/${task_id}/start"
+              path: "tasks/${recovering.id}/start"
               expect:
                 status: 202
                 operation:
                   - {path: status, equals: succeeded}
-                  - {path: result.task_id, equals: "${task_id}"}
+                  - {path: result.task_id, equals: "${recovering.id}"}
                   - {path: result.waiting.code, equals: instance.default_seed_in_flight}
         expect:
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${recovering.id}"
               expect:
                 status: 200
                 request: none
@@ -236,7 +192,7 @@ cases:
                   - {path: status, equals: succeeded}
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${recovering.id}"
               until_seconds: 900
               save: {data.instance_id: task_instance}
               expect:
@@ -253,10 +209,10 @@ cases:
                 status: 200
                 request: none
                 json:
-                  - {path: data.name, contains: "task-${task_id}-"}
+                  - {path: data.name, contains: "task-${recovering.id}-"}
           - api:
               method: GET
-              path: "tasks/${task_id}"
+              path: "tasks/${recovering.id}"
               expect:
                 status: 200
                 request: none
@@ -264,10 +220,3 @@ cases:
                   # `running` is recorded with the copy, before the implementer's turn: a turn that fails cannot pass
                   # as a failed start, and a failed start never reaches it.
                   - {path: data.status, in: [running, reviewing, waiting_for_review]}
-          - api:
-              method: POST
-              path: "tasks/${task_id}/cancel"
-              expect:
-                status: 202
-                operation:
-                  - {path: status, equals: succeeded}
