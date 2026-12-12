@@ -31,6 +31,19 @@ use tokio::io::AsyncWriteExt as _;
 /// The daemon socket used by Orbit.
 pub const SOCKET: &str = "/var/run/docker.sock";
 
+/// What a failed replacement can prove about the previous container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Previous {
+    /// No verified outcome for a previous container.
+    #[default]
+    Unknown,
+    /// Docker refused the candidate before touching the previous container.
+    Unchanged,
+    /// The previous container was restored and passed readback.
+    Restored,
+}
+
 /// User-facing failures contain stable codes and omit daemon data, which may contain secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -38,12 +51,49 @@ pub struct Failure {
     pub code: &'static str,
     /// The HTTP status when the daemon refused a request.
     pub status: Option<u16>,
+    /// Outcome of a failed replacement.
+    pub previous: Previous,
 }
 
 impl Failure {
     /// Makes a failure for an Orbit-side check.
     pub const fn new(code: &'static str) -> Self {
-        Self { code, status: None }
+        Self {
+            code,
+            status: None,
+            previous: Previous::Unknown,
+        }
+    }
+}
+
+// The daemon's text may include mounts, environment or credentials. Only return known causes.
+fn container_error(error: Error, step: &'static str) -> Failure {
+    let code = if let Error::DockerResponseServerError { message, .. } = &error {
+        let detail = message.to_ascii_lowercase();
+        if detail.contains("cdi")
+            && (detail.contains("device driver")
+                || detail.contains("unresolvable")
+                || detail.contains("inject"))
+        {
+            "docker.cdi_unavailable"
+        } else if detail.contains("port is already allocated")
+            || detail.contains("address already in use")
+        {
+            "docker.port_in_use"
+        } else if detail.contains("invalid mount")
+            || detail.contains("error mounting")
+            || detail.contains("mount source path")
+        {
+            "docker.mount_invalid"
+        } else {
+            step
+        }
+    } else {
+        step
+    };
+    Failure {
+        code,
+        ..Failure::from(error)
     }
 }
 
@@ -56,6 +106,7 @@ impl From<Error> for Failure {
         Self {
             code: "docker.engine_failed",
             status,
+            previous: Previous::Unknown,
         }
     }
 }
@@ -65,6 +116,9 @@ impl fmt::Display for Failure {
         out.write_str(self.code)?;
         if let Some(status) = self.status {
             write!(out, " (HTTP {status})")?;
+        }
+        if self.code == "docker.cdi_unavailable" {
+            out.write_str(": enable Docker CDI and include /etc/cdi in its spec directories")?;
         }
         Ok(())
     }
@@ -148,6 +202,8 @@ pub struct Spec {
     pub host_network: bool,
     /// Read-only host filesystem and namespace access for trusted workloads.
     pub host_inspection: Option<HostInspection>,
+    /// Immutable OCI policy and the CDI device that installs it before each start.
+    pub process_egress: Option<(String, Vec<orbit_proto::docker::EgressGrant>)>,
     /// An entrypoint override.
     pub entrypoint: Option<Vec<String>>,
     /// A working-directory override.
@@ -189,6 +245,8 @@ pub struct ContainerMeta {
     pub health: Option<String>,
     /// Labels written on creation.
     pub labels: BTreeMap<String, String>,
+    /// Docker's pinned network namespace path and immutable Process policy, when confined.
+    pub process_network: Option<(String, String)>,
     /// Bind mounts and named volumes from the container configuration.
     pub mounts: Vec<Mount>,
     /// TCP port bindings from the container configuration.
@@ -252,6 +310,22 @@ impl Client {
     /// Checks whether the Docker Engine answers on this client's Unix socket.
     pub async fn reachable(&self) -> bool {
         self.0.ping().await.is_ok()
+    }
+
+    /// Require the daemon to read CDI specifications from the directory Orbit manages.
+    ///
+    /// # Errors
+    /// The daemon is unreachable or does not advertise this CDI directory.
+    pub async fn require_cdi(&self, directory: &std::path::Path) -> Result<()> {
+        let dirs = self.0.info().await?.cdi_spec_dirs.unwrap_or_default();
+        if dirs
+            .iter()
+            .any(|dir| std::path::Path::new(dir) == directory)
+        {
+            Ok(())
+        } else {
+            Err(Failure::new("docker.cdi_unavailable"))
+        }
     }
 
     /// Pulls a reference if absent.
@@ -340,6 +414,19 @@ impl Client {
                 .and_then(|health| health.status)
                 .map(|status| status.to_string()),
             labels: config.labels.unwrap_or_default().into_iter().collect(),
+            process_network: host
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(orbit_proto::docker::EGRESS_ANNOTATION))
+                .map(|policy| {
+                    (
+                        found
+                            .network_settings
+                            .and_then(|net| net.sandbox_key)
+                            .unwrap_or_default(),
+                        policy.clone(),
+                    )
+                }),
             mounts,
             ports,
             env_names: config
@@ -396,7 +483,8 @@ impl Client {
                 Some(CreateContainerOptionsBuilder::default().name(name).build()),
                 body,
             )
-            .await?
+            .await
+            .map_err(|e| container_error(e, "docker.create_failed"))?
             .id;
         if let Some(archive) = archive
             && let Err(error) = self
@@ -419,7 +507,12 @@ impl Client {
     /// # Errors
     /// Returns an error when the daemon cannot start the container.
     pub async fn start(&self, container: &str) -> Result<bool> {
-        Ok(self.0.start_container(container, None).await? == StartContainerResult::Started)
+        Ok(self
+            .0
+            .start_container(container, None)
+            .await
+            .map_err(|e| container_error(e, "docker.start_failed"))?
+            == StartContainerResult::Started)
     }
 
     /// Stops a container by ID or name. Reports whether it was stopped.
@@ -435,7 +528,10 @@ impl Client {
     /// # Errors
     /// Returns an error when the daemon cannot restart the container.
     pub async fn restart(&self, container: &str) -> Result<()> {
-        Ok(self.0.restart_container(container, None).await?)
+        self.0
+            .restart_container(container, None)
+            .await
+            .map_err(|e| container_error(e, "docker.restart_failed"))
     }
 
     /// Moves a container to a different name.
@@ -801,6 +897,40 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
         Restart::Always => RestartPolicyNameEnum::ALWAYS,
         Restart::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
     };
+    let mut confined = HostConfig::default();
+    if let Some((device, grants)) = spec.process_egress {
+        use orbit_proto::docker::{EGRESS_ANNOTATION, EgressDestination, EgressProtocol};
+        if spec.host_network
+            || spec.host_inspection.is_some()
+            || !orbit_proto::docker::valid_egress(&grants)
+        {
+            return Err(Failure::new("docker.input_invalid"));
+        }
+        let resolvers: BTreeSet<_> = grants
+            .iter()
+            .filter_map(|g| match g.destination {
+                EgressDestination::Address(ip)
+                    if g.port.get() == 53 && g.protocol == EgressProtocol::Udp =>
+                {
+                    Some(ip.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if !resolvers.is_empty() {
+            confined.dns = Some(resolvers.into_iter().collect());
+        }
+        confined.cap_drop = Some(vec!["NET_RAW".into(), "NET_ADMIN".into()]);
+        confined.annotations = Some(HashMap::from([(
+            EGRESS_ANNOTATION.into(),
+            serde_json::to_string(&grants).map_err(|_| Failure::new("docker.input_invalid"))?,
+        )]));
+        confined.device_requests = Some(vec![bollard::models::DeviceRequest {
+            driver: Some("cdi".into()),
+            device_ids: Some(vec![device]),
+            ..Default::default()
+        }]);
+    }
     Ok(ContainerCreateBody {
         image: Some(spec.image),
         cmd: spec.command,
@@ -821,7 +951,7 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
                 name: Some(restart),
                 maximum_retry_count: None,
             }),
-            ..Default::default()
+            ..confined
         }),
         ..Default::default()
     })

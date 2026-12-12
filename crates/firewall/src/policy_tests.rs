@@ -608,6 +608,8 @@ struct Packet<'a> {
     dport: u16,
     state: u32,
     status: u32,
+    direction: u8,
+    mark: u32,
 }
 
 impl Packet<'_> {
@@ -641,10 +643,18 @@ impl Packet<'_> {
                             reg = name.as_bytes().to_vec();
                             reg.resize(16, 0);
                         }
+                        MetaKey::MARK => reg = self.mark.to_ne_bytes().to_vec(),
                         MetaKey::NFPROTO => reg = vec![family],
                         MetaKey::L4PROTO => reg = vec![self.protocol.number()],
                         _ => panic!("unexpected {expr:?}"),
                     },
+                    Expr::Ct {
+                        key: CtKey::DIRECTION,
+                        ..
+                    } => reg = vec![self.direction],
+                    Expr::Ct {
+                        key: CtKey::DST_IP, ..
+                    } => reg = network[16..20].to_vec(),
                     Expr::Ct { key, .. } => {
                         reg = match *key {
                             CtKey::STATE => self.state,
@@ -685,7 +695,7 @@ impl Packet<'_> {
                     }
                     Expr::Counter => {}
                     Expr::Verdict(v) => return v.clone(),
-                    Expr::Other(_) => panic!("unexpected {expr:?}"),
+                    Expr::SetMark | Expr::Other(_) => panic!("unexpected {expr:?}"),
                 }
             }
         }
@@ -719,6 +729,8 @@ fn docker_bridge_policy_allows_replies_hairpin_dns_and_public_egress() {
         dport: 53,
         state: 8,
         status: 0,
+        direction: 0,
+        mark: 0,
     };
     for ingress in ["docker0", "br-ci"] {
         packet.ingress = ingress;
@@ -815,6 +827,8 @@ fn configured_trusted_interfaces_take_precedence_over_the_docker_name_pattern() 
         dport: 53,
         state: 8,
         status: 0,
+        direction: 0,
+        mark: 0,
     };
     for egress in ["br-vpn", "br-incus"] {
         packet.egress = egress;
@@ -824,5 +838,87 @@ fn configured_trusted_interfaces_take_precedence_over_the_docker_name_pattern() 
     for ingress in ["br-incus", "br-vpn"] {
         packet.ingress = ingress;
         assert_eq!(packet.verdict(&rs, "forward"), V::Accept);
+    }
+}
+
+#[test]
+fn process_output_allows_only_inbound_replies_and_declared_destinations() {
+    let grants =
+        serde_json::from_value::<Vec<orbit_proto::docker::EgressGrant>>(serde_json::json!([
+            {"protocol":"tcp","destination":"public","port":443},
+            {"protocol":"tcp","destination":"10.0.0.8","port":443},
+            {"protocol":"udp","destination":"10.44.0.1","port":53},
+            {"protocol":"tcp","destination":"10.44.0.1","port":53}
+        ]))
+        .unwrap();
+    let policy = process_egress::output(&grants).unwrap();
+    let empty = process_egress::output(&[]).unwrap();
+    let mut packet = Packet {
+        ingress: "",
+        egress: "eth0",
+        destination: "10.0.0.8".parse().unwrap(),
+        protocol: Protocol::Tcp,
+        dport: 443,
+        state: 8,
+        status: 0,
+        direction: 0,
+        mark: 0,
+    };
+    for (ip, protocol, port, verdict) in [
+        ("1.1.1.1", Protocol::Tcp, 443, V::Accept),
+        ("1.1.1.1", Protocol::Udp, 443, V::Drop),
+        ("10.0.0.8", Protocol::Tcp, 443, V::Accept),
+        ("10.0.0.8", Protocol::Tcp, 80, V::Drop),
+        ("10.44.0.1", Protocol::Tcp, 53, V::Accept),
+        ("10.44.0.1", Protocol::Udp, 53, V::Accept),
+        ("10.44.0.2", Protocol::Udp, 53, V::Drop),
+        ("172.17.0.2", Protocol::Tcp, 443, V::Drop),
+        ("169.254.169.254", Protocol::Tcp, 443, V::Drop),
+        ("2606:4700::1111", Protocol::Tcp, 443, V::Drop),
+    ] {
+        packet.destination = ip.parse().unwrap();
+        packet.protocol = protocol;
+        packet.dport = port;
+        assert_eq!(packet.verdict(&policy, "output"), verdict, "{ip}/{port}");
+        assert_eq!(packet.verdict(&empty, "output"), V::Drop);
+    }
+    packet.state = 2;
+    assert_eq!(packet.verdict(&empty, "output"), V::Drop);
+    packet.direction = 1;
+    assert_eq!(packet.verdict(&empty, "output"), V::Accept);
+}
+
+#[test]
+fn only_a_confined_docker_endpoint_can_use_a_private_grant_through_the_host_floor() {
+    let host = HostPolicy {
+        confined_process_ports: true,
+        wireguard_interface: Some("wg0".into()),
+        ..HostPolicy::enforce()
+    };
+    let policy = render_with_policy("test", &[], &[], &host).unwrap();
+    let mut packet = Packet {
+        ingress: "docker0",
+        egress: "wg0",
+        destination: "10.44.0.1".parse().unwrap(),
+        protocol: Protocol::Udp,
+        dport: 53,
+        state: 8,
+        status: 0,
+        direction: 0,
+        mark: 0,
+    };
+    for (out, address, protocol, port) in [
+        ("wg0", "10.44.0.1", Protocol::Udp, 53),
+        ("wg0", "10.44.0.1", Protocol::Tcp, 53),
+        ("eth0", "10.0.0.8", Protocol::Tcp, 443),
+    ] {
+        packet.egress = out;
+        packet.destination = address.parse().unwrap();
+        packet.protocol = protocol;
+        packet.dport = port;
+        packet.mark = 0;
+        assert_eq!(packet.verdict(&policy, "forward"), V::Drop);
+        packet.mark = process_egress::PROCESS_MARK;
+        assert_eq!(packet.verdict(&policy, "forward"), V::Accept);
     }
 }

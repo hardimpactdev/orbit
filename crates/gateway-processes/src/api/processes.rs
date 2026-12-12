@@ -54,6 +54,7 @@ const BODY_KEYS: &[&str] = &[
     "environment",
     "ports",
     "volumes",
+    "egress",
     "restart_policy",
     "restart_on_deploy",
     "required_mount_paths",
@@ -63,7 +64,7 @@ const BODY_KEYS: &[&str] = &[
     "health_check",
 ];
 
-const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
+const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes", "egress"];
 
 /// The most lines one process:logs read returns, and the default.
 const MAX_LOG_LINES: u32 = 1000;
@@ -498,6 +499,10 @@ fn validate_docker_create(
                 .map(|v| ((*k).to_owned(), v.clone()))
         })
         .collect();
+    spec.insert(
+        "egress".into(),
+        body.get("egress").cloned().unwrap_or_else(|| json!([])),
+    );
     // Members a docker Process does not take are refused, so the check sees them too.
     for key in docker::SYSTEMD_ONLY {
         if let Some(v) = body.get(*key) {
@@ -581,6 +586,8 @@ pub async fn create_docker(
     }
     if let Some(startup) = process.startup {
         spec.insert("startup".into(), json!(startup));
+    } else {
+        spec.insert("egress".into(), json!([]));
     }
     docker::check(&mut errors, &mut spec);
     errors.finish()?;
@@ -768,6 +775,12 @@ fn systemd_update(
     body: &Map<String, Value>,
     application: Option<&str>,
 ) -> ApiResult<Map<String, Value>> {
+    if body.contains_key("egress") {
+        return Err(ApiError::validation(
+            "egress",
+            "is allowed only for Docker Processes",
+        ));
+    }
     let mut merged = p.spec.clone();
     for (k, v) in body {
         if v.is_null() {
@@ -812,6 +825,12 @@ fn docker_update(p: &Process, body: &Map<String, Value>) -> ApiResult<Map<String
         return Err(ApiError::conflict(
             "process.extension_managed",
             "The owning extension manages this Process configuration.",
+        ));
+    }
+    if body.contains_key("egress") && (body["egress"].is_null() || p.spec.contains_key("startup")) {
+        return Err(ApiError::validation(
+            "egress",
+            "Provide a list for an ordinary Docker Process.",
         ));
     }
     let mut spec = p.spec.clone();

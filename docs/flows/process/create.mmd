@@ -61,14 +61,18 @@ sequenceDiagram
       %%> Backs up any previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, and starts or stops the unit; restores the previous unit or removes the new one on failure.
       A->>N: Read unit state<br/>systemctl is-active
     else docker (node only)
+      Note over GW: Store Docker egress grants with the spec<br/>default empty for ordinary Docker Processes
+      %%> Reject invalid grants with 422 validation.failed. Workloads with extension-managed startup settings retain their networking.
       A->>N: Pull pinned image<br/>repository@sha256 digest
+      %%> Confined orders require an upgraded target agent and a CDI-enabled Docker Engine reading /etc/cdi. An older agent refuses the order and the Operation reports the target prerequisite. A versioned hook executable survives agent swaps and reboot. The agent restores the base host floor before admitting private traffic from verified bridge ports. Classifier failure leaves the base floor in force.
+      %%> The createRuntime hook installs the immutable output filter before workload execution. For private grants a bounded host helper follows link notifications in the pinned namespace, verifies the filter and classifies its unique Docker endpoint once Docker attaches it. Private forwarding stays closed until then. The agent verifies private access before confirming a running container. A failed verification fails activation and restores a parked container. Replies to accepted inbound traffic pass. New outbound connections require explicit IPv4 grants. A restored container starts with its own policy.
       %%> Pulls the exact pinned image digest via Docker Engine.
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
         %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, leaving any earlier file alone until the container is created and cleaning up the candidate on failure.
       end
       A->>N: Create and start container<br/>orbit-process-{id}-{name} · labels
-      %%> Creates the container with `orbit.managed`, `orbit.container.kind`, and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.
+      %%> Creates the container with `orbit.managed`, `orbit.container.kind` (process-confined for a confined container so an older agent refuses to replace it), and `orbit.process.id` labels, mounts, TCP ports, and `restart_policy`. Starts it when `start` is `true`; leaves it stopped when `start` is `false`.
       A->>N: Check container state and health<br/>5 s stability · health_check
       %%> Verifies the container stays running and passes `health_check` and any Docker `HEALTHCHECK` when started.
     end

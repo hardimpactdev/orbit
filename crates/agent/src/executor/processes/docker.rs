@@ -36,6 +36,7 @@ use orbit_docker::reconcile as engine;
 /// The labels that mark a container as a Process's own, as the old Orbit agent set them.
 pub const MANAGED: &str = "orbit.managed";
 pub const KIND: &str = "orbit.container.kind";
+pub(super) const CONFINED_KIND: &str = "process-confined";
 pub const PROCESS_ID: &str = "orbit.process.id";
 /// SHA-256 of the container spec, so removing or clearing environment variables recreates the container.
 pub const SPEC: &str = "orbit.process.spec";
@@ -83,12 +84,17 @@ pub struct DockerInput {
     /// container when the replacement fails and rolls back.
     #[serde(default)]
     pub previous_health_check: Option<HealthCheck>,
+    #[serde(default)]
+    pub egress: Option<Vec<orbit_proto::docker::EgressGrant>>,
     pub start: bool,
 }
 
 /// Whether `params` name a docker Process.
 pub fn is_docker(params: &Value) -> bool {
-    params.get("runtime").and_then(Value::as_str) == Some("docker")
+    matches!(
+        params.get("runtime").and_then(Value::as_str),
+        Some("docker" | orbit_proto::docker::CONFINED_RUNTIME)
+    )
 }
 
 impl DockerInput {
@@ -98,7 +104,20 @@ impl DockerInput {
     }
 
     fn validate(&self) -> Result<(String, String), ProcessError> {
-        if self.runtime != "docker" {
+        if self
+            .egress
+            .as_ref()
+            .is_some_and(|g| self.startup.is_some() || !orbit_proto::docker::valid_egress(g))
+        {
+            return Err(invalid("egress"));
+        }
+        if self.runtime
+            != if self.egress.is_some() {
+                orbit_proto::docker::CONFINED_RUNTIME
+            } else {
+                "docker"
+            }
+        {
             return Err(invalid("runtime"));
         }
         if !orbit_proto::docker::reference_ok(&self.image) {
@@ -157,7 +176,7 @@ pub trait Engine {
     fn read(&self, name: &str) -> Result<Option<Found>, String>;
     fn pull(&self, repository: &str, digest: &str) -> Result<(), String>;
     /// Creates or converges the container; answers the changes and the parked previous container after a replace.
-    fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), String>;
+    fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), orbit_docker::Failure>;
     /// Runs the health check in the container.
     fn health(&self, name: &str, command: &[String]) -> Result<(), String>;
     /// Starts, stops (the container stays) or restarts the container.
@@ -191,15 +210,48 @@ impl Parked for engine::Held {
 
 fn failure(step: &str, error: orbit_docker::Failure) -> String {
     tracing::warn!(step, %error, "docker step failed");
-    error.code.to_owned()
+    error.to_string()
 }
 
-fn labels(process_id: u64) -> BTreeMap<String, String> {
+fn labels(process_id: u64, kind: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         (MANAGED.into(), "true".into()),
-        (KIND.into(), "process".into()),
+        (KIND.into(), kind.into()),
         (PROCESS_ID.into(), process_id.to_string()),
     ])
+}
+
+pub(in crate::executor) fn process_owner(meta: &orbit_docker::ContainerMeta) -> Option<&str> {
+    if meta.labels.get(MANAGED)?.as_str() == "true"
+        && matches!(meta.labels.get(KIND)?.as_str(), "process" | CONFINED_KIND)
+    {
+        meta.labels.get(PROCESS_ID).map(String::as_str)
+    } else {
+        None
+    }
+}
+
+fn check_replacement(
+    meta: &orbit_docker::ContainerMeta,
+    owner: &str,
+    confined: bool,
+) -> Result<(), orbit_docker::Failure> {
+    if process_owner(meta) != Some(owner) {
+        return Err(orbit_docker::Failure::new("docker.container_not_owned"));
+    }
+    if !confined
+        && (meta.process_network.is_some()
+            || meta
+                .labels
+                .get(KIND)
+                .is_some_and(|kind| kind == CONFINED_KIND))
+    {
+        return Err(orbit_docker::Failure {
+            previous: orbit_docker::Previous::Unchanged,
+            ..orbit_docker::Failure::new("docker.egress_required")
+        });
+    }
+    Ok(())
 }
 
 fn docker_installed_in(root: &Path) -> bool {
@@ -231,16 +283,7 @@ impl Engine for Docker {
         })
         .map(|found| {
             found.map(|meta| {
-                let owner = (meta
-                    .labels
-                    .get(MANAGED)
-                    .is_some_and(|value| value == "true")
-                    && meta
-                        .labels
-                        .get(KIND)
-                        .is_some_and(|value| value == "process"))
-                .then(|| meta.labels.get(PROCESS_ID).cloned())
-                .flatten();
+                let owner = process_owner(&meta).map(str::to_owned);
                 Found {
                     image: meta.image,
                     status: meta.status,
@@ -261,12 +304,20 @@ impl Engine for Docker {
         .map_err(|f| failure("pull", f))
     }
 
-    fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), String> {
+    fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), orbit_docker::Failure> {
         engine::run(Duration::from_secs(CHANGE_SECONDS), async |client| {
-            engine::converge(&client, &order.name, order.spec, order.state, &order.owner).await
+            let confined = order.spec.process_egress.is_some();
+            engine::converge_verified(
+                &client,
+                &order.name,
+                order.spec,
+                order.state,
+                |found| check_replacement(found, &order.owner, confined),
+                super::egress::verify,
+            )
+            .await
         })
         .map(|(changes, held)| (changes, held.map(|held| Box::new(held) as Box<dyn Parked>)))
-        .map_err(|f| failure("apply", f))
     }
 
     fn health(&self, name: &str, command: &[String]) -> Result<(), String> {
@@ -277,21 +328,27 @@ impl Engine for Docker {
     }
 
     fn control(&self, name: &str, control: Control) -> Result<(), String> {
-        engine::run(
-            Duration::from_secs(CONTROL_SECONDS),
-            async |client| match control {
-                Control::Start => client.start(name).await.map(drop),
-                Control::Stop => client.stop(name).await.map(drop),
-                Control::Restart => client.restart(name).await,
-            },
-        )
+        engine::run(Duration::from_secs(CONTROL_SECONDS), async |client| {
+            match control {
+                Control::Start => {
+                    client.start(name).await?;
+                }
+                Control::Stop => return client.stop(name).await.map(drop),
+                Control::Restart => client.restart(name).await?,
+            }
+            let found = client
+                .inspect(name)
+                .await?
+                .ok_or(orbit_docker::Failure::new(READBACK_MISMATCH))?;
+            super::egress::verify(&found)
+        })
         .map_err(|f| failure("control", f))
     }
 
     fn remove(&self, name: &str, process_id: u64) -> Result<(), String> {
         engine::run(Duration::from_secs(CONTROL_SECONDS), async |client| {
             if let Some(meta) = client.inspect(name).await? {
-                if !engine::owns(&meta, &labels(process_id)) {
+                if process_owner(&meta) != Some(&process_id.to_string()) {
                     return Err(orbit_docker::Failure::new("docker.container_not_owned"));
                 }
                 client.remove(&meta).await?;
@@ -303,7 +360,13 @@ impl Engine for Docker {
 
     fn names(&self, process_id: u64) -> Result<Vec<String>, String> {
         engine::run(Duration::from_secs(30), async |client| {
-            client.containers(&labels(process_id)).await
+            let mut names = client.containers(&labels(process_id, "process")).await?;
+            names.extend(
+                client
+                    .containers(&labels(process_id, CONFINED_KIND))
+                    .await?,
+            );
+            Ok(names)
         })
         .map_err(|f| failure("list", f))
     }
@@ -356,6 +419,9 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
         "ports": input.ports,
         "restart": restart,
     });
+    if let Some(egress) = &input.egress {
+        canonical["egress"] = json!(egress);
+    }
     if let Some(startup) = &input.startup {
         canonical["startup"] = json!(startup);
     }
@@ -365,20 +431,32 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
 /// The typed configuration for a Process container.
 pub struct Order {
     name: String,
-    owner: BTreeMap<String, String>,
+    owner: String,
     spec: Spec,
     state: engine::State,
 }
 
-fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, ProcessError> {
+fn order(
+    input: &DockerInput,
+    name: &str,
+    on_demand: bool,
+    prefix: &str,
+) -> Result<Order, ProcessError> {
     let restart = match input.restart_policy.as_deref().unwrap_or("unless-stopped") {
         "no" => Restart::No,
         "always" if !on_demand => Restart::Always,
         "always" | "unless-stopped" => Restart::UnlessStopped,
         _ => return Err(invalid("restart_policy")),
     };
-    let owner = labels(input.process_id);
-    let mut labels = owner.clone();
+    let owner = input.process_id.to_string();
+    let mut labels = labels(
+        input.process_id,
+        if input.egress.is_some() {
+            CONFINED_KIND
+        } else {
+            "process"
+        },
+    );
     labels.insert(SPEC.into(), spec_hash(input, restart.as_str()));
     let mounts: Vec<Mount> = input
         .mounts
@@ -418,6 +496,10 @@ fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, Proc
                 .startup
                 .as_ref()
                 .is_some_and(|startup| startup.host_network),
+            process_egress: input
+                .egress
+                .clone()
+                .map(|g| (super::egress::device(prefix), g)),
             host_inspection: input
                 .startup
                 .as_ref()
@@ -512,7 +594,7 @@ pub fn create(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let order = order(input, &name, place.on_demand)?;
+    let order = order(input, &name, place.on_demand, place.prefix)?;
     let staged = stage_environment(input, place)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
@@ -520,7 +602,7 @@ pub fn create(
             if let Some(s) = staged {
                 s.discard(place.environment_dir, input.process_id);
             }
-            return Err(docker_failed("create", c));
+            return Err(docker_failed("create", c.to_string()));
         }
     };
     if input.start
@@ -594,13 +676,12 @@ pub fn update(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let order = order(input, &name, place.on_demand)?;
+    let order = order(input, &name, place.on_demand, place.prefix)?;
     let staged = stage_environment(input, place)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
-        // The replacement did not read back as ordered, such as a container that exits at once: the replace has put
-        // the previous container back already. Read that it runs as before, by the replace's own rule.
-        Err(code) if code == READBACK_MISMATCH => {
+        // Keep the candidate failure and confirm the previous container still runs as restored.
+        Err(code) if code.previous == orbit_docker::Previous::Restored => {
             if let Some(s) = staged {
                 s.discard(place.environment_dir, input.process_id);
             }
@@ -631,12 +712,12 @@ pub fn update(
                 s.discard(place.environment_dir, input.process_id);
             }
             // `orbit-docker` checks the whole request before it touches the container: the current one still runs.
-            if REFUSED.contains(&code.as_str()) {
+            if REFUSED.contains(&code.code) || code.previous == orbit_docker::Previous::Unchanged {
                 return Err(ProcessError::Invalid {
                     check: format!("replace: {code}"),
                 });
             }
-            return Err(docker_failed("replace", code));
+            return Err(docker_failed("replace", code.to_string()));
         }
     };
     let finish = |outcome: &str, keep: Option<&str>| {
@@ -1003,6 +1084,7 @@ mod tests {
         /// Health check commands run, with the container image active when each ran.
         health_runs: RefCell<Vec<(String, Vec<String>)>>,
         /// The code `orbit-docker` refuses the next request with, before any change.
+        candidate_error: std::cell::Cell<Option<&'static str>>,
         refuse_with: RefCell<Option<&'static str>>,
         /// The status the previous container reads after a `refused` replace put it back.
         restored_as: RefCell<Option<&'static str>>,
@@ -1064,11 +1146,14 @@ mod tests {
                 .push(format!("pull {repository}@{digest}"));
             Ok(())
         }
-        fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), String> {
+        fn apply(
+            &self,
+            order: Order,
+        ) -> Result<(u32, Option<Box<dyn Parked>>), orbit_docker::Failure> {
             let image = order.spec.image.clone();
             let w = &self.0;
             if let Some(code) = *w.refuse_with.borrow() {
-                return Err(code.into());
+                return Err(orbit_docker::Failure::new(code));
             }
             if w.refused.borrow().contains(&image) {
                 if let (Some(status), Some(c)) =
@@ -1076,7 +1161,12 @@ mod tests {
                 {
                     c.status = status.into();
                 }
-                return Err(READBACK_MISMATCH.into());
+                return Err(orbit_docker::Failure {
+                    previous: orbit_docker::Previous::Restored,
+                    ..orbit_docker::Failure::new(
+                        w.candidate_error.get().unwrap_or(READBACK_MISMATCH),
+                    )
+                });
             }
             w.log
                 .borrow_mut()
@@ -1168,6 +1258,27 @@ mod tests {
             let output = self.0.output.borrow();
             Ok(output[output.len().saturating_sub(lines)..].to_vec())
         }
+    }
+
+    #[test]
+    fn old_agents_refuse_confined_ownership_and_old_orders_cannot_remove_confinement() {
+        let mut input = input(OLD);
+        let old_owner = labels(input.process_id, "process");
+        let owner = input.process_id.to_string();
+        input.egress = Some(vec![]);
+        input.runtime = orbit_proto::docker::CONFINED_RUNTIME.into();
+        let spec = order(&input, "test", false, "orbit").unwrap().spec;
+        let found = orbit_docker::ContainerMeta {
+            labels: spec.labels,
+            ..Default::default()
+        };
+        assert!(!engine::owns(&found, &old_owner));
+        assert_eq!(process_owner(&found), Some(owner.as_str()));
+        assert_eq!(
+            check_replacement(&found, &owner, false).unwrap_err().code,
+            "docker.egress_required"
+        );
+        assert!(check_replacement(&found, &owner, true).is_ok());
     }
 
     fn input(image: &str) -> DockerInput {
@@ -1377,6 +1488,18 @@ mod tests {
             error.to_string().contains("docker.readback_mismatch"),
             "{error}"
         );
+
+        world.candidate_error.set(Some("docker.port_in_use"));
+        let error = update(
+            &engine,
+            &place,
+            &input(NEW),
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "process.upgrade_rolled_back");
+        assert!(error.to_string().contains("docker.port_in_use"));
 
         // Without a container there is nothing to update.
         *world.container.borrow_mut() = None;
@@ -1763,10 +1886,10 @@ mod tests {
         let mut cleared = input(OLD);
         cleared.environment.clear();
 
-        let o_two = order(&with_two, "orbit-process-7-redis", false).unwrap();
-        let o_one = order(&with_one, "orbit-process-7-redis", false).unwrap();
-        let o_cleared = order(&cleared, "orbit-process-7-redis", false).unwrap();
-        let o_two_again = order(&with_two, "orbit-process-7-redis", false).unwrap();
+        let o_two = order(&with_two, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_one = order(&with_one, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_cleared = order(&cleared, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_two_again = order(&with_two, "orbit-process-7-redis", false, "orbit").unwrap();
 
         let spec = |o: &Order| o.spec.labels[SPEC].clone();
         assert_eq!(spec(&o_two).len(), 64);

@@ -15,6 +15,8 @@
 //! The table's comment carries the hash of the policy and rules (`sha256=<hex>`): the read-back compares it, and
 //! [`describe`] reads each live operator rule back from its expressions (skipping `floor:*` rules).
 
+pub mod process_egress;
+
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -236,6 +238,9 @@ pub struct LanPeerPort {
 pub struct HostPolicy {
     /// Whether the base chains drop by default ([`PolicyMode::Enforce`]) or accept ([`PolicyMode::Coexist`]).
     pub mode: PolicyMode,
+    /// The node has installed the Docker Process runtime hook and its ingress-port classifier.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confined_process_ports: bool,
     /// SSH TCP ports allowed in the lockout floor (always includes 22 on pure Orbit nodes).
     pub ssh_ports: Vec<u16>,
     /// `WireGuard` interface name (such as `orbit`), if configured.
@@ -267,6 +272,7 @@ impl HostPolicy {
     pub fn enforce() -> Self {
         Self {
             mode: PolicyMode::Enforce,
+            confined_process_ports: false,
             ssh_ports: vec![22],
             wireguard_interface: None,
             wireguard_ports: Vec::new(),
@@ -746,7 +752,11 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
     if host.mode == PolicyMode::Coexist {
         return Vec::new();
     }
-    let mut out: Vec<(String, Vec<Expr>, Action)> = Vec::new();
+    let mut out = if host.confined_process_ports {
+        process_egress::host_grants()
+    } else {
+        Vec::new()
+    };
     let accept =
         |comment: String, exprs: Vec<Expr>| (format!("floor:{comment}"), exprs, Action::Accept);
     let mut seen_roles: BTreeSet<(Protocol, u16)> = BTreeSet::new();

@@ -5763,7 +5763,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`. Docker Processes are not supported yet."
+                    "description": "TCP port mappings for a Docker Process, in [ip:]host:container[/tcp] form."
                   },
                   "volumes": {
                     "type": "array",
@@ -5869,6 +5869,9 @@
                       }
                     },
                     "description": "Health check command (first argument must be an absolute path or bare program name) and optional timeout (1 to 120 seconds). Runs inside the container on `docker` updates, and on the node or inside the Instance container when a `systemd` Process's linked Tool updates."
+                  },
+                  "egress": {
+                    "$ref": "#/components/schemas/ProcessEgress"
                   }
                 },
                 "additionalProperties": false
@@ -6396,6 +6399,9 @@
                       "$ref": "#/components/schemas/ProjectProcessVolume"
                     },
                     "description": "Volume mounts for `docker`: a bind mount from an absolute host path, or a named volume (a letter or digit, then up to 127 letters, digits, `_`, `.` or `-`). Paths have no spaces, no empty, `.` or `..` segment and no trailing `/`, and a target is not `/`. Each target appears once."
+                  },
+                  "egress": {
+                    "$ref": "#/components/schemas/ProcessEgress"
                   }
                 }
               }
@@ -28348,6 +28354,45 @@
             "type": "string",
             "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
             "default": "12GiB"
+          }
+        }
+      },
+      "ProcessEgress": {
+        "description": "Outbound grants for an ordinary Docker Process. An explicit list replaces all grants. An empty list permits inbound replies and local application traffic.",
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "destination",
+            "protocol",
+            "port"
+          ],
+          "properties": {
+            "destination": {
+              "oneOf": [
+                {
+                  "const": "public"
+                },
+                {
+                  "type": "string",
+                  "format": "ipv4"
+                }
+              ]
+            },
+            "protocol": {
+              "type": "string",
+              "enum": [
+                "tcp",
+                "udp"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
           }
         }
       },

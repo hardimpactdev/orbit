@@ -163,6 +163,19 @@ pub fn target(p: &Process) -> Value {
     t
 }
 
+// Older agents parse a confined order as a systemd request and refuse it. Keep the
+// refusal (and previous spec), and identify the target prerequisite in the Operation.
+async fn send_spec(state: &AppState, node: &str, action: &str, params: Value) -> JobResult {
+    let confined = params["runtime"] == orbit_proto::docker::CONFINED_RUNTIME;
+    send_action(state, node, action, params).await.map_err(|error| {
+        let older_agent = error.message().contains("missing field `command`")
+            || error.message().contains("process.update changes a docker Process");
+        if confined && older_agent && error.code() == "process.invalid" {
+            error.map_message(|text| format!("{text}. Confined Docker Processes require an egress-capable orbit-agent on {node} and Docker CDI with /etc/cdi enabled."))
+        } else { error }
+    })
+}
+
 /// process.create: the agent installs the unit and starts it when `start` is set. The Process
 /// becomes `active`, or `failed` (a later process:destroy cleans up what was installed).
 pub async fn create(state: AppState, id: i64, start: bool) -> JobResult {
@@ -179,7 +192,7 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
             } else {
                 placed(create_params(p, start), at)
             };
-            send_action(state, &p.node, action::PROCESS_CREATE, params).await
+            send_spec(state, &p.node, action::PROCESS_CREATE, params).await
         }
         (Err(e), _) | (_, Err(e)) => Err(e),
     };
@@ -330,7 +343,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
     // A failed Process may have no container (its create failed), and nothing healthy to switch
     // back to: `process.create` makes or converges the container, as for a systemd Process.
     if p.status == "failed" {
-        let res = send_action(
+        let res = send_spec(
             &state,
             &p.node,
             action::PROCESS_CREATE,
@@ -343,7 +356,7 @@ pub async fn update(state: AppState, payload: Value, id: i64) -> JobResult {
         }
         return res.map_err(|e| e.map_message(|text| format!("process {}: {text}", p.name)));
     }
-    let res = send_action(
+    let res = send_spec(
         &state,
         &p.node,
         action::PROCESS_UPDATE,

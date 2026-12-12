@@ -21,6 +21,7 @@
 pub mod check;
 pub mod container;
 pub mod docker;
+pub(crate) mod egress;
 pub mod journal;
 pub mod render;
 pub mod unit;
@@ -219,6 +220,7 @@ pub struct CreateInput {
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if docker::is_docker(params) {
         let input: docker::DockerInput = parse(params)?;
+        egress::prepare(&ctx.roles, &input)?;
         let dir = environment_dir(ctx);
         return docker::create(&docker::Docker, &docker_place(ctx, &dir), &input)
             .map_err(ActionError::from);
@@ -242,6 +244,7 @@ pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, ActionError
         ).into());
     }
     let input: docker::DockerInput = parse(params)?;
+    egress::prepare(&ctx.roles, &input)?;
     let dir = environment_dir(ctx);
     docker::update(
         &docker::Docker,

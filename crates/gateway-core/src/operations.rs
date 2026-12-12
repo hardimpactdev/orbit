@@ -228,7 +228,10 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
             STEPS_ACTION_TIMEOUT + TRANSFER_ACTION_TIMEOUT
         }
         action::PROCESS_CREATE
-            if params.get("runtime").and_then(Value::as_str) == Some("docker") =>
+            if matches!(
+                params.get("runtime").and_then(Value::as_str),
+                Some("docker" | orbit_proto::docker::CONFINED_RUNTIME)
+            ) =>
         {
             DOCKER_PROCESS_ACTION_TIMEOUT
         }
