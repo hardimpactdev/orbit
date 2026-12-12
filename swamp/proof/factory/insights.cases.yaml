@@ -56,7 +56,26 @@ cases:
       - api:
           method: GET
           path: task-insights
+          query: {period: 30d}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 30d}
+              - {path: data.daily, type: array}
+              - {path: data.hourly, equals: []}
+      - api:
+          method: GET
+          path: task-insights
           query: {period: 99d}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: task-insights
+          query: {project_id: 0}
           expect:
             status: 422
             code: validation_failed

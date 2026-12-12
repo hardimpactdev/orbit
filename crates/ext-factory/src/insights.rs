@@ -156,6 +156,7 @@ struct BreakdownRow {
     key: String,
     label: String,
     tasks: u64,
+    completed: u64,
     merged: u64,
     tokens_per_merged_pr: Option<u64>,
     lead_time_ms: Option<i64>,
@@ -470,6 +471,7 @@ fn by_model(rows: &[&Row]) -> Vec<BreakdownRow> {
                 key: model.to_owned(),
                 label: if model.is_empty() { "Unknown" } else { model }.to_owned(),
                 tasks: count(&rows, |_| true),
+                completed: count(&rows, |row| row.completed),
                 merged,
                 tokens_per_merged_pr: tokens_per_merged_pr(&rows),
                 lead_time_ms: median(

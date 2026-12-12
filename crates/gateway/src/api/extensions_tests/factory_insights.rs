@@ -475,11 +475,11 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     assert_eq!(
         data["breakdowns"]["model"],
         json!([
-            {"key": "", "label": "Unknown", "tasks": 2, "merged": 0, "tokens_per_merged_pr": null,
+            {"key": "", "label": "Unknown", "tasks": 2, "completed": 1, "merged": 0, "tokens_per_merged_pr": null,
              "lead_time_ms": null, "yield": 0.0},
-            {"key": "claude-opus-5-5", "label": "claude-opus-5-5", "tasks": 1, "merged": 1,
+            {"key": "claude-opus-5-5", "label": "claude-opus-5-5", "tasks": 1, "completed": 1, "merged": 1,
              "tokens_per_merged_pr": 2000, "lead_time_ms": 300_000, "yield": 1.0},
-            {"key": "gpt-6.2-sol", "label": "gpt-6.2-sol", "tasks": 3, "merged": 2,
+            {"key": "gpt-6.2-sol", "label": "gpt-6.2-sol", "tasks": 3, "completed": 1, "merged": 2,
              "tokens_per_merged_pr": 2100, "lead_time_ms": 110_000, "yield": 2.0 / 3.0}
         ])
     );

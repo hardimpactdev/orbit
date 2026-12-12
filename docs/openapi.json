@@ -28812,6 +28812,7 @@
                     "key",
                     "label",
                     "tasks",
+                    "completed",
                     "merged",
                     "tokens_per_merged_pr",
                     "lead_time_ms",
@@ -28827,6 +28828,11 @@
                     "tasks": {
                       "type": "integer",
                       "minimum": 0
+                    },
+                    "completed": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Rows whose task completed."
                     },
                     "merged": {
                       "type": "integer",
