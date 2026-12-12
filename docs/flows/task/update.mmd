@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% command: task:update
+  %% kind: tasks.update
+  %% not built yet: `pr_mode` leaves `task:update`, `task:create`, `task:show` and the Project's `task_pr_mode` setting, because every approved task publishes its pull request; today `task:update` still accepts `pr_mode` (`review_before_pr`, `pr_when_done` or `null`), takes the task lock for it (`409 extension.busy`) and refuses it once the task has ended or has a pull request (`409 tasks.publish_mode_locked`)
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  C->>G: task:update<br/>PATCH /api/v1/tasks/{task}
+  %%> Request:
+  %%> - a task takes `title`, `brief`, `status` (`backlog` or `todo`), its own `deliverables` and `runner`; a subtask takes `title`, `brief`, `deliverables` and `position`
+  %%> - MCP: `tools/call` `task-update` with `{ "task": <id>, ... }`
+  Note over G: Authenticate and read the body<br/>switch · task · known fields
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - the body is a JSON object (`422 validation_failed`) with at least one change (`422 tasks.update_required`); the task exists (`404 not_found`)
+  %%> - every field is known for its record and well formed (`422 validation_failed` with each field's messages): `status` on a subtask answers that the Gateway moves a subtask's status, and `position` on a task that only a subtask has a position
+  %%> - the whole update runs in one transaction, so a refusal leaves the record unchanged
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else a task
+    Note over G: Check the change against the status<br/>reservation · backlog · deliverables · runner
+    %%> Checks:
+    %%> - a `todo` task that has reserved its Instance (a start ran or waits) takes no change (`409 tasks.provisioning`); retry the start or cancel the task
+    %%> - `title` and `brief` change only in `backlog` (`409 tasks.not_in_backlog`)
+    %%> - the task's own `deliverables` change only when it has no subtasks, and only in `backlog` or `todo` (`409 tasks.deliverables_locked`); in `todo` the new list must not be empty (`422 tasks.subtask_deliverables_missing`) and needs a `command` deliverable unless the brief has a `Proof` section (`422 tasks.command_deliverable_required`)
+    %%> - `runner` changes only in `backlog` or `todo` (`409 tasks.runner_locked`); a runner whose node is unknown or not macOS, or whose `vm_template` is invalid, is refused (`422 validation.failed`)
+    %%> - `status` moves only between `backlog` and `todo` (`422 tasks.status_move_refused`): `task:start`, `task:cancel` and the pull request move a task from there
+    alt refused
+      G--xC: Error reply<br/>409 · 422
+    else backlog to todo
+      Note over G: Check the todo brief contract<br/>shape · briefs · proof
+      %%> Checks:
+      %%> - shape: the task has deliverables of its own (`422 tasks.subtask_deliverables_missing` when that list is empty), or at least two subtasks (`422 tasks.no_subtasks`, `422 tasks.one_subtask`), at least one of them open (`422 tasks.no_open_subtasks`), each open one with deliverables (`422 tasks.subtask_deliverables_missing`, `details.subtasks`)
+      %%> - briefs: the task brief has `Problem`, `Expected outcome` and `Guardrails` sections, each with a list item, and no unresolved `<Owner:` marker; each open subtask brief has a non-empty `Slice` section (`422 tasks.brief_invalid` with `details.issues` and `details.required_template`)
+      %%> - proof: a `command` deliverable on the task, or on every open subtask, unless the task brief has a `Proof` section with a list item (`422 tasks.command_deliverable_required`)
+      %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means this move passes
+      alt contract not met
+        G--xC: Error reply<br/>422 · issues · required_template
+      else contract met
+        G->>D: Save the task in todo<br/>ready_at on the first move · task.updated
+        G-->>C: 200 OK<br/>task · status todo
+      end
+    else todo to backlog, or an edit
+      G->>D: Save the task<br/>ready_at kept · task.updated
+      %%> What it does:
+      %%> - moving back to `backlog` keeps the first `ready_at`; `todo_readiness` shows again
+      G-->>C: 200 OK<br/>task
+    end
+  else a subtask
+    Note over G: Check the subtask against its task<br/>backlog · todo tail · todo contract
+    %%> Checks:
+    %%> - while its task is in `backlog`, a subtask changes freely
+    %%> - after its task leaves `backlog` and before it ends, only a subtask still in `todo` changes; its brief needs a non-empty `Slice` section (`422 tasks.brief_invalid`), and its deliverables must not be empty (`422 tasks.subtask_deliverables_missing`) and need a `command` deliverable unless the task brief has a `Proof` section (`422 tasks.command_deliverable_required`)
+    %%> - any other subtask refuses: `409 tasks.deliverables_locked` for deliverables of a subtask that started, else `409 tasks.not_in_backlog`
+    %%> - `position` runs from `1` to the number of subtasks in `backlog`; after that a `todo` subtask moves only within the tail after every subtask that started or ended (`422 validation_failed`)
+    alt refused
+      G--xC: Error reply<br/>409 · 422
+    else accepted
+      G->>D: Save the subtask and renumber its siblings<br/>task.updated on the task
+      G-->>C: 200 OK<br/>subtask
+    end
+  end
+  %%> Subtask rules elsewhere:
+  %%> - `task:create` with `parent_id` appends a subtask; a task that is `waiting_for_review` or has ended takes none (`409 tasks.group_closed`), a started task with deliverables of its own takes none (`409 tasks.own_work`), and after `backlog` the new subtask must meet the todo contract
+  %%> - `task:destroy` deletes a subtask only while its task is in `backlog` (`409 tasks.not_in_backlog`); a task itself ends with `task:cancel` (`409 tasks.not_a_subtask`)
+  %%> - a fixup round on an open pull request appends its own subtask (see `task/publish-and-merge`); that is the Gateway's work, not `task:update`

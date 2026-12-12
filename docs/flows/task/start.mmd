@@ -102,7 +102,7 @@ sequenceDiagram
             G->>G: Start the implementer agent<br/>Conn Server turn
             G-->>C: Operation succeeded<br/>result.instance_id
             %%> Result:
-            %%> - the slot stays held for the whole task; the task publishes through the existing `pr_when_done` flow, and the slot returns only when the VM is destroyed
+            %%> - the slot stays held for the whole task, through its open pull request (see `task/publish-and-merge`); it returns only when the VM is destroyed
           end
         end
       end

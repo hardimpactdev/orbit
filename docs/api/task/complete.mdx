@@ -2,21 +2,33 @@
 title: "task:complete"
 sidebarTitle: "task:complete"
 openapi: "/openapi.json POST /api/v1/tasks/{task}/complete"
-description: "Mark a task completed and clean up task resources."
+description: "Finish the cleanup of a task whose pull request merged."
 ---
 
-Complete a task and clean up its task-owned Instance and model guard.
+Finish the cleanup of a task whose pull request merged: remove its Instance and model guard, release its macOS VM slot, and mark it `completed`. A merged pull request completes its task on its own (see [task lifecycle](/concepts/tasks#the-instance-lives-until-the-pull-request-merges)), so use `task:complete` to retry a cleanup that did not finish or to confirm a completion.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 ```
 
+<Note>
+The refusal of a task whose pull request has not merged is being built. Until then, `task:complete` accepts any `waiting_for_review` task: it opens the pull request if the approved commit is not published yet, then removes the Instance while the pull request is still open.
+</Note>
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Merged pull requests only**: The task must be `waiting_for_review` with a recorded merge of its pull request, or already `completed`. An open pull request still needs the task's Instance for CI, review and conflict fixups, and a pull request closed without merging cancels the task.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
+- **Cleanup**: The Operation takes a last usage reading for every agent, destroys the task's Instance (core's destroy removes the task's model guard with it), cancels any subtask still open, releases the reservation and the macOS VM slot, and marks the task `completed`.
+- **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:complete` to retry. On a `completed` task it changes nothing and succeeds.
+- **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/complete"></div>
 
 ## Error codes
 
@@ -24,5 +36,11 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Task not found. |
-| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task cannot be completed in its current state. |
-| `422` | `validation.failed` | Invalid task identifier. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; a subtask ends with its task. |
+| `409` | `tasks.not_completable` | The task is not `waiting_for_review` or `completed`. |
+| `409` | `tasks.not_merged` | The task's pull request has not merged. |
+| `422` | `validation_failed` | Invalid task identifier. |
+
+The Operation fails with `tasks.instance_operation_failed` when the task's Instance cannot be destroyed.

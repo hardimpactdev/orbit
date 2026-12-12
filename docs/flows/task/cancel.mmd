@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% command: task:cancel
+  %% kind: tasks.cancel
+  %% not built yet: open question: `task:cancel` on a task with an open pull request leaves that pull request open on GitHub, and Factory's merge queue then treats it as outside any task; should cancel close the pull request (and withdraw it from the merge queue), or leave it for a person?
+  %% not built yet: open question: a running `tasks.provision` holds the task lock for up to two hours while the copy is created, so `task:cancel` answers `409 extension.busy` until it ends; should cancel interrupt the start instead?
+  %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=core tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Instance family<br/>tasks.check · instance.destroy
+  C->>G: task:cancel<br/>POST /api/v1/tasks/{task}/cancel
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/cancel` with no body
+  %%> - MCP: `tools/call` `task-cancel` with `{ "task": <id> }`
+  Note over G: Authenticate and check the task<br/>switch · top-level · task lock · not completed
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - no other start, cancel, complete, publication or merge step holds the task (`409 extension.busy`)
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`): subtasks end with their task
+  %%> - the task is not `completed` (`409 tasks.not_cancellable`); every other status cancels, so a task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` ends here
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G-->>C: 202 Accepted<br/>tasks.cancel Operation
+    opt a Project check runs
+      G->>I: Cancel the check and wait for it to end<br/>tasks.check
+    end
+    G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
+    %%> What it does:
+    %%> - a `backlog` task, or a `todo` task that never started, has no reservation and nothing to tear down
+    %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
+    opt the Instance exists
+      G->>I: Destroy the task Instance<br/>instance.destroy
+      %%> What it does:
+      %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
+    end
+    alt destroy fails
+      I--xG: Operation failed
+      G--xC: Operation failed<br/>tasks.instance_operation_failed
+      %%> Errors:
+      %%> - the task keeps its status, its reservation and its macOS slot; repeat `task:cancel` to retry
+    else Instance gone, or none was left
+      G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
+      %%> What it does:
+      %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes
+      %%> - the workflow stops and its agents show `stopped`
+      G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
+      %%> What it does:
+      %%> - a start that was only queued held no slot, so no one is woken
+      G-)C: task.updated live event<br/>task group finished for Factory
+      G-->>C: Operation succeeded
+      %%> Result:
+      %%> - repeating `task:cancel` on a cancelled task finds nothing left and succeeds; the task's subtasks, receipts, agents and usage stay readable
+    end
+  end

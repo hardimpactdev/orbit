@@ -1,0 +1,87 @@
+sequenceDiagram
+  %% kind: tasks.lifecycle
+  %% internal: `tasks.lifecycle` names the whole journey of one task across its commands and Gateway reactions; it is not an Operation, HTTP endpoint or MCP tool. Each step names the chart that owns its detail: `task/update`, `task/start`, `task/publish-and-merge`, `task/complete` and `task/cancel`
+  %% not built yet: every approved task publishes its ready pull request at once (no `pr_mode`, no `review_before_pr`); today a task in the default `review_before_pr` mode reaches `waiting_for_review` without a pull request, and `task:complete` opens the pull request and destroys the Instance in the same Operation
+  %% not built yet: completion on merge and cancellation on a pull request closed without merging; today the merged webhook only records `merged_at` (and only while Factory is on), a closed unmerged pull request is ignored, and the task stays `waiting_for_review` until someone calls `task:complete` or `task:cancel`
+  %% not built yet: no step moves a task to `failed` yet; every failure flags `needs_attention` and keeps the status. Open question: keep `failed` as a reserved status, or remove it
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  %% lane GH icon=cloud pill=external tone=teal
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>Conn Server · agents
+  participant GH as GitHub<br/>pull request · webhooks
+  C->>G: task:create<br/>POST /api/v1/tasks
+  %%> Request:
+  %%> - a body with `project_id`, `title`, `brief`, and either the task's own `deliverables` or a list of `subtasks`; `status` is `backlog` (the default) or `todo`
+  %%> - MCP: `tools/call` `task-create`
+  Note over G: Check the task<br/>Project · GitHub App · todo contract
+  %%> Checks:
+  %%> - the Project exists and reads its repository through the GitHub App (`422 tasks.github_app_required`), since a task publishes its pull request through the App
+  %%> - a task created in `todo` must already meet the todo brief contract (see `task/update`)
+  alt refused
+    G--xC: Error reply<br/>403 · 409 · 422
+  else created
+    G->>D: Record the task and its subtasks<br/>backlog or todo · subtasks todo
+    G-->>C: 201 Created<br/>status · todo_readiness
+    %%> Result:
+    %%> - a `backlog` task shows `todo_readiness`: whether it can move to `todo` and each issue that stops it
+  end
+  opt prepare the task in backlog
+    C->>G: task:update<br/>edit · backlog and todo · see task/update
+    G->>D: Save the change<br/>todo only under the todo brief contract
+    %%> What it does:
+    %%> - `backlog` is free preparation; `todo` means ready to start. `task:update` moves a task only between these two
+    %%> - once a task has left `backlog`, its title and brief are fixed; only a subtask that has not started still changes
+  end
+  C->>G: task:start<br/>tasks.provision · see task/start
+  G->>I: Create the task Instance<br/>restricted copy of the default · or macOS VM
+  %%> What it does:
+  %%> - a start that must wait (the default is refreshing, or the macOS host has no free VM slot) keeps the task in `todo` with `start_waiting` and resumes on its own
+  I-->>G: Instance active
+  G->>D: Apply the model guard and mark running<br/>instance_id · started_at
+  loop each subtask in position order, or the task's own deliverables
+    G->>I: Implementer agent turn<br/>running
+    I-->>G: Delivery receipt<br/>candidate commit
+    G->>I: Run the Project check<br/>tasks.check
+    %%> What it does:
+    %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
+    G->>I: Reviewer agent turn<br/>reviewing
+    I-->>G: Review receipt<br/>verdict on the checked commit
+    alt changes requested
+      G->>D: Back to running<br/>blocking findings to the implementer
+    else approved
+      G->>D: Mark the subtask completed<br/>next subtask, if any
+    end
+  end
+  %%> What it does:
+  %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
+  G->>D: Mark waiting_for_review<br/>approved commit
+  G->>GH: Open the ready pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
+  %%> What it does:
+  %%> - publishes the reviewed commit through the Gateway's GitHub App and marks the pull request ready for review; the task Instance stays alive
+  %%> - a publication that fails flags `needs_attention` with reason `publish_failed`
+  Note over G,GH: Pull request open · Instance alive<br/>see task/publish-and-merge
+  %%> What it does:
+  %%> - a task is never completed and its Instance is never destroyed because a pull request was opened: CI can still fail, a reviewer can request changes and the default branch can move
+  %%> - trusted review feedback, a merge conflict or red CI wakes the same Instance for a fixup round: implementer, check, reviewer, then a push to the same pull request
+  alt pull request merged
+    GH-)G: pull_request closed · merged<br/>merged_at
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy
+    G->>D: Mark completed<br/>merged_at · ended_at · reservation and slot released
+  else pull request closed without merging
+    GH-)G: pull_request closed · not merged
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy
+    G->>D: Mark cancelled<br/>ended_at · reservation and slot released
+  else task:cancel at any status before an end
+    C->>G: task:cancel<br/>tasks.cancel · see task/cancel
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy
+    G->>D: Mark cancelled<br/>open subtasks cancelled · reservation and slot released
+  end
+  %%> Result:
+  %%> - `completed`, `cancelled` and `failed` are ends: the task's history (subtasks, receipts, agents and usage) stays readable with `task:show` and `task:agent:list`
+  %%> - `task:complete` is not how a task ends; after a merge it retries a cleanup that did not finish (see `task/complete`)

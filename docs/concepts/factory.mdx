@@ -5,6 +5,8 @@ description: "Gateway extension for webhook-driven auto-merge, trusted feedback,
 
 **Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
 
+Factory works on the part of the [task lifecycle](/concepts/tasks#task-lifecycle) after a task's pull request opens. The task stays `waiting_for_review` with its Instance alive until the pull request merges or closes, so Factory's merge queue and trusted feedback act on a task that can still take fixup rounds. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
+
 ## Project settings: `auto_merge` and `maintenance`
 
 Configure autonomy per Project via extension-owned Project settings on [`project:update`](/api/project/update):
@@ -15,8 +17,9 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 ## Webhook-driven auto-merge and authorship guard
 
 - **Webhook-driven:** Factory reacts to GitHub webhook events rather than polling CI in a loop.
-- **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it—outside pull requests are never modified or merged.
-- **Trusted feedback:** Reviews and comments from trusted actors feed back into the task's Conn Server loop so agents address requested changes automatically.
+- **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it, so outside pull requests are never modified or merged. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-instance-lives-until-the-pull-request-merges)).
+- **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list adds a fixup subtask to the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its agents address the change and push to the same pull request.
+- **Merge conflicts:** When a task pull request cannot merge cleanly into the default branch, the node fetches the base commit and the implementer merges it in the task's Instance before the reviewer reviews the result.
 
 ## Dependency scanning and maintenance rounds
 
@@ -35,11 +38,11 @@ Query task throughput, cycle time, and merge outcomes with [`task:insights`](/ap
 
 Factory drives deterministic Git, merge, and maintenance steps through five Gateway-internal Operations:
 
-- `tasks.pr_merge` — merges a verified Orbit-authored task pull request.
-- `tasks.dependency_merge` — merges a verified dependency-update pull request.
-- `project.observe` — scans a Project's locked dependencies and open work.
-- `project.routine` — runs scheduled maintenance routines for a Project.
-- `tasks.maintenance_finish` — finalizes a completed maintenance round.
+- `tasks.pr_merge`: queues a verified Orbit-authored task pull request for merge.
+- `tasks.dependency_merge`: merges a verified dependency-update pull request.
+- `project.observe`: scans a Project's locked dependencies and open work.
+- `project.routine`: runs scheduled maintenance routines for a Project.
+- `tasks.maintenance_finish`: finalizes a completed maintenance round.
 
 ## Endpoints
 

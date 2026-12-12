@@ -32,7 +32,6 @@ node/self-enroll.cases.yaml
 node/settings.cases.yaml
 node/whoami.cases.yaml
 operation/cancel.cases.yaml
-task/lifecycle.cases.yaml
 task/model-price.cases.yaml
 vault/manage.cases.yaml
 vpn/manage.cases.yaml
