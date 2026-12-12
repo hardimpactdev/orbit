@@ -229,10 +229,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// Notifies an enabled extension after a Project's default Instance finished a create or deploy successfully
-    /// and released its holds. Treat it as an invalidation: core clone admission still decides whether a copy can
-    /// start, and refuses `instance.default_seed_in_flight` while the default is not ready.
-    fn default_seed_ready(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
+    /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
+    /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
+    /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps
+    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Gateway waits
+    /// for the hook in a background task, so it may wait for the extension's own locks.
+    fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

@@ -24,9 +24,10 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
     G-->>C: 202 Accepted<br/>tasks.provision Operation
-    G->>D: Reserve the task's Instance name<br/>task_instances
+    G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
     %%> What it does:
     %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
+    %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
     G->>I: Clone the Project's default<br/>restricted copy · reserved name
     alt default is refreshing, failed or catching up
       I--xG: 409 instance.default_seed_in_flight
@@ -38,24 +39,26 @@ sequenceDiagram
       %%> Result:
       %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
       %%> - only a start that was requested waits; a `todo` task nobody started is never picked up
-      opt the default's create or deploy succeeds
-        I-)G: Default seed ready<br/>Project · after its holds are released
+      opt copy admission may have reopened
+        I-)G: Copy admission may have reopened<br/>Project · after the change commits
         %%> What it does:
-        %%> - after the default's `instance.create` or `instance.deploy` Operation succeeds, core tells each enabled extension; a failed deploy tells nobody, so the task keeps waiting for the deploy that catches up
-        %%> - at Gateway start the extension resumes every waiting task once, so a wait that outlived a restart still resumes
-        G->>D: Waits for the task lock<br/>still todo · still waiting
+        %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed
+        %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
+        %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
+        G->>D: Waits for the task lock<br/>still todo · start still requested
         %%> What it does:
-        %%> - a task cancelled meanwhile has no reservation any more and is skipped
+        %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends
+        %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
         G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
         %%> What it does:
-        %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the wait, flags `needs_attention` with reason `start_failed` and is not retried
+        %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
       end
     else clone admitted
       I-->>G: Instance ID · instance.create Operation
       G->>I: Wait for the copy<br/>instance.create · 2 h
       alt copy fails
         I--xG: Operation failed
-        G->>D: Clear any wait<br/>reservation kept for a retried start or cancel
+        G->>D: Clear the request and any wait<br/>reservation kept for a retried start or cancel
         G--xC: Operation failed<br/>tasks.instance_operation_failed
       else copy succeeds
         G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared
@@ -64,7 +67,7 @@ sequenceDiagram
       end
     else other refusal
       I--xG: 409 · 422 · 500
-      G->>D: Clear any wait
+      G->>D: Clear the request and any wait
       G--xC: Operation failed<br/>refusal code and message
       %%> Errors:
       %%> - core clone refusals such as `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` and are not retried

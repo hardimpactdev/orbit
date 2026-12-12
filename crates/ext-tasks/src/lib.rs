@@ -108,14 +108,15 @@ impl Extension for Tasks {
                 .into();
             if host.extension_enabled(SLUG).await? {
                 workflow::reconcile(&*host).await?;
-                // Starts that waited across a Gateway restart try again once; admission decides whether they wait on.
+                // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
+                // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
             }
             relay::invalidate(&*host).await
         })
     }
 
-    fn default_seed_ready(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+    fn copy_admission_may_have_reopened(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             let host = laravel::resolve::<dyn Host>()
                 .await

@@ -883,22 +883,24 @@ async fn provisions() -> i64 {
         .unwrap()
 }
 
-/// Waits until no start, cancel or resume holds the task, so its last `tasks.provision` has ended.
+/// Waits until every copy-admission signal sent so far was handled, then until no start, cancel or resume holds the
+/// task, so the resume a signal started has ended.
 async fn task_settled(app: &Application, task: &Value) {
+    orbit_gateway_core::extensions::copy_admission_signals_settled().await;
     let host = app.resolve::<dyn orbit_extension::Host>().await;
     drop(host.lock("tasks", &task.to_string()).await.unwrap());
 }
 
-/// A start refused because the default is refreshing waits without a lock, survives a restart, ignores untouched
-/// and cancelled tasks, and resumes once the default's deploy succeeds; a different failure then ends the wait.
-#[laravel::test(app = crate::app::testing)]
-async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application) {
-    use orbit_extension::OperationStatus;
+const C1: &str = "1111111111111111111111111111111111111111";
+const C2: &str = "2222222222222222222222222222222222222222";
+const C3: &str = "3333333333333333333333333333333333333333";
 
-    let s = state(&app).await;
-    for slug in ["ai-router", "tasks"] {
-        let path = format!("/api/v1/extensions/{slug}/enable");
-        let (status, body) = call(&s, Method::POST, &path, None).await;
+/// The tasks extension on, an app-dev node, and Project `slug`'s active default with seed `C1`. Answers the default
+/// and its Project.
+async fn waiting_fixture(s: &TestState, slug: &str) -> (i64, i64) {
+    for extension in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{extension}/enable");
+        let (status, body) = call(s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     let now = chrono::Utc::now();
@@ -907,8 +909,8 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
         .unwrap();
     db::set_role("dev", "app-dev", "active", now).await.unwrap();
     let default =
-        orbit_gateway_test_support::instance_on("dev", "refresh", "laravel-app", "active").await;
-    db::instances::set_seed(default, "seed-abc1234", "abc1234", now)
+        orbit_gateway_test_support::instance_on("dev", slug, "laravel-app", "active").await;
+    db::instances::set_seed(default, &format!("seed-{C1}"), C1, now)
         .await
         .unwrap();
     let project = db::instances::get(default)
@@ -916,114 +918,396 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
         .unwrap()
         .unwrap()
         .project_id;
-    // The default's deploy is retaking its seed.
-    let deploy = crate::operations::record(
+    (default, project)
+}
+
+async fn todo_task(s: &TestState, project: i64) -> Value {
+    let (status, body) = create(
+        s,
+        json!({"project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["data"]["id"].clone()
+}
+
+async fn start_task(app: &Application, s: &TestState, id: &Value, body: Option<Value>) -> Value {
+    let (status, body) = call(s, Method::POST, &format!("{T}/{id}/start"), body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(app, &body["data"], "tasks.provision").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    db::get_operation(done.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap()
+}
+
+async fn reserved(id: &Value) -> Option<String> {
+    db::sql("SELECT name FROM task_instances WHERE task_id = ?1")
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .scalar::<String>()
+        .await
+        .unwrap()
+}
+
+/// Asserts the task still waits on a requested start, with no attention.
+async fn still_waiting(s: &TestState, id: &Value) {
+    let task = show(s, id).await;
+    assert_eq!(task["status"], "todo", "{task}");
+    assert_eq!(
+        task["start_waiting"]["code"], "instance.default_seed_in_flight",
+        "{task}"
+    );
+    assert_eq!(task["needs_attention"], false, "{task}");
+}
+
+/// Asserts the resumed start cloned the reserved name; no node answers the copy, so the request ends with
+/// `start_failed` and is not retried.
+async fn resumed_into_failed_copy(s: &TestState, project: i64, id: &Value, name: &str) {
+    assert!(
+        db::instances::by_name(project, name)
+            .await
+            .unwrap()
+            .is_some(),
+        "the resumed start cloned the reserved name"
+    );
+    let task = show(s, id).await;
+    assert_eq!(task["start_waiting"], Value::Null, "{task}");
+    assert_eq!(task["attention"]["reason"], "start_failed", "{task}");
+}
+
+/// A deploy of the default that holds it, as an admitted `instance.deploy` does.
+async fn running_deploy(default: i64) -> db::Operation {
+    crate::operations::record(
         "dev",
         crate::operations::instances::DEPLOY,
         json!({"instance_id": default}),
     )
     .await
+    .unwrap()
+}
+
+/// Ends `deploy` as `instance.deploy` does: its history row, the seed it took, then the Operation's outcome.
+async fn deploy_ends(default: i64, deploy: &db::Operation, commit: &str, succeeded: bool) {
+    use crate::db::deployments as ddb;
+    let operation = deploy.id.to_string();
+    ddb::open(
+        &ddb::Start {
+            instance_id: default,
+            operation: &operation,
+            kind: ddb::kind::DEPLOY,
+            origin: ddb::origin::AUTOMATIC,
+            branch: Some("main"),
+            commit: Some(commit),
+            from_commit: Some(C1),
+        },
+        chrono::Utc::now(),
+    )
+    .await
     .unwrap();
-    let todo = || json!({"project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command()});
-    let mut ids = Vec::new();
-    for _ in 0..3 {
-        let (status, body) = create(&s, todo()).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        ids.push(body["data"]["id"].clone());
+    let finish = ddb::Finish {
+        succeeded,
+        failed_step: (!succeeded).then(|| "steps".into()),
+        error_code: (!succeeded).then(|| "deployment.step_failed".into()),
+        ..ddb::Finish::default()
+    };
+    ddb::finish(&operation, &finish, chrono::Utc::now())
+        .await
+        .unwrap();
+    if succeeded {
+        db::instances::set_seed(
+            default,
+            &format!("seed-{commit}"),
+            commit,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
     }
-    let (waiting, untouched, cancelled) = (&ids[0], &ids[1], &ids[2]);
-    let start = |id: &Value, body: Option<Value>| {
-        let path = format!("{T}/{id}/start");
-        let s = &s;
-        async move { call(s, Method::POST, &path, body).await }
+    let mut done = deploy.clone();
+    done.status = if succeeded {
+        db::Status::Succeeded
+    } else {
+        db::Status::Failed
     };
-    let reserved = |id: &Value| {
-        let id = id.as_i64().unwrap();
-        async move {
-            db::sql("SELECT name FROM task_instances WHERE task_id = ?1")
-                .unwrap()
-                .bind(id)
-                .scalar::<String>()
-                .await
-                .unwrap()
-        }
-    };
+    db::finish_operation(&done).await.unwrap();
+}
+
+/// A start refused because the default is refreshing waits without a lock, survives a restart, ignores untouched
+/// and cancelled tasks, and resumes on the signal the deploy's end sends; a different failure then ends the request.
+#[laravel::test(app = crate::app::testing)]
+async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application) {
+    use orbit_extension::OperationStatus;
+
+    let s = state(&app).await;
+    let (default, project) = waiting_fixture(&s, "refresh").await;
+    let deploy = running_deploy(default).await;
+    let (waiting, untouched, cancelled) = (
+        todo_task(&s, project).await,
+        todo_task(&s, project).await,
+        todo_task(&s, project).await,
+    );
 
     // The start waits: its Operation succeeds, names the wait, and leaves the task todo without a lock.
-    let policy = json!({"max_requests": 7});
-    let (status, body) = start(waiting, Some(policy)).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
-    assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
-    let op = db::get_operation(done.id).await.unwrap().unwrap();
-    let result = op.result.unwrap();
+    let result = start_task(&app, &s, &waiting, Some(json!({"max_requests": 7}))).await;
     assert_eq!(
         result["waiting"]["code"], "instance.default_seed_in_flight",
         "{result}"
     );
-    let task = show(&s, waiting).await;
-    assert_eq!(task["status"], "todo", "{task}");
+    still_waiting(&s, &waiting).await;
+    let task = show(&s, &waiting).await;
     assert_eq!(task["instance_id"], Value::Null);
-    assert_eq!(
-        task["start_waiting"]["code"], "instance.default_seed_in_flight",
-        "{task}"
-    );
     let since = task["start_waiting"]["since"].clone();
-    let name = reserved(waiting).await;
-    assert!(name.is_some());
-    let (status, body) = update(&s, waiting, json!({"status": "backlog"})).await;
+    let name = reserved(&waiting).await.unwrap();
+    let (status, body) = update(&s, &waiting, json!({"status": "backlog"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "tasks.provisioning");
 
     // A repeated start is admitted, keeps the one reserved copy and the first wait time.
-    let (status, body) = start(waiting, None).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    lifecycle_done(&app, &body["data"], "tasks.provision").await;
-    assert_eq!(reserved(waiting).await, name);
-    assert_eq!(show(&s, waiting).await["start_waiting"]["since"], since);
+    start_task(&app, &s, &waiting, None).await;
+    assert_eq!(reserved(&waiting).await.as_deref(), Some(name.as_str()));
+    assert_eq!(show(&s, &waiting).await["start_waiting"]["since"], since);
 
     // A waiting start that is cancelled is gone for good.
-    let (_, body) = start(cancelled, None).await;
-    lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    start_task(&app, &s, &cancelled, None).await;
     let (status, body) = call(&s, Method::POST, &format!("{T}/{cancelled}/cancel"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
     assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
-    assert_eq!(reserved(cancelled).await, None);
+    assert_eq!(reserved(&cancelled).await, None);
     assert_eq!(provisions().await, 3);
 
-    // At Gateway start the waiting start tries once more; the deploy still runs, so it keeps waiting.
+    // At Gateway start the requested start tries once more; the deploy still runs, so it keeps waiting.
     crate::extensions::reconcile_runtime("tasks").await;
-    task_settled(&app, waiting).await;
+    task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 4);
-    let task = show(&s, waiting).await;
-    assert_eq!(
-        task["start_waiting"]["code"], "instance.default_seed_in_flight",
-        "{task}"
-    );
-    assert_eq!(task["needs_attention"], false);
+    still_waiting(&s, &waiting).await;
 
-    // The deploy succeeds: core tells the extension, and only the waiting start resumes, with its reserved name.
-    let mut finished = deploy.clone();
-    finished.status = db::Status::Succeeded;
-    db::finish_operation(&finished).await.unwrap();
-    orbit_gateway_core::extensions::default_seed_ready(project).await;
-    task_settled(&app, waiting).await;
+    // The deploy ends (automatic deployment is off): its signal resumes only the requested start.
+    deploy_ends(default, &deploy, C2, true).await;
+    task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 5);
-    let copy = db::instances::by_name(project, name.as_deref().unwrap())
+    resumed_into_failed_copy(&s, project, &waiting, &name).await;
+    // A later signal neither retries the failure nor picks up a task nobody started.
+    db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
         .await
         .unwrap();
-    assert!(copy.is_some(), "the resumed start cloned the reserved name");
-    // No node answers the copy: that failure ends the wait, needs attention, and is not retried.
-    let task = show(&s, waiting).await;
-    assert_eq!(task["start_waiting"], Value::Null, "{task}");
-    assert_eq!(task["attention"]["reason"], "start_failed", "{task}");
-    orbit_gateway_core::extensions::default_seed_ready(project).await;
+    task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 5);
-    let untouched = show(&s, untouched).await;
+    let untouched = show(&s, &untouched).await;
     assert_eq!(untouched["status"], "todo");
     assert_eq!(untouched["start_waiting"], Value::Null);
     assert_eq!(reserved(&untouched["id"]).await, None);
+}
+
+fn task_source_app() -> Application {
+    crate::app::testing_with(|state| {
+        state.github_api = "https://api.github.test".into();
+    })
+}
+
+/// Under automatic deployment the deploy's own signal comes before the tick that reads the branch again: the start
+/// re-parks as catching up, and the tick's `up_to_date` reopens it. A later merge whose automatic deploy fails keeps a
+/// new start waiting through every tick, and the deploy that recovers resumes it; no failure is retried.
+#[laravel::test(app = task_source_app)]
+async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
+    use crate::operations::auto_deploy::tick_one_at;
+    use laravel::http::client;
+
+    let s = state(&app).await;
+    let (default, project) = waiting_fixture(&s, "shop").await;
+    orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
+        .await;
+    let token = || {
+        json!({
+            "token": "ghs_contents",
+            "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(59)).to_rfc3339(),
+            "permissions": {"contents": "read", "metadata": "read"},
+        })
+    };
+    let head = |sha: &str| json!({"object": {"sha": sha, "type": "commit"}});
+    let _http = client::fake()
+        .with(
+            "api.github.test/repos/a/shop/installation",
+            json!({"id": 8}),
+        )
+        .with("api.github.test/app/installations/8/access_tokens", token())
+        .with(
+            "api.github.test/repos/a/shop/git/ref/heads/main",
+            client::sequence()
+                .push(head(C2))
+                .push(head(C3))
+                .push(head(C3)),
+        )
+        .with(
+            "api.github.test/repos/a/shop/compare/*",
+            json!({"status": "ahead"}),
+        )
+        .with(
+            "api.github.test/repos/a/shop/commits?*",
+            json!([{"sha": C3, "parents": [{"sha": C2}]}, {"sha": C2, "parents": [{"sha": C1}]}]),
+        );
+    db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
+        .await
+        .unwrap();
+    let tick = || async {
+        let i = db::instances::get(default).await.unwrap().unwrap();
+        tick_one_at(&s, &i, chrono::Utc::now()).await.unwrap();
+        db::instances::get(default)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_deploy
+            .state
+            .unwrap()["result"]
+            .clone()
+    };
+
+    // Merge C2: the tick's admitted deploy runs (held here, so it can succeed without a node).
+    let deploy = running_deploy(default).await;
+    db::instances::set_auto_deploy_state(
+        default,
+        &json!({"result": "deploying", "commit": C2}),
+        true,
+    )
+    .await
+    .unwrap();
+    let first = todo_task(&s, project).await;
+    start_task(&app, &s, &first, None).await;
+    let name = reserved(&first).await.unwrap();
+    still_waiting(&s, &first).await;
+
+    // The deploy's signal wins: the tick still says `deploying`, so the start re-parks as catching up.
+    deploy_ends(default, &deploy, C2, true).await;
+    task_settled(&app, &first).await;
+    assert_eq!(provisions().await, 2);
+    still_waiting(&s, &first).await;
+
+    // The tick reads the branch again: `up_to_date` is a public change, and its signal resumes the start.
+    assert_eq!(tick().await, "up_to_date");
+    task_settled(&app, &first).await;
+    assert_eq!(provisions().await, 3);
+    resumed_into_failed_copy(&s, project, &first, &name).await;
+
+    // Merge C3: the tick admits a real deploy, which fails on the silent node.
+    let second = todo_task(&s, project).await;
+    let started = tick().await;
+    assert_eq!(started, "started", "the tick deploys the new head");
+    let op = db::sql(
+        "SELECT id FROM operations WHERE kind = 'instance.deploy' ORDER BY rowid DESC LIMIT 1",
+    )
+    .unwrap()
+    .scalar::<String>()
+    .await
+    .unwrap()
+    .unwrap();
+    start_task(&app, &s, &second, None).await;
+    let name = reserved(&second).await.unwrap();
+    app.resolve::<dyn orbit_extension::Host>()
+        .await
+        .wait_operation(op.parse().unwrap(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    task_settled(&app, &second).await;
+    still_waiting(&s, &second).await;
+    // Ticks after the failure change their public result, and the failed refresh keeps the start waiting.
+    let before = provisions().await;
+    let after_failure = tick().await;
+    assert_ne!(after_failure, "started");
+    task_settled(&app, &second).await;
+    still_waiting(&s, &second).await;
+    assert!(provisions().await >= before);
+
+    // A deploy of the default that succeeds recovers the seed, and its signal resumes the start.
+    let deploy = running_deploy(default).await;
+    deploy_ends(default, &deploy, C3, true).await;
+    task_settled(&app, &second).await;
+    resumed_into_failed_copy(&s, project, &second, &name).await;
+    // The first task's failure was never retried.
+    assert_eq!(
+        show(&s, &first).await["attention"]["reason"],
+        "start_failed"
+    );
+}
+
+/// The tick may report the seed current before the deploy's holds are released: that signal re-parks the start as
+/// refreshing, and the deploy's end resumes it. A signal that comes while a start still holds its task, before the
+/// wait is recorded, is not lost: the resume waits for the task and reads it again.
+#[laravel::test(app = crate::app::testing)]
+async fn reversed_timing_and_a_signal_during_the_refusal_still_resume(app: Application) {
+    let s = state(&app).await;
+    let (default, project) = waiting_fixture(&s, "reverse").await;
+    db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
+        .await
+        .unwrap();
+    let deploy = running_deploy(default).await;
+    db::instances::set_auto_deploy_state(
+        default,
+        &json!({"result": "deploying", "commit": C2}),
+        true,
+    )
+    .await
+    .unwrap();
+    let waiting = todo_task(&s, project).await;
+    start_task(&app, &s, &waiting, None).await;
+    let name = reserved(&waiting).await.unwrap();
+
+    // The tick turns `up_to_date` while the deploy still holds the default: admission still refuses.
+    db::instances::set_seed(default, &format!("seed-{C2}"), C2, chrono::Utc::now())
+        .await
+        .unwrap();
+    db::instances::set_auto_deploy_state(
+        default,
+        &json!({"result": "up_to_date", "commit": C2}),
+        true,
+    )
+    .await
+    .unwrap();
+    task_settled(&app, &waiting).await;
+    assert_eq!(provisions().await, 2);
+    still_waiting(&s, &waiting).await;
+
+    // A second start is mid-flight: requested and holding its task, its refusal not yet recorded.
+    let racing = todo_task(&s, project).await;
+    let racing_id = racing.as_i64().unwrap();
+    db::sql("INSERT INTO task_instances (task_id, name, start_requested_at) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(racing_id)
+        .bind(format!("task-{racing_id}-race"))
+        .bind(chrono::Utc::now().to_rfc3339())
+        .statement()
+        .await
+        .unwrap();
+    let held = app
+        .resolve::<dyn orbit_extension::Host>()
+        .await
+        .lock("tasks", &racing.to_string())
+        .await
+        .unwrap();
+
+    // The deploy ends: its signal resumes the waiting start, and the racing one's resume waits for its task.
+    deploy_ends(default, &deploy, C2, true).await;
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    drop(host.lock("tasks", &waiting.to_string()).await.unwrap());
+    db::sql("UPDATE task_instances SET waiting_code = 'instance.default_seed_in_flight', waiting_message = 'refreshing', waiting_since = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(racing_id)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .statement()
+        .await
+        .unwrap();
+    drop(held);
+    task_settled(&app, &waiting).await;
+    task_settled(&app, &racing).await;
+    resumed_into_failed_copy(&s, project, &waiting, &name).await;
+    resumed_into_failed_copy(&s, project, &racing, &format!("task-{racing_id}-race")).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

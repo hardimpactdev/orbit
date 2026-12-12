@@ -1,6 +1,10 @@
 //! Task Instance lifecycle. Task records own the intent, while the core Instance family owns the container.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
@@ -163,45 +167,105 @@ pub(crate) enum Claim {
     Try,
 }
 
-/// Resumes the waiting starts of one Project, or of every Project. Each resume starts a new `tasks.provision`
-/// Operation and returns without waiting for it.
+/// Tasks with a resume worker, and whether a signal came after the worker last read its task.
+static RESUMING: LazyLock<Mutex<HashMap<i64, bool>>> = LazyLock::new(Mutex::default);
+
+fn resuming() -> std::sync::MutexGuard<'static, HashMap<i64, bool>> {
+    RESUMING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The one resume worker of a task. Dropping it, even mid-await, lets the next signal start a new worker.
+struct Worker(i64);
+
+impl Worker {
+    /// Claims the task's worker, or tells the running worker to read the task again once more.
+    fn claim(task: i64) -> Option<Self> {
+        let mut workers = resuming();
+        if let Some(again) = workers.get_mut(&task) {
+            *again = true;
+            return None;
+        }
+        workers.insert(task, false);
+        Some(Self(task))
+    }
+
+    /// Marks the task as read: a signal from here on needs another round.
+    fn reading(&self) {
+        if let Some(again) = resuming().get_mut(&self.0) {
+            *again = false;
+        }
+    }
+
+    /// Whether a signal came after the last read.
+    fn again(&self) -> bool {
+        resuming().get(&self.0).copied().unwrap_or(false)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        resuming().remove(&self.0);
+    }
+}
+
+/// Resumes the requested starts of one Project, or of every Project. Each resume starts a new `tasks.provision`
+/// Operation; this returns once each task's worker has read the task after the last signal it received.
 pub(crate) async fn resume_waiting(
     host: &Arc<dyn Host>,
     project: Option<i64>,
     claim: Claim,
 ) -> HostResult<()> {
-    let resumes = store::waiting_starts(project)
+    let resumes = store::requested_starts(project)
         .await?
         .into_iter()
-        .map(|id| async move {
-            if let Err(error) = resume(Arc::clone(host), id, claim).await {
-                tracing::warn!(
-                    task = id,
-                    code = error.code,
-                    "a waiting task start did not resume"
-                );
-            }
-        });
+        .map(|id| resume_task(Arc::clone(host), id, claim));
     futures::future::join_all(resumes).await;
     Ok(())
 }
 
-async fn resume(host: Arc<dyn Host>, id: i64, claim: Claim) -> HostResult<()> {
+async fn resume_task(host: Arc<dyn Host>, id: i64, claim: Claim) {
+    let Some(worker) = Worker::claim(id) else {
+        return;
+    };
+    loop {
+        if let Err(error) = resume(Arc::clone(&host), &worker, claim).await {
+            tracing::warn!(
+                task = id,
+                code = error.code,
+                "a requested task start did not resume"
+            );
+        }
+        // A signal during the attempt: read the task again once the attempt ends and releases the task lock.
+        if !worker.again() {
+            return;
+        }
+    }
+}
+
+async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResult<()> {
+    let id = worker.0;
     let lock = match claim {
         Claim::Wait => host.lock(SLUG, &id.to_string()).await?,
-        Claim::Try => match host.try_lock(SLUG, &id.to_string()) {
-            Ok(lock) => lock,
-            Err(_) => return Ok(()),
-        },
+        Claim::Try => {
+            let Ok(lock) = host.try_lock(SLUG, &id.to_string()) else {
+                // The holder settles the task, and its end is no admission change: no second round.
+                worker.reading();
+                return Ok(());
+            };
+            lock
+        }
     };
-    // Read again under the lock: a cancel, or a start that went through meanwhile, ended the wait.
+    worker.reading();
+    // Read again under the lock: a cancel, or a start that went through or failed for good, ended the request.
     let Some(task) = store::get(id).await? else {
         return Ok(());
     };
-    let waiting = store::task_instance(id)
+    let requested = store::task_instance(id)
         .await?
-        .is_some_and(|binding| binding.waiting.is_some());
-    if !waiting || tasks::status_of(&task)? != TaskStatus::Todo {
+        .is_some_and(|binding| binding.requested && binding.instance_id.is_none());
+    if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
     let worker = Arc::clone(&host);
@@ -245,10 +309,11 @@ async fn attempt(
     }
 }
 
-/// Ends a wait after a failure that waiting cannot fix. A resumed start has no caller, so the task needs attention.
+/// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
+/// attention.
 async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
     tasks::transaction(async {
-        let mut changed = store::stop_waiting(id).await?;
+        let mut changed = store::end_request(id).await?;
         if trigger == Trigger::Resumed {
             changed |= store::flag(
                 id,
@@ -272,6 +337,7 @@ enum Provisioned {
 }
 
 async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
+    let requested = start.is_some();
     let (project, binding) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
@@ -284,10 +350,14 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
             store::TaskInstance {
                 name,
                 instance_id: None,
+                requested: false,
                 waiting: None,
                 start_policy: None,
             }
         };
+        if requested && binding.instance_id.is_none() {
+            store::request_start(id, Utc::now()).await?;
+        }
         Ok((task.project_id, binding))
     })
     .await?;

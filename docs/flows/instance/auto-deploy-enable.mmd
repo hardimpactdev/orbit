@@ -32,6 +32,8 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409
   else allowed
     G->>D: Record enabled and resumed_after<br/>newest deployment row ID
+    %%> What it does:
+    %%> - for a development default, once the change commits, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data (optional warning if no merge_check)
     %%> Result:
@@ -56,6 +58,8 @@ sequenceDiagram
         end
       else up to date, paused, gated, busy, or backing off
         G->>D: Store latest tick state<br/>auto_deploy.last
+        %%> What it does:
+        %%> - for a development default whose public tick result changed (for example `deploying` to `up_to_date` or `gate_pending`), once it commits, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
       end
     end
   end

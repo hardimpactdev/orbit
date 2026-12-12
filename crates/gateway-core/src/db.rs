@@ -878,7 +878,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         crate::state::AutoDeployWakeReason::OperationFinished
     };
-    let seeded = seeded_instance(op);
+    let seeded = admission_instance(op);
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -889,8 +889,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
                 }
             }
         }
+        // Only after the holds went: a waiting copy that rechecks admission must not find this Operation running.
         if let Some(instance) = seeded {
-            laravel::task::spawn(default_seed_ready(instance));
+            crate::extensions::spawn_copy_admission_signal(instance);
         }
         Ok(())
     })
@@ -903,23 +904,13 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// The Instance whose successful create or deploy may have given its Project's default a new seed.
-fn seeded_instance(op: &Operation) -> Option<i64> {
+/// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.
+/// A failed one counts too: copy admission decides whether the failure keeps copies waiting.
+fn admission_instance(op: &Operation) -> Option<i64> {
     use crate::operations::kinds::instances::{CREATE, DEPLOY};
-    (op.status == Status::Succeeded && matches!(op.kind.as_str(), CREATE | DEPLOY))
+    matches!(op.kind.as_str(), CREATE | DEPLOY)
         .then(|| op.input["instance_id"].as_i64())
         .flatten()
-}
-
-/// Tells enabled extensions when the finished Operation's Instance is a Project's default.
-async fn default_seed_ready(instance: i64) {
-    match instances::get(instance).await {
-        Ok(Some(i)) if i.is_default() => {
-            crate::extensions::default_seed_ready(i.project_id).await;
-        }
-        Ok(_) => {}
-        Err(err) => tracing::warn!(%err, instance, "read the Instance after its seed refresh"),
-    }
 }
 
 /// One step a running Operation finished: its result and when it was done.
@@ -1122,7 +1113,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_successful_create_or_deploy_may_refresh_a_seed() {
+    fn an_ended_create_or_deploy_may_reopen_copy_admission() {
         use crate::operations::kinds::instances::{CREATE, DEPLOY};
         let op = |kind: &str, status| Operation {
             id: Uuid::nil(),
@@ -1136,12 +1127,11 @@ mod tests {
             created_at: Utc::now(),
             finished_at: None,
         };
-        assert_eq!(seeded_instance(&op(DEPLOY, Status::Succeeded)), Some(4));
-        assert_eq!(seeded_instance(&op(CREATE, Status::Succeeded)), Some(4));
-        assert_eq!(seeded_instance(&op(DEPLOY, Status::Failed)), None);
-        assert_eq!(seeded_instance(&op(DEPLOY, Status::Cancelled)), None);
+        assert_eq!(admission_instance(&op(DEPLOY, Status::Succeeded)), Some(4));
+        assert_eq!(admission_instance(&op(CREATE, Status::Succeeded)), Some(4));
+        assert_eq!(admission_instance(&op(DEPLOY, Status::Failed)), Some(4));
         assert_eq!(
-            seeded_instance(&op("instance.destroy", Status::Succeeded)),
+            admission_instance(&op("instance.destroy", Status::Succeeded)),
             None
         );
     }
