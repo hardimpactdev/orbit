@@ -586,6 +586,7 @@ async fn create_phases(
                 "mail": made["mail"],
                 "phases": made["phases"],
             });
+            let saved = with_fleet(saved, &made["fleet"]);
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
             saved
         }
@@ -643,6 +644,7 @@ async fn create_phases(
         "phases": phases,
         "seconds": secs(started),
     });
+    let out = with_fleet(out, &container_step["fleet"]);
     // Keep the upload available for retries until the container result and remaining create phases have succeeded.
     if let Some(name) = seed_archive.as_ref().and_then(|a| a["name"].as_str()) {
         crate::objects::delete(state, crate::objects::Place::In(&i.node), name).await;
@@ -1015,6 +1017,7 @@ async fn deploy_default(
                         "phases": out["phases"],
                     },
                 });
+                let saved = json!({"result": with_fleet(saved["result"].clone(), &out["fleet"])});
                 if let Some(op) = super::current_operation() {
                     crate::db::put_operation_step(op, STEP_DEPLOY_COMMITTED, &saved, now).await?;
                 }
@@ -1115,6 +1118,15 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             Err(e)
         }
     }
+}
+
+/// A nested Instance's result carries the agent's `fleet` answer: what its inner fleet was brought onto and how (the
+/// runtime kept or published, each binary's source, the agents switched, the converge). A plain Instance has none.
+fn with_fleet(mut result: Value, fleet: &Value) -> Value {
+    if !fleet.is_null() {
+        result["fleet"] = fleet.clone();
+    }
+    result
 }
 
 /// The exit code of each dev deploy step that is not required and ran, by name (Orbit's `best_effort_steps`).
@@ -1424,6 +1436,17 @@ mod tests {
         ]);
         assert_eq!(best_effort_steps(&steps), json!({"warm": 3}));
         assert_eq!(best_effort_steps(&Value::Null), json!({}));
+    }
+
+    #[test]
+    fn a_nested_result_carries_the_fleet_answer_and_a_plain_one_does_not() {
+        let fleet = json!({"runtime": {"kept": "unchanged"}, "converged": false});
+        assert_eq!(with_fleet(json!({"commit": "c"}), &fleet)["fleet"], fleet);
+        assert!(
+            with_fleet(json!({"commit": "c"}), &Value::Null)
+                .get("fleet")
+                .is_none()
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]

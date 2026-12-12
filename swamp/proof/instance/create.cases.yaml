@@ -411,10 +411,10 @@ cases:
   - id: nested-default-staged-promoted-two-copies-retry-and-teardown
     batch: service-fleet
     exclusive: true
-    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), and GitHub read access to hardimpactdev/orbit for the Project"
-    covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback]
+    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), GitHub read access to hardimpactdev/orbit for the Project, and an agent whose fleet phase verifies the Gateway's identity and records runtime provenance (#101) reaching api.github.com and GitHub's release asset host through the node's egress proxy, with python3 3.11 or later and cargo in the source pair's container"
+    covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback, runtime-provenance, published-build, record-reuse]
     timeout: 28800
-    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume, and the promoted default and a copy each run the runtime folder's Claude Code and Codex from their Conn Server's environment; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
+    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume, and the promoted default and a copy each run the runtime folder's Claude Code and Codex from their Conn Server's environment; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back. Runtime provenance: the staged default's result carries the fleet answer (each binary's source, kept or published), a redeploy of its seeded commit leaves the inner fleet alone, and every copy at the seed's commit (task branches, not main) keeps the runtime the seed's record names, with no build, publish, agent switch or converge. The docs-only keep across a new main commit, the published-pair selection, the repair of an unfinished publish and the trusted planner are proved by the agent's fleet unit tests, not here: they need main commits this case cannot make."
     setup:
       - project_fixture:
           as: proj
@@ -446,7 +446,12 @@ cases:
           save: {data.input.instance_id: staged}
           expect:
             status: 202
-            operation: [{path: status, equals: succeeded}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.phases.fleet.state, equals: done}
+              - {path: result.fleet.runtime, has_keys: [kept, gateway, agent, notes]}
+              - {path: result.fleet.runtime.gateway.from, in: [published, build, version]}
+              - {path: result.fleet.runtime.agent.from, in: [published, build, version]}
       - api:
           method: POST
           path: "instances/${staged}/promote"
@@ -456,6 +461,23 @@ cases:
             json:
               - {path: data.name, equals: default}
               - {path: data.nested, equals: true}
+      # A redeploy of the seeded commit: the default already holds it, so nothing is rebuilt or republished.
+      - api:
+          method: GET
+          path: "instances/${staged}"
+          save: {data.seed.commit: seeded}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: "instances/${staged}/deploy"
+          body: {commit: "${seeded}"}
+          operation_seconds: 3600
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.deployed, equals: false}
+              - {path: result.commit, equals: "${seeded}"}
       - api:
           method: GET
           path: "instances/${plain}"
@@ -473,7 +495,14 @@ cases:
           save: {data.input.instance_id: one}
           expect:
             status: 202
-            operation: [{path: status, equals: succeeded}]
+            # A fresh copy at the seed's commit, on its own branch: the seed's record names the runtime, so it stays.
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.commit, equals: "${seeded}"}
+              - {path: result.fleet.runtime.kept, equals: record}
+              - {path: result.fleet.changed, len: 0}
+              - {path: result.fleet.converged, equals: false}
+              - {path: result.phases.fleet.seconds, lte: 120}
       - api:
           method: POST
           path: instances
@@ -482,7 +511,10 @@ cases:
           save: {data.input.instance_id: two}
           expect:
             status: 202
-            operation: [{path: status, equals: succeeded}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.fleet.runtime.kept, equals: record}
+              - {path: result.fleet.converged, equals: false}
       # The nested project's containers mount the runtime folder too: Conn's PATH (and nothing else from its
       # environment) finds both agents.
       - node_sh:
