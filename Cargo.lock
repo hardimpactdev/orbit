@@ -3969,7 +3969,6 @@ dependencies = [
  "libc",
  "orbit-atomic-file",
  "orbit-command",
- "orbit-incus",
  "regex",
  "reqwest",
  "rustix",

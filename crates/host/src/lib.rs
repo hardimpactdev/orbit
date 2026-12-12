@@ -429,7 +429,7 @@ pub(crate) fn mode(value: &str) -> Option<u32> {
 
 /// [`absolute`], with each component at most 255 bytes and at most 4096 bytes in all, as a Linux file system admits.
 pub(crate) fn bounded(value: &str) -> bool {
-    orbit_incus::plain_path(value) && absolute(value)
+    value.len() <= 4096 && absolute(value) && value.split('/').all(|part| part.len() <= 255)
 }
 
 /// An absolute path in its one spelling: below `/`, with no empty, `.` or `..` part, no trailing `/`, no line break and no

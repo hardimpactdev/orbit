@@ -6,19 +6,23 @@ sequenceDiagram
   %% deviation: NATS JetStream orders (route.caddy_converge, instance.destroy) and journaled receipts replace Swamp, Ansible, and ssh steps
   %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
   %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy, instance.default_has_copies, and Idempotency-Key safe retries
+  %% deviation: a macOS Instance (a VMPal clone) is stopped and its clone bundle deleted by the macOS host's agent; the Linux path is unchanged
   %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
   %% not built yet: owned database drops and CI runner holds on destroy
+  %% not built yet: the macOS VMPal delete is charted for stage 3, which builds its core and agent contracts
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=state tone=purple
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=workflow pill=macos tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent · Incus
+  participant H as macOS host<br/>orbit-agent · VMPal
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}`, optional `Idempotency-Key` header, and numeric Instance `id` (no request body)
@@ -55,6 +59,7 @@ sequenceDiagram
     %%> What it does:
     %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
     %%> - sends teardown steps for a development Instance (with `nested: true` and the Project's `fleet` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed; an asleep nested Instance is woken first, as one with teardown steps is), or `flavor: "production"` for a production Instance
+    alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first
     alt development Instance
       Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
@@ -77,15 +82,32 @@ sequenceDiagram
     %%> What it does:
     %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
+    else macOS node (VMPal)
+      N->>H: Deliver order<br/>journal check first
+      Note over H: Stop the VM, then delete its clone<br/>vmpal stop --force · clone bundle
+      %%> What it does:
+      %%> - sends no teardown steps: the VM is never entered, so the whole clone goes
+      %%> - runs `vmpal stop --force` for the Instance's VM, then deletes the VM's clone bundle (the APFS copy-on-write clone of the template; the template itself is never touched), which frees its forwarded host port
+      %%> - each host command runs as a fixed argv vector (`launchctl asuser <uid> vmpal ...`), never through `sh -c` or an interpolated shell string, and the bundle path is built directly from the validated clone name
+      %%> - a VM already stopped, or a bundle already gone, is a retry that goes on from where it stopped
+      alt VM and clone removed
+        H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+      else stop or delete fails
+        H-->>N: Publish failed receipt<br/>VM or clone bundle still there
+      end
+      N-->>G: Deliver receipt
+    end
     alt destroy succeeds
       G->>D: Delete Instance and finish<br/>cascades Processes · Schedules · .env · attachments
       %%> Result:
       %%> - deletes the Instance record (cascading its Processes, Schedules, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
       %%> - in the same transaction, expires the Instance's test-pool leases and clears it as owner of its databases (the databases stay)
+      %%> - this chart never touches a task's VM slot: for a macOS task Instance the tasks extension releases the slot and wakes the host's queue only after it sees this Operation succeed (see `task/slot-release`)
     else node offline, Route withdraw fails, or destroy fails
       G->>D: Mark Instance failed<br/>status: failed · Operation failed
       %%> Result:
       %%> - sets Instance `status` to `failed` so the destroy can be retried, and marks `instance.destroy` as `failed`
+      %%> - a failed VMPal delete only reports the failure: the task's slot stays held and no queued start is woken, as in `task/slot-release`; a later destroy that succeeds releases the slot and wakes the queue
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}

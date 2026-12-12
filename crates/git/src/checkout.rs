@@ -976,7 +976,7 @@ mod lock_tests {
 
     #[test]
     fn checkout_lock_releases_even_if_a_child_inherited_the_descriptor() {
-        let tree = tempfile::tempdir().expect("scratch");
+        let tree = crate::tests::canonical_tempdir();
         let held = super::checkout_lock(tree.path(), None).expect("free lock");
         // A process forked by another thread shares this open file description until it execs.
         let _inherited = held.try_clone().expect("duplicate descriptor");

@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% not built yet: core charts the macOS runner needs before it is built: `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and the node-settings chart (`max_concurrent_vms` validation and the wake signal); correct them in stage 2 before stage 3 builds those core and agent contracts
+  %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -54,8 +54,8 @@ sequenceDiagram
         G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
         %%> What it does:
         %%> - sends core's `instance.create` for the reserved `task-{id}-{uuid}` name on the runner node with the typed `vm_template` (`{ name }`, the Project's VMPal template), never a free-form command or path
-        %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS or has no `app-dev` role `409 instance.host_unavailable`, a missing or invalid `vm_template` `422 validation.failed`
-        %%> - the Gateway's own pre-check above answers `422 validation.failed` for a non-macOS runner node, while core's refusal is `409 instance.host_unavailable`: the first guards the task's configuration, the second the node's role for the Instance family
+        %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS or is offline `409 instance.host_unavailable` (a macOS node needs no `app-dev` role, as in `instance/create`), no free Conn port `409 conn.port_unavailable`, a missing or invalid `vm_template` `422 validation.failed`
+        %%> - the Gateway's own pre-check above answers `422 validation.failed` for a non-macOS runner node, while core's refusal is `409 instance.host_unavailable`: the first guards the task's configuration, the second the node's eligibility to host the Instance
         alt core refuses at once
           I--xG: 409 · 422
           G->>D: Give the slot back, clear the request and any wait
@@ -64,7 +64,7 @@ sequenceDiagram
           G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
           G--xC: Operation failed<br/>refusal code and message
           %%> Errors:
-          %%> - core refusals such as `422 validation.failed` (unknown node, missing or invalid `vm_template`) or `409 instance.host_unavailable` fail `tasks.provision` and are not retried
+          %%> - core refusals fail `tasks.provision` at once and are not retried: `409 instance.host_unavailable` (a node that is not macOS or is offline), `409 conn.port_unavailable` (no free Conn port) and `422 validation.failed` (unknown node, missing or invalid `vm_template`)
         else core admits the copy
           I-->>G: Instance ID · instance.create Operation
           I->>H: Clone the template<br/>VMPal copy-on-write clone · boot · Conn Server

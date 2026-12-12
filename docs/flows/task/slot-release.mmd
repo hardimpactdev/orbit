@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:slot-release
   %% kind: tasks.slot_release
   %% internal: `task:slot-release` and `tasks.slot_release` name an internal Gateway reaction to the triggers below; they are not a public API command, HTTP endpoint or MCP tool
-  %% not built yet: core charts the macOS runner needs before it is built: `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and the node-settings chart (`max_concurrent_vms` validation and the wake signal); correct them in stage 2 before stage 3 builds those core and agent contracts
+  %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
   autonumber
   %% lane C icon=terminal pill=trigger tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -16,7 +16,7 @@ sequenceDiagram
   participant H as macOS host<br/>orbit-agent · VMPal
   Note over G: Hold one slot per task Instance<br/>per host · max_concurrent_vms · default 2
   %%> Checks:
-  %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting (integer `1` or more, else `422 validation.failed` on the settings change); it defaults to `2`, the Apple Virtualization.framework limit on concurrent VMs
+  %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting (integer `1` to `2`, macOS nodes only, else `422 validation.failed` on the settings change; see `node/update`); it defaults to `2`, the Apple Virtualization.framework limit on concurrent VMs
   %%> - the slot count and the FIFO queue are Gateway records: a start takes a slot or queues in `task/start`, and both survive a Gateway restart
   alt a task ends or is cancelled while holding a slot
     C->>G: task:cancel · task failure · task:complete<br/>task with a macOS runner Instance
