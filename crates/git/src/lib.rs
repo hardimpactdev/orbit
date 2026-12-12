@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-pub use bundle::{bundle_ensure, verify_checkout, BundleInput};
+pub use bundle::{bundle_ensure, header as bundle_header, verify_checkout, BundleInput, Head};
 pub use checkout::{checkout, head_commit, init_worktree, CheckedOut, CheckoutInput};
 pub use fetch::{askpass_env, fetch, remote_head, FetchInput, Fetched};
 pub use hardened::HardenedGit;

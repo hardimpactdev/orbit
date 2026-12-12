@@ -7,6 +7,8 @@
 pub(crate) const VMPAL_CLI: &str =
     "/Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine";
 
+use std::time::Duration;
+
 /// The guest port Conn Server listens on; the host forwards one of its own ports to it.
 pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 
@@ -26,9 +28,27 @@ pub(crate) enum VmpalCommand {
     List,
     /// `status <name> --json`.
     Status { name: String },
-    /// `exec <name> -- <argv...>`: one program run in the running guest, its output captured. `argv` carries no
-    /// secret: it lands in the host's process list.
-    Exec { name: String, argv: Vec<String> },
+    /// `exec <name> [--cwd <dir>] --timeout <secs>s -- <command>...`: runs `command` in the guest without a shell, as
+    /// the guest account. It exits with the command's status (124 on timeout, 125 when it cannot run) and prints UTF-8
+    /// text only, so binary files travel with [`Self::Copy`].
+    Exec {
+        name: String,
+        cwd: Option<String>,
+        timeout: Duration,
+        command: Vec<String>,
+    },
+    /// `cp --timeout <secs>s <from> <to>`: one side is a host path, the other `<VM>:<path>` relative to the guest
+    /// account's home.
+    Copy {
+        from: String,
+        to: String,
+        timeout: Duration,
+    },
+}
+
+/// A timeout as VMPal's `--timeout <duration>` reads it: whole seconds, at least one.
+fn duration_arg(timeout: Duration) -> String {
+    format!("{}s", timeout.as_secs().max(1))
 }
 
 impl VmpalCommand {
@@ -65,11 +85,27 @@ impl VmpalCommand {
             ],
             Self::List => vec!["list".into(), "--json".into()],
             Self::Status { name } => vec!["status".into(), name.clone(), "--json".into()],
-            Self::Exec { name, argv } => ["exec", name, "--"]
-                .into_iter()
-                .map(str::to_owned)
-                .chain(argv.iter().cloned())
-                .collect(),
+            Self::Exec {
+                name,
+                cwd,
+                timeout,
+                command,
+            } => {
+                let mut args = vec!["exec".to_owned(), name.clone()];
+                if let Some(cwd) = cwd {
+                    args.extend(["--cwd".to_owned(), cwd.clone()]);
+                }
+                args.extend(["--timeout".to_owned(), duration_arg(*timeout), "--".into()]);
+                args.extend(command.iter().cloned());
+                args
+            }
+            Self::Copy { from, to, timeout } => vec![
+                "cp".into(),
+                "--timeout".into(),
+                duration_arg(*timeout),
+                from.clone(),
+                to.clone(),
+            ],
         }
     }
 }
@@ -184,15 +220,55 @@ mod tests {
         );
     }
 
+    /// `exec` and `cp` as the installed VMPal's `--cli --help` spells them: the guest command follows `--`, and
+    /// `cp` takes the host path and `<VM>:<path>` in either order.
     #[test]
-    fn exec_passes_the_program_after_a_separator_so_no_argument_is_read_as_a_flag() {
+    fn exec_and_cp_are_fixed_argument_vectors() {
+        let exec = VmpalCommand::Exec {
+            name: "orbit-task-7".into(),
+            cwd: Some("/srv/workspace".into()),
+            timeout: Duration::from_secs(90),
+            command: vec!["/bin/bash".into(), "-ec".into(), "echo $1; ls".into()],
+        };
         assert_eq!(
-            VmpalCommand::Exec {
-                name: "orbit-task-7".into(),
-                argv: vec!["/bin/cat".into(), "--version".into()],
+            exec.args(),
+            [
+                "exec",
+                "orbit-task-7",
+                "--cwd",
+                "/srv/workspace",
+                "--timeout",
+                "90s",
+                "--",
+                "/bin/bash",
+                "-ec",
+                "echo $1; ls"
+            ]
+        );
+        let bare = VmpalCommand::Exec {
+            name: "x".into(),
+            cwd: None,
+            timeout: Duration::ZERO,
+            command: vec!["/bin/true".into()],
+        };
+        assert_eq!(
+            bare.args(),
+            ["exec", "x", "--timeout", "1s", "--", "/bin/true"]
+        );
+        assert_eq!(
+            VmpalCommand::Copy {
+                from: "orbit-task-7:out.bundle".into(),
+                to: "/tmp/h/out.bundle".into(),
+                timeout: Duration::from_secs(30),
             }
             .args(),
-            ["exec", "orbit-task-7", "--", "/bin/cat", "--version"]
+            [
+                "cp",
+                "--timeout",
+                "30s",
+                "orbit-task-7:out.bundle",
+                "/tmp/h/out.bundle"
+            ]
         );
     }
 

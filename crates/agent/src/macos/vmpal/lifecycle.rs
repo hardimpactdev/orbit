@@ -20,6 +20,8 @@ use super::ports::MIN_PORT;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CmdOutput {
     pub(crate) success: bool,
+    /// The exit status; `None` when a signal ended the process.
+    pub(crate) code: Option<i32>,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
 }
@@ -63,7 +65,7 @@ fn failed(phase: &str, detail: impl std::fmt::Display) -> ActionError {
 }
 
 /// What a failed run says, for an error message.
-fn describe(output: &CmdOutput) -> String {
+pub(super) fn describe(output: &CmdOutput) -> String {
     let text = if output.stderr.trim().is_empty() {
         output.stdout.trim()
     } else {
@@ -296,6 +298,7 @@ pub(crate) mod fake {
     pub(crate) fn ok(stdout: &str) -> Result<CmdOutput, String> {
         Ok(CmdOutput {
             success: true,
+            code: Some(0),
             stdout: stdout.into(),
             stderr: String::new(),
         })
@@ -304,6 +307,7 @@ pub(crate) mod fake {
     pub(crate) fn exit_error(stderr: &str) -> Result<CmdOutput, String> {
         Ok(CmdOutput {
             success: false,
+            code: Some(1),
             stdout: String::new(),
             stderr: stderr.into(),
         })
@@ -398,7 +402,8 @@ pub(crate) mod fake {
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
                 VmpalCommand::Configure { .. }
                 | VmpalCommand::Start { .. }
-                | VmpalCommand::Exec { .. } => ok(""),
+                | VmpalCommand::Exec { .. }
+                | VmpalCommand::Copy { .. } => ok(""),
             }
         }
     }

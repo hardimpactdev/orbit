@@ -436,8 +436,20 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     json!({ "managers": managers })
 }
 
-/// Dispatches one opened JetStream order on macOS.
+/// Dispatches one opened JetStream order on macOS. `instance.task_export` needs the node's out-bucket and is refused
+/// here; the order consumer runs it through [`dispatch_order_with`].
+#[cfg(test)]
 pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionResult {
+    dispatch_order_with(ctx, kind, params, None)
+}
+
+/// [`dispatch_order`] with the sink `instance.task_export` uploads its verified bundle to.
+fn dispatch_order_with(
+    ctx: &MacContext,
+    kind: &str,
+    params: &Value,
+    sink: Option<&dyn vmpal::BundleSink>,
+) -> ActionResult {
     let run_id = Uuid::new_v4();
     match kind {
         action::PING => ActionResult::success(
@@ -538,6 +550,29 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
+        action::INSTANCE_TASK_VERIFY => vmpal_result(run_id, ctx, params, |uid, _, params| {
+            vmpal::task_verify(uid, params)
+        }),
+        action::INSTANCE_CHECK => vmpal_result(run_id, ctx, params, |uid, _, params| {
+            vmpal::check(uid, params)
+        }),
+        action::INSTANCE_TASK_MERGE_BASE => {
+            vmpal_result(run_id, ctx, params, |uid, state_dir, params| {
+                vmpal::task_merge_base(uid, state_dir, params)
+            })
+        }
+        action::INSTANCE_TASK_EXPORT => match sink {
+            Some(sink) => vmpal_result(run_id, ctx, params, |uid, _, params| {
+                vmpal::task_export(uid, sink, params)
+            }),
+            None => ActionResult::failure(
+                run_id,
+                ActionError::coded(
+                    "tasks.bundle_failed",
+                    "Could not transfer the reviewed branch from its node.",
+                ),
+            ),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -572,7 +607,7 @@ fn vmpal_result(
     run_id: Uuid,
     ctx: &MacContext,
     params: &Value,
-    run: fn(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
+    run: impl FnOnce(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
 ) -> ActionResult {
     let state_dir = Path::new(&ctx.state_dir);
     match vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, state_dir, params)) {
@@ -625,6 +660,7 @@ fn is_tool_mutation(kind: &str) -> bool {
 /// Platform hooks for macOS orders on the shared [`OrderConsumer`].
 struct MacOrderHandler {
     client: async_nats::Client,
+    prefix: String,
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
     shutdown: Arc<Notify>,
@@ -648,6 +684,12 @@ impl OrderHandler for MacOrderHandler {
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {
         let ctx = Arc::clone(&self.ctx);
+        let sink = vmpal::JetStreamSink {
+            client: self.client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            prefix: self.prefix.clone(),
+            node: ctx.node.clone(),
+        };
         with_progress_ack(delivery, ack_wait, async move {
             let mutation_lock = ctx.sync.mutation_lock();
             let _guard = if is_tool_mutation(&request.kind) {
@@ -657,9 +699,11 @@ impl OrderHandler for MacOrderHandler {
             };
             let kind = request.kind;
             let params = request.params;
-            let result = tokio::task::spawn_blocking(move || dispatch_order(&ctx, &kind, &params))
-                .await
-                .unwrap_or_else(|_| ActionResult::failure(Uuid::nil(), "order task panicked"));
+            let result = tokio::task::spawn_blocking(move || {
+                dispatch_order_with(&ctx, &kind, &params, Some(&sink))
+            })
+            .await
+            .unwrap_or_else(|_| ActionResult::failure(Uuid::nil(), "order task panicked"));
             (result, None)
         })
         .await
@@ -722,6 +766,7 @@ pub async fn run_orders(
         receipts: JetStreamReceipts::new(js.clone(), prefix.clone(), ctx.node.clone()),
         handler: MacOrderHandler {
             client,
+            prefix: prefix.clone(),
             ctx,
             changed,
             shutdown,

@@ -24,10 +24,14 @@ impl SystemHost {
     }
 }
 
+/// How long past VMPal's own `--timeout` the host waits for the CLI to exit.
+const GRACE: Duration = Duration::from_secs(30);
+
 fn limit(command: &VmpalCommand) -> Duration {
     match command {
         VmpalCommand::Start { .. } => START_LIMIT,
         VmpalCommand::Clone { .. } => CLONE_LIMIT,
+        VmpalCommand::Exec { timeout, .. } | VmpalCommand::Copy { timeout, .. } => *timeout + GRACE,
         _ => QUICK_LIMIT,
     }
 }
@@ -42,6 +46,7 @@ impl Host for SystemHost {
         match run.run() {
             Ok(out) => Ok(CmdOutput {
                 success: out.success(),
+                code: out.code(),
                 stdout: out.stdout_lossy(),
                 stderr: out.stderr_lossy(),
             }),

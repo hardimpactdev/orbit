@@ -1,12 +1,14 @@
-//! macOS VMPal clone lifecycle: `instance.create` and `instance.destroy`, plus the pure orphan diff.
+//! macOS VMPal clone lifecycle: `instance.create` and `instance.destroy`, plus the pure orphan diff. The task orders
+//! (`instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
+//! `vmpal exec` and `vmpal cp`.
 //!
 //! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
 //! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Gateway's `conn.port`. VMPal
 //! addresses every VM by name: `clone <template> --name <clone>` and `delete <clone> --force --permanently`. The guest
 //! holds no WireGuard, enrollment or GitHub credentials.
 //!
-//! Command building, JSON parsing, validation, VM-limit detection and the orphan diff are plain code over the
-//! [`lifecycle::Host`] trait, so they build and test on Linux too; only [`system`] touches the machine.
+//! Command building, JSON parsing, validation, VM-limit detection, the orphan diff and every task order are plain code over
+//! the [`lifecycle::Host`] trait, so they build and test on Linux too; only [`system`] touches the machine.
 //!
 //! Orphan reconciliation ([`lifecycle::reconcile_orphans`]) is not wired to agent startup. Its inventory must be every
 //! non-destroyed Instance of this node, including provisioning, starting and asleep ones. The Gateway's `conn_inventory`
@@ -16,14 +18,20 @@
 // On Linux this module builds only for its tests, which leaves the macOS-only entry points unused.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+mod check;
 mod cli;
+mod export;
+mod git;
 mod guest;
 mod lifecycle;
 mod names;
 mod parse;
 mod ports;
+mod scratch;
 #[cfg(all(test, target_os = "macos"))]
 mod smoke;
+#[cfg(test)]
+mod smoke_git;
 mod system;
 
 use std::path::Path;
@@ -32,6 +40,9 @@ use std::sync::{Mutex, MutexGuard};
 use orbit_proto::ActionError;
 use serde_json::Value;
 
+// The Linux build of this module has no order consumer to hold a sink.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+pub(crate) use export::{BundleSink, JetStreamSink};
 use guest::{HostSource, VmGuest};
 use lifecycle::Host;
 use ports::Ports;
@@ -141,6 +152,42 @@ fn cleanup_after(host: &dyn Host, instance: u64, reason: String) -> ActionError 
         Err(error) => format!("{reason}; the clone is still there: {}", error.message()),
     };
     ActionError::from_parts(detail, None, Some("network".into()))
+}
+
+// The task orders below run in a booted clone and take no part in the lifecycle's one-at-a-time rule: a check runs for up
+// to an hour, and the tasks of two clones run side by side.
+
+/// Runs a macOS `instance.task_verify` order.
+pub(crate) fn task_verify(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
+    git::verify(&SystemHost::new(run_as), params)
+}
+
+/// Runs a macOS `instance.check` order.
+pub(crate) fn check(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
+    check::run(&SystemHost::new(run_as), params)
+}
+
+/// Runs a macOS `instance.task_merge_base` order. Its mirrors live under `state_dir`.
+pub(crate) fn task_merge_base(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    git::merge_base(
+        &SystemHost::new(run_as),
+        &git::MirrorOrigin::new(state_dir),
+        run_as,
+        params,
+    )
+}
+
+/// Runs a macOS `instance.task_export` order, uploading the verified bundle through `sink`.
+pub(crate) fn task_export(
+    run_as: Option<u32>,
+    sink: &dyn BundleSink,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    export::run(&SystemHost::new(run_as), run_as, sink, params)
 }
 
 #[cfg(test)]
