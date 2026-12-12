@@ -239,6 +239,13 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The typed signal that macOS node `node` may run more task VMs than before, sent after the change commits: its
+    /// `max_concurrent_vms` setting rose above the cap in force. It is only an invalidation: the extension reads the
+    /// cap and its own records again. The hook must not wait for the work it starts.
+    fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })

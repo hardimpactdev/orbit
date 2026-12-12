@@ -129,11 +129,13 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
     let status = status_of(r)?;
     let binding = store::task_instance(r.id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
+    let queued = store::position(r.id).await?;
     let start_waiting = binding.and_then(|i| i.waiting).map(|w| {
         json!({
             "code": w.code,
             "message": w.message,
             "since": w.since,
+            "position": queued,
         })
     });
     let readiness = if status == TaskStatus::Backlog {

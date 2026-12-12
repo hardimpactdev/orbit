@@ -93,6 +93,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "varnish_ignore_cookies",
     "nested_fleet",
     "nested_fleet_source",
+    "max_concurrent_vms",
 ];
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
@@ -130,6 +131,23 @@ fn opt_u16(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u16>>
         Some(_) => Err(ApiError::validation(
             key,
             format!("The {key} field must be a port number or null."),
+        )),
+    }
+}
+
+fn opt_u8(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u8>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        // Any other integer is a value `RoleSettings::validate` refuses by name.
+        Some(Value::Number(n)) => Ok(Some(Some(
+            n.as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(u8::MAX),
+        ))),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be an integer or null."),
         )),
     }
 }
@@ -272,6 +290,9 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_string(map, "nested_fleet_source")? {
         next.nested_fleet_source = v;
+    }
+    if let Some(v) = opt_u8(map, "max_concurrent_vms")? {
+        next.max_concurrent_vms = v;
     }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));
@@ -432,6 +453,21 @@ async fn update_node(
             (next != current.settings).then_some(next)
         }
     };
+    // Only a macOS node runs task VMs; clearing the setting is fine anywhere.
+    if let Some(next) = &settings
+        && next.max_concurrent_vms.is_some()
+        && next.max_concurrent_vms != current.settings.max_concurrent_vms
+        && platform.unwrap_or(&current.platform) != "macos"
+    {
+        return Err(ApiError::validation(
+            "max_concurrent_vms",
+            format!(
+                "only a macOS node takes max_concurrent_vms; node {} runs {}",
+                current.name,
+                platform.unwrap_or(&current.platform)
+            ),
+        ));
+    }
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -578,6 +614,11 @@ async fn update_node(
         }
         if let Some(next) = &settings {
             sdb::set_settings(&current.name, next).await?;
+            // A higher cap lets queued task starts run: the signal goes out once this transaction commits. A lower or
+            // equal cap sends none.
+            if next.concurrent_vms() > current.settings.concurrent_vms() {
+                crate::extensions::vm_capacity_raised(&current.name).await?;
+            }
         }
         if let Some(address) = &address {
             check_address_available(&current.name, address).await?;

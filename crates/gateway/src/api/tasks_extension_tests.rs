@@ -2074,6 +2074,9 @@ mod publish;
 #[path = "tasks_runner_tests.rs"]
 mod runner;
 
+#[path = "tasks_vm_queue_tests.rs"]
+mod vm_queue;
+
 /// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
 /// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested
 /// default's refresh failed, so a start waits; rolling back to the plain default it replaced resumes the start, which

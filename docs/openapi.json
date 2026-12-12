@@ -1885,7 +1885,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings.",
+        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, which takes effect in the Gateway at once.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -19690,7 +19690,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27607,6 +27607,16 @@
             ],
             "pattern": "^[a-z0-9-]+/[A-Za-z][A-Za-z0-9-]*$",
             "description": "The matched pair a nested default is staged from, `<project>/<instance>` in the node's Incus (not the `default` project), such as `orbit-instances-nested/orbit-base`. Only read."
+          },
+          "max_concurrent_vms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 2,
+            "default": 2,
+            "description": "The most task VMs the Gateway runs at once on a macOS node (default `2`, the Apple Virtualization.framework limit on concurrent VMs); only a macOS node takes it (`422 validation.failed` otherwise). A task start that finds no free slot waits in the node's first-in, first-out queue. It takes effect in the Gateway at once, without `node:converge`: a lower cap stops no running VM and only limits later starts, and a higher cap starts queued tasks immediately."
           }
         }
       },
@@ -28513,14 +28523,16 @@
         "required": [
           "code",
           "message",
-          "since"
+          "since",
+          "position"
         ],
-        "description": "A requested start that waits for the Project's default to finish creating or refreshing its seed, or to catch up with its branch. The Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer.",
         "properties": {
           "code": {
             "type": "string",
             "enum": [
-              "instance.default_seed_in_flight"
+              "instance.default_seed_in_flight",
+              "instance.vm_limit_reached"
             ]
           },
           "message": {
@@ -28529,6 +28541,14 @@
           "since": {
             "type": "string",
             "format": "date-time"
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The start's 1-based place in its macOS node's queue (`instance.vm_limit_reached`); null for a wait on the default's seed."
           }
         }
       },

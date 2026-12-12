@@ -14,7 +14,7 @@ use crate::api::tests::{TestState, call};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, conn as cdb};
 
-const MAC: &str = "nick";
+pub(super) const MAC: &str = "nick";
 
 fn answering(state: &mut crate::AppState) {
     let agent = Agent::new(|kind, params| match kind {
@@ -41,7 +41,7 @@ fn one_port_app() -> Application {
 }
 
 /// A node with no role, of `platform`, reachable at a private address, online when `online`.
-async fn node(s: &TestState, name: &str, platform: &str, online: bool) {
+pub(super) async fn node(s: &TestState, name: &str, platform: &str, online: bool) {
     db::insert_node(name, "10.44.0.20", &[], Utc::now())
         .await
         .unwrap();
@@ -58,7 +58,7 @@ async fn node(s: &TestState, name: &str, platform: &str, online: bool) {
     }
 }
 
-async fn set_project_runner(s: &TestState, runner: Value) -> (StatusCode, Value) {
+pub(super) async fn set_project_runner(s: &TestState, runner: Value) -> (StatusCode, Value) {
     call(
         s,
         Method::PATCH,
@@ -68,11 +68,11 @@ async fn set_project_runner(s: &TestState, runner: Value) -> (StatusCode, Value)
     .await
 }
 
-fn runner(node: &str, template: &str) -> Value {
+pub(super) fn runner(node: &str, template: &str) -> Value {
     json!({"node": node, "vm_template": template})
 }
 
-async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
+pub(super) async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
     let mut body = json!({
         "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
         "deliverables": command(),
@@ -85,11 +85,11 @@ async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
     body["data"].clone()
 }
 
-async fn start(s: &TestState, task: &Value) -> (StatusCode, Value) {
+pub(super) async fn start(s: &TestState, task: &Value) -> (StatusCode, Value) {
     call(s, Method::POST, &format!("{T}/{}/start", task["id"]), None).await
 }
 
-async fn count(sql: &'static str) -> i64 {
+pub(super) async fn count(sql: &'static str) -> i64 {
     db::sql(sql)
         .unwrap()
         .scalar::<i64>()
@@ -99,7 +99,7 @@ async fn count(sql: &'static str) -> i64 {
 }
 
 /// Waits until the macOS node received `n` `instance.create` orders.
-async fn created(s: &TestState, n: usize) {
+pub(super) async fn created(s: &TestState, n: usize) {
     for _ in 0..500 {
         if creates(s).len() >= n {
             return;
@@ -113,7 +113,7 @@ async fn created(s: &TestState, n: usize) {
 }
 
 /// The `instance.create` orders the macOS node received.
-fn creates(s: &TestState) -> Vec<crate::bus::fake::Run> {
+pub(super) fn creates(s: &TestState) -> Vec<crate::bus::fake::Run> {
     s.bus
         .agent()
         .unwrap()

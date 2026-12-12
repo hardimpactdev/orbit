@@ -243,3 +243,62 @@ cases:
                 json:
                   - {path: data.runner, is_null: true}
         expect: []
+
+  - id: macos-vm-cap-setting-is-validated-and-linux-tasks-never-queue
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "PATCH /nodes/{node}/settings max_concurrent_vms refuses a node that is not macOS with 422 validation.failed (task/slot-release cap)"
+      - "PATCH /nodes/{node}/settings max_concurrent_vms refuses 0, 3, a string and a boolean with 422 validation.failed (only an integer 1 to 2 is a cap)"
+      - "a refused cap changes nothing: no Operation is recorded and no task start is queued or woken"
+      - "a Linux task has no VM queue: task:show answers start_waiting null and no slot is held"
+    summary: >-
+      The per-host VM queue belongs to macOS runner nodes. A fleet with Linux nodes only refuses every
+      `max_concurrent_vms` value, and a task without a macOS runner shows no queue wait.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-vm-cap-proj}
+      - task_fixture: {as: linux, project_id: "${proj.id}", title: Proof Linux task without a VM queue}
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: 2}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: 1}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: 3}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: "2"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {max_concurrent_vms: true}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${linux.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.start_waiting, is_null: true}
+              - {path: data.runner, is_null: true}

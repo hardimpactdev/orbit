@@ -9,16 +9,17 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
 use orbit_extension::{
-    AgentHomeFile, Host, HostResult, OperationFacts, OperationOutput, OperationStatus, Refusal,
-    RestrictedClone,
+    AgentHomeFile, Host, HostLock, HostResult, OperationFacts, OperationOutput, OperationStatus,
+    Refusal, RestrictedClone,
 };
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     SLUG, check,
     model::{AttentionReason, TaskStatus},
-    publish, runner,
-    store::{self, Row},
+    publish, queue, runner,
+    store::{self, Admission, Row},
     tasks, workflow,
 };
 
@@ -273,8 +274,13 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    let worker = Arc::clone(&host);
-    // The same Operation as a requested start, so a resumed one records its `waiting` or started result too.
+    start_resumed(&host, lock, id).await
+}
+
+/// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
+/// Operation as a requested start, so a resumed one records its `waiting` or started result too.
+async fn start_resumed(host: &Arc<dyn Host>, lock: HostLock, id: i64) -> HostResult<()> {
+    let worker = Arc::clone(host);
     host.start_operation_with_output(
         PROVISION,
         lock,
@@ -286,6 +292,29 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     Ok(())
 }
 
+/// Starts a queued macOS start the host's queue just gave a slot ([`queue`]). It waits for any start or cancel that holds
+/// the task, then reads the task again: a start cancelled meanwhile has no reservation any more and is skipped.
+pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let lock = host.lock(SLUG, &id.to_string()).await?;
+    let binding = store::task_instance(id).await?;
+    let todo = match store::get(id).await? {
+        Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
+        None => false,
+    };
+    let startable = todo
+        && binding.as_ref().is_some_and(|binding| {
+            binding.requested && binding.instance_id.is_none() && binding.slot_held
+        });
+    if !startable {
+        // A task that already has its Instance (a manual start cloned it meanwhile) keeps the slot its VM holds.
+        if binding.is_some_and(|binding| binding.instance_id.is_none()) {
+            tasks::transaction(async { Ok(store::drop_slot(id).await?) }).await?;
+        }
+        return Ok(());
+    }
+    start_resumed(host, lock, id).await
+}
+
 /// One provisioning attempt. A refusal because the default is not ready records the wait; any other failure ends it
 /// and is not retried.
 async fn attempt(
@@ -294,7 +323,7 @@ async fn attempt(
     start: Option<Start>,
     trigger: Trigger,
 ) -> HostResult<Outcome> {
-    match provision(&**host, id, start).await {
+    match provision(host, id, start).await {
         Ok(Provisioned::Instance(instance)) => {
             if let Err(error) = workflow::start(host, id).await {
                 // The copy is ready; the implementer's first turn is what failed.
@@ -366,7 +395,7 @@ enum Provisioned {
     Waiting(WaitingView),
 }
 
-async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
+async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
     let requested = start.is_some();
     let (project, binding, runner) = tasks::transaction(async {
         let task = group(id).await?;
@@ -384,6 +413,8 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
                 requested: false,
                 waiting: None,
                 start_policy: None,
+                host: None,
+                slot_held: false,
             }
         };
         if requested && binding.instance_id.is_none() {
@@ -406,7 +437,7 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
             .is_some_and(|i| i.status == "active")
         {
             if let Some(policy) = policy {
-                policy.apply(host, instance).await?;
+                policy.apply(&**host, instance).await?;
             }
             return Ok(Provisioned::Instance(instance));
         }
@@ -416,6 +447,12 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
         ));
     }
     let name = binding.name;
+    // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
+    if let Some(runner) = &runner
+        && let Some(waiting) = admit_slot(&**host, id, &runner.node, &start).await?
+    {
+        return Ok(Provisioned::Waiting(waiting));
+    }
     let cloned = host
         .instance_clone(RestrictedClone {
             project,
@@ -446,32 +483,126 @@ async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult
             }));
         }
         Err(refusal) => {
-            if runner.is_some() {
-                release_refused(host, id, project, &name).await?;
+            if let Some(runner) = &runner {
+                release_refused(host, id, project, &name, &runner.node).await?;
             }
             return Err(refusal);
         }
     };
-    wait(host, operation).await?;
+    let finished = finish(&**host, operation).await?;
+    if finished.status != OperationStatus::Succeeded {
+        if let Some(runner) = &runner
+            && let Some(waiting) = clone_failed(host, id, &runner.node, &finished, &start).await?
+        {
+            return Ok(Provisioned::Waiting(waiting));
+        }
+        return Err(failed(finished));
+    }
     let policy = match policy {
         Some(policy) => policy,
         None => TaskPolicy::new(default_models(), None)?,
     };
-    policy.apply(host, instance).await?;
+    policy.apply(&**host, instance).await?;
     tasks::transaction(async {
         store::provisioned(id, instance, Utc::now()).await?;
         clear_start_failed(id).await?;
         workflow::changed(id).await
     })
     .await?;
-    crate::relay::changed(host).await;
+    crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// Takes a slot of the macOS host for the start, or queues it in FIFO order and answers its wait.
+async fn admit_slot(
+    host: &dyn Host,
+    id: i64,
+    node: &str,
+    start: &Start,
+) -> HostResult<Option<WaitingView>> {
+    let stored = start.stored_text();
+    tasks::transaction(async {
+        let cap = host
+            .node(node)
+            .await?
+            .map_or(0, |facts| facts.max_concurrent_vms);
+        let now = Utc::now();
+        match store::admit(id, node, cap, now).await? {
+            Admission::Slot => Ok(None),
+            Admission::Queued { position } => {
+                let message = vm_limit_message(node, cap, position);
+                store::wait(
+                    id,
+                    INSTANCE_VM_LIMIT_REACHED,
+                    &message,
+                    stored.as_deref(),
+                    now,
+                )
+                .await?;
+                tasks::publish(tasks::UPDATED, id).await?;
+                Ok(Some(WaitingView {
+                    code: INSTANCE_VM_LIMIT_REACHED,
+                    message,
+                }))
+            }
+        }
+    })
+    .await
+}
+
+fn vm_limit_message(node: &str, cap: u8, position: i64) -> String {
+    format!(
+        "Node {node} runs at most {cap} task VMs at once; this start waits in its queue (place {position}) for a free slot."
+    )
+}
+
+/// A macOS clone's `instance.create` that failed. A host at its own VM limit created nothing, so the start returns its
+/// slot and queues again at its original place, and no timer retries it: the next release or cap increase wakes it.
+/// Any other failure gives the slot back and wakes the host's queue; the caller ends the request.
+async fn clone_failed(
+    host: &Arc<dyn Host>,
+    id: i64,
+    node: &str,
+    finished: &OperationFacts,
+    start: &Start,
+) -> HostResult<Option<WaitingView>> {
+    if finished.error_code.as_deref() == Some(INSTANCE_VM_LIMIT_REACHED) {
+        let stored = start.stored_text();
+        let message = format!(
+            "Node {node} refused the VM: the host is at its own VM limit. The start waits in its queue for a free slot."
+        );
+        tasks::transaction(async {
+            store::requeue(
+                id,
+                INSTANCE_VM_LIMIT_REACHED,
+                &message,
+                stored.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+            tasks::publish(tasks::UPDATED, id).await
+        })
+        .await?;
+        return Ok(Some(WaitingView {
+            code: INSTANCE_VM_LIMIT_REACHED,
+            message,
+        }));
+    }
+    tasks::transaction(async { Ok(store::drop_slot(id).await?) }).await?;
+    queue::wake(host, node).await;
+    Ok(None)
 }
 
 /// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
 /// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
 /// whose Instance an earlier attempt made stays for the retry or the cancel.
-async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> HostResult<()> {
+async fn release_refused(
+    host: &Arc<dyn Host>,
+    id: i64,
+    project: i64,
+    name: &str,
+    node: &str,
+) -> HostResult<()> {
     if host.restricted_instance(project, name).await?.is_some() {
         return Ok(());
     }
@@ -481,7 +612,10 @@ async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> 
         }
         Ok(())
     })
-    .await
+    .await?;
+    // The reservation held the slot: the host's queue can use it now.
+    queue::wake(host, node).await;
+    Ok(())
 }
 
 /// A start that went through clears an earlier resumed start's failure.
@@ -547,7 +681,13 @@ pub(crate) async fn end(
                 End::Cancel => check::cancel(&*worker, id).await?,
                 End::Complete => publish::release(&worker, id).await?,
             }
-            if let Some(binding) = store::task_instance(id).await? {
+            let binding = store::task_instance(id).await?;
+            // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
+            let slot_host = binding
+                .as_ref()
+                .filter(|binding| binding.slot_held)
+                .and_then(|binding| binding.host.clone());
+            if let Some(binding) = binding {
                 // Recover a clone created just before a Gateway restart, even if its ID was never recorded here.
                 let instance = match binding.instance_id {
                     Some(instance) => Some(instance),
@@ -576,6 +716,10 @@ pub(crate) async fn end(
                 workflow::changed(id).await
             })
             .await?;
+            if let Some(node) = slot_host {
+                // The release committed with the end of the task; now the host's queue may start the next start.
+                queue::wake(&worker, &node).await;
+            }
             crate::relay::changed(&*worker).await;
             if let Ok(listener) =
                 laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
@@ -595,21 +739,30 @@ pub(crate) async fn end(
     .await
 }
 
-async fn wait(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
-    let operation = if operation.status == OperationStatus::Running {
-        host.wait_operation(operation.id, INSTANCE_TIMEOUT).await?
+/// Waits for the Operation to end.
+async fn finish(host: &dyn Host, operation: OperationFacts) -> HostResult<OperationFacts> {
+    if operation.status == OperationStatus::Running {
+        host.wait_operation(operation.id, INSTANCE_TIMEOUT).await
     } else {
-        operation
-    };
-    if operation.status == OperationStatus::Succeeded {
-        return Ok(());
+        Ok(operation)
     }
-    Err(Refusal::conflict(
+}
+
+fn failed(operation: OperationFacts) -> Refusal {
+    Refusal::conflict(
         "tasks.instance_operation_failed",
         operation
             .error
             .unwrap_or_else(|| format!("{} failed.", operation.kind)),
-    ))
+    )
+}
+
+async fn wait(host: &dyn Host, operation: OperationFacts) -> HostResult<()> {
+    let operation = finish(host, operation).await?;
+    if operation.status == OperationStatus::Succeeded {
+        return Ok(());
+    }
+    Err(failed(operation))
 }
 
 fn receipt_files() -> Vec<AgentHomeFile> {

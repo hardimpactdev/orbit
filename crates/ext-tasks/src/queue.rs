@@ -1,0 +1,141 @@
+//! The per-host FIFO queue of macOS task starts (`task/start`, `task/slot-release`).
+//!
+//! Apple's Virtualization.framework runs at most two macOS VMs per host, so the Gateway holds one slot per task
+//! Instance per host (`max_concurrent_vms`, default `2`) and queues a start that finds none free. Slots and queue
+//! entries are `task_instances` records ([`store::admit`]); this module only starts queued entries.
+//!
+//! Each host with a queue has one drain worker, parked on a [`Notify`]. Nothing polls and no timer runs: the worker
+//! wakes only on a typed [`wake`] that comes after a change commits (a VM removed, a start refused or failed at once, a
+//! cap raised, or the Gateway starting). A wake that comes while a drain runs stores one permit, so the worker reads the
+//! queue again once the drain ends.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use chrono::Utc;
+use futures::future::BoxFuture;
+use orbit_extension::{Host, HostResult};
+use tokio::sync::{Notify, watch};
+
+use crate::{SLUG, lifecycle, store, tasks};
+
+/// One host's wake permit, and how many wakes it has had and how many its worker has handled.
+struct HostQueue {
+    notify: Notify,
+    requested: AtomicU64,
+    handled: watch::Sender<u64>,
+}
+
+/// The drain workers of an application, one per macOS host.
+#[derive(Default)]
+pub(crate) struct Queues {
+    hosts: Mutex<HashMap<String, Arc<HostQueue>>>,
+}
+
+impl Queues {
+    fn hosts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<HostQueue>>> {
+        self.hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The host's queue, and whether this call made it (its worker still has to start).
+    fn queue(&self, node: &str) -> (Arc<HostQueue>, bool) {
+        let mut hosts = self.hosts();
+        if let Some(queue) = hosts.get(node) {
+            return (Arc::clone(queue), false);
+        }
+        let queue = Arc::new(HostQueue {
+            notify: Notify::new(),
+            requested: AtomicU64::new(0),
+            handled: watch::Sender::new(0),
+        });
+        hosts.insert(node.to_owned(), Arc::clone(&queue));
+        (queue, true)
+    }
+}
+
+/// Sends the typed wake signal for `node`'s queue. Call it only after the change that may free a slot has committed.
+pub(crate) async fn wake(host: &Arc<dyn Host>, node: &str) {
+    let Ok(queues) = laravel::resolve::<Queues>().await else {
+        tracing::warn!(node, "the task VM queues are not registered");
+        return;
+    };
+    let (queue, created) = queues.queue(node);
+    queue.requested.fetch_add(1, Ordering::SeqCst);
+    if created {
+        laravel::task::spawn(run(Arc::clone(host), node.to_owned(), Arc::clone(&queue)));
+    }
+    queue.notify.notify_one();
+}
+
+/// Waits until every wake sent so far has been drained. Tests use it to know a drain ended.
+pub(crate) async fn settled() {
+    let Ok(queues) = laravel::resolve::<Queues>().await else {
+        return;
+    };
+    let hosts: Vec<_> = queues.hosts().values().cloned().collect();
+    for queue in hosts {
+        let wanted = queue.requested.load(Ordering::SeqCst);
+        let mut handled = queue.handled.subscribe();
+        // The sender lives in the queue this call holds, so the channel never closes.
+        let _ = handled.wait_for(|handled| *handled >= wanted).await;
+    }
+}
+
+/// Wakes every host that has a start queued: the Gateway just started, so a wake it lost still runs.
+pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
+    for node in store::queued_hosts().await? {
+        wake(host, &node).await;
+    }
+    Ok(())
+}
+
+/// The host's worker. Boxed: a drain starts provisioning that wakes queues again, so the future types would recurse.
+fn run(host: Arc<dyn Host>, node: String, queue: Arc<HostQueue>) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        loop {
+            queue.notify.notified().await;
+            let wanted = queue.requested.load(Ordering::SeqCst);
+            if let Err(error) = drain(&host, &node).await {
+                tracing::warn!(node, code = error.code, "a task VM queue did not drain");
+            }
+            queue
+                .handled
+                .send_modify(|handled| *handled = (*handled).max(wanted));
+        }
+    })
+}
+
+/// Starts the host's queued starts, oldest first, while a slot is free. Each start is tried once per drain: one the host
+/// refuses at once (`instance.vm_limit_reached`) goes back to its place and waits for the next wake.
+async fn drain(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let mut tried = Vec::new();
+    loop {
+        let next = tasks::transaction(async {
+            let cap = host
+                .node(node)
+                .await?
+                .map_or(0, |facts| facts.max_concurrent_vms);
+            Ok(store::take_next(node, cap, &tried, Utc::now()).await?)
+        })
+        .await?;
+        let Some(task) = next else {
+            return Ok(());
+        };
+        tried.push(task);
+        if let Err(error) = lifecycle::start_queued(host, task).await {
+            // The start did not begin, so its slot goes back; it keeps its place until the next wake.
+            tasks::transaction(async { Ok(store::give_back_slot(task).await?) }).await?;
+            return Err(error);
+        }
+    }
+}
