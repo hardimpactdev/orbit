@@ -10,12 +10,14 @@ description = "Git primitives: one ref fetched, one work tree's branch checked o
 libc.workspace = true
 orbit-command = { path = "../command" }
 orbit-host = { path = "../host" }
-orbit-incus = { path = "../incus" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 url = "2"
 zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+orbit-incus = { path = "../incus" }
 
 [dev-dependencies]
 tempfile.workspace = true

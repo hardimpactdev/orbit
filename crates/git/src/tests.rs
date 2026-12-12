@@ -16,8 +16,19 @@ struct Scratch {
     system: NodeSystem,
 }
 
+/// A scratch folder whose path holds no symbolic link, short enough for a 1 KiB path bound. macOS keeps its temporary
+/// folders under `/var`, a link to `/private/var`, and Orbit's directory opens refuse a link on any component.
+pub(crate) fn canonical_tempdir() -> tempfile::TempDir {
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    let base = std::fs::canonicalize(base).expect("the temporary folder");
+    tempfile::tempdir_in(base).expect("scratch")
+}
+
 fn scratch() -> Scratch {
-    let dir = tempfile::tempdir().expect("scratch");
+    let dir = canonical_tempdir();
     let system = NodeSystem::new();
     Scratch { dir, system }
 }
@@ -574,6 +585,7 @@ fn worktree_read_refuses_a_split_index_and_symbolic_branches() {
 }
 
 /// An executable script at `path` that writes `marker` when anything runs it.
+#[cfg(target_os = "linux")]
 fn marking(path: &Path, marker: &Path) {
     std::fs::write(
         path,
@@ -611,6 +623,7 @@ fn the_keys_let_through_are_exactly_the_four_a_fixed_setting_overrides() {
 
 /// A system that runs every call for real: on the Node, or with `at` as a guest user who does not own the repository. Only
 /// the calls `remote` names are answered from it: a URL's remote, which no test reaches.
+#[cfg(target_os = "linux")]
 fn real_system(place: Place, remote: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
     let mut system = NodeSystem::new();
     system.script = Some(Script {
@@ -637,6 +650,7 @@ fn real_system(place: Place, remote: &[(&str, Option<i32>, &str, &str)]) -> Node
 
 /// Every Git invocation `system` recorded carries each of the four overriding settings, and one of them runs `verb`, the
 /// action's own call.
+#[cfg(target_os = "linux")]
 fn assert_overriding_on_every_call(name: &str, system: &NodeSystem, verb: &[&str]) {
     let gits: Vec<Vec<String>> = calls(system)
         .into_iter()
@@ -769,6 +783,7 @@ fn checkout_reset_refuses_submodules_and_skip_worktree_and_an_unborn_branch() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fetch_reads_the_source_first_and_makes_its_repository_in_the_source_format() {
     let s = scratch();
@@ -1082,6 +1097,10 @@ fn a_fetch_that_makes_a_child_of_a_repository_never_reads_that_repository_config
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn a_read_returns_every_branch_by_its_full_name_and_refuses_only_an_active_split_index() {
     let s = scratch();
     let (tree, first, second) = work(&s);
@@ -1397,6 +1416,7 @@ impl Script {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
     let mut system = NodeSystem::new();
     system.script = Some(Script {
@@ -1427,12 +1447,14 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
 
 /// Git's own switch that reads every repository as another user's, as a guest's `.git` that another account owns reads for
 /// the order's user.
+#[cfg(target_os = "linux")]
 const FOREIGN: &str = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1";
 
 /// Main's argv of one Git call (before `git.at_safe_directory`), `bound` being `timeout`'s: on the Node, or inside
 /// `instance-12` as `agent`; then the one `-c safe.directory=<path>` this group adds inside an instance.
 /// Where a Git call runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
 enum Place {
     Node,
     Instance,
@@ -1449,12 +1471,15 @@ fn calls(system: &NodeSystem) -> Vec<Vec<String>> {
         .clone()
 }
 
+#[cfg(target_os = "linux")]
 const RUNNING: &str = r#"{"status": "Running"}"#;
 
+#[cfg(target_os = "linux")]
 fn at() -> serde_json::Value {
     json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "agent"})
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1586,6 +1611,7 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn names_incus_admits_pass_and_reach_the_instance_query() {
     for (project, name, url) in [
@@ -1819,6 +1845,7 @@ fn a_bundle_refuses_bad_input_a_missing_ref_and_a_symbolic_ref() {
     assert!(!file.exists());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_there() {
     let oid = "2222222222222222222222222222222222222222";
@@ -2075,6 +2102,7 @@ fn a_repository_below_a_file_or_through_a_link_loop_is_missing_as_on_the_base() 
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
     let system = recording(&[
@@ -2125,8 +2153,10 @@ fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
 }
 
 /// One primitive run on a system, its answer dropped.
+#[cfg(target_os = "linux")]
 type Action = dyn Fn(&NodeSystem) -> Result<(), Failure>;
 
+#[cfg(target_os = "linux")]
 #[test]
 fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
     let keys = [
@@ -2235,6 +2265,7 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_call_killed_before_the_deadline_is_a_read_failure_and_only_a_passed_deadline_a_timeout() {
     // Inside an instance: `timeout`'s or another KILL (137) while the budget still runs is no timeout.
@@ -2281,6 +2312,7 @@ fn a_call_killed_before_the_deadline_is_a_read_failure_and_only_a_passed_deadlin
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missing() {
     for name in [
@@ -2367,6 +2399,7 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
 
 /// The same cases as the host family's `instance_and_project_names_follow_the_incus_rules` (`crates/host/src/at_tests.rs`):
 /// both validators accept and refuse exactly the same names.
+#[cfg(target_os = "linux")]
 #[test]
 fn names_follow_the_incus_rules_as_the_host_family_does() {
     let a63 = "a".repeat(63);
@@ -2453,10 +2486,12 @@ fn names_follow_the_incus_rules_as_the_host_family_does() {
 
 /// What `find` prints in the C locale for a path it cannot read: it escapes the path, so a reason is read from the line's
 /// end alone.
+#[cfg(target_os = "linux")]
 fn find_said(escaped: &str, reason: &str) -> String {
     format!("/usr/bin/find: '{escaped}': {reason}\n")
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2582,6 +2617,7 @@ fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
 }
 
 /// The `-c` values of one Git argument list, in order.
+#[cfg(target_os = "linux")]
 fn settings_of(argv: &[String]) -> Vec<String> {
     argv.windows(2)
         .filter(|pair| pair[0] == "-c")
@@ -2591,6 +2627,7 @@ fn settings_of(argv: &[String]) -> Vec<String> {
 
 /// The fixed settings every Git call with `at` takes, the order's own `/srv/workspace` trusted among them, then a call's
 /// own.
+#[cfg(target_os = "linux")]
 fn trusted(extra: &[&str]) -> Vec<String> {
     FIXED
         .iter()
@@ -2600,6 +2637,7 @@ fn trusted(extra: &[&str]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
     let bundle = recording(&[
@@ -2899,6 +2937,7 @@ fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -3067,6 +3106,7 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
     let s = scratch();
@@ -3585,6 +3625,7 @@ fn a_copy_only_in_the_work_tree_reads_as_one_copied_path() {
 
 /// A guest read of a recorded work tree: a staged rename changed again in the work tree, an added and an unmerged path,
 /// and an untracked file, as `status` lists them with and without rename detection.
+#[cfg(target_os = "linux")]
 fn guest_rename(renames: Option<bool>) -> (serde_json::Value, Vec<Vec<String>>) {
     let oid = "1111111111111111111111111111111111111111";
     let zero = "0000000000000000000000000000000000000000";
@@ -3634,6 +3675,7 @@ fn guest_rename(renames: Option<bool>) -> (serde_json::Value, Vec<Vec<String>>) 
     (read, calls(&system))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn with_at_renames_runs_after_the_configuration_read_with_only_the_fixed_settings() {
     let (read, calls) = guest_rename(Some(true));
@@ -3818,6 +3860,10 @@ fn sync_facts(read: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn counts_only_reads_what_the_listing_refuses_as_main_sync_counts_it() {
     type Setup = fn(&Path, &str);
     let cases: [(&str, Setup); 5] = [
@@ -4066,6 +4112,7 @@ fn without_counts_only_the_answer_is_unchanged() {
     assert!(value["heads"]["refs/heads/main"].is_string(), "{plain}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
     let oid = "1111111111111111111111111111111111111111";
@@ -4307,6 +4354,7 @@ fn the_new_options_refuse_counts_only_and_null_and_change_nothing_when_off() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_settings() {
     let oid = "1111111111111111111111111111111111111111";
@@ -4393,6 +4441,10 @@ fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn every_branch_the_read_lists_round_trips_through_the_heads_bound_selector() {
     let s = scratch();
     let (tree, first, _) = work(&s);
@@ -4447,6 +4499,10 @@ fn every_branch_the_read_lists_round_trips_through_the_heads_bound_selector() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
     for target in ["refs/heads/main", "refs/heads/missing"] {
         let s = scratch();
@@ -4494,6 +4550,10 @@ fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn without_the_options_branches_are_read_before_stashes_as_before() {
     let s = scratch();
     let (tree, first, _) = work(&s);
@@ -4574,6 +4634,7 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding_settings() {
     let s = scratch();
@@ -4709,6 +4770,7 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
     assert!(!marker.exists(), "nothing the repository names ran");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn at_refuses_bad_names_and_root_before_anything_runs() {
     for bad in [
@@ -4774,6 +4836,7 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
     assert_eq!(calls(&system).len(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stopped_instance_is_unavailable_and_an_exec_failure_is_unreachable() {
     let stopped = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
@@ -4825,16 +4888,14 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
         uid, 0,
         "run the checkout identity tests as a non-root account"
     );
-    let passwd = Command::new(GETENT)
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .unwrap();
-    assert!(passwd.status.success());
-    let passwd = String::from_utf8(passwd.stdout).unwrap();
-    let fields = passwd.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(user.status.success());
+    let user = String::from_utf8(user.stdout).unwrap();
+    let entry = passwd_by_name(user.trim()).expect("the running account has a passwd entry");
+    assert_eq!(entry.uid, uid);
     let mut order = json!({
         "worktree": tree, "branch": "deployment", "start": first,
-        "account": {"name": fields[0], "uid": uid, "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "account": {"name": entry.name, "uid": uid, "gid": entry.gid, "home": entry.home},
         "lock_worktree": true,
     });
     let hold = std::fs::File::open(&tree).unwrap();
