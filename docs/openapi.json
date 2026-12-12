@@ -18936,12 +18936,12 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Summarizes recorded top-level task completions, failures, and pull request merges per Project in the requested period. Results include Projects with at least one of these events, ordered by Project ID. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task that completed, failed or was cancelled, counted when it ended, or a task whose pull request merged while it is still open, counted at the merge. Every number with no sample is null. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
         "parameters": [
           {
             "name": "period",
             "in": "query",
-            "description": "The rolling UTC period ending at the request time.",
+            "description": "The period. `24h` covers whole UTC hours up to the end of the current hour; `7d` and `30d` cover whole UTC days up to the end of today.",
             "schema": {
               "type": "string",
               "enum": [
@@ -18964,7 +18964,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Task delivery insights by Project.",
+            "description": "Task delivery insights.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18974,10 +18974,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/ProjectTaskInsights"
-                      }
+                      "$ref": "#/components/schemas/TaskInsights"
                     }
                   }
                 }
@@ -28564,6 +28561,313 @@
         },
         "additionalProperties": false,
         "description": "A macOS runner target: the macOS node and VMPal template a task's Instance runs on, instead of a clone of the Project's Linux `default` on an app-dev node."
+      },
+      "TaskInsightsSummary": {
+        "type": "object",
+        "required": [
+          "tasks",
+          "completed",
+          "merged",
+          "tokens",
+          "tokens_per_merged_pr",
+          "lead_time_ms",
+          "delivery_time_ms",
+          "deploy_wait_ms",
+          "pr_merge_wait_ms",
+          "pr_first_pass",
+          "wasted_share",
+          "review_rounds"
+        ],
+        "properties": {
+          "tasks": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows in the window."
+          },
+          "completed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows whose task completed."
+          },
+          "merged": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Rows whose pull request merged."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Null when no row has known tokens."
+          },
+          "tokens_per_merged_pr": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Known tokens of the rows divided by their merged rows with known tokens, rounded down."
+          },
+          "lead_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from ready to merged, over merged rows."
+          },
+          "delivery_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from ready to deployed. Orbit records no deploy of a merged task yet, so this is null."
+          },
+          "deploy_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from merged to deployed. Null for the same reason."
+          },
+          "pr_merge_wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time."
+          },
+          "pr_first_pass": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Share of merged rows that needed no feedback fixup subtask."
+          },
+          "wasted_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Share of known tokens spent on rows that did not merge."
+          },
+          "review_rounds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Review verdicts per reviewed subtask."
+          }
+        },
+        "description": "The numbers of the rows in one window. Medians use the nearest rank."
+      },
+      "TaskInsights": {
+        "type": "object",
+        "required": [
+          "period",
+          "from",
+          "to",
+          "current",
+          "previous",
+          "weekly",
+          "daily",
+          "hourly",
+          "breakdowns",
+          "projects"
+        ],
+        "properties": {
+          "period": {
+            "type": "string",
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ]
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of the period, inclusive."
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time",
+            "description": "End of the period, exclusive."
+          },
+          "current": {
+            "$ref": "#/components/schemas/TaskInsightsSummary"
+          },
+          "previous": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TaskInsightsSummary"
+              }
+            ],
+            "description": "The window of equal length just before the period."
+          },
+          "weekly": {
+            "type": "array",
+            "description": "The last 12 whole UTC weeks, oldest first, whatever the period.",
+            "items": {
+              "type": "object",
+              "required": [
+                "week_start",
+                "tasks",
+                "merged",
+                "tokens_per_merged_pr"
+              ],
+              "properties": {
+                "week_start": {
+                  "type": "string",
+                  "format": "date"
+                },
+                "tasks": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "merged": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tokens_per_merged_pr": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "daily": {
+            "type": "array",
+            "description": "Each UTC day of a 7d or 30d period, oldest first. Empty for 24h.",
+            "items": {
+              "description": "The rows of one day.",
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/TaskInsightsSummary"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "date"
+                  ],
+                  "properties": {
+                    "date": {
+                      "type": "string",
+                      "description": "The day, YYYY-MM-DD."
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "hourly": {
+            "type": "array",
+            "description": "Each UTC hour of a 24h period, oldest first. Empty for 7d and 30d.",
+            "items": {
+              "description": "The rows of one hour.",
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/TaskInsightsSummary"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "hour"
+                  ],
+                  "properties": {
+                    "hour": {
+                      "type": "string",
+                      "description": "The start of the hour, YYYY-MM-DDTHH:00:00Z."
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "breakdowns": {
+            "type": "object",
+            "required": [
+              "model"
+            ],
+            "properties": {
+              "model": {
+                "type": "array",
+                "description": "Rows of the period by the model of their first implementer agent, ordered by key. A row with no implementer has the key \"\" and the label Unknown.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "key",
+                    "label",
+                    "tasks",
+                    "merged",
+                    "tokens_per_merged_pr",
+                    "lead_time_ms",
+                    "yield"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "tasks": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "merged": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tokens_per_merged_pr": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "lead_time_ms": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "yield": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 1,
+                      "description": "Share of the rows that merged."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "projects": {
+            "type": "array",
+            "description": "The per-Project summary of the same period, as Metrics scrapes it.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectTaskInsights"
+            }
+          }
+        }
       }
     }
   }

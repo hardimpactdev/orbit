@@ -2,13 +2,13 @@
 title: "task:insights"
 sidebarTitle: "task:insights"
 openapi: "/openapi.json GET /api/v1/task-insights"
-description: "Show task delivery insights, throughput, and merge outcomes."
+description: "Show task delivery insights: tokens, lead time, merge wait, first-pass merges and review rounds, with trends."
 ---
 
-Inspect task delivery insights across Projects, including completed tasks, merge outcomes, and cycle times.
+Report task delivery for a period and the period before it, with trends, a breakdown by implementer model, and a summary per Project. Conn's Tasks panel reads this report.
 
 ```bash
-curl -s "$GATEWAY/api/v1/task-insights"
+curl -s "$GATEWAY/api/v1/task-insights?period=7d"
 ```
 
 ## Behavior
@@ -16,6 +16,25 @@ curl -s "$GATEWAY/api/v1/task-insights"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-insights` when `factory` is enabled.
+- **Periods**: `24h` covers whole UTC hours up to the end of the current hour. `7d` and `30d` cover whole UTC days up to the end of today. `previous` covers the window of equal length just before.
+- **Rows**: A row is a top-level task that completed, failed or was cancelled, counted when it ended. A task whose pull request merged while it is still open counts at the merge.
+- **No sample is null**: Every number without a sample is `null`, never `0`.
+
+## Numbers
+
+| Field | Meaning |
+| --- | --- |
+| `tasks`, `completed`, `merged` | Rows, rows whose task completed, and rows whose pull request merged. |
+| `tokens` | Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Usage with a turn still missing is unknown. |
+| `tokens_per_merged_pr` | Known tokens divided by the merged rows with known tokens. |
+| `wasted_share` | Share of known tokens spent on rows that did not merge. |
+| `lead_time_ms` | Median from ready to merged. |
+| `pr_merge_wait_ms` | Median from the first publication of the pull request to its merge. Pull requests published before Orbit recorded this time have none. |
+| `pr_first_pass` | Share of merged rows that needed no feedback fixup subtask. |
+| `review_rounds` | Review verdicts per reviewed subtask. |
+| `delivery_time_ms`, `deploy_wait_ms` | Ready to deployed, and merged to deployed. Orbit records no deploy of a merged task yet, so both are `null`. |
+
+`weekly` holds the last 12 whole UTC weeks. `daily` holds each day of a `7d` or `30d` period, and `hourly` each hour of a `24h` period, with the same numbers per bucket. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/factory/metrics-task-insights) scrapes.
 
 ## Error codes
 
@@ -23,4 +42,4 @@ curl -s "$GATEWAY/api/v1/task-insights"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `409` | `extension.disabled` | The `factory` extension switch is off. |
-| `422` | `validation.failed` | Invalid query parameters. |
+| `422` | `validation_failed` | Invalid query parameters. |
