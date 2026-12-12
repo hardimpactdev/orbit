@@ -913,12 +913,17 @@ const C3: &str = "3333333333333333333333333333333333333333";
 
 /// The tasks extension on, an app-dev node, and Project `slug`'s active default with seed `C1`. Answers the default
 /// and its Project.
-async fn waiting_fixture(s: &TestState, slug: &str) -> (i64, i64) {
+///
+/// The Project and its tasks are numbered from `ids + 1` ([`ids_from`]): resume workers are keyed by task ID in the
+/// test process, so each resume test takes its own range and a parallel test's task never shares one of its IDs.
+async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
     for extension in ["ai-router", "tasks"] {
         let path = format!("/api/v1/extensions/{extension}/enable");
         let (status, body) = call(s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+    ids_from(ids, "project").await;
+    ids_from(ids, "task").await;
     let now = chrono::Utc::now();
     db::insert_node("dev", "10.44.0.5", &["app-dev".into()], now)
         .await
@@ -934,6 +939,7 @@ async fn waiting_fixture(s: &TestState, slug: &str) -> (i64, i64) {
         .unwrap()
         .unwrap()
         .project_id;
+    assert_eq!(project, ids + 1, "the resume test's own Project ID");
     (default, project)
 }
 
@@ -1063,7 +1069,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     use orbit_extension::OperationStatus;
 
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "refresh").await;
+    let (default, project) = waiting_fixture(&s, "refresh", 1000).await;
     let deploy = running_deploy(default).await;
     let (waiting, untouched, cancelled) = (
         todo_task(&s, project).await,
@@ -1153,7 +1159,7 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
     use laravel::http::client;
 
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "shop").await;
+    let (default, project) = waiting_fixture(&s, "shop", 2000).await;
     orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
         .await;
     let token = || {
@@ -1291,7 +1297,7 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn reversed_timing_and_a_signal_during_the_refusal_still_resume(app: Application) {
     let s = state(&app).await;
-    let (default, project) = waiting_fixture(&s, "reverse").await;
+    let (default, project) = waiting_fixture(&s, "reverse", 3000).await;
     db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
         .await
         .unwrap();
@@ -2072,7 +2078,7 @@ mod publish;
 #[laravel::test(app = crate::app::testing)]
 async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Application) {
     let s = state(&app).await;
-    let (plain, project) = waiting_fixture(&s, "swap").await;
+    let (plain, project) = waiting_fixture(&s, "swap", SWAP_IDS).await;
     let now = chrono::Utc::now();
     let staged = db::instances::insert(
         &db::instances::NewInstance {
@@ -2141,6 +2147,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
     );
     deploy_ends(staged, &running_deploy(staged).await, C3, false).await;
     let (waiting, untouched) = (todo_task(&s, project).await, todo_task(&s, project).await);
+    assert_eq!(waiting, SWAP_IDS + 1);
     let result = start_task(&app, &s, &waiting, None).await;
     assert_eq!(
         result["waiting"]["code"], "instance.default_seed_in_flight",
@@ -2179,4 +2186,31 @@ async fn promote_instance(s: &TestState, id: i64) -> (StatusCode, Value) {
         None,
     )
     .await
+}
+
+/// Where [`a_promotion_or_rollback_resumes_starts_its_old_default_held`] numbers its Project and tasks.
+const SWAP_IDS: i64 = 4000;
+
+/// Makes the next `table` row (`project` or `task`) take ID `base + 1`: SQLite gives an `INTEGER PRIMARY KEY` row the
+/// largest ID plus one, so a placeholder at `base` moves every later row past it. The placeholder Project is generic,
+/// and the placeholder task is a backlog task of it, so no start, resume or signal ever reads them.
+async fn ids_from(base: i64, table: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let statement = match table {
+        "project" => db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (?1, 'ids', 'ids-placeholder', 'IDS', 'generic', 'none', ?2, ?2)",
+        ),
+        _ => db::sql(
+            "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
+             VALUES (?1, ?1, 'ids', '', 'backlog', ?2, ?2)",
+        ),
+    };
+    statement
+        .unwrap()
+        .bind(base)
+        .bind(now)
+        .statement()
+        .await
+        .unwrap();
 }
