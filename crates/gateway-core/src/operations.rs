@@ -726,6 +726,12 @@ pub async fn resume(
             .hold(op.id, &op.kind, &held_keys(&op.kind, &op.input));
     }
     for mut op in running {
+        // A default's manual deploy queued behind copies stays queued: the copies resumed above hold the seed again,
+        // and the default's automatic deployment worker claims it once the last one ends.
+        if kinds::instances::waits_for_seed(&op) {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation stays queued behind copies");
+            continue;
+        }
         let job = if DURABLE.contains(&op.kind.as_str()) {
             resumable(state, &op)
         } else {

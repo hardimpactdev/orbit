@@ -518,7 +518,7 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
     if crate::operations::instances::busy(d.id, &[ops::DEPLOY]).await {
         return Err(in_flight(
             "refreshing",
-            "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+            "The Project's default is retaking its seed in a deployment, or one waits to start; create the clone when that deployment ends.",
             Value::Null,
         ));
     }
@@ -526,11 +526,14 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
         crate::operations::auto_deploy::seed_wait(&d, &db::deployments::for_instance(d.id).await?)
     {
         let message = if reason == "refresh_failed" {
-            "The default's newest seed refresh failed; copies wait until a deploy of the default succeeds. The previous seed is kept."
+            format!(
+                "The default's newest seed refresh (deployment {}) failed; the previous seed is kept. Fix the cause and deploy the default again (POST /api/v1/instances/{}/deploy); copies start once a deploy succeeds.",
+                more["deployment_id"], d.id
+            )
         } else {
-            "The default's automatic deployment is bringing its seed up to the branch; create the clone once it has caught up."
+            "The default's automatic deployment is bringing its seed up to the branch; create the clone once it has caught up.".to_owned()
         };
-        return Err(in_flight(reason, message, more));
+        return Err(in_flight(reason, &message, more));
     }
     if d.node != node {
         return Err(ApiError::conflict(
@@ -1125,12 +1128,6 @@ async fn deploy(
                 format!("instance {} is {} or busy", i.id, i.status),
             ));
         }
-        if ops::seed_held(&state, i.id) {
-            return Err(ApiError::conflict(
-                "operation.target_busy",
-                format!("copies of instance {} are being created from its seed", i.id),
-            ));
-        }
         let p = project_of(&i).await?;
         if p.repository_url.is_none() {
             return Err(ApiError::conflict(
@@ -1139,14 +1136,22 @@ async fn deploy(
             ));
         }
         let manual = crate::db::deployments::origin::MANUAL;
-        let op = ops::record_deploy(&i, commit.as_deref(), manual).await?;
+        // Copies are cloning the default's seed: the deploy queues and holds the default, so no later copy starts,
+        // and the default's automatic deployment worker starts it when the last copy ends.
+        let op = if i.is_default() && ops::seed_held(&state, i.id) {
+            ops::record_seed_waiting_deploy(&i, commit.as_deref(), manual).await?
+        } else {
+            ops::record_deploy(&i, commit.as_deref(), manual).await?
+        };
         Ok((i.id, op))
     })
     .await?;
-    let manual = crate::db::deployments::origin::MANUAL;
-    operations::run(&state, op.clone(), move |s| {
-        ops::deploy(s, id, commit, manual.to_owned())
-    });
+    if !ops::waits_for_seed(&op) {
+        let manual = crate::db::deployments::origin::MANUAL;
+        operations::run(&state, op.clone(), move |s| {
+            ops::deploy(s, id, commit, manual.to_owned())
+        });
+    }
     Ok(accepted(op))
 }
 

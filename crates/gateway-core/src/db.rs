@@ -784,6 +784,17 @@ pub async fn claim_operation(id: Uuid) -> Result<bool> {
     .await
 }
 
+/// The Instances whose manual deploy is queued behind copies of their seed.
+pub async fn seed_waiting_deploys() -> Result<Vec<i64>> {
+    sql("SELECT json_extract(params, '$.instance_id') FROM operations
+         WHERE status = 'queued' AND kind = 'instance.deploy' AND json_extract(params, '$.waits_for_seed') = 1")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
 /// The queued deploy currently holding this Instance, if any.
 pub async fn queued_deploy(instance_id: i64) -> Result<Option<Operation>> {
     sql(
