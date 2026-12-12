@@ -294,8 +294,13 @@ fn set_mode(file: &Path, mode: u32) -> Result<(), Failure> {
 }
 
 /// The heads and prerequisites a bundle's header names (`# v2 git bundle` or `# v3 git bundle` with capabilities). The
-/// header is read as bytes: only the object ids and the ref names are decoded, never a prerequisite's subject.
-pub(crate) fn header(bytes: &[u8]) -> Result<(Vec<Head>, Vec<String>), Failure> {
+/// header is read as bytes: only the object ids and the ref names are decoded, never a prerequisite's subject. It reads
+/// no object, so a caller may check a bundle it did not write, such as one copied out of a guest, without unpacking it.
+///
+/// # Errors
+///
+/// `git.bundle_failed` when the bytes hold no readable header.
+pub fn header(bytes: &[u8]) -> Result<(Vec<Head>, Vec<String>), Failure> {
     let unreadable = || Failure::new(CODE, "the bundle has no readable header");
     let end = bytes
         .windows(2)

@@ -1,5 +1,5 @@
-//! The Conn relay's macOS guest: a task clone's Conn Server, reached through the host's forward and the VM's own
-//! command channel.
+//! The guest side of a task Instance on a Mac: the Conn relay's view of the clone's Conn Server, and the task orders'
+//! commands through `vmpal exec` and files through `vmpal cp`.
 //!
 //! The Gateway never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
 //! forwards to the guest's 3773, and runs the server's CLI and reads turn receipts inside the guest with `vmpal exec`.
@@ -8,13 +8,18 @@
 //!
 //! The decisions are plain code over the [`Host`] trait and run in Linux tests with a fake host.
 
+use std::path::Path;
+use std::time::Duration;
+
 use orbit_agent::conn_guest::Guest;
 use orbit_agent::conn_relay::{MAX_RECEIPT_BYTES, file_id};
+use orbit_git::HardenedGit;
 use orbit_proto::conn::ReceiptFile;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::{CmdOutput, Host};
+use super::lifecycle::{CmdOutput, Host, describe};
 use super::names::clone_name;
 use super::ports::Ports;
 
@@ -25,6 +30,11 @@ pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
 /// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
 /// `/etc/synthetic.conf`.
 pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
+
+/// A fixed script's wait for the guest: a Git read, a bundle unpack or export, a Conn Server CLI call or a receipt read.
+pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// A file copy of a bundle the size cap allows.
+pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where a [`Host`] for the next `vmpal` run comes from. It is asked for every run: the account that owns the VMs can
 /// change while the agent runs.
@@ -57,12 +67,15 @@ fn conn_cli(host: &dyn Host, instance: u64, args: &[&str]) -> Result<Zeroizing<S
         .collect();
     let command = VmpalCommand::Exec {
         name: clone_name(instance),
-        argv,
+        cwd: None,
+        timeout: SCRIPT_TIMEOUT,
+        command: argv,
     };
     let CmdOutput {
         success,
         stdout,
         stderr,
+        ..
     } = host
         .run(&command)
         .map_err(|e| format!("conn-server exec: {e}"))?;
@@ -82,7 +95,9 @@ fn read_receipt(host: &dyn Host, instance: u64, run_id: &str) -> ReceiptFile {
     }
     let command = VmpalCommand::Exec {
         name: clone_name(instance),
-        argv: vec![
+        cwd: None,
+        timeout: SCRIPT_TIMEOUT,
+        command: vec![
             "/bin/cat".into(),
             format!("{GUEST_WORKSPACE}/.git/orbit/receipts/{run_id}.json"),
         ],
@@ -124,6 +139,115 @@ impl<S: HostSource> Guest for VmGuest<S> {
     }
 }
 
+/// An absolute path inside the workspace without `..`, as the Linux executor admits one.
+pub(crate) fn in_workspace(path: &str) -> bool {
+    (path == GUEST_WORKSPACE || path.starts_with(&format!("{GUEST_WORKSPACE}/")))
+        && !path.split('/').any(|part| part == "..")
+        && !path.contains(['\n', '\r', '\0'])
+}
+
+/// A file this agent puts into or takes out of the guest: one plain name in the guest account's home, never a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GuestFile(String);
+
+impl GuestFile {
+    /// A fresh name `orbit-<kind>-<random>.bundle`; `kind` is a fixed lowercase word.
+    pub(crate) fn new(kind: &str) -> Self {
+        Self(format!("orbit-{kind}-{}.bundle", Uuid::new_v4().simple()))
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One task Instance's VM, as the task orders reach it.
+pub(crate) struct GuestVm<'a> {
+    host: &'a dyn Host,
+    vm: String,
+}
+
+impl<'a> GuestVm<'a> {
+    pub(crate) fn new(host: &'a dyn Host, instance_id: u64) -> Self {
+        Self {
+            host,
+            vm: clone_name(instance_id),
+        }
+    }
+
+    /// Runs `command` in the workspace without a shell. `Err` means VMPal could not run it to an exit status.
+    pub(crate) fn exec(
+        &self,
+        command: Vec<String>,
+        timeout: Duration,
+    ) -> Result<CmdOutput, String> {
+        self.host.run(&VmpalCommand::Exec {
+            name: self.vm.clone(),
+            cwd: Some(GUEST_WORKSPACE.into()),
+            timeout,
+            command,
+        })
+    }
+
+    /// Runs a fixed `body` under `bash -ec`, after [`HardenedGit::SHELL_PREAMBLE`], with `args` as `$1`, `$2`, and so on.
+    pub(crate) fn bash(
+        &self,
+        body: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<CmdOutput, String> {
+        let mut command = vec![
+            "/bin/bash".to_owned(),
+            "-ec".to_owned(),
+            HardenedGit::script(body),
+            "orbit-guest".to_owned(),
+        ];
+        command.extend(args.iter().map(|arg| (*arg).to_owned()));
+        self.exec(command, timeout)
+    }
+
+    /// Copies a host file into the guest account's home as `file`.
+    pub(crate) fn put(&self, from: &Path, file: &GuestFile) -> Result<(), String> {
+        self.copy(path_text(from)?, format!("{}:{}", self.vm, file.name()))
+    }
+
+    /// Copies `file` out of the guest account's home to the host path `to`.
+    pub(crate) fn take(&self, file: &GuestFile, to: &Path) -> Result<(), String> {
+        self.copy(format!("{}:{}", self.vm, file.name()), path_text(to)?)
+    }
+
+    /// Removes `file` from the guest. A failure leaves one inert file in the home folder, so it is only logged.
+    pub(crate) fn discard(&self, file: &GuestFile) {
+        let body = r#"/bin/rm -f -- "$(cd ~ && pwd)/$1""#;
+        match self.bash(body, &[file.name()], SCRIPT_TIMEOUT) {
+            Ok(output) if output.success => {}
+            Ok(output) => {
+                tracing::warn!(vm = %self.vm, detail = %describe(&output), "could not remove a guest file")
+            }
+            Err(error) => tracing::warn!(vm = %self.vm, %error, "could not remove a guest file"),
+        }
+    }
+
+    fn copy(&self, from: String, to: String) -> Result<(), String> {
+        let output = self.host.run(&VmpalCommand::Copy {
+            from,
+            to,
+            timeout: COPY_TIMEOUT,
+        })?;
+        if output.success {
+            Ok(())
+        } else {
+            Err(format!("vmpal cp failed: {}", describe(&output)))
+        }
+    }
+}
+
+fn path_text(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "a host path is not UTF-8".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::lifecycle::fake::{FakeHost, exit_error, ok};
@@ -150,6 +274,8 @@ mod tests {
             [
                 "exec",
                 "orbit-task-7",
+                "--timeout",
+                "60s",
                 "--",
                 GUEST_CONN_BINARY,
                 "auth",
@@ -190,6 +316,8 @@ mod tests {
             [
                 "exec",
                 "orbit-task-7",
+                "--timeout",
+                "60s",
                 "--",
                 "/bin/cat",
                 "/srv/workspace/.git/orbit/receipts/run:thread:3.json"
@@ -241,5 +369,155 @@ mod tests {
         let guest = VmGuest::new(NoAccount, Ports::new(dir.path()));
         assert!(guest.cli(7, &["auth"]).is_err());
         assert_eq!(guest.receipt(7, "run:t:1"), ReceiptFile::Unreadable);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod local {
+    //! A host that runs `exec` and `cp` on this machine, so the fixed scripts run against real Git on Linux and macOS.
+
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    /// The guest is a temporary workspace and home folder; `/srv/workspace` in a command maps to the workspace.
+    pub(crate) struct LocalGuest {
+        pub(crate) workspace: PathBuf,
+        pub(crate) home: PathBuf,
+        pub(crate) runs: RefCell<Vec<VmpalCommand>>,
+        /// Fails the next `cp` of this direction: `into` or `out`.
+        pub(crate) copy_fails: RefCell<Option<&'static str>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl LocalGuest {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let workspace = dir.path().join("workspace");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&workspace).expect("workspace");
+            std::fs::create_dir_all(&home).expect("home");
+            Self {
+                workspace,
+                home,
+                runs: RefCell::default(),
+                copy_fails: RefCell::default(),
+                _dir: dir,
+            }
+        }
+
+        /// Git on the guest's workspace, as the test's own setup.
+        pub(crate) fn git(&self, args: &[&str]) -> String {
+            let done = Command::new("/usr/bin/git")
+                .args(["-c", "user.name=Orbit", "-c", "user.email=test@orbit.test"])
+                .args(args)
+                .current_dir(&self.workspace)
+                .output()
+                .expect("git runs");
+            assert!(
+                done.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            String::from_utf8(done.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        }
+
+        /// A repository on branch `task` with one commit; returns the commit.
+        pub(crate) fn repository(&self) -> String {
+            self.git(&["init", "-q", "-b", "task"]);
+            std::fs::create_dir_all(self.workspace.join("app")).expect("app");
+            std::fs::write(self.workspace.join("app/version"), "first").expect("write");
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-qm", "first"]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        pub(crate) fn commit_file(&self, name: &str, content: &str) -> String {
+            std::fs::write(self.workspace.join(name), content).expect("write");
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-qm", name]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        fn local(&self, text: &str) -> String {
+            text.replace(GUEST_WORKSPACE, &self.workspace.display().to_string())
+        }
+
+        fn guest_side(&self, text: &str) -> Option<PathBuf> {
+            text.split_once(':').map(|(_, name)| self.home.join(name))
+        }
+    }
+
+    fn done(output: &std::process::Output) -> CmdOutput {
+        CmdOutput {
+            success: output.status.success(),
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    fn failure(stderr: &str) -> CmdOutput {
+        CmdOutput {
+            success: false,
+            code: Some(1),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    impl Host for LocalGuest {
+        fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
+            self.runs.borrow_mut().push(command.clone());
+            match command {
+                VmpalCommand::Exec { command, cwd, .. } => {
+                    assert_eq!(cwd.as_deref(), Some(GUEST_WORKSPACE));
+                    let argv: Vec<String> = command.iter().map(|arg| self.local(arg)).collect();
+                    let output = Command::new(&argv[0])
+                        .args(&argv[1..])
+                        .current_dir(&self.workspace)
+                        .env("HOME", &self.home)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|error| error.to_string())?;
+                    Ok(done(&output))
+                }
+                VmpalCommand::Copy { from, to, .. } => {
+                    let direction = if from.contains(':') && !from.starts_with('/') {
+                        "out"
+                    } else {
+                        "into"
+                    };
+                    if self.copy_fails.borrow_mut().take() == Some(direction) {
+                        return Ok(failure("copy refused"));
+                    }
+                    let (source, target): (PathBuf, PathBuf) = if direction == "out" {
+                        (
+                            self.guest_side(from).expect("guest path"),
+                            Path::new(to).to_path_buf(),
+                        )
+                    } else {
+                        (
+                            Path::new(from).to_path_buf(),
+                            self.guest_side(to).expect("guest path"),
+                        )
+                    };
+                    match std::fs::copy(&source, &target) {
+                        Ok(_) => Ok(CmdOutput {
+                            success: true,
+                            code: Some(0),
+                            ..CmdOutput::default()
+                        }),
+                        Err(error) => Ok(failure(&error.to_string())),
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 }

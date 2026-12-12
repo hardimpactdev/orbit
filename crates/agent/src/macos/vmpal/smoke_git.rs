@@ -1,0 +1,224 @@
+//! Opt-in task Git orders in a real VMPal clone: `ORBIT_TEST_VMPAL_GIT=1 cargo test -p orbit-agent smoke_git`.
+//!
+//! It clones the template (`ORBIT_TEST_VMPAL_TEMPLATE`, default `mac-base`; the template must provide `/srv/workspace`),
+//! starts a repository there on branch `task`, then runs `instance.task_verify`, `instance.check`,
+//! `instance.task_merge_base` (from a host-side repository standing in for GitHub, so no token is needed) and
+//! `instance.task_export` (into memory instead of NATS) through the real `vmpal exec` and `vmpal cp`, and destroys the
+//! clone. It runs as the current user, so it needs no root and no `primary_user`.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use super::export::{self, BundleSink};
+use super::git::{self, Origin};
+use super::guest::{GUEST_WORKSPACE, Guest, SCRIPT_TIMEOUT};
+use super::system::SystemHost;
+use super::{check, create, destroy};
+
+const SETUP: &str = r#"
+if [ ! -d .git ]; then
+  /usr/bin/git init -q -b task
+  echo first > version
+  /usr/bin/git add -A
+  /usr/bin/git -c user.name=Orbit -c user.email=smoke@orbit.test commit -qm first
+fi
+/usr/bin/git symbolic-ref --short HEAD
+/usr/bin/git rev-parse HEAD
+"#;
+
+struct Destroy(u64);
+
+impl Drop for Destroy {
+    fn drop(&mut self) {
+        let _ = destroy(None, &json!({"instance_id": self.0}));
+    }
+}
+
+#[derive(Default)]
+struct Captured(RefCell<Vec<u8>>);
+
+impl BundleSink for Captured {
+    fn upload(&self, _: &str, bundle: &[u8]) -> Result<(), String> {
+        *self.0.borrow_mut() = bundle.to_vec();
+        Ok(())
+    }
+}
+
+/// A host repository whose `main` stands in for the origin's default branch.
+struct HostOrigin {
+    repository: tempfile::TempDir,
+    commit: String,
+}
+
+impl HostOrigin {
+    fn new() -> Self {
+        let repository = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let out = Command::new("/usr/bin/git")
+                .args(["-c", "user.name=Orbit", "-c", "user.email=smoke@orbit.test"])
+                .args(args)
+                .current_dir(repository.path())
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repository.path().join("origin"), "pinned").expect("write");
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "pinned"]);
+        let commit = run(&["rev-parse", "HEAD"]);
+        Self { repository, commit }
+    }
+}
+
+impl Origin for HostOrigin {
+    fn fetch(&self, _: u64, _: &str, _: &str, _: &str) -> Result<Option<String>, String> {
+        Ok(Some(self.commit.clone()))
+    }
+
+    fn bundle(&self, _: u64, branch: &str, _: &str, file: &Path) -> Result<(), String> {
+        let out = Command::new("/usr/bin/git")
+            .args(["bundle", "create", "--quiet"])
+            .arg(file)
+            .arg(format!("refs/heads/{branch}"))
+            .current_dir(self.repository.path())
+            .output()
+            .map_err(|e| e.to_string())?;
+        out.status
+            .success()
+            .then_some(())
+            .ok_or_else(|| String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+#[test]
+fn verify_check_merge_base_and_export_in_a_real_clone() {
+    if std::env::var("ORBIT_TEST_VMPAL_GIT").as_deref() != Ok("1") {
+        eprintln!("skipped: set ORBIT_TEST_VMPAL_GIT=1 to run against a real VMPal");
+        return;
+    }
+    let template = std::env::var("ORBIT_TEST_VMPAL_TEMPLATE").unwrap_or_else(|_| "mac-base".into());
+    let port: u16 = std::env::var("ORBIT_TEST_VMPAL_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(48374);
+    let instance_id = 9_100_000_000 + u64::from(std::process::id());
+    create(
+        None,
+        &json!({
+            "instance_id": instance_id,
+            "vm_template": {"name": template},
+            "conn": {"port": port},
+        }),
+    )
+    .expect("create the clone");
+    let _destroy = Destroy(instance_id);
+    let host = SystemHost::new(None);
+    let guest = Guest::new(&host, instance_id);
+
+    let setup = guest.bash(SETUP, &[], SCRIPT_TIMEOUT).expect("setup runs");
+    assert!(
+        setup.success,
+        "the template needs {GUEST_WORKSPACE}: {}",
+        setup.stderr
+    );
+    let mut lines = setup.stdout.lines();
+    let (branch, commit) = (lines.next().expect("branch"), lines.next().expect("commit"));
+    let checkout = |extra: Value| {
+        let mut order = json!({"instance_id": instance_id, "branch": branch, "commit": commit});
+        order
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        order
+    };
+
+    git::verify(&host, &checkout(json!({}))).expect("verify");
+    let drifted = git::verify(
+        &host,
+        &json!({"instance_id": instance_id, "branch": branch, "commit": "0".repeat(40)}),
+    )
+    .expect_err("drift");
+    assert_eq!(drifted.code(), "tasks.head_drift");
+
+    let checked = check::run(
+        &host,
+        &json!({
+            "instance_id": instance_id,
+            "candidate_commit": commit,
+            "application": GUEST_WORKSPACE,
+            "command": "cat version; exit 4",
+        }),
+    )
+    .expect("check");
+    assert_eq!(checked["exit_code"], 4, "{checked}");
+    assert!(
+        checked["output"]
+            .as_str()
+            .expect("output")
+            .contains("first"),
+        "{checked}"
+    );
+
+    let origin = HostOrigin::new();
+    git::merge_base(
+        &host,
+        &origin,
+        None,
+        &checkout(json!({
+            "base": origin.commit,
+            "base_branch": "main",
+            "starting_commit": commit,
+            "repository_url": "https://github.com/acme/shop.git",
+            "source_token": "ghs_smoke",
+        })),
+    )
+    .expect("merge base");
+    let tracking = guest
+        .bash(
+            r#"orbit_git rev-parse --verify refs/remotes/origin/main^{commit}"#,
+            &[],
+            SCRIPT_TIMEOUT,
+        )
+        .expect("rev-parse runs");
+    assert_eq!(tracking.stdout.trim(), origin.commit, "{}", tracking.stderr);
+
+    let sink = Captured::default();
+    export::run(
+        &host,
+        None,
+        &sink,
+        &checkout(json!({
+            "object": "6f1c3a52-0c1e-4f8e-9a57-2d1a0b1f7a10",
+            "base": "b".repeat(40),
+        })),
+    )
+    .expect("export");
+    let (heads, _) = orbit_git::bundle_header(&sink.0.borrow()).expect("header");
+    assert!(
+        heads
+            .iter()
+            .any(|h| h.reference == format!("refs/heads/{branch}") && h.commit == commit),
+        "{heads:?}"
+    );
+    // The guest holds no leftover bundle in its home.
+    let leftovers = guest
+        .bash(
+            r#"ls "$(cd ~ && pwd)" | /usr/bin/grep -c '^orbit-.*\.bundle$' || :"#,
+            &[],
+            SCRIPT_TIMEOUT,
+        )
+        .expect("ls runs");
+    assert_eq!(leftovers.stdout.trim(), "0");
+}
