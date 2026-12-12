@@ -8,27 +8,34 @@ sequenceDiagram
   %% deviation: accepts optional databases array (slug strings defaulting to prefix DB, or {slug, prefix}); the instance.create order attaches them before the setup steps and takes the seed without them
   %% deviation: admission returns 422 for unknown Project or node, 404 for missing database/server in databases, and 409 for eligibility conflicts
   %% deviation: `stage: "default"` stages a nested default beside the Project's default from the node's `nested_fleet_source` pair; nested Instances live in the node's own nested Incus project, keep their fleet on `inner-{id}`, and take a paired `seed-{commit}` only after the fleet phase proves the fleet runs the commit
+  %% deviation: a node whose `platform` is `macos` runs the Instance as a VMPal copy-on-write clone of a typed `vm_template` instead of an Incus container; the Linux path is unchanged
   %% not built yet: hostname files before first start
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
+  %% not built yet: the macOS VMPal path is charted for stage 3, which builds its core and agent contracts
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=state tone=purple
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
+  %% lane H icon=workflow pill=macos tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts · progress
   participant A as app-dev agent<br/>orbit-agent · Incus
+  participant H as macOS host<br/>orbit-agent · VMPal
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
   %%> - `POST /api/v1/instances` and optional `Idempotency-Key` header
   %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, `domain`, `seed_archive` (default only), and `databases` (up to 16 active database slugs defaulting to prefix `DB`, or `{slug, prefix}` objects)
+  %%> - a macOS node (`platform` `macos`) also takes a typed `vm_template: { "name": "<template>" }`, the VMPal template to clone; it takes no free-form command or path
   Note over G: Validate, reserve Instance and Route<br/>WireGuard peer · guards · databases · .env
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused, duplicate `databases` prefixes refused)
-  %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`) and private IPv4 `host` (`422`), free Conn Server port (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it (a retry records its Route for `domain` again when it was destroyed; `409 route.domain_conflict` when another Route holds the domain), while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
+  %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) and private IPv4 `host` (`422`); a Linux node also needs an active `app-dev` role (`409 instance.host_unavailable`), while a macOS node (`platform` `macos`, with `vm_template`) needs no `app-dev` role, because `node/role-add` only runs on managed Linux nodes: its admission gate is `platform: macos`, online, and an available forwarded Conn port: a macOS node that is offline returns `409 instance.host_unavailable`, and no free Conn port returns `409 conn.port_unavailable`; free Conn Server port (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it (a retry records its Route for `domain` again when it was destroyed; `409 route.domain_conflict` when another Route holds the domain), while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
+  %%> - a macOS node (`platform` `macos`) takes `vm_template` and nothing else of the clone source: it is required there (`422 validation.failed` when missing) and any other node refuses it (`409 instance.host_unavailable`); one rule checks `vm_template.name` (`422 validation.failed` when it fails): non-empty, at most 64 characters, only ASCII letters, digits, `.`, `_` and `-` (so no path separator), and neither `.` nor `..`; `source` is not an HTTP field (Gateway builds it, and HTTP refuses unknown fields), so the exclusion holds at the order: a macOS order carries `vm_template` and no `source`, a Linux order carries `source`/seed and no `vm_template`, and the agent refuses any order that carries both
+  %%> - a macOS Instance is a clone of the typed template, never of a Project default: the default and seed checks below do not apply to it, and `stage`, `seed_archive`, `databases` and `domain` sent with it are `422 validation.failed`; the host port that reaches its Conn Server comes from the same free-port check (`409 conn.port_unavailable`)
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_elsewhere`)
   %%> - for a copy: the default's seed is settled, else retryable `409 instance.default_seed_in_flight` with `details.reason` and an actionable message: `seeding` (the default's create has not taken its seed), `refreshing` (an `instance.deploy` of the default runs or is queued behind copies), `refresh_failed` (the newest finished deploy of the default failed, whether or not automatic deployment is on: the previous seed stays, `details` names the deployment, commit, failed step and error code; only a deploy of the default that succeeds clears it, never toggling automatic deployment), and, only while the default's automatic deployment is on and not paused, `catching_up` (the last tick `started` or is `deploying`, or is `busy` on a commit other than the seed's, so the seed is behind the newest eligible commit of the branch; a tick that is `backing_off` follows a failed deploy and answers `refresh_failed`)
   %%> - a retry follows its record: a copy clones, and holds the seed of, the Instance it was recorded from (also after a promotion renamed it `default-{id}`), under the same seed rules; a staged default holds no seed; its stage and nesting must match (`409 instance.placement_conflict`)
@@ -47,10 +54,12 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the running `instance.create` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Record the Instance's Processes<br/>one per development Project process
     %%> - a copy records a Process `stopped` when its default's copy of the same Project process is `stopped`; every other Process is `running`
+    %%> - a macOS Instance records none: its VM runs Conn Server only, and the `systemd` Process check above does not apply to it
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - reads each database in `databases` and its server (`operation.target_busy` when one is no longer `active`, `database.network_unavailable` without a reachable address) and puts their `<PREFIX>_*` keys and the container's network ACL set in the order's `attachments`
     %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 90 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
+    alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · access · checkout · environment · attach · steps · processes · start · fleet · seed
     %%> What it does:
@@ -76,10 +85,34 @@ sequenceDiagram
     %%> What it does:
     %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
+    else macOS node (VMPal)
+      N->>H: Deliver order<br/>journal check first
+      Note over H: Clone the template, pin the network, start the VM<br/>clone · network · start
+      %%> What it does:
+      %%> - `clone`: makes an APFS copy-on-write clone of `/Volumes/Data/mac-templates/<name>.vmpal` as the VM's own bundle; the template itself is never started or changed
+      %%> - `network`: pins `shared` NAT networking and forwards the guest's Conn Server port to the Instance's host port (`vmpal set <vm> --forward <host_port>:3773`)
+      %%> - `start`: runs `vmpal start --background --wait` through `launchctl asuser`, so the VM lives in the logged-in user's GUI session, and returns once the guest answers
+      %%> - each host command runs as a fixed argv vector (`launchctl asuser <uid> vmpal ...`), never through `sh -c` or an interpolated shell string, and the bundle path is built directly from the validated template and clone names
+      %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
+      alt VM running
+        H--)N: Progress per phase<br/>orbit.agent.{node}.progress
+        N--)G: Record Operation progress
+        H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+      else host is at its VM limit
+        Note over H: Remove the partial clone<br/>VZErrorVirtualMachineLimitExceeded
+        %%> What it does:
+        %%> - Apple Virtualization.framework allows 2 running VMs per host; when `vmpal start` hits that cap (`VZErrorVirtualMachineLimitExceeded`), the agent deletes the clone it just made, so no VM and no bundle remain
+        H-->>N: Publish failed receipt<br/>instance.vm_limit_reached · retryable
+        %%> Errors:
+        %%> - the receipt carries the retryable code `instance.vm_limit_reached`; any other clone or boot failure is a plain failed receipt, and the Instance stays `failed` for a retry or a destroy
+      end
+      N-->>G: Deliver receipt
+    end
     alt order succeeds
       G->>D: Save container, Processes, seed, attachments, and checkpoint<br/>address · branch · starting_commit · database_connection_targets · create.container
       %%> What it does:
       %%> - saves container metadata, Processes, Conn environment ID, seed, each attachment and its encrypted keys, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup; a Gateway stop mid-attach resends the same order, which continues on the node
+      %%> - a macOS Instance saves its VM instead: the clone name, the NAT address, the forwarded host port Conn Server answers on and the Conn environment ID; it has no container, seed or attachment
       opt Instance has a reserved Route
         G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
         N->>A: Converge web server sites
@@ -89,6 +122,7 @@ sequenceDiagram
       end
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
+      %%> - a macOS Instance runs no Project schedules, so this step and its order are skipped for it
       %%> - records one Schedule per Project schedule that names `development` (timers disabled), sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules), and checkpoints `create.schedules` in `operation_steps`
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
@@ -110,6 +144,7 @@ sequenceDiagram
       G->>D: Mark Operation failed<br/>status: failed
       %%> Result:
       %%> - marks the Instance `failed`, withdraws any published Route, and records the error on `instance.create`
+      %%> - a macOS `instance.vm_limit_reached` receipt fails `instance.create` with that retryable code: no timer runs and nothing is flagged `needs_attention` here; the caller retries, or the tasks extension requeues the start at its original `queued_at` and the next slot release or cap increase wakes it (see `task/start` and `task/slot-release`)
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
@@ -118,5 +153,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict` and `operation.target_busy`), `422 validation.failed` or `database.network_unavailable`, or `500 internal`
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`, `operation.target_busy` and, for `vm_template` on a node that is not macOS, `instance.host_unavailable`), `422 validation.failed` (including a missing or invalid `vm_template`) or `database.network_unavailable`, or `500 internal`
   end
