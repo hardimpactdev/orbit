@@ -154,6 +154,42 @@ fn cleanup_after(host: &dyn Host, instance: u64, reason: String) -> ActionError 
     ActionError::from_parts(detail, None, Some("network".into()))
 }
 
+// The task orders below run in a booted clone and take no part in the lifecycle's one-at-a-time rule: a check runs for up
+// to an hour, and the tasks of two clones run side by side.
+
+/// Runs a macOS `instance.task_verify` order.
+pub(crate) fn task_verify(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
+    git::verify(&SystemHost::new(run_as), params)
+}
+
+/// Runs a macOS `instance.check` order.
+pub(crate) fn check(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
+    check::run(&SystemHost::new(run_as), params)
+}
+
+/// Runs a macOS `instance.task_merge_base` order. Its mirrors live under `state_dir`.
+pub(crate) fn task_merge_base(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    git::merge_base(
+        &SystemHost::new(run_as),
+        &git::MirrorOrigin::new(state_dir),
+        run_as,
+        params,
+    )
+}
+
+/// Runs a macOS `instance.task_export` order, uploading the verified bundle through `sink`.
+pub(crate) fn task_export(
+    run_as: Option<u32>,
+    sink: &dyn BundleSink,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    export::run(&SystemHost::new(run_as), run_as, sink, params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::lifecycle::fake::FakeHost;
@@ -202,40 +238,4 @@ mod tests {
         assert!(releasing(&host, &ports, &json!({"instance_id": 7})).is_err());
         assert_eq!(ports.get(7), Some(41000));
     }
-}
-
-// The task orders below run in a booted clone and take no part in the lifecycle's one-at-a-time rule: a check runs for up
-// to an hour, and the tasks of two clones run side by side.
-
-/// Runs a macOS `instance.task_verify` order.
-pub(crate) fn task_verify(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
-    git::verify(&SystemHost::new(run_as), params)
-}
-
-/// Runs a macOS `instance.check` order.
-pub(crate) fn check(run_as: Option<u32>, params: &Value) -> Result<Value, ActionError> {
-    check::run(&SystemHost::new(run_as), params)
-}
-
-/// Runs a macOS `instance.task_merge_base` order. Its mirrors live under `state_dir`.
-pub(crate) fn task_merge_base(
-    run_as: Option<u32>,
-    state_dir: &Path,
-    params: &Value,
-) -> Result<Value, ActionError> {
-    git::merge_base(
-        &SystemHost::new(run_as),
-        &git::MirrorOrigin::new(state_dir),
-        run_as,
-        params,
-    )
-}
-
-/// Runs a macOS `instance.task_export` order, uploading the verified bundle through `sink`.
-pub(crate) fn task_export(
-    run_as: Option<u32>,
-    sink: &dyn BundleSink,
-    params: &Value,
-) -> Result<Value, ActionError> {
-    export::run(&SystemHost::new(run_as), run_as, sink, params)
 }

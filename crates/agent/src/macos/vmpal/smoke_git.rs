@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::export::{self, BundleSink};
 use super::git::{self, Origin};
-use super::guest::{GUEST_WORKSPACE, Guest, SCRIPT_TIMEOUT};
+use super::guest::{GUEST_WORKSPACE, GuestVm, SCRIPT_TIMEOUT};
 use super::system::SystemHost;
 use super::{check, create, destroy};
 
@@ -29,11 +29,11 @@ fi
 /usr/bin/git rev-parse HEAD
 "#;
 
-struct Destroy(u64);
+struct Destroy(u64, std::path::PathBuf);
 
 impl Drop for Destroy {
     fn drop(&mut self) {
-        let _ = destroy(None, &json!({"instance_id": self.0}));
+        let _ = destroy(None, &self.1, &json!({"instance_id": self.0}));
     }
 }
 
@@ -114,8 +114,10 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(48374);
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
+    let state = tempfile::tempdir().expect("state dir");
     create(
         None,
+        state.path(),
         &json!({
             "instance_id": instance_id,
             "vm_template": {"name": template},
@@ -123,9 +125,9 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
         }),
     )
     .expect("create the clone");
-    let _destroy = Destroy(instance_id);
+    let _destroy = Destroy(instance_id, state.path().to_path_buf());
     let host = SystemHost::new(None);
-    let guest = Guest::new(&host, instance_id);
+    let guest = GuestVm::new(&host, instance_id);
 
     let setup = guest.bash(SETUP, &[], SCRIPT_TIMEOUT).expect("setup runs");
     assert!(
