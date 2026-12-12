@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
 use crate::credentials;
@@ -503,6 +504,8 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 "stopping": true,
             }),
         ),
+        action::INSTANCE_CREATE => vmpal_result(run_id, ctx, params, vmpal::create),
+        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, params, vmpal::destroy),
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -510,6 +513,67 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 format!("action {other} is not supported on macos"),
             ),
         ),
+    }
+}
+
+/// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
+fn vmpal_run_as(primary_user: Option<&str>) -> Result<Option<u32>, ActionError> {
+    if !host::is_root() {
+        return Ok(None);
+    }
+    host::primary_account(primary_user)
+        .map(|user| Some(user.uid))
+        .map_err(|err| ActionError::from_parts(err, None, Some("host".into())))
+}
+
+/// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result.
+fn vmpal_result(
+    run_id: Uuid,
+    ctx: &MacContext,
+    params: &Value,
+    run: fn(Option<u32>, &Value) -> Result<Value, ActionError>,
+) -> ActionResult {
+    match vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, params)) {
+        Ok(output) => ActionResult::success(run_id, output),
+        Err(err) => ActionResult::failure(run_id, err),
+    }
+}
+
+/// Stops and deletes `orbit-task-*` clones whose Instance the Gateway no longer lists for this node, once at startup.
+///
+/// It runs before the order loop starts, so no create can race it. Without the Gateway's inventory nothing is
+/// deleted: an unknown inventory is never read as an empty one.
+pub async fn reconcile_vmpal_orphans(
+    client: &async_nats::Client,
+    prefix: &str,
+    ctx: &Arc<MacContext>,
+) {
+    let subject = orbit_proto::conn::inventory_subject(prefix, &ctx.node);
+    let inventory = match client.request(subject, Default::default()).await {
+        Ok(answer) => serde_json::from_slice::<orbit_proto::conn::Inventory>(&answer.payload),
+        Err(err) => {
+            tracing::warn!(%err, "Gateway inventory unavailable; VM orphans are not reconciled");
+            return;
+        }
+    };
+    let inventory: HashSet<u64> = match inventory {
+        Ok(inventory) => inventory.instances.into_iter().collect(),
+        Err(err) => {
+            tracing::warn!(%err, "Gateway inventory unreadable; VM orphans are not reconciled");
+            return;
+        }
+    };
+    let primary_user = ctx.primary_user.clone();
+    let swept = tokio::task::spawn_blocking(move || {
+        let run_as = vmpal_run_as(primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
+        vmpal::reconcile_orphans(run_as, &inventory)
+    })
+    .await;
+    match swept {
+        Ok(Ok(removed)) if removed.is_empty() => {}
+        Ok(Ok(removed)) => tracing::info!(?removed, "removed orphaned VM clones"),
+        Ok(Err(err)) => tracing::warn!(%err, "VM orphan reconciliation failed"),
+        Err(err) => tracing::warn!(%err, "VM orphan reconciliation panicked"),
     }
 }
 

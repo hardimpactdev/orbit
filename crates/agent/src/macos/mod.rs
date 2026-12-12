@@ -7,6 +7,7 @@ pub mod ipc;
 mod metrics;
 pub mod nats;
 pub mod sync;
+mod vmpal;
 pub mod wireguard;
 
 use std::path::PathBuf;
@@ -504,6 +505,7 @@ async fn serve(
         let node_removed = Arc::clone(&node_removed);
         let in_flight = nats::InFlight::default();
         async move {
+            nats::reconcile_vmpal_orphans(&client, &prefix, &ctx).await;
             loop {
                 if let Err(err) = nats::run_orders(
                     client.clone(),
@@ -662,7 +664,7 @@ mod tests {
         assert!(remove.ok);
         assert_eq!(remove.output["stopping"], true);
 
-        let linux_only = nats::dispatch_order(&ctx, "instance.create", &serde_json::json!({}));
+        let linux_only = nats::dispatch_order(&ctx, "instance.check", &serde_json::json!({}));
         assert!(!linux_only.ok);
         assert!(
             linux_only
