@@ -7,11 +7,13 @@ description: "Discover active Prometheus HTTP Service Discovery scrape targets."
 
 Return Prometheus HTTP Service Discovery target groups to the Metrics node's WireGuard identity.
 
-Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when the node is online and its cAdvisor Process is registered. Discovery publishes web targets only for online host-mode nodes with a configured Caddy metrics listener on port `19101`. The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance. FrankenPHP groups also carry `orbit_instance`.
+Host mode publishes the native exporter on port `9100` by default and cAdvisor on `19102` when the node is online and its cAdvisor Process is registered. Discovery publishes web targets only for online host-mode nodes with a configured Caddy metrics listener on port `19101`. Host exporters and node-level Caddy metrics include eligible `app-dev` nodes.
+
+The `__metrics_path__` label selects `/metrics` for Caddy or `/frankenphp/<id>` for an awake, routed Instance with effective `metrics: true`. FrankenPHP groups also carry `orbit_instance`. The setting defaults to `true` for production Instances and `false` for development Instances. Override it with [`instance:update`](/api/instance/update).
 
 External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes in Docker mode publish registered exporter Processes. Discovery omits all targets for disabled exporter selections. Prometheus reads task delivery metrics from the Gateway at `/api/v1/metrics/task-insights`.
 
-On Linux, the same host exporter also serves [website metrics](/concepts/metrics#website-efficiency) for edge-cached Routes and live production releases. This adds no scrape target and sends no request to a sleeping Instance.
+On Linux, the same host exporter also serves [website metrics](/concepts/metrics#website-efficiency) for edge-cached Routes and live production releases independently of the Instance's `metrics` setting. This adds no scrape target and sends no request to a sleeping Instance.
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 

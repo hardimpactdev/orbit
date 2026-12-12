@@ -2,26 +2,27 @@
 title: "instance:update"
 sidebarTitle: "instance:update"
 openapi: "/openapi.json PATCH /api/v1/instances/{instance}"
-description: "Change an Instance's idle sleep policy or a production Instance's deployment settings."
+description: "Change an Instance's FrankenPHP metrics, idle sleep policy, or production deployment settings."
 ---
 
-Set an Instance's idle sleep policy or change the deployment branch and shared paths for a production Instance. The idle sweep reads `never_sleep` before it sleeps an Instance. Deployment settings take effect on the next [`instance:deploy`](/api/instance/deploy).
+Set an Instance's FrankenPHP scrape preference or idle sleep policy. For production Instances, you can also change the deployment branch and shared paths. The idle sweep reads `never_sleep` before it sleeps an Instance. Deployment settings take effect on the next [`instance:deploy`](/api/instance/deploy).
 
 ```sh
 curl -X PATCH -H "Content-Type: application/json" \
-  -d '{"branch":"release","shared_paths":["storage","var/uploads"]}' \
+  -d '{"metrics":true}' \
   https://gateway.example/api/v1/instances/14
 ```
 
 ## Request
 
-Send at least one of `branch`, `shared_paths`, or `never_sleep`. Unknown fields (such as `auto_deploy`) are rejected with `422`.
+Send at least one supported update field. Unknown fields (such as `auto_deploy`) return `422 validation.failed`.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `branch` | string | Deployment branch override: a valid Git branch name of at most 255 bytes. Orbit does not verify that the branch exists remotely at update time; a typo fails at the next deploy. Once set, later Project default branch changes do not replace it. |
 | `shared_paths` | string[] \| null | Replace the shared directory list relative to the repository root. Pass `[]` to disable sharing, or `null` to restore the Project-type default (`storage` under the application folder for `laravel-app`, empty for other types). |
 | `never_sleep` | boolean \| null | `true` keeps the Instance awake. `false` allows idle sleep. `null` follows the default. By default, any attached Node service keeps a development Instance awake. An attached PowerSync service keeps a production Instance awake. |
+| `metrics` | boolean \| null | `true` enables FrankenPHP scrape discovery for the Instance. `false` disables it. `null` restores the default of `true` for production and `false` for development. |
 
 ### Shared path rules
 
@@ -36,7 +37,8 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Eligibility**: For `branch` and `shared_paths`, the ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
-- **Execution**: Updates the supplied fields in one transaction and returns HTTP `200 OK` with the Instance and its effective `never_sleep` value.
+- **Execution**: Updates the supplied fields in one transaction and returns HTTP `200 OK` with the Instance and its effective boolean `never_sleep` and `metrics` values. Omitted settings keep their current values.
+- **FrankenPHP metrics**. Update `metrics` even while an Instance is asleep or its node is unreachable. The Gateway stores the setting without contacting the node or restarting FrankenPHP. Prometheus picks up the change on its next 30-second [discovery refresh](/api/metrics/discovery).
 - **Automatic deploys**: Updating the deployment branch does not change `auto_deploy` settings, pause state, or history, but the next automatic deployment tick reads the new branch head. Use [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable) and [`instance:auto-deploy:disable`](/api/instance/auto-deploy-disable) to manage automatic deployments.
 
 ## Flow
@@ -54,5 +56,5 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
-| `422` | `validation.failed` | `"The request data is invalid."` — no update field was provided, a field is unknown, `branch` is not a valid Git branch name, `shared_paths` breaks a path rule, or `never_sleep` has the wrong type (per-field messages in `error.details`). |
+| `422` | `validation.failed` | `"The request data is invalid."` — no update field was provided, a field is unknown, `branch` is not a valid Git branch name, `shared_paths` breaks a path rule, or `never_sleep` or `metrics` has the wrong type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

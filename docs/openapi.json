@@ -4438,11 +4438,11 @@
       },
       "patch": {
         "operationId": "instance-update",
-        "summary": "Change an Instance's idle sleep policy or production deployment settings",
+        "summary": "Update Instance settings",
         "tags": [
           "Instances"
         ],
-        "description": "Stores deployment settings for the next production deploy and the Instance's idle sleep policy for the next idle check. Send at least one field.",
+        "description": "Updates supplied settings in one transaction. Send at least one field. A metrics override can be set or reset while the Instance is asleep or unreachable.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -4513,6 +4513,13 @@
                       "null"
                     ],
                     "description": "Keeps the Instance awake when true. A null value follows the default. Any attached Node service keeps a development Instance awake by default. An attached PowerSync service keeps a production Instance awake by default."
+                  },
+                  "metrics": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Enables FrankenPHP scrape discovery when true and disables it when false. Pass null to restore the Instance kind's default (true for production, false for development). Omit to keep the current setting."
                   },
                   "worker_node": {
                     "type": [
@@ -14411,7 +14418,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102 when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake routed Instances. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline.",
+        "description": "Prometheus HTTP Service Discovery for the Metrics node's WireGuard identity. Host mode publishes node_exporter on port 9100 by default and registered cAdvisor Processes on port 19102 when the agent is online. Online host-mode nodes with a configured Caddy listener publish direct web targets on port 19101. The __metrics_path__ label selects /metrics for Caddy and /frankenphp/<id> for awake, routed Instances with effective metrics enabled (true by default for production and false for development). Host exporters and node-level Caddy metrics include eligible app-dev nodes. Discovery omits disabled selections. External node_exporter targets remain visible when the WireGuard address matches, even if the agent is offline.",
         "responses": {
           "200": {
             "description": "The live scrape target groups. The array is empty before the stack is deployed.",
@@ -23957,6 +23964,7 @@
           "candidate_instance_id",
           "release",
           "never_sleep",
+          "metrics",
           "created_at",
           "updated_at"
         ],
@@ -24194,6 +24202,10 @@
           "never_sleep": {
             "type": "boolean",
             "description": "Whether the Instance is exempt from idle sleep."
+          },
+          "metrics": {
+            "type": "boolean",
+            "description": "Effective FrankenPHP scrape setting. Defaults to true for production Instances and false for development Instances."
           },
           "auto_deploy": {
             "type": [
