@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("vp", "VITE_PLUS_VERSION"),
         ("conn-server", "CONN_SERVER_VERSION"),
         ("claude-code", "CLAUDE_CODE_VERSION"),
+        ("codex", "CODEX_VERSION"),
         ("incus", "INCUS_VERSION"),
         ("mailpit", "MAILPIT_VERSION"),
     ] {

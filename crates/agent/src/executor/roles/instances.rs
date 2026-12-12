@@ -2028,10 +2028,8 @@ pub fn converge(
             ..ProjectRequest::default()
         })
         .map_err(incus)?;
-        let mut nested_host = host.clone();
-        nested_host.project.clone_from(nested);
-        changes += orbit_incus::profile_ensure(&profile(&nested_host, Some(&proxy), false))
-            .map_err(incus)?;
+        changes +=
+            orbit_incus::profile_ensure(&nested_profile(host, nested, &proxy)).map_err(incus)?;
     }
     let (existing, mut problems) =
         converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses)?;
@@ -2050,6 +2048,15 @@ pub fn converge(
         problems.extend(more);
     }
     Ok((changes > 0, problems))
+}
+
+/// The default profile of the nested project `nested`: the shared project's [`profile`] (the read-only runtime folder,
+/// whose `bin` gives a nested default and its copies Claude Code and Codex, and its `PATH`) without the shared package
+/// cache volume, which lives in the shared project.
+fn nested_profile(host: &Host, nested: &str, proxy: &str) -> ProfileRequest {
+    let mut nested_host = host.clone();
+    nested_host.project = nested.to_owned();
+    profile(&nested_host, Some(proxy), false)
 }
 
 /// Converges existing containers in `host.project`:
@@ -4371,6 +4378,28 @@ exit 0
                 .nested_project
                 .is_none()
         );
+        // A nested default and its copies get the shared project's runtime folder, read-only, and its `bin` (Claude
+        // Code and Codex, through the view `current`) on `PATH`; only the shared package cache stays behind.
+        let nested = nested_profile(&dev, "orbit-nested", "http://10.253.0.1:3128");
+        let shared = profile(&dev, Some("http://10.253.0.1:3128"), true);
+        assert_eq!(nested.project, "orbit-nested");
+        assert_eq!(
+            nested.devices[RUNTIME_DEVICE],
+            shared.devices[RUNTIME_DEVICE]
+        );
+        assert_eq!(nested.devices[RUNTIME_DEVICE]["readonly"], "true");
+        assert_eq!(
+            nested.config["environment.PATH"],
+            shared.config["environment.PATH"]
+        );
+        assert!(
+            nested.config["environment.PATH"]
+                .split(':')
+                .any(|dir| dir == format!("{}/current/bin", dev.runtime)),
+            "{}",
+            nested.config["environment.PATH"]
+        );
+        assert!(!nested.devices.contains_key(PKG_CACHE_DEVICE));
     }
 
     #[test]

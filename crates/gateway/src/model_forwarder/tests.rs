@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::ConnectInfo,
+    extract::{ConnectInfo, RawQuery},
     http::{HeaderMap, Method, StatusCode},
     routing::{get, post},
 };
@@ -29,6 +29,7 @@ const PROD_NODE: &str = "prod-node";
 const KEY: &str = "fixture-cliproxy-client";
 const GROK: &str = "grok-build";
 const OTHER: &str = "other-model";
+const CODEX_QUERY: &str = "client_version=0.177.1";
 const LIMIT: Duration = Duration::from_secs(8);
 
 async fn bind() -> TcpListener {
@@ -119,9 +120,17 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         let upstream = bind().await;
         let upstream_addr = upstream.local_addr().unwrap();
         let upstream_http = Router::new()
-            .route("/proxy/v1/models", get(async |headers: HeaderMap| {
+            .route("/proxy/v1/models", get(async |headers: HeaderMap, RawQuery(query): RawQuery| {
                 assert_router_key(&headers);
-                Json(json!({"object": "list", "data": [{"id": GROK}, {"id": OTHER}]}))
+                // Codex asks for its own catalogue format with its version.
+                Json(match query.as_deref() {
+                    None => json!({"object": "list", "data": [{"id": GROK}, {"id": OTHER}]}),
+                    Some(CODEX_QUERY) => json!({"models": [
+                        {"slug": GROK, "display_name": "Grok"},
+                        {"slug": OTHER, "display_name": "Other"},
+                    ]}),
+                    Some(other) => panic!("unexpected model list query {other}"),
+                })
             }))
             .route("/proxy/v1/chat/completions", post(async |headers: HeaderMap, Json(body): Json<Value>| {
                 assert_router_key(&headers);
@@ -220,6 +229,7 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
             .build()
             .unwrap();
         let catalog = || web.get(format!("{origin}/v1/models")).bearer_auth(&bearer);
+        let codex_catalog = || web.get(format!("{origin}/v1/models?{CODEX_QUERY}")).bearer_auth(&bearer);
         let completion = || web.post(format!("{origin}/v1/chat/completions")).bearer_auth(&bearer)
             .json(&json!({"model": GROK, "stream": true, "messages": []}));
 
@@ -236,6 +246,15 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         let received = catalog().send().await.unwrap();
         assert_eq!(received.status(), StatusCode::OK);
         assert_eq!(received.json::<Value>().await.unwrap(), json!({"object": "list", "data": [{"id": GROK}]}));
+        let codex = codex_catalog().send().await.unwrap();
+        assert_eq!(codex.status(), StatusCode::OK);
+        assert_eq!(
+            codex.json::<Value>().await.unwrap(),
+            json!({"models": [{"slug": GROK, "display_name": "Grok"}]}),
+            "the node filters Codex's catalogue by slug"
+        );
+        let other_query = web.get(format!("{origin}/v1/models?limit=5")).bearer_auth(&bearer).send().await.unwrap();
+        assert_eq!(other_query.status(), StatusCode::NOT_FOUND);
         let streamed = completion().send().await.unwrap();
         assert_eq!(streamed.status(), StatusCode::OK);
         assert_eq!(streamed.headers()["content-type"], "text/event-stream");
@@ -297,6 +316,11 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         }));
         assert_eq!(completion().send().await.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(catalog().send().await.unwrap().json::<Value>().await.unwrap()["data"], json!([{"id": OTHER}]));
+        assert_eq!(
+            codex_catalog().send().await.unwrap().json::<Value>().await.unwrap()["models"],
+            json!([{"slug": OTHER, "display_name": "Other"}]),
+            "a task guard filters Codex's catalogue too"
+        );
         let exhausted = completion().json(&json!({"model": OTHER})).send().await.unwrap();
         assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
 
