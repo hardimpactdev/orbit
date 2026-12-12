@@ -15,8 +15,17 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Asynchronous**: Returns `202 Accepted` with a running `tasks.provision` Operation.
+- **Asynchronous**: Returns `202 Accepted` with a running `tasks.provision` Operation. On success its result names `task_id` and `instance_id`.
+- **One copy per task**: The first start reserves the task's Instance name. Every later start, automatic resume and retry reuses it, so a task and all its subtasks share one copy of the Project's default.
+- **Waiting for the default**: When the Project's default is creating, deploying, failed or catching up, clone admission refuses `instance.default_seed_in_flight`. The task then waits instead of failing: `tasks.provision` succeeds with `result.waiting` (`code`, `message`), the task stays `todo`, and `task:show` shows `start_waiting` with `code`, `message` and `since`. The task holds no lock while it waits. When copy admission may have reopened, the Gateway starts `tasks.provision` again with the same reserved name and start policy. A wait also resumes after a Gateway restart. Only a requested start waits; the Gateway never starts a `todo` task on its own.
+- **No retry for other failures**: Any other clone refusal or a failed copy ends the wait. An automatic resume that fails this way flags the task `needs_attention` with reason `start_failed`. Start the task again or cancel it. When an automatic resume gets its copy but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed` instead.
+- **What reopens a wait**: After a change commits, core signals the tasks extension when a Project's default ends a create or deploy, when its automatic deployment's tick result changes (for example from `deploying` to `up_to_date`), or when its automatic deployment is turned on or off or its merge check changes. Each signal only rechecks clone admission, so a failed refresh or a seed behind the branch keeps the task waiting. A resumed `tasks.provision` records the same `waiting` or started result as a requested start.
+- **Cancellation**: `task:cancel` removes the reservation and any wait, so a cancelled task never resumes.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-start` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/start"></div>
 
 ## Error codes
 

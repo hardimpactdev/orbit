@@ -15,6 +15,7 @@ import registry
 API_EXPECT = {'status', 'code', 'headers', 'json', 'text', 'operation', 'request', 'request_id', 'lacks_value'}
 MCP_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id'}
 API_OPERATION_SECONDS = 180
+API_UNTIL_INTERVAL = 2
 CLEANUP_SECONDS = 30
 BASELINE_PROVIDERS = ('operations',)
 
@@ -409,7 +410,8 @@ def _op_ids(run):
     'api',
     ('setup', 'act', 'expect'),
     {'method', 'path'},
-    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds'},
+    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds',
+     'until_seconds'},
 )
 def api(run, args):
     """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
@@ -440,12 +442,25 @@ def api(run, args):
         'follow': (args.get('follow_path') or 'data.id') if 'operation' in expect else None,
         'seconds': int(args.get('operation_seconds') or API_OPERATION_SECONDS),
     }
-    try:
-        answer = run.fleet.api(request)
-    except fleet_module.FleetError as error:
-        raise Infra(str(error)) from error
+    until = args.get('until_seconds')
+    if until is not None and (method != 'GET' or not expect.get('json') or 'operation' in expect):
+        raise Infra(f'{label}: until_seconds needs a GET with json expectations and no operation')
+    # The wait covers work the Gateway does on its own, which may start Operations of its own meanwhile.
+    if until is not None and 'request' in expect:
+        raise Infra(f'{label}: until_seconds waits on background work and cannot expect request: none')
+    deadline = time.monotonic() + int(until or 0)
+    while True:
+        try:
+            answer = run.fleet.api(request)
+        except fleet_module.FleetError as error:
+            raise Infra(str(error)) from error
+        failures = check_reply(run, label, args, answer, answer.get('body'))
+        # A read-only wait for a condition the Gateway reaches on its own, such as a resumed start: retry until the
+        # expectations hold or the bound passes, then report the last answer.
+        if not failures or until is None or time.monotonic() >= deadline:
+            break
+        time.sleep(API_UNTIL_INTERVAL)
     record_evidence(run, 'api', request, answer)
-    failures = check_reply(run, label, args, answer, answer.get('body'))
     if expect.get('lacks_value'):
         value = environment_value(request)
         if not value:
@@ -642,6 +657,118 @@ def node_sh(run, args):
     if args.get('save_stdout') and not failures:
         run.names[args['save_stdout']] = done.stdout.strip()
     return failures
+
+
+AGENT_SIGNAL = 'systemctl kill --kill-whom=main --signal={} orbit-agent.service'
+
+
+@registry.step('agent_pause', ('act',), {'on', 'paused'}, lock='global', names_node=True)
+def agent_pause(run, args):
+    """Pause (`paused: true`) or resume (`paused: false`) an inner guest's agent with SIGSTOP and SIGCONT.
+
+    A pause registers its resume with the case's cleanup, so an act that fails before the resume never leaves the
+    agent stopped. The explicit resume finishes that same release: cleanup does not send it again, and a resume that
+    fails stays registered for cleanup to retry.
+    """
+    node = args['on']
+    held = getattr(run, 'paused_agents', None)
+    if held is None:
+        held = run.paused_agents = {}
+    if args['paused']:
+        if node in held and not held[node].stopped:
+            return [f'agent_pause {node}: the agent is already paused']
+        # Registered first: a pause whose reply is lost is still released.
+        held[node] = fleet_module.Background(run.fleet, node, AGENT_SIGNAL.format('CONT'))
+        run.background.append(held[node])
+        done = run.fleet.sh(node, AGENT_SIGNAL.format('STOP'))
+        return [f'agent_pause {node}: pause exited {done.returncode}'] if done.returncode else []
+    release = held.get(node)
+    if release is None or release.stopped:
+        return [f'agent_pause {node}: the agent is not paused']
+    done = run.fleet.sh(node, release.stop_cmd)
+    if done.returncode:
+        return [f'agent_pause {node}: resume exited {done.returncode}']
+    release.stopped = True
+    return []
+
+
+TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n'
+              '**Guardrails:**\n- Must hold: nothing else changes.')
+
+
+@registry.step(
+    'task_fixture',
+    ('setup',),
+    {'as', 'project_id'},
+    {'title'},
+    lock='global',
+    binds=lambda args: (f"{args['as']}.id",),
+)
+def task_fixture(run, args):
+    """Create a `todo` task through POST /api/v1/tasks and cancel it at cleanup, before its Project goes."""
+    body = {
+        'project_id': args['project_id'],
+        'title': str(args.get('title') or f"Proof {args['as']}"),
+        'status': 'todo',
+        'brief': TASK_BRIEF,
+        'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
+    }
+    request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}
+    reply = run.fleet.api(request)
+    record_evidence(run, 'task-fixture', request, reply)
+    task = ((reply.get('body') or {}).get('data') or {}).get('id')
+    if reply['status'] != 201 or task is None:
+        return [f"task_fixture {args['as']}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
+    run.background.append(TaskCleanup(run, task))
+    run.names[f"{args['as']}.id"] = task
+    return []
+
+
+# A cancel refuses `409 extension.busy` while the task's `tasks.provision` still holds it: a clone being created, or the
+# implementer's first turn being handed off (up to 50 s) after the task already shows `running` on its Instance.
+TASK_CANCEL_BUSY_SECONDS = 120
+TASK_CANCEL_BACKOFF = (1, 2, 4, 8)
+
+
+class TaskCleanup:
+    """Cancel a case's task, whatever state the case left it in, so its Project can be removed."""
+
+    clock = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+    def __init__(self, run, task):
+        self.run = run
+        self.task = task
+        self.stopped = False
+
+    def finish(self, _timeout):
+        if self.stopped:
+            return
+        deadline = self.clock() + TASK_CANCEL_BUSY_SECONDS
+        attempt = 0
+        while True:
+            call = {'method': 'POST', 'path': f'/api/v1/tasks/{self.task}/cancel', 'follow': 'data.id',
+                    'seconds': 180}
+            reply = self.run.fleet.api(call)
+            record_evidence(self.run, 'fixture-cleanup', call, reply)
+            status = reply['status']
+            code = ((reply.get('body') or {}).get('error') or {}).get('code')
+            if status == 409 and code == 'extension.busy':
+                # Only the provision's own hold is transient; wait for it to end, within the bound.
+                pause = TASK_CANCEL_BACKOFF[min(attempt, len(TASK_CANCEL_BACKOFF) - 1)]
+                attempt += 1
+                if self.clock() + pause > deadline:
+                    raise Infra(f'cancel fixture task {self.task}: still extension.busy after '
+                                f'{TASK_CANCEL_BUSY_SECONDS}s, see receipt')
+                self.sleep(pause)
+                continue
+            # Gone already, or completed (it no longer holds its Project); a cancelled task cancels again.
+            done = status == 404 or (status == 409 and code == 'tasks.not_cancellable')
+            if not done and (status != 202 or (reply.get('operation') or {}).get('status') != 'succeeded'):
+                detail = f' {code}' if code else ''
+                raise Infra(f'cancel fixture task {self.task}: HTTP {status}{detail}, see receipt')
+            self.stopped = True
+            return
 
 
 @registry.step('env_file', ('expect',), {'path'}, {'on', 'container', 'expect'}, lock='read', names_node=True)

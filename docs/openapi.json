@@ -19612,7 +19612,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -27768,7 +27768,8 @@
           "instance_id",
           "subtasks",
           "todo_readiness",
-          "ready_at"
+          "ready_at",
+          "start_waiting"
         ],
         "properties": {
           "id": {
@@ -27855,6 +27856,16 @@
             ],
             "minimum": 1,
             "description": "The provisioned task Instance ID, or null until ready and after teardown."
+          },
+          "start_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskStartWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "status": {
             "type": "string",
@@ -28011,7 +28022,9 @@
               "approval",
               "missing_receipt",
               "turn_failed",
-              "check_failed"
+              "check_failed",
+              "publish_failed",
+              "start_failed"
             ]
           },
           "message": {
@@ -28177,6 +28190,30 @@
             "additionalProperties": false
           }
         ]
+      },
+      "TaskStartWaiting": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "since"
+        ],
+        "description": "A requested start that waits for the Project's default to finish creating or refreshing its seed, or to catch up with its branch. The Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "instance.default_seed_in_flight"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

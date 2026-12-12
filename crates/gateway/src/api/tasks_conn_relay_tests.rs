@@ -246,7 +246,7 @@ async fn task_instance(state: &crate::api::tests::TestState, project: i64, name:
         .update()
         .await
         .unwrap();
-    db::sql("INSERT INTO task_instances VALUES (?1, ?2, ?3)")
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
         .unwrap()
         .bind(task)
         .bind(name)

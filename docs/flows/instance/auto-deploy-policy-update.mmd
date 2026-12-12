@@ -23,6 +23,8 @@ sequenceDiagram
   alt allowed
     G->>D: Save merge_check<br/>instances
     %%> What it does:
+    %%> - for a development default, once the change commits, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
+    %%> What it does:
     %%> - stores the `merge_check` gate (or clears it when `null`) without changing `enabled`
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
