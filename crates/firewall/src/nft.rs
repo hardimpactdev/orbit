@@ -555,6 +555,10 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
                 key: MetaKey::MARK,
                 dreg: reg(1),
             },
+            17 => Expr::Meta {
+                key: MetaKey::BRI_IIFNAME,
+                dreg: reg(1),
+            },
             21 => Expr::Meta {
                 key: MetaKey::IIFGROUP,
                 dreg: reg(1),

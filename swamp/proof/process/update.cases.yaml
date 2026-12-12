@@ -115,7 +115,7 @@ cases:
     exclusive: true
     timeout: 600
     covers: [docker-egress, isolation, published-replies, explicit-private-grant, rollback, persistence, revocation]
-    summary: Two ordinary Processes share Docker's bridge. Only the granted Process reaches the inner Gateway, including after restart and rollback. Replacing the list revokes access.
+    summary: Stock runc enforces default denial, scoped private DNS and HTTPS, public TCP/443 and published replies across Docker restart, rollback and revocation. A sibling and unmanaged control share docker0.
     setup:
       - api:
           method: POST
@@ -140,65 +140,56 @@ cases:
             image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
           save: {data.input.process: sibling}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - docker_egress_fixture: {on: app-dev, actor: "${actor}"}
     act:
-      - node_sh:
-          on: app-dev
-          cmd: curl --noproxy '*' --fail --max-time 5 http://127.0.0.1:19864/ -o /dev/null && curl --noproxy '*' --fail --max-time 5 http://10.232.2.11:8080/up -o /dev/null
-      - node_sh:
-          on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
-            test "$pid" -gt 1 &&
-            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: false}
       - api:
           method: PATCH
           path: "processes/${actor}"
-          body: {egress: [{destination: "10.232.2.11", protocol: tcp, port: 8080}]}
+          body:
+            egress:
+              - {destination: public, protocol: tcp, port: 443}
+              - {destination: "10.253.243.53", protocol: udp, port: 53}
+              - {destination: "10.253.243.53", protocol: tcp, port: 53}
+              - {destination: "10.253.243.2", protocol: tcp, port: 443}
+              - {destination: "10.232.2.11", protocol: tcp, port: 8080}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
       - node_sh:
           on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
-            test "$pid" -gt 1 &&
-            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
-      - node_sh:
-          on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${sibling}-proof-egress-sibling) &&
-            test "$pid" -gt 1 &&
-            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+          cmd: docker restart orbit-process-${actor}-proof-egress-actor
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
       - api:
-          method: POST
-          path: "processes/${actor}/restart"
-          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
-      - node_sh:
-          on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
-            test "$pid" -gt 1 &&
-            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+          method: PATCH
+          path: "processes/${actor}"
+          body: {ports: ["127.0.0.1:19865:80"]}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: process.upgrade_rolled_back}
+              - {path: error, contains: docker.port_in_use}
       - api:
           method: PATCH
           path: "processes/${actor}"
           body: {egress: [], health_check: {command: [/bin/false], timeout_seconds: 1}}
-          expect: {status: 202, operation: [{path: status, equals: failed}]}
-      - node_sh:
-          on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
-            test "$pid" -gt 1 &&
-            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: process.upgrade_rolled_back}]}
+      - api:
+          method: GET
+          path: "processes/${actor}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.runtime_config.egress, len: 5}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
       - api:
           method: PATCH
           path: "processes/${actor}"
           body: {egress: []}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
-      - node_sh:
-          on: app-dev
-          cmd: >-
-            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
-            test "$pid" -gt 1 &&
-            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: false}
     expect:
       - api:
           method: GET

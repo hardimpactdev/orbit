@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn docker_start_failures_keep_a_safe_cause_and_http_status_after_rollback() {
+    for (message, code) in [
+        (
+            "failed to bind port: address already in use",
+            "docker.port_in_use",
+        ),
+        ("error mounting a secret path", "docker.mount_invalid"),
+        (
+            "could not select device driver \"cdi\" with capabilities: []",
+            "docker.cdi_unavailable",
+        ),
+        ("other daemon failure", "docker.start_failed"),
+    ] {
+        let error = container_error(
+            Error::DockerResponseServerError {
+                status_code: 500,
+                message: format!("{message}: sensitive daemon detail"),
+            },
+            "docker.start_failed",
+        );
+        let restored = Failure {
+            previous: Previous::Restored,
+            ..error
+        };
+        assert!(
+            restored
+                .to_string()
+                .starts_with(&format!("{code} (HTTP 500)"))
+        );
+        assert!(!restored.to_string().contains("sensitive"));
+    }
+}
+
 #[tokio::test]
 async fn removal_uses_the_inspected_id() {
     use tokio::io::AsyncReadExt as _;

@@ -72,7 +72,67 @@ impl NodeNetfilter {
     /// The kernel refuses the bridge classifier.
     pub fn classify_process_ports() -> Result<(), Failure> {
         let rules = crate::policy::process_egress::bridge_classifier();
-        Self::batch(7, &rules.table, Some(&rules))
+        if !Self::process_ports_ready()? {
+            Self::batch(7, &rules.table, Some(&rules))?;
+            if !Self::process_ports_ready()? {
+                return Err("firewall.readback_mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the live bridge table matches the complete endpoint classifier.
+    ///
+    /// # Errors
+    /// The kernel refuses the dump.
+    pub fn process_ports_ready() -> Result<bool, Failure> {
+        let rules = crate::policy::process_egress::bridge_classifier();
+        Ok(crate::store::matches(
+            &Self::read_family(7, &rules.table)?,
+            &rules,
+        ))
+    }
+
+    fn read_family(family: u8, table: &str) -> Result<Live, Failure> {
+        let mut live = Live::default();
+        for dumped in Self::dump(nft::MSG_GETTABLE, family, None)? {
+            if let Dumped::Table { name, comment } = dumped
+                && name == table
+            {
+                live.present = true;
+                live.comment = comment;
+            }
+        }
+        if live.present {
+            for dumped in Self::dump(nft::MSG_GETCHAIN, family, Some(table))? {
+                if let Dumped::Chain {
+                    table: owner,
+                    chain,
+                } = dumped
+                    && owner == table
+                {
+                    live.chains.push(chain);
+                }
+            }
+            for dumped in Self::dump(nft::MSG_GETRULE, family, Some(table))? {
+                if let Dumped::Rule {
+                    table: owner,
+                    chain,
+                    comment,
+                    exprs,
+                    ..
+                } = dumped
+                    && owner == table
+                {
+                    live.rules.push(LiveRule {
+                        chain,
+                        comment: comment.unwrap_or_default(),
+                        exprs,
+                    });
+                }
+            }
+        }
+        Ok(live)
     }
 
     /// Dumps one kind of object and decodes each message, retrying if interrupted by a concurrent change.
@@ -98,45 +158,7 @@ impl Netfilter for NodeNetfilter {
     }
 
     fn read(&self, table: &str) -> Result<Live, Failure> {
-        let mut live = Live::default();
-        for dumped in Self::dump(nft::MSG_GETTABLE, nft::FAMILY_INET, None)? {
-            if let Dumped::Table { name, comment } = dumped
-                && name == table
-            {
-                live.present = true;
-                live.comment = comment;
-            }
-        }
-        if live.present {
-            for dumped in Self::dump(nft::MSG_GETCHAIN, nft::FAMILY_INET, Some(table))? {
-                if let Dumped::Chain {
-                    table: owner,
-                    chain,
-                } = dumped
-                    && owner == table
-                {
-                    live.chains.push(chain);
-                }
-            }
-            for dumped in Self::dump(nft::MSG_GETRULE, nft::FAMILY_INET, Some(table))? {
-                if let Dumped::Rule {
-                    table: owner,
-                    chain,
-                    comment,
-                    exprs,
-                    ..
-                } = dumped
-                    && owner == table
-                {
-                    live.rules.push(LiveRule {
-                        chain,
-                        comment: comment.unwrap_or_default(),
-                        exprs,
-                    });
-                }
-            }
-        }
-        Ok(live)
+        Self::read_family(nft::FAMILY_INET, table)
     }
 }
 
