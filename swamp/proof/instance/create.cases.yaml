@@ -516,30 +516,37 @@ cases:
               - {path: result.fleet.runtime.kept, equals: record}
               - {path: result.fleet.converged, equals: false}
       # The nested project's containers mount the runtime folder too: Conn's PATH (and nothing else from its
-      # environment) finds both agents.
+      # environment) finds both agents. Each container answers for itself: a wrong Codex path or a missing Code Mode host
+      # in either one prints its own marker, so one good copy cannot hide a bad one.
       - node_sh:
           on: app-dev
           timeout: 120
           cmd: |
             for c in "instance-${staged}" "instance-${one}"; do
-              incus exec --project orbit-nested "$c" -- sh -c '
-                pid=$(systemctl show --property=MainPID --value conn-server.service)
-                conn_path=$(tr "\0" "\n" < "/proc/$pid/environ" | sed -n "s/^PATH=//p")
-                cd /home/agent
-                env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c "
-                  for t in claude codex; do
-                    p=\$(command -v \$t) && echo \"\$t-resolved=\$(readlink -f \$p)\" || echo \$t-missing
-                  done
-                  echo codex-version=\$(codex --version)
-                "
-              '
+              incus exec --project orbit-nested "$c" -- sh -s <<'GUEST'
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            conn_path=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^PATH=//p')
+            cd /home/agent
+            env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c '
+              for t in claude codex; do
+                p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing
+              done
+              codex=$(readlink -f "$(command -v codex)")
+              [ "$codex" = /opt/orbit-runtime/codex/0.177.1/bin/codex ] || echo codex-wrong-path
+              [ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing
+              echo "codex-version=$(codex --version)"
+            '
+            GUEST
             done
           contains:
             - claude-resolved=/opt/orbit-runtime/claude/2.1.337/claude
-            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/codex
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/bin/codex
+            - code-mode-host=present
             - codex-version=codex-cli 0.177.1
           lacks:
             - -missing
+            - codex-wrong-path
+            - code-mode-host=missing
       - api:
           method: PATCH
           path: "projects/${proj.slug}"
