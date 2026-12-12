@@ -27,9 +27,9 @@ pub struct NodeNetfilter;
 impl NodeNetfilter {
     /// Sends one batch and waits for every acknowledgement; the first error fails it, and the kernel then applied none
     /// of it.
-    fn batch(table: &str, ruleset: Option<&Ruleset>) -> Result<(), Failure> {
+    fn batch(family: u8, table: &str, ruleset: Option<&Ruleset>) -> Result<(), Failure> {
         let first = seq(4096);
-        let (buf, last) = nft::replace_batch(table, ruleset, first);
+        let (buf, last) = nft::replace_family(family, table, ruleset, first);
         let socket =
             Socket::open(NETLINK_NETFILTER).map_err(|e| failed("firewall.apply_failed", e))?;
         socket
@@ -66,31 +66,36 @@ impl NodeNetfilter {
         Ok(())
     }
 
-    /// Dumps one kind of object and decodes each message, retrying if interrupted by a concurrent change.
-    fn dump(kind: u16, family: u8, table: Option<&str>) -> Result<Vec<Dumped>, Failure> {
-        nft::collect_dump(
-            || seq(1),
-            |s| {
-                let socket = Socket::open(NETLINK_NETFILTER)?;
-                socket.send(&nft::dump_request(kind, family, s, table))?;
-                Ok(move |buf: &mut [u8]| socket.recv(buf))
-            },
-        )
-    }
-}
-
-impl Netfilter for NodeNetfilter {
-    fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
-        Self::batch(&ruleset.table, Some(ruleset))
+    /// Classify packets from confined Docker veths before bridge netfilter enters the IP hooks.
+    ///
+    /// # Errors
+    /// The kernel refuses the bridge classifier.
+    pub fn classify_process_ports() -> Result<(), Failure> {
+        let rules = crate::policy::process_egress::bridge_classifier();
+        if !Self::process_ports_ready()? {
+            Self::batch(7, &rules.table, Some(&rules))?;
+            if !Self::process_ports_ready()? {
+                return Err("firewall.readback_mismatch".into());
+            }
+        }
+        Ok(())
     }
 
-    fn remove(&self, table: &str) -> Result<(), Failure> {
-        Self::batch(table, None)
+    /// Whether the live bridge table matches the complete endpoint classifier.
+    ///
+    /// # Errors
+    /// The kernel refuses the dump.
+    pub fn process_ports_ready() -> Result<bool, Failure> {
+        let rules = crate::policy::process_egress::bridge_classifier();
+        Ok(crate::store::matches(
+            &Self::read_family(7, &rules.table)?,
+            &rules,
+        ))
     }
 
-    fn read(&self, table: &str) -> Result<Live, Failure> {
+    fn read_family(family: u8, table: &str) -> Result<Live, Failure> {
         let mut live = Live::default();
-        for dumped in Self::dump(nft::MSG_GETTABLE, nft::FAMILY_INET, None)? {
+        for dumped in Self::dump(nft::MSG_GETTABLE, family, None)? {
             if let Dumped::Table { name, comment } = dumped
                 && name == table
             {
@@ -99,7 +104,7 @@ impl Netfilter for NodeNetfilter {
             }
         }
         if live.present {
-            for dumped in Self::dump(nft::MSG_GETCHAIN, nft::FAMILY_INET, Some(table))? {
+            for dumped in Self::dump(nft::MSG_GETCHAIN, family, Some(table))? {
                 if let Dumped::Chain {
                     table: owner,
                     chain,
@@ -109,7 +114,7 @@ impl Netfilter for NodeNetfilter {
                     live.chains.push(chain);
                 }
             }
-            for dumped in Self::dump(nft::MSG_GETRULE, nft::FAMILY_INET, Some(table))? {
+            for dumped in Self::dump(nft::MSG_GETRULE, family, Some(table))? {
                 if let Dumped::Rule {
                     table: owner,
                     chain,
@@ -128,6 +133,32 @@ impl Netfilter for NodeNetfilter {
             }
         }
         Ok(live)
+    }
+
+    /// Dumps one kind of object and decodes each message, retrying if interrupted by a concurrent change.
+    fn dump(kind: u16, family: u8, table: Option<&str>) -> Result<Vec<Dumped>, Failure> {
+        nft::collect_dump(
+            || seq(1),
+            |s| {
+                let socket = Socket::open(NETLINK_NETFILTER)?;
+                socket.send(&nft::dump_request(kind, family, s, table))?;
+                Ok(move |buf: &mut [u8]| socket.recv(buf))
+            },
+        )
+    }
+}
+
+impl Netfilter for NodeNetfilter {
+    fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+        Self::batch(nft::FAMILY_INET, &ruleset.table, Some(ruleset))
+    }
+
+    fn remove(&self, table: &str) -> Result<(), Failure> {
+        Self::batch(nft::FAMILY_INET, table, None)
+    }
+
+    fn read(&self, table: &str) -> Result<Live, Failure> {
+        Self::read_family(nft::FAMILY_INET, table)
     }
 }
 

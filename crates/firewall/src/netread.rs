@@ -93,6 +93,46 @@ fn link(payload: &[u8]) -> Result<(u32, String, u32, u32, Option<String>), &'sta
     Ok((index, name, flags, mtu, kind))
 }
 
+/// (local ifindex, host ifindex, peer namespace id), once Docker has brought the endpoint up.
+#[cfg(any(test, target_os = "linux"))]
+fn process_endpoint(links: &[impl AsRef<[u8]>]) -> Result<Option<(u32, u32, u32)>, crate::Failure> {
+    let invalid = |detail| crate::Failure::new("firewall.process_endpoint_invalid", detail);
+    let mut peer = None;
+    for payload in links {
+        let payload = payload.as_ref();
+        let (index, _, flags, _, kind) = link(payload)?;
+        if flags & 8 != 0 {
+            continue;
+        } // IFF_LOOPBACK
+        let up = flags & 1 != 0;
+        if kind.as_deref() != Some("veth") {
+            if !up {
+                continue;
+            } // Inert kernel devices such as sit0 or gre0 cannot transmit.
+            return Err(invalid("unexpected active link in Process namespace"));
+        }
+        if peer.is_some() {
+            return Err(invalid("multiple Docker endpoints"));
+        }
+        let attrs = nl::attrs(&payload[16..])?;
+        peer = Some(if up {
+            Some((
+                index,
+                nl::find(&attrs, 5)
+                    .and_then(ne32)
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| invalid("missing veth peer"))?,
+                nl::find(&attrs, 37)
+                    .and_then(ne32)
+                    .ok_or_else(|| invalid("missing veth peer namespace"))?,
+            ))
+        } else {
+            None
+        });
+    }
+    Ok(peer.flatten())
+}
+
 fn ne32(value: &[u8]) -> Option<u32> {
     value.get(..4)?.try_into().ok().map(u32::from_ne_bytes)
 }
@@ -394,6 +434,7 @@ pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'stati
 mod kernel {
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     use zeroize::Zeroizing;
 
@@ -503,6 +544,120 @@ mod kernel {
             .collect())
     }
 
+    fn namespace_id(namespace: &std::fs::File) -> Result<u32, Failure> {
+        use std::os::fd::AsRawFd as _;
+        // RTM_GETNSID relates the pinned host namespace fd to IFLA_LINK_NETNSID in this namespace.
+        let mut request = Writer::new();
+        request.begin(90, nl::F_REQUEST | nl::F_ACK, seq(), &[0; 4]);
+        request.bytes(3, &namespace.as_raw_fd().to_ne_bytes()); // NETNSA_FD
+        request.end();
+        let reply = dump(NETLINK_ROUTE, &request.finish())
+            .map_err(|e| failed("network.read_failed", e))?
+            .ok_or("firewall.process_endpoint_invalid")?;
+        reply
+            .iter()
+            .find_map(|(kind, data)| {
+                if *kind != 88 {
+                    return None;
+                } // RTM_NEWNSID
+                let attrs = nl::attrs(data.get(4..)?).ok()?;
+                nl::find(&attrs, 1)
+                    .and_then(super::ne32)
+                    .filter(|id| *id != u32::MAX)
+            })
+            .ok_or_else(|| {
+                Failure::new(
+                    "firewall.process_endpoint_invalid",
+                    "peer namespace has no kernel id",
+                )
+            })
+    }
+
+    /// Wait for Docker to attach its endpoint to this namespace. Subscribe before dumping so
+    /// an attachment between the dump and the wait cannot be missed.
+    ///
+    /// # Errors
+    /// An ambiguous endpoint, a different peer namespace, or a missed attachment deadline.
+    pub fn process_peer(host: &std::fs::File, timeout: Duration) -> Result<(u32, u32), Failure> {
+        let events = Socket::open(NETLINK_ROUTE).map_err(|e| failed("network.read_failed", e))?;
+        events
+            .subscribe_links()
+            .map_err(|e| failed("network.read_failed", e))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some((local, peer, nsid)) =
+                process_endpoint(&route_dump(RTM_GETLINK, &[0; 16])?)?
+            {
+                if namespace_id(host)? != nsid {
+                    return Err(Failure::new(
+                        "firewall.process_endpoint_invalid",
+                        "veth peer is outside the host namespace",
+                    ));
+                }
+                return Ok((local, peer));
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::new(
+                    "firewall.process_endpoint_invalid",
+                    "Docker veth was not attached",
+                ));
+            }
+            match events.recv(&mut [0; 8192]) {
+                Ok(_) => (),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(failed("network.read_failed", e)),
+            }
+        }
+    }
+
+    use super::process_endpoint;
+
+    /// Set a host link's group by kernel index while its peer namespace is pinned.
+    ///
+    /// # Errors
+    /// The endpoint disappeared or the kernel refused its group.
+    pub fn classify_peer(
+        (local, index): (u32, u32),
+        target: &std::fs::File,
+    ) -> Result<(), Failure> {
+        // A Process must have the ordinary Docker bridge as its host-side master.
+        // SAFETY: the C string is NUL terminated and lives through the call.
+        let bridge = unsafe { libc::if_nametoindex(c"docker0".as_ptr()) };
+        let target_id = namespace_id(target)?;
+        let mut verified = false;
+        for payload in route_dump(RTM_GETLINK, &[0; 16])? {
+            let (id, _, _, _, kind) = link(&payload).map_err(Failure::from)?;
+            if id == index && kind.as_deref() == Some("veth") {
+                let attrs = nl::attrs(&payload[16..]).map_err(Failure::from)?;
+                verified = bridge != 0
+                    && nl::find(&attrs, 10).and_then(super::ne32) == Some(bridge)
+                    && nl::find(&attrs, 5).and_then(super::ne32) == Some(local)
+                    && nl::find(&attrs, 37).and_then(super::ne32) == Some(target_id);
+                break;
+            }
+        }
+        if !verified {
+            return Err("firewall.process_endpoint_invalid".into());
+        }
+        let mut header = [0; 16];
+        header[4..8].copy_from_slice(&index.to_ne_bytes());
+        let mut w = Writer::new();
+        w.begin(16, nl::F_REQUEST | nl::F_ACK, seq(), &header);
+        w.bytes(
+            27,
+            &crate::policy::process_egress::PROCESS_GROUP.to_ne_bytes(),
+        );
+        w.end();
+        dump(NETLINK_ROUTE, &w.finish())
+            .map_err(|e| failed("firewall.process_endpoint_invalid", e))?
+            .ok_or("firewall.process_endpoint_invalid")?;
+        Ok(())
+    }
+
     /// `network.link.read`: one link's kind, MTU, state, addresses and routes.
     ///
     /// # Errors
@@ -609,7 +764,7 @@ mod kernel {
 }
 
 #[cfg(target_os = "linux")]
-pub use kernel::{device_read, ipv4_address_owner, link_read};
+pub use kernel::{classify_peer, device_read, ipv4_address_owner, link_read, process_peer};
 
 #[cfg(test)]
 mod tests {
@@ -638,6 +793,28 @@ mod tests {
             w.close();
         }));
         out
+    }
+
+    #[test]
+    fn docker_attachment_requires_one_host_peer_and_ignores_inert_links() {
+        let mut links = vec![
+            ifinfo(1, 9, "lo", 65536, ""),
+            ifinfo(2, 0, "sit0", 1480, "sit"),
+            ifinfo(3, 0, "gre0", 1476, "gre"),
+        ];
+        assert_eq!(process_endpoint(&links).unwrap(), None);
+        let mut veth = ifinfo(4, 1, "eth0", 1500, "veth");
+        veth.extend(attrs(|w| {
+            w.bytes(5, &15u32.to_ne_bytes());
+            w.bytes(37, &0u32.to_ne_bytes());
+        }));
+        links.push(veth.clone());
+        assert_eq!(process_endpoint(&links).unwrap(), Some((4, 15, 0)));
+        links.push(ifinfo(5, 1, "gre1", 1476, "gre"));
+        assert!(process_endpoint(&links).is_err());
+        links.pop();
+        links.push(veth);
+        assert!(process_endpoint(&links).is_err());
     }
 
     #[test]

@@ -163,6 +163,13 @@ impl Config {
 fn main() -> anyhow::Result<std::process::ExitCode> {
     use tracing_subscriber::prelude::*;
     let args: Vec<_> = std::env::args_os().collect();
+    if let Some(
+        mode @ (executor::processes::egress::HOOK | executor::processes::egress::CLASSIFY),
+    ) = args.get(1).and_then(|arg| arg.to_str())
+    {
+        executor::processes::egress::run(mode)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let wireguard = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
         matches!(
             *mode,

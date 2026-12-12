@@ -93,3 +93,33 @@ cases:
           method: GET
           path: "processes/${stop_id}"
           expect: {status: 404, code: not_found, request: none}
+
+  - id: remove-stopped-confined-container
+    batch: service-fleet
+    exclusive: true
+    covers: [destroy, stopped-docker-egress]
+    summary: Removing a stopped Docker Process removes the container holding its immutable outbound grant.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-remove
+            runtime: docker
+            start: false
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+            egress: [{destination: public, protocol: tcp, port: 443}]
+          save: {data.input.process: actor}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: DELETE
+          path: "processes/${actor}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: docker container ls --all --filter label=orbit.process.id=${actor} --format '{{.Names}}'
+          lacks: [proof-egress-remove]

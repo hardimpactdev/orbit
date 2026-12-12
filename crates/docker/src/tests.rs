@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn docker_start_failures_keep_a_safe_cause_and_http_status_after_rollback() {
+    for (message, code) in [
+        (
+            "failed to bind port: address already in use",
+            "docker.port_in_use",
+        ),
+        ("error mounting a secret path", "docker.mount_invalid"),
+        (
+            "could not select device driver \"cdi\" with capabilities: []",
+            "docker.cdi_unavailable",
+        ),
+        ("other daemon failure", "docker.start_failed"),
+    ] {
+        let error = container_error(
+            Error::DockerResponseServerError {
+                status_code: 500,
+                message: format!("{message}: sensitive daemon detail"),
+            },
+            "docker.start_failed",
+        );
+        let restored = Failure {
+            previous: Previous::Restored,
+            ..error
+        };
+        assert!(
+            restored
+                .to_string()
+                .starts_with(&format!("{code} (HTTP 500)"))
+        );
+        assert!(!restored.to_string().contains("sensitive"));
+    }
+}
+
 #[tokio::test]
 async fn removal_uses_the_inspected_id() {
     use tokio::io::AsyncReadExt as _;
@@ -67,5 +101,41 @@ fn creates_a_typed_mount_and_published_port() {
     assert_eq!(
         wire["HostConfig"]["RestartPolicy"]["Name"],
         "unless-stopped"
+    );
+}
+
+#[test]
+fn confined_process_requests_its_hook_and_resolver_and_drops_raw_network_access() {
+    let grants = serde_json::json!([{"destination":"10.44.0.1","protocol":"udp","port":53}]);
+    let spec = Spec {
+        process_egress: Some((
+            "orbit.dev/orbit=egress".into(),
+            serde_json::from_value(grants.clone()).unwrap(),
+        )),
+        ..Default::default()
+    };
+    let host = create_body(spec).unwrap().host_config.unwrap();
+    assert_eq!(host.dns.unwrap(), ["10.44.0.1"]);
+    assert_eq!(host.cap_drop.unwrap(), ["NET_RAW", "NET_ADMIN"]);
+    assert_eq!(
+        host.device_requests.unwrap()[0]
+            .device_ids
+            .as_ref()
+            .unwrap(),
+        &["orbit.dev/orbit=egress"]
+    );
+    let stored = host.annotations.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored[orbit_proto::docker::EGRESS_ANNOTATION])
+            .unwrap(),
+        grants
+    );
+    assert!(
+        create_body(Spec::default())
+            .unwrap()
+            .host_config
+            .unwrap()
+            .device_requests
+            .is_none()
     );
 }

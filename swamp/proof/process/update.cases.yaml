@@ -109,3 +109,98 @@ cases:
             json:
               - {path: data.desired_state, equals: running}
               - {path: data.runtime_config.command, equals: [/bin/sleep, "7200"]}
+
+  - id: docker-egress-lifecycle
+    batch: service-fleet
+    exclusive: true
+    timeout: 600
+    covers: [docker-egress, isolation, published-replies, explicit-private-grant, rollback, persistence, revocation, log-follow]
+    summary: Stock runc enforces default denial, scoped private DNS and HTTPS, public TCP/443 and published replies across Docker restart, rollback and revocation. A sibling and unmanaged control share docker0.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-actor
+            runtime: docker
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+            ports: ["127.0.0.1:19864:80"]
+          save: {data.input.process: actor}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-sibling
+            runtime: docker
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+          save: {data.input.process: sibling}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - docker_egress_fixture: {on: app-dev, actor: "${actor}"}
+    act:
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: false}
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body:
+            egress:
+              - {destination: public, protocol: tcp, port: 443}
+              - {destination: "10.253.243.53", protocol: udp, port: 53}
+              - {destination: "10.253.243.53", protocol: tcp, port: 53}
+              - {destination: "10.253.243.2", protocol: tcp, port: 443}
+              - {destination: "10.232.2.11", protocol: tcp, port: 8080}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
+      - node_sh:
+          on: app-dev
+          cmd: docker restart orbit-process-${actor}-proof-egress-actor
+      - confined_process_log_follow: {on: app-dev, actor: "${actor}"}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {ports: ["127.0.0.1:19865:80"]}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: process.upgrade_rolled_back}
+              - {path: error, contains: docker.port_in_use}
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {egress: [], health_check: {command: [/bin/false], timeout_seconds: 1}}
+          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: process.upgrade_rolled_back}]}
+      - api:
+          method: GET
+          path: "processes/${actor}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.runtime_config.egress, len: 5}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {egress: []}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: false}
+    expect:
+      - api:
+          method: GET
+          path: "processes/${actor}"
+          expect: {status: 200, request: none, json: [{path: data.runtime_config.egress, equals: []}]}
+      - api:
+          method: DELETE
+          path: "processes/${actor}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: "processes/${sibling}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

@@ -271,7 +271,7 @@ fn load(dir: &Path) -> Result<Option<Stored>, Failure> {
 
 /// Chain dump order is immaterial. Rule order within each chain affects packet verdicts.
 /// The decoder represents a counter by its presence, independent of packet and byte totals.
-fn matches(live: &Live, ruleset: &Ruleset) -> bool {
+pub fn matches(live: &Live, ruleset: &Ruleset) -> bool {
     live.present
         && live.comment.as_deref() == Some(ruleset.comment.as_str())
         && live.chains.len() == ruleset.chains.len()
