@@ -18,9 +18,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
-use orbit_agent::conn_relay::Relay;
-
+use super::ai_forwarder;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -29,6 +27,8 @@ use crate::journal::Journal;
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
+use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
+use orbit_agent::conn_relay::Relay;
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
 
@@ -532,8 +532,8 @@ pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionRes
                 "stopping": true,
             }),
         ),
-        action::INSTANCE_CREATE => vmpal_result(run_id, ctx, params, vmpal::create),
-        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, params, vmpal::destroy),
+        action::INSTANCE_CREATE => vmpal_result(run_id, ctx, kind, params, vmpal::create),
+        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, kind, params, vmpal::destroy),
         action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
@@ -567,17 +567,45 @@ fn conn_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String>
     orbit_agent::conn_guest::session_issue(&|args| guest.cli(p.instance_id, args), &p)
 }
 
-/// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result.
+/// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result. The clone's AI
+/// forwarder registration follows the outcome.
 fn vmpal_result(
     run_id: Uuid,
     ctx: &MacContext,
+    kind: &str,
     params: &Value,
     run: fn(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
 ) -> ActionResult {
     let state_dir = Path::new(&ctx.state_dir);
-    match vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, state_dir, params)) {
+    let uid = vmpal_run_as(ctx.primary_user.as_deref());
+    let outcome = uid.clone().and_then(|uid| run(uid, state_dir, params));
+    let nkey = config::nats_key_path(&ctx.state_dir);
+    // The model environment goes straight into the running clone; the order's result never carries it.
+    let deliver = |instance_id, env: &str| match uid {
+        Ok(uid) => vmpal::deliver_model_env(uid, instance_id, env),
+        Err(err) => Err(err.message().to_owned()),
+    };
+    match ai_forwarder::settle_order(&nkey, kind, params, outcome, deliver) {
         Ok(output) => ActionResult::success(run_id, output),
         Err(err) => ActionResult::failure(run_id, err),
+    }
+}
+
+/// Registers the Instances whose clones VMPal still lists, so a restart keeps their forwarder placeholders valid.
+pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
+    let user = ctx.primary_user.clone();
+    let listed = tokio::task::spawn_blocking(move || {
+        vmpal_run_as(user.as_deref())
+            .map_err(|err| err.message().to_owned())
+            .and_then(vmpal::clone_instances)
+    })
+    .await;
+    match listed {
+        Ok(Ok(ids)) => ai_forwarder::restore(ids),
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
+        }
+        Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
     }
 }
 

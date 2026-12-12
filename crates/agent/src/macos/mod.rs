@@ -1,6 +1,7 @@
 //! macOS `orbit-agent` runtime: LaunchDaemon lifecycle, WireGuard tunnel management,
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
+mod ai_forwarder;
 pub mod config;
 pub mod host;
 pub mod ipc;
@@ -352,6 +353,8 @@ async fn serve(
                         f.store(true, Ordering::Relaxed);
                         orbit_agent::conn_relay::set_connected(&c, true);
                         s.notify_ui();
+                        // The model bridge may have come up while NATS was away.
+                        ai_forwarder::wake();
                         let _ = r.send(RefreshRequest::PolicyAndObserve(
                             host::ScanMode::WithOutdated,
                         ));
@@ -461,6 +464,8 @@ async fn serve(
                     _ = tick.tick() => {}
                     _ = changed.notified() => {}
                 }
+                // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
+                ai_forwarder::wake();
                 let ctx_run = Arc::clone(&ctx);
                 let Ok(report) =
                     tokio::task::spawn_blocking(move || ctx_run.build_node_state()).await
@@ -519,6 +524,15 @@ async fn serve(
             }
         }
     }));
+
+    // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
+    nats::restore_ai_clones(&ctx).await;
+    let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
+        seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
+        node: node.clone(),
+        nats_url: nats_url.clone(),
+        subject_prefix: subject_prefix.clone(),
+    })));
 
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();

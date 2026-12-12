@@ -24,6 +24,8 @@ uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 orbit-http = { path = "../http" }
+# Portable: Linux Incus containers and macOS VMPal clones relay model requests through it.
+orbit-ai-forwarder = { path = "../ai-forwarder" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
@@ -36,7 +38,6 @@ orbit-agent-database = { path = "../agent-database" }
 orbit-agent-tools = { path = "../agent-tools" }
 orbit-agent-vpn = { path = "../agent-vpn" }
 orbit-caddy = { path = "../caddy" }
-orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
 orbit-git = { path = "../git" }

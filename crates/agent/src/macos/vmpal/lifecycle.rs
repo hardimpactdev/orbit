@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cli::VmpalCommand;
-use super::names::{clone_name, validate_template_name};
+use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
 
@@ -28,7 +28,16 @@ pub(crate) struct CmdOutput {
 pub(crate) trait Host {
     /// Runs one `vmpal` subcommand. `Err` means it could not run to an exit status (spawn failure, timeout).
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String>;
+
+    /// Copies `contents` to `guest_path` (relative to the guest account's home) in the running clone `name`, with
+    /// `vmpal cp`. The host stages the bytes in a private file that exists only for the copy.
+    fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String>;
 }
+
+/// The guest directory that holds the model environment, relative to the guest account's home.
+const GUEST_MODEL_DIR: &str = ".config/orbit";
+/// The guest file Conn Server and the model clients read, relative to the guest account's home.
+const GUEST_MODEL_ENV: &str = ".config/orbit/model.env";
 
 /// The params of a macOS `instance.create` this module reads. Others are ignored.
 #[derive(Debug, Deserialize)]
@@ -236,6 +245,45 @@ pub(crate) fn reconcile_orphans(
     first_error.map_or(Ok(removed), Err)
 }
 
+/// The Instance IDs of the Orbit clones VMPal holds.
+///
+/// # Errors
+/// The list could not be read.
+pub(crate) fn clone_instances(host: &dyn Host) -> Result<Vec<u64>, String> {
+    Ok(list(host)?
+        .iter()
+        .filter_map(|vm| orbit_clone_instance(&vm.name))
+        .collect())
+}
+
+/// Puts `contents` (the guest's model environment, which holds the clone's placeholder token) in the running clone of
+/// `instance_id` at `~/.config/orbit/model.env`, readable by the guest account only.
+///
+/// The directory is closed (`0700`) before the file lands, and the file is `0600` once it has. The token travels in a
+/// private host file and `vmpal cp`, never in an argument, an Operation output or a log.
+///
+/// # Errors
+/// A guest command or the copy failed. The message never holds `contents`.
+pub(crate) fn deliver_model_env(
+    host: &dyn Host,
+    instance_id: u64,
+    contents: &str,
+) -> Result<(), String> {
+    let name = clone_name(instance_id);
+    let guest = |command: &[&str]| VmpalCommand::Exec {
+        name: name.clone(),
+        argv: command.iter().map(|part| (*part).to_owned()).collect(),
+    };
+    checked(host, &guest(&["/bin/mkdir", "-p", GUEST_MODEL_DIR]))?;
+    checked(host, &guest(&["/bin/chmod", "0700", GUEST_MODEL_DIR]))?;
+    let copied = host.copy_in(&name, GUEST_MODEL_ENV, contents.as_bytes())?;
+    if !copied.success {
+        return Err(format!("vmpal cp failed: {}", describe(&copied)));
+    }
+    checked(host, &guest(&["/bin/chmod", "0600", GUEST_MODEL_ENV]))?;
+    Ok(())
+}
+
 /// A run that exited 0.
 fn checked(host: &dyn Host, command: &VmpalCommand) -> Result<CmdOutput, String> {
     let output = host.run(command)?;
@@ -291,6 +339,8 @@ pub(crate) mod fake {
         pub(crate) delete_fails: RefCell<bool>,
         /// `delete` fails once a `clone` ran, so the clean-slate delete before it still works.
         pub(crate) delete_fails_after_clone: RefCell<bool>,
+        /// What `copy_in` was asked to copy: clone, guest path and bytes.
+        pub(crate) copies: RefCell<Vec<(String, String, Vec<u8>)>>,
     }
 
     pub(crate) fn ok(stdout: &str) -> Result<CmdOutput, String> {
@@ -398,8 +448,27 @@ pub(crate) mod fake {
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
                 VmpalCommand::Configure { .. }
                 | VmpalCommand::Start { .. }
-                | VmpalCommand::Exec { .. } => ok(""),
+                | VmpalCommand::Exec { .. }
+                | VmpalCommand::CopyIn { .. } => ok(""),
             }
+        }
+
+        fn copy_in(
+            &self,
+            name: &str,
+            guest_path: &str,
+            contents: &[u8],
+        ) -> Result<CmdOutput, String> {
+            self.copies.borrow_mut().push((
+                name.to_owned(),
+                guest_path.to_owned(),
+                contents.to_vec(),
+            ));
+            self.run(&VmpalCommand::CopyIn {
+                name: name.to_owned(),
+                host_path: "<staged>".into(),
+                guest_path: guest_path.to_owned(),
+            })
         }
     }
 }
@@ -617,6 +686,64 @@ mod tests {
         for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
             assert!(host.has_vm(kept), "{kept}");
         }
+    }
+
+    #[test]
+    fn the_model_env_lands_in_a_closed_guest_directory_as_a_private_file() {
+        let host = FakeHost::default();
+        deliver_model_env(&host, 7, "ANTHROPIC_AUTH_TOKEN=t\n").unwrap();
+        assert_eq!(host.words(), ["exec", "exec", "cp", "exec"]);
+        let runs = host.runs.borrow();
+        let exec = |command: &[&str]| VmpalCommand::Exec {
+            name: "orbit-task-7".into(),
+            argv: command.iter().map(|part| (*part).to_owned()).collect(),
+        };
+        assert_eq!(runs[0], exec(&["/bin/mkdir", "-p", ".config/orbit"]));
+        assert_eq!(runs[1], exec(&["/bin/chmod", "0700", ".config/orbit"]));
+        assert_eq!(
+            runs[3],
+            exec(&["/bin/chmod", "0600", ".config/orbit/model.env"])
+        );
+        assert_eq!(
+            host.copies.borrow().as_slice(),
+            [(
+                "orbit-task-7".to_owned(),
+                ".config/orbit/model.env".to_owned(),
+                b"ANTHROPIC_AUTH_TOKEN=t\n".to_vec()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_failed_delivery_stops_at_the_failing_step_and_never_echoes_the_contents() {
+        let host = FakeHost::default();
+        host.answer("cp", exit_error("no such guest directory"));
+        let error = deliver_model_env(&host, 7, "ANTHROPIC_AUTH_TOKEN=secret\n").unwrap_err();
+        assert!(error.contains("no such guest directory"));
+        assert!(!error.contains("secret"));
+        assert_eq!(host.words(), ["exec", "exec", "cp"]);
+
+        let host = FakeHost::default();
+        host.answer("exec", exit_error("not running"));
+        assert!(deliver_model_env(&host, 7, "x").is_err());
+        assert!(host.copies.borrow().is_empty());
+    }
+
+    #[test]
+    fn clone_instances_lists_only_orbit_clones() {
+        let host = FakeHost::default();
+        host.answer(
+            "list",
+            ok(&list_of(&[
+                "mac-base",
+                "orbit-task-2",
+                "orbit-task-007",
+                "orbit-task-9",
+            ])),
+        );
+        assert_eq!(clone_instances(&host).unwrap(), [2, 9]);
+        host.answer("list", ok("garbage"));
+        assert!(clone_instances(&host).is_err());
     }
 
     #[test]

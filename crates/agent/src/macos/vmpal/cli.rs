@@ -29,6 +29,13 @@ pub(crate) enum VmpalCommand {
     /// `exec <name> -- <argv...>`: one program run in the running guest, its output captured. `argv` carries no
     /// secret: it lands in the host's process list.
     Exec { name: String, argv: Vec<String> },
+    /// `cp <host_path> <name>:<guest_path>`: a host file into the running guest. `guest_path` is relative to the
+    /// guest account's home.
+    CopyIn {
+        name: String,
+        host_path: String,
+        guest_path: String,
+    },
 }
 
 impl VmpalCommand {
@@ -70,6 +77,15 @@ impl VmpalCommand {
                 .map(str::to_owned)
                 .chain(argv.iter().cloned())
                 .collect(),
+            Self::CopyIn {
+                name,
+                host_path,
+                guest_path,
+            } => vec![
+                "cp".into(),
+                host_path.clone(),
+                format!("{name}:{guest_path}"),
+            ],
         }
     }
 }
@@ -193,6 +209,34 @@ mod tests {
             }
             .args(),
             ["exec", "orbit-task-7", "--", "/bin/cat", "--version"]
+        );
+    }
+
+    #[test]
+    fn copy_in_is_a_fixed_argument_vector_run_as_the_primary_user() {
+        let copy = VmpalCommand::CopyIn {
+            name: "orbit-task-7".into(),
+            host_path: "/tmp/stage".into(),
+            guest_path: ".config/orbit/model.env".into(),
+        };
+        assert_eq!(
+            argv(Some(501), &copy),
+            [
+                "/bin/launchctl",
+                "asuser",
+                "501",
+                "/usr/bin/sudo",
+                "-n",
+                "-H",
+                "-u",
+                "#501",
+                "--",
+                VMPAL_CLI,
+                "--cli",
+                "cp",
+                "/tmp/stage",
+                "orbit-task-7:.config/orbit/model.env",
+            ]
         );
     }
 

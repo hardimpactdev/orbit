@@ -32,7 +32,48 @@ fn limit(command: &VmpalCommand) -> Duration {
     }
 }
 
+impl SystemHost {
+    /// A `0600` host file holding `contents`, owned by the user VMPal runs as, so the user's `vmpal cp` can read it.
+    /// It is deleted when the returned file drops, whatever the copy did.
+    fn stage(&self, contents: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+        use std::io::Write as _;
+
+        // The root daemon's own temp directory is not one the user can enter; `/tmp` is.
+        let dir = if self.run_as.is_some() {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let mut file = tempfile::Builder::new()
+            .prefix("orbit-model-")
+            .tempfile_in(dir)?;
+        file.write_all(contents)?;
+        file.flush()?;
+        if let Some(uid) = self.run_as {
+            std::os::unix::fs::chown(file.path(), Some(uid), None)?;
+        }
+        Ok(file)
+    }
+}
+
 impl Host for SystemHost {
+    fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
+        let staged = self
+            .stage(contents)
+            .map_err(|e| format!("cannot stage the file to copy: {e}"))?;
+        let host_path = staged
+            .path()
+            .to_str()
+            .ok_or("the staged file path is not UTF-8")?
+            .to_owned();
+        // `staged` drops after the run on every path, which deletes the host file.
+        self.run(&VmpalCommand::CopyIn {
+            name: name.to_owned(),
+            host_path,
+            guest_path: guest_path.to_owned(),
+        })
+    }
+
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
         let argv = argv(self.run_as, command);
         let mut run = orbit_command::BoundedCommand::from_argv(&argv, limit(command))
@@ -48,5 +89,26 @@ impl Host for SystemHost {
             Err(orbit_command::Error::TimedOut(_)) => Err("timed out".into()),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn the_staged_file_is_private_and_gone_once_dropped() {
+        let host = SystemHost::new(None);
+        let staged = host.stage(b"token").unwrap();
+        let path = staged.path().to_owned();
+        assert_eq!(std::fs::read(&path).unwrap(), b"token");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(staged);
+        assert!(!path.exists());
     }
 }
