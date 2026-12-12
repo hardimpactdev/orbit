@@ -36,6 +36,8 @@ mod proxy_cli;
 #[cfg(target_os = "linux")]
 mod schedule_reports;
 #[cfg(target_os = "linux")]
+mod site_metrics;
+#[cfg(target_os = "linux")]
 mod wake;
 
 #[cfg(target_os = "linux")]
@@ -163,6 +165,13 @@ impl Config {
 fn main() -> anyhow::Result<std::process::ExitCode> {
     use tracing_subscriber::prelude::*;
     let args: Vec<_> = std::env::args_os().collect();
+    if let Some(
+        mode @ (executor::processes::egress::HOOK | executor::processes::egress::CLASSIFY),
+    ) = args.get(1).and_then(|arg| arg.to_str())
+    {
+        executor::processes::egress::run(mode)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let wireguard = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
         matches!(
             *mode,
@@ -445,6 +454,7 @@ async fn serve() -> anyhow::Result<()> {
             Err::<(), _>(anyhow::anyhow!("the call subscription ended"))
         })
     };
+    let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
     // A visit to a sleeping Instance reaches the agent through its Caddy; the agent wakes the Instance itself.
     let wake = tokio::spawn(wake::run(
         std::sync::Arc::clone(&ctx),
@@ -484,6 +494,9 @@ async fn serve() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };
+    site_metrics.abort();
+    let _ = site_metrics.await;
+    site_metrics::withdraw(&shutdown_roles);
     websocket_apps.abort();
     let _ = websocket_apps.await;
     observer::websocket_apps::withdraw(&shutdown_roles).context("withdraw Reverb credentials")?;

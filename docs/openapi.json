@@ -3576,6 +3576,17 @@
                     "minLength": 1,
                     "maxLength": 32768,
                     "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` clears them."
+                  },
+                  "nested_fleet": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/NestedFleet"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Sets the Project's nested fleet, or clears it with null (`409 project.nested_fleet_in_use` while a nested Instance needs it)."
                   }
                 }
               }
@@ -4270,6 +4281,17 @@
                         }
                       ]
                     }
+                  },
+                  "stage": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "default",
+                      null
+                    ],
+                    "description": "`default` stages a nested default beside the Project's default: from the node's `nested_fleet_source` pair, on the Project's default branch, with its own name and no `branch`, `domain`, `seed_archive` or `databases`. Its create proves the inner fleet runs the commit and takes a paired seed; `instance:promote` makes it the default."
                   }
                 }
               }
@@ -4294,7 +4316,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight` (retryable; `error.details.reason` is `seeding`, `refreshing` (a deploy of the default runs or is queued), `refresh_failed` (the newest deploy of the default failed; held until a deploy succeeds, whether or not automatic deployment is on) or `catching_up` (only while automatic deployment is on)), `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`). A staged or nested create also answers `project.nested_fleet_required`, `instance.nested_fleet_unavailable` (the node's settings do not name `nested_fleet` or it has not applied them), `instance.nested_fleet_source_missing` and `instance.default_candidate_exists`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4565,7 +4587,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs applicable dev deploy steps in the application folder (a required step failure reports `deployment.step_failed`), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches traffic by replacing the file Caddy reads the live release's address from (no reload), checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
+        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs applicable dev deploy steps in the application folder (a required step failure reports `deployment.step_failed`), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs, and while copies are being created from the seed a deploy of the default is accepted `queued` with `input.waits_for_seed`, holds the default so later copies wait, and starts once the last copy ends). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches traffic by replacing the file Caddy reads the live release's address from (no reload), checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -5741,7 +5763,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`. Docker Processes are not supported yet."
+                    "description": "TCP port mappings for a Docker Process, in [ip:]host:container[/tcp] form."
                   },
                   "volumes": {
                     "type": "array",
@@ -5847,6 +5869,9 @@
                       }
                     },
                     "description": "Health check command (first argument must be an absolute path or bare program name) and optional timeout (1 to 120 seconds). Runs inside the container on `docker` updates, and on the node or inside the Instance container when a `systemd` Process's linked Tool updates."
+                  },
+                  "egress": {
+                    "$ref": "#/components/schemas/ProcessEgress"
                   }
                 },
                 "additionalProperties": false
@@ -6374,6 +6399,9 @@
                       "$ref": "#/components/schemas/ProjectProcessVolume"
                     },
                     "description": "Volume mounts for `docker`: a bind mount from an absolute host path, or a named volume (a letter or digit, then up to 127 letters, digits, `_`, `.` or `-`). Paths have no spaces, no empty, `.` or `..` segment and no trailing `/`, and a target is not `/`. Each target appears once."
+                  },
+                  "egress": {
+                    "$ref": "#/components/schemas/ProcessEgress"
                   }
                 }
               }
@@ -18302,7 +18330,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts an `instance_analytics.enable` Operation that publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. Create the site for the Instance domain in the Plausible UI. The stored Stats API key is used for stats reads.",
+        "description": "Starts an `instance_analytics.enable` Operation that publishes `analytics.<tracked domain>`. Without `domain`, Orbit tracks the one active public custom proxy Route on ingress whose HTTPS upstream is the Instance's domain or another of its active Routes, and publishes the tracking host as a public Route on that ingress node. With no such Route, Orbit tracks the Instance's own Route with the same publication. With several, the request is refused until `domain` names one. An existing binding keeps its domain. The tracking host serves only `/js/*` and `/api/event`. Create the site for the tracked domain in the Plausible UI. The stored Stats API key is used for stats reads.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -18311,9 +18339,31 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "description": "The domain to track: the Instance's own Route domain, or an active public custom proxy Route in front of it. Required when several public Routes serve the Instance."
+                  }
+                },
+                "example": {
+                  "domain": "nckrtl.com"
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
-            "description": "The Operation was started. After it succeeds, operation:show returns `result.dns` with the CNAME from the tracking host to the Instance domain and `result.snippet` with the script tag.",
+            "description": "The Operation was started. After it succeeds, operation:show returns `result.dns` with the CNAME from the tracking host to the tracked domain and `result.snippet` with the script tag.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18329,7 +18379,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is disabled (`extension.disabled`), the Instance or stack is unavailable for tracking, the host is already used, or there is a conflicting Operation or Idempotency-Key.",
+            "description": "The extension is disabled (`extension.disabled`), the Instance or stack is unavailable for tracking, `domain` is not a tracking source of the Instance (`analytics.source_unavailable`), several public Routes serve the Instance and no `domain` was named (`analytics.source_ambiguous`), the binding tracks another domain (`analytics.domain_changed`), the host is already used, or there is a conflicting Operation or Idempotency-Key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18337,6 +18387,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -18441,7 +18494,7 @@
                         },
                         "site_domain": {
                           "type": "string",
-                          "description": "The Instance's domain registered in Plausible."
+                          "description": "The tracked domain registered in Plausible."
                         },
                         "live_visitors": {
                           "type": "integer",
@@ -18461,6 +18514,7 @@
                             "type": "object",
                             "required": [
                               "path",
+                              "page_key",
                               "visitors",
                               "pageviews"
                             ],
@@ -18468,6 +18522,11 @@
                               "path": {
                                 "type": "string",
                                 "maxLength": 500
+                              },
+                              "page_key": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{24}$",
+                                "description": "Path digest for matching this site's page in Orbit Metrics. Excludes the query and fragment."
                               },
                               "visitors": {
                                 "type": "integer",
@@ -19612,7 +19671,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -21261,6 +21320,54 @@
           },
           "409": {
             "description": "Conflict (`route.edge_cache_disabled`, `route.target_conflict`, `route.executor_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/promote": {
+      "post": {
+        "operationId": "instance-promote",
+        "summary": "Make a staged nested default the Project's default, or roll back",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Makes the Project's staged default (`instance:create` with `stage: \"default\"`) its default, or brings back the default the last promotion replaced. One transaction of Gateway records: the current default is renamed `default-<id>` and kept, with its seed and copies, as the previous default; the Instance is renamed `default`. No node action and no Operation. Automatic deployment does not move with the name: enable it on the new default with `instance:auto-deploy:enable`; the replaced default keeps its setting but is not deployed while it is not the default.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The promoted Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Not a staged or replaced default (`instance.promote_unsupported`), no seed yet (`instance.default_seed_in_flight`), not on the Project's default branch (`instance.promote_branch_mismatch`), another Instance already has the name `default-<id>` the replaced default takes (`instance.promote_name_conflict`), or it or the current default is busy, a deploy queued behind copies included (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23070,6 +23177,17 @@
               "null"
             ],
             "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end, or null when the Project has none."
+          },
+          "nested_fleet": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NestedFleet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Project's nested fleet, or null."
           }
         }
       },
@@ -24078,6 +24196,18 @@
               }
             ],
             "description": "Conn Server environment details for a development Instance, or null."
+          },
+          "nested": {
+            "type": "boolean",
+            "description": "Whether the Instance runs a nested fleet (shown by `instance:show`)."
+          },
+          "staged_default": {
+            "type": "boolean",
+            "description": "Whether the Instance is the Project's staged default, which `instance:promote` makes the default."
+          },
+          "previous_default": {
+            "type": "boolean",
+            "description": "Whether the Instance is the default the Project's last promotion replaced, which `instance:promote` brings back."
           }
         }
       },
@@ -25662,6 +25792,25 @@
               "null"
             ],
             "description": "Last reported installed version. For the agent Tool, this is the runtime folder version."
+          },
+          "available_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Newer upstream version reported by the node's Tool Manager when an update is available, or null when up to date or not yet checked."
+          },
+          "needs_quit": {
+            "type": "boolean",
+            "description": "True when updating this Tool requires closing a running macOS desktop app."
+          },
+          "updates_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the node last checked upstream update availability for this Tool, or null."
           },
           "failed_operation": {
             "type": [
@@ -27392,6 +27541,21 @@
               "__cf_bm"
             ],
             "description": "Non-auth cookie names or trailing-`*` prefixes Varnish ignores before deciding whether a request is cookieless (`hash`) or carries app cookies (`pass`, leaving `Cookie` untouched). Pass `[]` to bypass on every cookie, or `null` to restore Orbit's conservative defaults."
+          },
+          "nested_fleet": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the node hosts nested-fleet Instances. The next `node:converge` makes its separate nested project `<prefix>-nested`. Turning it off while `app-dev` is active is refused (`409 node.role_active`)."
+          },
+          "nested_fleet_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9-]+/[A-Za-z][A-Za-z0-9-]*$",
+            "description": "The matched pair a nested default is staged from, `<project>/<instance>` in the node's Incus (not the `default` project), such as `orbit-instances-nested/orbit-base`. Only read."
           }
         }
       },
@@ -27768,7 +27932,8 @@
           "instance_id",
           "subtasks",
           "todo_readiness",
-          "ready_at"
+          "ready_at",
+          "start_waiting"
         ],
         "properties": {
           "id": {
@@ -27855,6 +28020,16 @@
             ],
             "minimum": 1,
             "description": "The provisioned task Instance ID, or null until ready and after teardown."
+          },
+          "start_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskStartWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "status": {
             "type": "string",
@@ -28011,7 +28186,9 @@
               "approval",
               "missing_receipt",
               "turn_failed",
-              "check_failed"
+              "check_failed",
+              "publish_failed",
+              "start_failed"
             ]
           },
           "message": {
@@ -28177,6 +28354,121 @@
             "additionalProperties": false
           }
         ]
+      },
+      "NestedFleet": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "api",
+          "nodes"
+        ],
+        "description": "A Project's inner Orbit fleet. Only a staged default and the copies of a nested default run it; the Project's plain Instances stay plain. It names no command.",
+        "properties": {
+          "api": {
+            "type": "string",
+            "pattern": "^http://[0-9.]+:[1-9][0-9]*$",
+            "description": "The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.",
+            "example": "http://10.232.2.11:8080"
+          },
+          "gateway": {
+            "type": "string",
+            "default": "gateway",
+            "description": "The inner Gateway's guest."
+          },
+          "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 15,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "The inner app nodes, each a guest the inner Gateway manages as a node of that name.",
+            "example": [
+              "app-dev",
+              "app-prod"
+            ]
+          },
+          "inner_size": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "30GiB",
+            "description": "The inner volume's size where the pool needs one (ZFS)."
+          },
+          "memory": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "12GiB"
+          },
+          "swap": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "12GiB"
+          }
+        }
+      },
+      "ProcessEgress": {
+        "description": "Outbound grants for an ordinary Docker Process. An explicit list replaces all grants. An empty list permits inbound replies and local application traffic.",
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "destination",
+            "protocol",
+            "port"
+          ],
+          "properties": {
+            "destination": {
+              "oneOf": [
+                {
+                  "const": "public"
+                },
+                {
+                  "type": "string",
+                  "format": "ipv4"
+                }
+              ]
+            },
+            "protocol": {
+              "type": "string",
+              "enum": [
+                "tcp",
+                "udp"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        }
+      },
+      "TaskStartWaiting": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "since"
+        ],
+        "description": "A requested start that waits for the Project's default to finish creating or refreshing its seed, or to catch up with its branch. The Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "instance.default_seed_in_flight"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

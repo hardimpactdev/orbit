@@ -205,6 +205,20 @@ fn database_names(params: &Value) -> usize {
 /// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`]. A database create, register, test
 /// clean or destroy grows with the databases and logins it touches.
 pub fn order_timeout(kind: &str, params: &Value) -> Duration {
+    // A nested Instance's create or deploy also runs its fleet phase and stops and starts its inner guests around the
+    // paired seed: the Gateway waits for that too, so a copy's hold on the default's seed lasts as long as the agent
+    // may still be working.
+    let nested = matches!(kind, action::INSTANCE_CREATE | action::INSTANCE_DEPLOY)
+        && params.get("nested").is_some_and(|n| !n.is_null());
+    let extra = if nested {
+        Duration::from_secs(orbit_proto::nested_fleet::ORDER_EXTRA_SECONDS)
+    } else {
+        Duration::ZERO
+    };
+    plain_order_timeout(kind, params) + extra
+}
+
+fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
     match kind {
         action::INSTANCE_CREATE
             if params
@@ -214,7 +228,10 @@ pub fn order_timeout(kind: &str, params: &Value) -> Duration {
             STEPS_ACTION_TIMEOUT + TRANSFER_ACTION_TIMEOUT
         }
         action::PROCESS_CREATE
-            if params.get("runtime").and_then(Value::as_str) == Some("docker") =>
+            if matches!(
+                params.get("runtime").and_then(Value::as_str),
+                Some("docker" | orbit_proto::docker::CONFINED_RUNTIME)
+            ) =>
         {
             DOCKER_PROCESS_ACTION_TIMEOUT
         }
@@ -394,6 +411,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     use crate::locks::{Key, ResourceKind};
 
     let mut keys = kinds::instances::held_instances(kind, input);
+    keys.extend(kinds::instances::seed_instance(kind, input).map(kinds::instances::seed_key));
     keys.extend(kinds::routes::held_route(kind, input));
     if kind::PROCESS.contains(&kind) || kind == kinds::NODE_SERVICE_ATTACH {
         keys.extend(input["process"].as_i64().map(kinds::process_key));
@@ -725,6 +743,12 @@ pub async fn resume(
             .hold(op.id, &op.kind, &held_keys(&op.kind, &op.input));
     }
     for mut op in running {
+        // A default's manual deploy queued behind copies stays queued: the copies resumed above hold the seed again,
+        // and the default's automatic deployment worker claims it once the last one ends.
+        if kinds::instances::waits_for_seed(&op) {
+            tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation stays queued behind copies");
+            continue;
+        }
         let job = if DURABLE.contains(&op.kind.as_str()) {
             resumable(state, &op)
         } else {
@@ -930,6 +954,54 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    /// A nested create or deploy waits for the fleet phase on top of the plain budget, with a margin; plain orders and
+    /// other kinds are unchanged.
+    #[test]
+    fn a_nested_order_waits_for_the_fleet_phase() {
+        let nested = json!({"nested": {"api": "http://10.0.0.1:8080", "nodes": ["n"]}});
+        let plain = json!({"nested": null});
+        for kind in [action::INSTANCE_CREATE, action::INSTANCE_DEPLOY] {
+            assert_eq!(order_timeout(kind, &plain), STEPS_ACTION_TIMEOUT);
+            let waits = order_timeout(kind, &nested);
+            assert!(
+                waits
+                    >= STEPS_ACTION_TIMEOUT
+                        + Duration::from_secs(orbit_proto::nested_fleet::PHASE_SECONDS + 600),
+                "{kind}: {waits:?}"
+            );
+        }
+        assert_eq!(
+            order_timeout(action::INSTANCE_DESTROY, &nested),
+            STEPS_ACTION_TIMEOUT
+        );
+    }
+
+    /// A copy's `instance.create` holds its own Instance and its default's seed, also when it resumes from its input;
+    /// the default itself stays free, and a default's own create holds no seed.
+    #[test]
+    fn a_copy_create_holds_its_defaults_seed_but_not_the_default() {
+        let create = kinds::instances::CREATE;
+        assert_eq!(
+            held_keys(create, &json!({"instance_id": 9, "seed_instance_id": 4})),
+            [
+                kinds::instances::instance_key(9),
+                kinds::instances::seed_key(4)
+            ]
+        );
+        assert_eq!(
+            held_keys(create, &json!({"instance_id": 4})),
+            [kinds::instances::instance_key(4)]
+        );
+        assert!(
+            held_keys(
+                kinds::instances::DEPLOY,
+                &json!({"instance_id": 4, "seed_instance_id": 4})
+            )
+            .iter()
+            .all(|k| k.0 != crate::locks::ResourceKind::Seed)
+        );
     }
 
     /// The agent's worst case for a database action touching `names` databases and logins: the sum

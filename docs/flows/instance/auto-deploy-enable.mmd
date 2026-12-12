@@ -32,6 +32,8 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409
   else allowed
     G->>D: Record enabled and resumed_after<br/>newest deployment row ID
+    %%> What it does:
+    %%> - for a development default, once the change commits, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
     D-->>G: Updated Instance
     G-->>C: 200 Instance<br/>data (optional warning if no merge_check)
     %%> Result:
@@ -42,7 +44,8 @@ sequenceDiagram
       %%> What it does:
       %%> - reads deployment history after `resumed_after`: manual deploy or rollback pauses until re-enabled; rollbacks permanently block the rolled-away commit; early failures back off 10 then 20 min and the 3rd blocks; step/later failures block at once; `deployment.node_capacity` waits 10 min and never counts
       %%> - reads the deployment branch head from GitHub's API and, when `merge_check` is set, walks first-parent commits to find the newest passing, unblocked commit descending from `live` (`missing` counts as `pending`)
-      %%> - re-checks under the Instance transaction before admission (`deployment.paused`, `deployment.commit_blocked`, `operation.target_busy`)
+      %%> - re-checks under the Instance transaction before admission (`deployment.paused`, `deployment.commit_blocked`, `operation.target_busy`); a development default is also busy while copies are being created from its seed, and the last copy's end wakes the tick
+      %%> - for a development default: while the last tick `started` or is `deploying`, or is `busy` on a commit other than the seed's, new copies refuse `409 instance.default_seed_in_flight` (`details.reason: catching_up`), so back-to-back merges deploy before the next copy starts; the tick after each deploy reads the branch again; a `backing_off` tick follows a failed deploy, whose `refresh_failed` holds copies until a deploy succeeds
       alt newer eligible commit
         G->>A: Start instance.deploy (origin: automatic)<br/>orbit.agent.{node}.orders
         A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
@@ -55,6 +58,8 @@ sequenceDiagram
         end
       else up to date, paused, gated, busy, or backing off
         G->>D: Store latest tick state<br/>auto_deploy.last
+        %%> What it does:
+        %%> - for a development default whose public tick result changed (for example `deploying` to `up_to_date` or `gate_pending`), once it commits, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
       end
     end
   end

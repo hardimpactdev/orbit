@@ -514,6 +514,11 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
         let Some(source_name) = body["source"]["name"].as_str().filter(|s| !s.is_empty()) else {
             return FakeReply::sync(400, json!({"error": "missing source name"}), None);
         };
+        // A copy from another project names it; its snapshot is stored under that project's query.
+        let source_query = body["source"]["project"]
+            .as_str()
+            .map_or_else(|| query.clone(), |project| format!("?project={project}"));
+        let query = source_query.as_str();
         let source_key = if let Some((vol, snap)) = source_name.split_once('/') {
             format!(
                 "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}{query}",

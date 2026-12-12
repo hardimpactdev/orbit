@@ -18,9 +18,10 @@ pub(crate) struct Guests(pub Settings);
 
 impl Instances for Guests {
     async fn session(&self, id: u64, access: Access) -> Result<Session, String> {
-        let project = instance::project(&self.0);
+        let s = self.0.clone();
         let name = instance::container_name(id);
         tokio::task::spawn_blocking(move || {
+            let project = instance::project_of(&s, id)?;
             instance::conn::relay_session(&project, &name, id, access)
         })
         .await
@@ -28,15 +29,18 @@ impl Instances for Guests {
     }
 
     async fn receipt(&self, id: u64, run_id: &str) -> ReceiptFile {
-        let project = instance::project(&self.0);
+        let s = self.0.clone();
         let name = instance::container_name(id);
         let path = format!(
             "{}/.git/orbit/receipts/{run_id}.json",
             roles::instances::WORKSPACE
         );
-        tokio::task::spawn_blocking(move || read_receipt(&Local::default(), &project, &name, &path))
-            .await
-            .unwrap_or(ReceiptFile::Unreadable)
+        tokio::task::spawn_blocking(move || match instance::project_of(&s, id) {
+            Ok(project) => read_receipt(&Local::default(), &project, &name, &path),
+            Err(_) => ReceiptFile::Unreadable,
+        })
+        .await
+        .unwrap_or(ReceiptFile::Unreadable)
     }
 }
 

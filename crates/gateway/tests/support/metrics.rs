@@ -289,13 +289,9 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
         runs[0].params["startup"]["command"][2],
         "--storage.tsdb.retention.time=7d"
     );
-    assert_eq!(
-        runs[1].params["startup"]["files"]
-            .as_object()
-            .unwrap()
-            .len(),
-        4
-    );
+    let files = runs[1].params["startup"]["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5);
+    assert!(files.contains_key("/etc/grafana/provisioning/dashboards/orbit-sites.json"));
     assert_eq!(runs[2].params["sites"][0]["domain"], "metrics.orbit");
     assert_eq!(
         runs[2].params["sites"][0]["upstream"],

@@ -1,10 +1,10 @@
-use axum::{Json, extract::Path, response::Response};
+use axum::{Json, body::Bytes, extract::Path, response::Response};
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
     Host, HostResult, InstanceFacts, OperationOutput, Refusal, RestrictedProxy, RouteCreate,
     RouteFacts, RoutePublication, RouteTarget,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     SLUG, STACK_LOCK, stack,
@@ -115,7 +115,99 @@ pub(super) async fn show(
     Ok(Json(ResponseBody { data: status }))
 }
 
-pub(super) async fn enable(host: Inject<dyn Host>, Path(id): Path<i64>) -> HostResult<Response> {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Enable {
+    domain: Option<String>,
+}
+
+impl Enable {
+    fn parse(body: &[u8]) -> HostResult<Self> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        let mut input: Self = serde_json::from_slice(body).map_err(|_| {
+            Refusal::new(
+                422,
+                "validation.failed",
+                "Send no body, or a JSON object with an optional domain.",
+            )
+        })?;
+        if let Some(domain) = &mut input.domain {
+            *domain = domain.trim().to_ascii_lowercase();
+            if domain.is_empty() || domain.len() > 253 {
+                return Err(Refusal::new(
+                    422,
+                    "validation.failed",
+                    "Provide domain as a Route hostname.",
+                ));
+            }
+        }
+        Ok(input)
+    }
+}
+
+/// Picks the Route whose visitors are tracked: a public custom proxy Route on ingress in front of the
+/// Instance, or the Instance's own Route. A named domain, then a stored binding, selects explicitly.
+async fn source(
+    host: &dyn Host,
+    instance: &InstanceFacts,
+    selected: Option<&str>,
+) -> HostResult<RouteFacts> {
+    let domain_required = || {
+        Refusal::conflict(
+            "analytics.domain_required",
+            "Tracking requires an active production Instance Route.",
+        )
+    };
+    if instance.status != "active" {
+        return Err(domain_required());
+    }
+    let direct = match &instance.domain {
+        Some(domain) => host
+            .route(domain)
+            .await?
+            .filter(|route| route.instance_id == Some(instance.id) && route.status == "active"),
+        None => None,
+    };
+    let mut fronts = host.instance_public_proxies(instance.id).await?;
+    if let Some(selected) = selected {
+        return direct
+            .into_iter()
+            .chain(fronts)
+            .find(|route| route.domain == selected)
+            .ok_or_else(|| {
+                Refusal::conflict(
+                    "analytics.source_unavailable",
+                    format!(
+                        "{selected} is neither the Instance Route nor an active public Route in front of it."
+                    ),
+                )
+            });
+    }
+    match fronts.len() {
+        0 => direct.ok_or_else(domain_required),
+        1 => Ok(fronts.remove(0)),
+        _ => Err(Refusal::conflict(
+            "analytics.source_ambiguous",
+            format!(
+                "Several public Routes serve this Instance ({}). Name the tracked domain.",
+                fronts
+                    .iter()
+                    .map(|route| route.domain.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+pub(super) async fn enable(
+    host: Inject<dyn Host>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> HostResult<Response> {
+    let input = Enable::parse(&body)?;
     let lock = host.try_lock(SLUG, STACK_LOCK)?;
     let instance_lock = host.try_lock(SLUG, &instance_lock_key(id))?;
     let instance = instance(&*host, id).await?;
@@ -125,37 +217,27 @@ pub(super) async fn enable(host: Inject<dyn Host>, Path(id): Path<i64>) -> HostR
             "Only production Instances can enable tracking.",
         ));
     }
-    let domain_required = || {
-        Refusal::conflict(
-            "analytics.domain_required",
-            "Tracking requires an active production Instance Route.",
-        )
-    };
-    let domain = instance
+    let db = host.database()?;
+    let binding = store::tracking(&db, id).await?;
+    if let (Some(tracking), Some(requested)) = (&binding, &input.domain)
+        && &tracking.domain != requested
+    {
+        return Err(Refusal::conflict(
+            "analytics.domain_changed",
+            "Disable tracking before selecting a different Instance domain.",
+        ));
+    }
+    let selected = input
         .domain
-        .filter(|_| instance.status == "active")
-        .ok_or_else(domain_required)?;
-    let source = host
-        .route(&domain)
-        .await?
-        .filter(|route| route.instance_id == Some(id) && route.status == "active")
-        .ok_or_else(domain_required)?;
+        .as_deref()
+        .or(binding.as_ref().map(|tracking| tracking.domain.as_str()));
+    let source = source(&*host, &instance, selected).await?;
+    let domain = source.domain.clone();
     let tracking_host = format!("analytics.{domain}");
     if tracking_host.len() > 253 || tracking_host.starts_with("analytics.*.") {
         return Err(Refusal::conflict(
             "analytics.domain_invalid",
             "The Instance domain must allow a tracking hostname prefixed with analytics.",
-        ));
-    }
-    let db = host.database()?;
-    let binding = store::tracking(&db, id).await?;
-    if binding
-        .as_ref()
-        .is_some_and(|tracking| tracking.domain != domain)
-    {
-        return Err(Refusal::conflict(
-            "analytics.domain_changed",
-            "Disable tracking before selecting a different Instance domain.",
         ));
     }
     let current = host.route(&tracking_host).await?;

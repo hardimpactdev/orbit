@@ -769,6 +769,20 @@ fn proxy(
             "X-Orbit-Forwarded-Proto".into(),
         ],
     };
+    // Carry Varnish's marker from the loopback origin listener to a sleeping release only.
+    let waking = site
+        .release
+        .is_some_and(|id| state.sleeping.contains_key(&id));
+    let to_origin = site.edge_cache.is_some() && dial.production_host().is_some();
+    let to_waker = waking && site.publication == Publication::Private;
+    if (site.release.is_some() || site.edge_cache.is_some() || dial.production_host().is_some())
+        && !to_origin
+        && !to_waker
+    {
+        request
+            .delete
+            .push(orbit_proto::ingress::EDGE_REFRESH_HEADER.into());
+    }
     if let Some(name) = server_name.or_else(|| dial.production_host()) {
         if restricted.is_none()
             && let Some(member) = cluster_upstream(state, name)

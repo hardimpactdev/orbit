@@ -1,0 +1,323 @@
+//! macOS policy-down / reality-up coordinator: local policy cache (`managed-cache.json`),
+//! single observed snapshot (tools, available updates, processes), single local mutation mutex
+//! serializing `Orbit.app` actions with Gateway orders, and instant push notifications to local
+//! IPC subscribers.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use orbit_proto::managed;
+use orbit_proto::state::ToolUpdateState;
+use serde::Serialize;
+use tokio::sync::{Mutex as AsyncMutex, watch};
+
+use super::{config, host, ipc};
+
+/// How often the macOS agent runs upstream outdated checks in the background.
+pub const OUTDATED_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+const MANAGED_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ObservedSnapshot {
+    pub tools: Vec<host::ToolItem>,
+    pub processes: Vec<host::ProcessItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updates_checked_at: Option<DateTime<Utc>>,
+}
+
+/// Observed upstream update availability per manager (`manager -> package -> ToolUpdateState`).
+pub type ToolUpdatesMap = BTreeMap<String, BTreeMap<String, ToolUpdateState>>;
+
+#[derive(Debug, Clone, Default)]
+struct CachedUpdates {
+    tool_updates: ToolUpdatesMap,
+    checked_at: Option<DateTime<Utc>>,
+}
+
+/// Shared state connecting the macOS observer, NATS policy watcher, Gateway order consumer, and
+/// local `Orbit.app` IPC push stream.
+pub struct MacSync {
+    state_dir: String,
+    managed: RwLock<managed::Inventory>,
+    /// Unfiltered latest scanned items so policy updates (adopt/remove) can re-filter immediately.
+    raw_tools: RwLock<Vec<host::ToolItem>>,
+    raw_processes: RwLock<Vec<host::ProcessItem>>,
+    cached_updates: RwLock<CachedUpdates>,
+    observed: RwLock<ObservedSnapshot>,
+    mutation_lock: Arc<AsyncMutex<()>>,
+    snapshot_tx: watch::Sender<u64>,
+}
+
+impl MacSync {
+    /// Initializes from the persisted local policy cache so `Orbit.app` stays functional offline.
+    pub fn new(state_dir: impl Into<String>) -> Self {
+        let state_dir = state_dir.into();
+        let managed = config::load_managed_cache(&state_dir);
+        let (snapshot_tx, _) = watch::channel(0u64);
+        Self {
+            state_dir,
+            managed: RwLock::new(managed),
+            raw_tools: RwLock::new(Vec::new()),
+            raw_processes: RwLock::new(Vec::new()),
+            cached_updates: RwLock::new(CachedUpdates::default()),
+            observed: RwLock::new(ObservedSnapshot::default()),
+            mutation_lock: Arc::new(AsyncMutex::new(())),
+            snapshot_tx,
+        }
+    }
+
+    /// The single local mutex serializing `Orbit.app` mutations with incoming Gateway orders.
+    pub fn mutation_lock(&self) -> Arc<AsyncMutex<()>> {
+        Arc::clone(&self.mutation_lock)
+    }
+
+    /// Subscribes to monotonic snapshot revision updates for push-based local IPC streams.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.snapshot_tx.subscribe()
+    }
+
+    /// Signals every subscribed `Orbit.app` IPC client to emit a fresh snapshot immediately.
+    pub fn notify_ui(&self) {
+        self.snapshot_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub fn managed_inventory(&self) -> managed::Inventory {
+        self.managed.read().expect("managed inventory lock").clone()
+    }
+
+    pub fn snapshot(&self) -> ObservedSnapshot {
+        self.observed
+            .read()
+            .expect("observed snapshot lock")
+            .clone()
+    }
+
+    /// Returns the cached upstream update map and timestamp for 30 s `NodeState` heartbeats.
+    pub fn cached_updates(&self) -> (ToolUpdatesMap, Option<DateTime<Utc>>) {
+        let guard = self.cached_updates.read().expect("cached updates lock");
+        (guard.tool_updates.clone(), guard.checked_at)
+    }
+
+    /// Replaces the active managed policy inventory, persists `managed-cache.json`, re-filters the
+    /// current observed snapshot so removed items drop immediately, and pushes to `Orbit.app`.
+    pub fn set_managed(&self, inventory: managed::Inventory) {
+        if let Err(err) = config::save_managed_cache(&self.state_dir, &inventory) {
+            tracing::warn!(%err, "failed to persist managed policy cache");
+        }
+        *self.managed.write().expect("managed inventory lock") = inventory;
+        self.rebuild_filtered_snapshot();
+    }
+
+    /// Fetches the node's authoritative managed policy inventory from the Gateway over NATS.
+    pub async fn sync_policy_from_gateway(
+        &self,
+        handle: &ipc::NatsHandle,
+    ) -> Result<managed::Inventory, String> {
+        let subj = managed::subject(&handle.prefix, &handle.node);
+        let reply = tokio::time::timeout(
+            MANAGED_FETCH_TIMEOUT,
+            handle.client.request(subj, Vec::new().into()),
+        )
+        .await
+        .map_err(|_| "timed out querying Gateway for adopted tools".to_owned())?
+        .map_err(|err| format!("failed to query Gateway for adopted tools: {err}"))?;
+        let inv: managed::Inventory = serde_json::from_slice(&reply.payload)
+            .map_err(|err| format!("invalid managed inventory from Gateway: {err}"))?;
+        self.set_managed(inv.clone());
+        Ok(inv)
+    }
+
+    /// Scans the host and refreshes the shared observed snapshot, merging any succeeded upstream
+    /// update checks into `cached_updates` and pushing the new snapshot to `Orbit.app`.
+    pub fn refresh_observed_blocking(
+        &self,
+        primary_user: Option<&str>,
+        mode: host::ScanMode,
+    ) -> Result<ObservedSnapshot, String> {
+        let scan = host::scan_all_tools(primary_user, mode)?;
+        let processes = host::scan_processes(primary_user).unwrap_or_default();
+        Ok(self.apply_scan(scan, processes, mode, Utc::now()))
+    }
+
+    /// Applies an observed tool and process scan to the shared cache and notifies IPC subscribers.
+    pub fn apply_scan(
+        &self,
+        mut scan: host::FullToolScan,
+        processes: Vec<host::ProcessItem>,
+        mode: host::ScanMode,
+        now: DateTime<Utc>,
+    ) -> ObservedSnapshot {
+        let checked_at = {
+            let mut cache = self.cached_updates.write().expect("cached updates lock");
+            if mode == host::ScanMode::WithOutdated && !scan.tool_updates.is_empty() {
+                for (mgr, updates) in scan.tool_updates {
+                    cache.tool_updates.insert(mgr, updates);
+                }
+                cache.checked_at = Some(now);
+            }
+            host::apply_cached_updates(&mut scan.items, &cache.tool_updates);
+            cache.checked_at
+        };
+        *self.raw_tools.write().expect("raw tools lock") = scan.items;
+        *self.raw_processes.write().expect("raw processes lock") = processes;
+        self.rebuild_filtered_snapshot_with_checked_at(checked_at)
+    }
+
+    fn rebuild_filtered_snapshot(&self) -> ObservedSnapshot {
+        let checked_at = self
+            .cached_updates
+            .read()
+            .expect("cached updates lock")
+            .checked_at;
+        self.rebuild_filtered_snapshot_with_checked_at(checked_at)
+    }
+
+    fn rebuild_filtered_snapshot_with_checked_at(
+        &self,
+        updates_checked_at: Option<DateTime<Utc>>,
+    ) -> ObservedSnapshot {
+        let managed = self.managed_inventory();
+        let raw_tools = self.raw_tools.read().expect("raw tools lock").clone();
+        let raw_processes = self
+            .raw_processes
+            .read()
+            .expect("raw processes lock")
+            .clone();
+        let tools = if managed.tools.is_empty() {
+            Vec::new()
+        } else {
+            host::filter_managed_tools(raw_tools, &managed.tools)
+        };
+        let processes = if managed.processes.is_empty() {
+            Vec::new()
+        } else {
+            host::filter_managed_processes(raw_processes, &managed.processes)
+        };
+        let snapshot = ObservedSnapshot {
+            tools,
+            processes,
+            updates_checked_at,
+        };
+        *self.observed.write().expect("observed snapshot lock") = snapshot.clone();
+        self.notify_ui();
+        snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, kind: &str, current: &str) -> host::ToolItem {
+        host::ToolItem {
+            name: name.into(),
+            kind: kind.into(),
+            package: None,
+            current: current.into(),
+            latest: current.into(),
+            outdated: false,
+            needs_quit: false,
+        }
+    }
+
+    #[test]
+    fn policy_cache_persists_to_disk_and_drops_removed_items_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_string_lossy().into_owned();
+        let sync = MacSync::new(&state_dir);
+        let mut rx = sync.subscribe();
+
+        sync.set_managed(managed::Inventory {
+            tools: vec![
+                managed::Tool {
+                    id: 1,
+                    manager: "brew".into(),
+                    package: "ripgrep".into(),
+                    display_name: None,
+                    pinned: false,
+                },
+                managed::Tool {
+                    id: 2,
+                    manager: "brew-cask".into(),
+                    package: "ghostty".into(),
+                    display_name: None,
+                    pinned: true,
+                },
+            ],
+            processes: vec![],
+        });
+        assert!(rx.has_changed().unwrap());
+        let _ = *rx.borrow_and_update();
+
+        // Reloading into a fresh offline MacSync restores the cached policy from disk.
+        let offline = MacSync::new(&state_dir);
+        assert_eq!(offline.managed_inventory().tools.len(), 2);
+        assert!(offline.managed_inventory().tools[1].pinned);
+
+        // Apply an outdated scan, then remove `ghostty` from policy: it drops immediately.
+        let now = Utc::now();
+        let scan = host::FullToolScan {
+            items: vec![
+                tool("ripgrep", "formula", "14.1.0"),
+                tool("ghostty", "cask", "1.3.0"),
+            ],
+            observed_managers: vec!["brew".into(), "brew-cask".into()],
+            tool_updates: BTreeMap::from([
+                ("brew".into(), BTreeMap::new()),
+                (
+                    "brew-cask".into(),
+                    BTreeMap::from([(
+                        "ghostty".into(),
+                        ToolUpdateState {
+                            available_version: Some("1.4.0".into()),
+                            needs_quit: true,
+                        },
+                    )]),
+                ),
+            ]),
+        };
+        let snap = sync.apply_scan(scan, vec![], host::ScanMode::WithOutdated, now);
+        assert_eq!(snap.tools.len(), 2);
+        assert!(
+            snap.tools
+                .iter()
+                .any(|t| t.name == "ghostty" && t.outdated && t.needs_quit)
+        );
+
+        // A subsequent LocalOnly scan keeps the cached outdated flag for ghostty.
+        let local = host::FullToolScan {
+            items: vec![
+                tool("ripgrep", "formula", "14.1.0"),
+                tool("ghostty", "cask", "1.3.0"),
+            ],
+            observed_managers: vec!["brew".into(), "brew-cask".into()],
+            tool_updates: BTreeMap::new(),
+        };
+        let snap = sync.apply_scan(local, vec![], host::ScanMode::LocalOnly, now);
+        assert!(
+            snap.tools
+                .iter()
+                .any(|t| t.name == "ghostty" && t.outdated && t.latest == "1.4.0")
+        );
+
+        // Removing ghostty on Gateway drops it immediately from the pushed snapshot.
+        sync.set_managed(managed::Inventory {
+            tools: vec![managed::Tool {
+                id: 1,
+                manager: "brew".into(),
+                package: "ripgrep".into(),
+                display_name: None,
+                pinned: false,
+            }],
+            processes: vec![],
+        });
+        let snap = sync.snapshot();
+        assert_eq!(snap.tools.len(), 1);
+        assert_eq!(snap.tools[0].name, "ripgrep");
+        assert!(rx.has_changed().unwrap());
+    }
+}

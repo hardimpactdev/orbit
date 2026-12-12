@@ -860,3 +860,55 @@ async fn update_checks_development_instances(app: Application) {
         "{res}"
     );
 }
+
+/// `nested_fleet` is set, shown, changed and cleared beside plain Instances, which stay plain; it is validated member by
+/// member; clearing it is refused while a nested Instance needs it.
+#[laravel::test(app = crate::app::testing)]
+async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Application) {
+    let s = state(&app).await;
+    create(&s, laravel("orbit")).await;
+    let plain = held("orbit", "default", None, false, false).await;
+    let (status, body) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["nested_fleet"], Value::Null);
+
+    let fleet = json!({
+        "api": "http://10.232.2.11:8080",
+        "nodes": ["app-dev", "app-prod"],
+        "inner_size": "64GiB",
+        "memory": "32GiB",
+    });
+    let (status, body) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["nested_fleet"]["nodes"], fleet["nodes"]);
+    assert_eq!(body["data"]["nested_fleet"]["gateway"], "gateway");
+    assert_eq!(
+        db::nested_fleets::instance(plain).await.unwrap(),
+        None,
+        "the plain default stays plain"
+    );
+
+    for bad in [
+        json!({"api": "http://10.232.2.11:8080", "nodes": []}),
+        json!({"api": "http://10.232.2.11:8080", "nodes": ["a"], "checks": []}),
+        json!({"api": "http://example.com:8080", "nodes": ["a"]}),
+        json!(["gateway"]),
+    ] {
+        let (status, body) = patch(&s, "orbit", json!({"nested_fleet": bad})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
+
+    let nested = held("orbit", "orbit-default", None, false, false).await;
+    db::nested_fleets::mark(nested, true).await.unwrap();
+    let (status, body) = patch(&s, "orbit", json!({"nested_fleet": null})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "project.nested_fleet_in_use");
+    let changed = json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]});
+    let (status, _) = patch(&s, "orbit", json!({"nested_fleet": changed})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a change applies at the next fleet phase"
+    );
+}

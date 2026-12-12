@@ -16,7 +16,7 @@ pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
 pub use orbit_proto::instance::AgentHomeFile;
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT,
+    ExporterConverged, NODE_EXPORTER_PORT, page_key,
 };
 pub mod live;
 mod rotation;
@@ -226,6 +226,15 @@ pub trait Extension: Send + Sync + 'static {
 
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
+    /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
+    /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps
+    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Gateway waits
+    /// for the hook in a background task, so it may wait for the extension's own locks.
+    fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 

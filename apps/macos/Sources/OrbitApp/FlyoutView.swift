@@ -77,13 +77,7 @@ struct FlyoutView: View {
             }
         }
         .task {
-            state.startPolling()
-            await state.refresh()
-        }
-        .onChange(of: tab) { _, next in
-            if (next == .tools || next == .processes) && state.isOnline {
-                Task { await state.scanTools() }
-            }
+            state.startSync()
         }
     }
 

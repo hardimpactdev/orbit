@@ -162,6 +162,7 @@ pub fn host_policy_for(
     }
     HostPolicy {
         mode: PolicyMode::Enforce,
+        confined_process_ports: false,
         ssh_ports: ssh.into_iter().collect(),
         wireguard_interface,
         wireguard_ports: ports.wireguard.into_iter().map(NonZeroU16::get).collect(),
@@ -241,6 +242,7 @@ struct HostFirewall<'a, N> {
     roles: &'a roles::Settings,
     netfilter: N,
     wg_config: PathBuf,
+    process_ports_ready: fn(&roles::Settings) -> bool,
 }
 
 impl<'a> HostFirewall<'a, NodeNetfilter> {
@@ -248,6 +250,10 @@ impl<'a> HostFirewall<'a, NodeNetfilter> {
         Self {
             roles,
             netfilter: NodeNetfilter,
+            process_ports_ready: |roles| {
+                super::processes::egress::descriptor(roles).is_file()
+                    && NodeNetfilter::process_ports_ready().unwrap_or(false)
+            },
             wg_config: orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
                 .config(),
         }
@@ -352,6 +358,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             ports,
         );
         if mode == PolicyMode::Enforce {
+            policy.confined_process_ports = (self.process_ports_ready)(self.roles);
             match self.lan_databases() {
                 Ok(records) => policy
                     .lan_databases
@@ -378,7 +385,16 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         }
     }
 
+    #[cfg(test)]
     fn restore(&self, probe: impl FnOnce() -> io::Result<PolicyMode>) -> Result<bool, String> {
+        self.restore_with(probe, || Ok(false))
+    }
+
+    fn restore_with(
+        &self,
+        probe: impl FnOnce() -> io::Result<PolicyMode>,
+        install: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
         let _guard = LOCK.lock().expect("firewall lock is poisoned");
         let current = self.load()?;
         let mode = if current.is_none() {
@@ -386,7 +402,17 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
         } else {
             None
         };
-        self.apply(current, mode, None)
+        let base = HostFirewall {
+            roles: self.roles,
+            netfilter: self.netfilter,
+            wg_config: self.wg_config.clone(),
+            process_ports_ready: |_| false,
+        };
+        let changed = base.apply(current, mode, None)?;
+        if install()? {
+            return Ok(self.apply(self.load()?, mode, None)? || changed);
+        }
+        Ok(changed)
     }
 
     fn configure(
@@ -707,9 +733,33 @@ pub fn list(ctx: &Context) -> Result<Report, String> {
 
 /// Loads the persisted policy and rules before connecting to NATS.
 pub fn restore(roles: &roles::Settings) -> Result<(), String> {
-    let changed = HostFirewall::system(roles).restore(probe_mode)?;
+    let changed = HostFirewall::system(roles).restore_with(probe_mode, || {
+        if !super::processes::egress::descriptor(roles)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        super::processes::egress::install_hook(roles).map_err(|e| e.to_string())?;
+        NodeNetfilter::classify_process_ports().map_err(|e| e.to_string())?;
+        Ok(true)
+    })?;
     tracing::info!(changed, "firewall rules restored");
     Ok(())
+}
+
+/// Prepare private forwarding before accepting a confined Process. A missing or damaged
+/// classifier first withdraws mark admission, including permissions from a previous agent.
+pub(super) fn prepare_process_ports(roles: &roles::Settings) -> Result<(), String> {
+    let host = HostFirewall::system(roles);
+    if (host.process_ports_ready)(roles) {
+        return host.configure(None, || None);
+    }
+    host.restore_with(probe_mode, || {
+        NodeNetfilter::classify_process_ports().map_err(|e| e.to_string())?;
+        Ok(true)
+    })
+    .map(drop)
 }
 
 /// Persists Gateway transport configuration and projects it with the current role marks and rules.
@@ -807,6 +857,7 @@ pub(crate) mod tests {
             HostFirewall {
                 roles,
                 netfilter: self,
+                process_ports_ready: |_| false,
                 wg_config: self
                     .wg_config
                     .clone()
@@ -893,6 +944,38 @@ pub(crate) mod tests {
 
     fn failing_probe() -> io::Result<PolicyMode> {
         Err(io::Error::other("ufw status failed"))
+    }
+
+    #[test]
+    fn classifier_failure_leaves_the_host_floor_and_withdraws_stale_mark_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = settings(&dir);
+        let kernel = TestKernel::default();
+        let mut host = kernel.host(&roles);
+        host.process_ports_ready = |_| true;
+        host.restore_with(|| Ok(PolicyMode::Enforce), || Ok(true))
+            .unwrap();
+        let has = |label| {
+            kernel
+                .table
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .rules
+                .iter()
+                .any(|r| r.comment == label)
+        };
+        assert!(has("floor:process-private"));
+        host.process_ports_ready = |_| false;
+        let failure = host.restore_with(failing_probe, || {
+            assert!(has("floor:docker-private"));
+            assert!(!has("floor:process-private"));
+            Err("classifier failed".into())
+        });
+        assert!(failure.is_err());
+        host.configure(None, || None).unwrap();
+        assert!(has("floor:docker-private"));
+        assert!(!has("floor:process-private"));
     }
 
     #[test]

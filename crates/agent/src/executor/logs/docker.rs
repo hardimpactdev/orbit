@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::TryStreamExt as _;
-use orbit_docker::{Client, Logs, SOCKET};
+use orbit_docker::{Client, ContainerMeta, Logs, SOCKET};
 
 use super::laravel::Unavailable;
 use super::limits::{LineSink, MAX_LINE_BYTES, cut_continued_line, line_text};
-use crate::executor::processes::docker::{KIND, MANAGED, PROCESS_ID};
+use crate::executor::processes::docker::process_owner;
 
 /// The pause before a missing or stopped container is read again.
 pub const RETRY: Duration = Duration::from_secs(2);
@@ -179,26 +179,15 @@ pub enum Seen {
     Foreign,
 }
 
-/// The container as the Process's stream sees it.
-pub fn see(container: &str, process_id: u64) -> Result<Seen, String> {
-    match orbit_docker::reconcile::run(Duration::from_secs(10), async |client| {
-        client.inspect(container).await
-    }) {
-        Ok(Some(found)) => {
-            let label = |key: &str| found.labels.get(key).map(String::as_str);
-            let owned = label(MANAGED) == Some("true")
-                && label(KIND) == Some("process")
-                && label(PROCESS_ID) == Some(process_id.to_string().as_str());
-            Ok(if owned {
-                Seen::Owned {
-                    running: found.status == "running",
-                }
-            } else {
-                Seen::Foreign
-            })
+impl Seen {
+    fn from_inspection(found: Option<&ContainerMeta>, process_id: u64) -> Self {
+        match found {
+            None => Self::Missing,
+            Some(found) if process_owner(found) == Some(&process_id.to_string()) => Self::Owned {
+                running: found.status == "running",
+            },
+            Some(_) => Self::Foreign,
         }
-        Ok(None) => Ok(Seen::Missing),
-        Err(f) => Err(f.code.to_owned()),
     }
 }
 
@@ -209,15 +198,24 @@ pub async fn run(
     process_id: u64,
     sink: &mut LineSink,
 ) -> Result<(), Unavailable> {
-    run_with(SOCKET, &container, sink, move |name| see(name, process_id)).await
+    run_with(SOCKET, &container, process_id, sink, |name| {
+        orbit_docker::reconcile::run(Duration::from_secs(10), async |client| {
+            client.inspect(name).await
+        })
+    })
+    .await
 }
 
-/// [`run`] against `socket`, with `look` reading the container (it blocks, so it runs off the async threads).
-pub async fn run_with(
+/// [`run`] against `socket`, with a blocking Docker inspection off the async threads.
+async fn run_with(
     socket: &str,
     container: &str,
+    process_id: u64,
     sink: &mut LineSink,
-    look: impl Fn(&str) -> Result<Seen, String> + Clone + Send + 'static,
+    inspect: impl Fn(&str) -> Result<Option<ContainerMeta>, orbit_docker::Failure>
+    + Clone
+    + Send
+    + 'static,
 ) -> Result<(), Unavailable> {
     let client =
         Client::new(socket, Duration::from_secs(30)).map_err(|_| Unavailable("docker logs"))?;
@@ -229,8 +227,12 @@ pub async fn run_with(
         }
         again = true;
         let name = container.to_owned();
-        let look = look.clone();
-        let running = match tokio::task::spawn_blocking(move || look(&name)).await {
+        let inspect = inspect.clone();
+        let seen = tokio::task::spawn_blocking(move || {
+            inspect(&name).map(|found| Seen::from_inspection(found.as_ref(), process_id))
+        })
+        .await;
+        let running = match seen {
             Ok(Ok(Seen::Owned { running })) => running,
             Ok(Ok(Seen::Foreign)) => return Err(Unavailable("container name or labels")),
             _ => continue,
@@ -304,6 +306,46 @@ fn stream_text(text: &str, cut: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::executor::processes::docker::{KIND, MANAGED, PROCESS_ID};
+
+    fn inspected(kind: &str, owner: &str) -> ContainerMeta {
+        ContainerMeta {
+            labels: [(MANAGED, "true"), (KIND, kind), (PROCESS_ID, owner)]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into(),
+            status: "running".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn follow_requires_the_managed_process_kind_and_exact_owner() {
+        for kind in ["process", "process-confined"] {
+            let mut found = inspected(kind, "7");
+            assert_eq!(
+                Seen::from_inspection(Some(&found), 7),
+                Seen::Owned { running: true }
+            );
+            assert_eq!(Seen::from_inspection(Some(&found), 8), Seen::Foreign);
+            found.status = "exited".into();
+            assert_eq!(
+                Seen::from_inspection(Some(&found), 7),
+                Seen::Owned { running: false }
+            );
+        }
+        let mut foreign = inspected("database", "7");
+        assert_eq!(Seen::from_inspection(Some(&foreign), 7), Seen::Foreign);
+        foreign = inspected("process-confined", "7");
+        foreign.labels.insert(MANAGED.into(), "false".into());
+        assert_eq!(Seen::from_inspection(Some(&foreign), 7), Seen::Foreign);
+        for key in [MANAGED, KIND, PROCESS_ID] {
+            let mut incomplete = inspected("process-confined", "7");
+            incomplete.labels.remove(key);
+            assert_eq!(Seen::from_inspection(Some(&incomplete), 7), Seen::Foreign);
+        }
+        assert_eq!(Seen::from_inspection(None, 7), Seen::Missing);
+    }
 
     fn texts(pieces: &[Piece]) -> Vec<&str> {
         pieces.iter().map(|p| p.text.as_str()).collect()
@@ -466,13 +508,14 @@ mod tests {
         let mut sink = LineSink::new(queue.clone(), 10);
         let looks = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = looks.clone();
-        let result = run_with(&socket, "orbit-process-7-redis", &mut sink, move |_| {
+        let result = run_with(&socket, "orbit-process-7-redis", 7, &mut sink, move |_| {
             // Owned and running once, then another owner's container takes the name.
-            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                Ok(Seen::Owned { running: true })
+            let owner = if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                "7"
             } else {
-                Ok(Seen::Foreign)
-            }
+                "8"
+            };
+            Ok(Some(inspected("process-confined", owner)))
         })
         .await;
         assert_eq!(result, Err(Unavailable("container name or labels")));

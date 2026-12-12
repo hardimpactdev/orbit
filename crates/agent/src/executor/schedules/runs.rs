@@ -114,11 +114,16 @@ pub struct Caller {
 pub fn caller(s: &Settings, root: &str) -> Option<Caller> {
     let dev = instances::project(s, Flavor::Development);
     let prod = instances::project(s, Flavor::Production);
+    // A nested Instance's development container is in the node's nested project.
+    let nested = instances::hosts_nested(s).then(|| instances::nested_project(s));
+    let dev_container = |project: String| {
+        let container = root.strip_prefix(&format!("lxc.payload.{project}_"))?;
+        let id: u64 = container.strip_prefix("instance-")?.parse().ok()?;
+        (id > 0 && container == instance::container_name(id)).then_some((project, container, id))
+    };
     let (project, container, instance_id) =
-        if let Some(container) = root.strip_prefix(&format!("lxc.payload.{dev}_")) {
-            let id: u64 = container.strip_prefix("instance-")?.parse().ok()?;
-            (id > 0 && container == instance::container_name(id)).then_some(())?;
-            (dev, container, id)
+        if let Some(found) = dev_container(dev).or_else(|| nested.and_then(dev_container)) {
+            found
         } else {
             let container = root.strip_prefix(&format!("lxc.payload.{prod}_"))?;
             (prod, container, release_instance_id(container)?)
@@ -544,6 +549,27 @@ mod tests {
         ] {
             assert_eq!(caller(&s, &root), None, "{root}");
         }
+    }
+
+    /// On a nested-fleet node a development container of the nested project is a caller too; elsewhere it is not.
+    #[test]
+    fn a_nested_instance_is_a_caller_only_where_the_node_hosts_nested_fleets() {
+        let mut s = crate::executor::tests::ctx().roles;
+        let nested = instances::nested_project(&s);
+        let root = format!("lxc.payload.{nested}_instance-42");
+        assert_eq!(caller(&s, &root), None);
+        s.role_settings = Some(orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        });
+        assert_eq!(
+            caller(&s, &root),
+            Some(Caller {
+                project: nested,
+                container: "instance-42".into(),
+                instance_id: 42,
+            })
+        );
     }
 
     /// A report's valid runs go into the queue under the caller's Instance; the answer names exactly those, so the guest

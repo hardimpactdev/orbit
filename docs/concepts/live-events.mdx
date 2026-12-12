@@ -24,12 +24,18 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
       "route.created",
       "route.updated",
       "route.deleted",
+      "cluster.created",
+      "cluster.updated",
+      "cluster.deleted",
       "process.created",
       "process.updated",
       "process.deleted",
       "schedule.created",
       "schedule.updated",
       "schedule.deleted",
+      "tool.created",
+      "tool.updated",
+      "tool.deleted",
       "operation.created",
       "operation.updated",
       "activity.created"
@@ -42,7 +48,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 
 ## Connecting and authenticating
 
-Every NATS WebSocket client—including Orbit HUD and Conn—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
+Every NATS WebSocket client—including Conn and its Orbit Panel—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
 
 ```js
 import { connect } from "nats.ws";
@@ -108,6 +114,9 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 | `process.created` | Process ID | A Process is created. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
 | `process.updated` | Process ID | A Process changes state or status. | `{ id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at }` (no `spec` or runtime configuration) |
 | `process.deleted` | Process ID | A Process is removed. | `{ id, name, node, instance_id }` |
+| `tool.created` | Tool ID | A Tool is installed or adopted. | `{ id, node, manager, package, display_name, status, installed_version, available_version, needs_quit, updates_checked_at, failed_operation, error_code, repository, desired_version, version_constraint, owned, core, pinned, created_at, updated_at }` |
+| `tool.updated` | Tool ID | A Tool changes intent, pin, status, observed version, display name, or update availability. | `{ id, node, manager, package, display_name, status, installed_version, available_version, needs_quit, updates_checked_at, failed_operation, error_code, repository, desired_version, version_constraint, owned, core, pinned, created_at, updated_at }` |
+| `tool.deleted` | Tool ID | A Tool is removed. | `{ id, node, manager, package }` |
 | `operation.created` | Operation UUID | An Operation starts. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
 | `operation.updated` | Operation UUID | An Operation updates status, finishes, or reports a phase. | `{ id, node, kind, status, error, created_at, finished_at, progress[] { phase, state, seconds } }` (no `input` or `result`) |
 | `activity.created` | Activity ID | A change or failure outside Activity lookups is recorded. | `{ id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at }` (no `properties`) |
@@ -116,6 +125,7 @@ Notes on specific families:
 
 - **Node rename.** After commit, the Gateway sends `node.deleted` for the old name and then `node.updated` for the new name. Remove the old entry before applying the new snapshot.
 - **Node liveness:** Operator nodes report `agent.state: "agentless"`, `agent.since: null`, and `health: "agentless"` in node snapshots. A routine heartbeat sends no event. `node.updated` fires once when a node comes online (a presence put) and once when it goes offline (15 seconds after its last put), and when its metadata, keys, or roles change. `last_seen` in the snapshot is the node's last presence put when the event was made; later heartbeats do not update it, so read [`node:show`](/api/node/show) for the current value.
+- **Tool observation:** Updating `updates_checked_at` on a no-op periodic check does not emit `tool.updated`. The event fires when `installed_version`, `display_name`, `available_version`, `needs_quit`, status, pin, intent, or the first-ever `updates_checked_at` changes.
 - **Activity:** Successful read calls are excluded from `activity.created`, matching the default [`activity:list`](/api/activity/list) view, and `properties` is never included in live events.
 
 ## No replay
@@ -133,7 +143,6 @@ Orbit's own live record events stream directly over NATS from the Gateway. Manag
 
 ## Next steps
 
-- Watch live fleet updates in [Orbit HUD](/guides/orbit-hud).
 - Inspect the discovery and grant endpoints in [`realtime:show`](/api/realtime/show) and [`realtime:auth`](/api/realtime/auth).
 - Read how the Gateway drives state changes in [Operations](/concepts/operations).
 - See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).

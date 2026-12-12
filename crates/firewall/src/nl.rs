@@ -319,6 +319,27 @@ mod socket {
             Ok(Self(owned))
         }
 
+        /// Subscribe a route socket to interface attach and state changes (`RTNLGRP_LINK`).
+        pub(crate) fn subscribe_links(&self) -> io::Result<()> {
+            // SAFETY: sockaddr_nl is plain data with zeroed padding and a kernel-assigned port id.
+            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            addr.nl_family = u16::try_from(libc::AF_NETLINK).expect("AF_NETLINK fits u16");
+            addr.nl_groups = 1; // RTMGRP_LINK
+            // SAFETY: addr is initialized and lives through bind.
+            let rc = unsafe {
+                libc::bind(
+                    self.0.as_raw_fd(),
+                    std::ptr::from_ref(&addr).cast(),
+                    libc::socklen_t::try_from(size_of::<libc::sockaddr_nl>()).expect("small"),
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+
         /// Reserves room for the atomic datagram and for the ACKs the kernel queues during sendto.
         pub(crate) fn reserve_batch(&self, bytes: usize, acknowledgements: u32) -> io::Result<()> {
             // netlink_sendmsg reserves 32 bytes from sk_sndbuf for overhead.

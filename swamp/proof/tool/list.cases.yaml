@@ -28,6 +28,9 @@ cases:
               - {path: data.0.manager, equals: agent}
               - {path: data.0.package, equals: orbit-agent}
               - {path: data.0.core, equals: true}
+              - {path: data.0.needs_quit, equals: false}
+              - {path: data.0.available_version, equals: null}
+              - {path: data.0.updates_checked_at, equals: null}
     expect:
       - unchanged: {since: act, what: [operations]}
 

@@ -4,6 +4,55 @@
 
 use std::collections::BTreeMap;
 
+/// Agent order discriminator. Agents predating confinement refuse this shape.
+pub const CONFINED_RUNTIME: &str = "docker-confined";
+
+/// OCI annotation carrying an immutable Process policy.
+pub const EGRESS_ANNOTATION: &str = "dev.orbit.process.egress";
+
+/// Outbound connections an ordinary Docker Process may initiate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressGrant {
+    pub destination: EgressDestination,
+    pub protocol: EgressProtocol,
+    pub port: std::num::NonZeroU16,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum EgressDestination {
+    Address(std::net::Ipv4Addr),
+    Public(PublicIpv4),
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum PublicIpv4 {
+    #[serde(rename = "public")]
+    Public,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressProtocol {
+    Tcp,
+    Udp,
+}
+
+pub fn valid_egress(grants: &[EgressGrant]) -> bool {
+    grants.len() <= 32
+        && grants.iter().all(|grant| match grant.destination {
+            EgressDestination::Public(_) => true,
+            EgressDestination::Address(ip) => {
+                !ip.is_multicast()
+                    && !ip.is_broadcast()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && ip.octets()[0] != 0
+            }
+        })
+}
+
 /// Startup configuration supplied by an extension for a trusted Docker image.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DockerStartup {

@@ -74,3 +74,17 @@ cases:
           method: GET
           path: instances/1
           expect: {status: 200}
+
+  - id: nested-fleet-instance-refused
+    batch: service-fleet
+    pending: "a nested-fleet Instance needs an app-dev node with settings.nested_fleet whose containers may nest; the fan-out clone has none"
+    covers: [nested-fleet, refused, conflict]
+    summary: Transferring a nested-fleet Project's Instance returns 409 instance.nested_fleet_transfer_unsupported, because its inner volume does not travel with the container export.
+    act:
+      - api:
+          method: POST
+          path: instances/1/transfer
+          body: {node: app-dev-2}
+          expect: {status: 409, code: instance.nested_fleet_transfer_unsupported, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -16,6 +16,7 @@ pub const SPEC_KEYS: &[&str] = &[
     "image",
     "environment",
     "ports",
+    "egress",
     "volumes",
     "restart_policy",
     "restart_on_deploy",
@@ -117,6 +118,15 @@ pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
     if let Some(env) = spec.get("environment") {
         super::check_environment(e, env);
     }
+    if let Some(value) = spec.get("egress")
+        && !serde_json::from_value::<Vec<docker_rules::EgressGrant>>(value.clone())
+            .is_ok_and(|grants| docker_rules::valid_egress(&grants))
+    {
+        e.add(
+            "egress",
+            "Provide up to 32 IPv4 destination, protocol and port grants.",
+        );
+    }
     match spec.get("ports") {
         None | Some(Value::Null) => {}
         Some(Value::Array(ports)) if ports.len() <= 100 => {
@@ -177,6 +187,10 @@ pub fn check(e: &mut Errors, spec: &mut Map<String, Value>) {
 pub fn agent_spec(spec: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("runtime".into(), json!("docker"));
+    if let Some(grants) = spec.get("egress") {
+        out.insert("egress".into(), grants.clone());
+        out.insert("runtime".into(), json!(docker_rules::CONFINED_RUNTIME));
+    }
     if let Some(image) = spec.get("image") {
         out.insert("image".into(), image.clone());
     }

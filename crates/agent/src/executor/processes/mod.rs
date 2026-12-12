@@ -21,6 +21,7 @@
 pub mod check;
 pub mod container;
 pub mod docker;
+pub(crate) mod egress;
 pub mod journal;
 pub mod render;
 pub mod unit;
@@ -79,7 +80,7 @@ fn in_container(
     ctx: &Context,
     instance_id: u64,
 ) -> Result<Node<Container, Container>, ActionError> {
-    let project = instance::project(&ctx.roles);
+    let project = instance::project_of(&ctx.roles, instance_id)?;
     let name = instance::container_name(instance_id);
     let found = incus::instance(&project, &name)?;
     check_container_running(found.as_ref().map(|p| p.status.as_str()))
@@ -219,6 +220,7 @@ pub struct CreateInput {
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if docker::is_docker(params) {
         let input: docker::DockerInput = parse(params)?;
+        egress::prepare(&ctx.roles, &input)?;
         let dir = environment_dir(ctx);
         return docker::create(&docker::Docker, &docker_place(ctx, &dir), &input)
             .map_err(ActionError::from);
@@ -242,6 +244,7 @@ pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, ActionError
         ).into());
     }
     let input: docker::DockerInput = parse(params)?;
+    egress::prepare(&ctx.roles, &input)?;
     let dir = environment_dir(ctx);
     docker::update(
         &docker::Docker,
@@ -273,7 +276,7 @@ fn selection_at(ctx: &Context, at: Where) -> Result<instances::Runtime, ActionEr
     Ok(match at {
         Where::Node => instances::Runtime::Legacy,
         Where::Instance(id) => instance::runtime(
-            &instance::project(&ctx.roles),
+            &instance::project_of(&ctx.roles, id)?,
             &instance::container_name(id),
         )?,
         Where::Release(id) => {

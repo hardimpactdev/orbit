@@ -176,6 +176,31 @@ pub trait Machine {
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError>;
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError>;
     fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError>;
+
+    /// Whether the Instance runs a nested fleet: its seed is a pair (container and inner volume) and the `fleet` check
+    /// gates it.
+    fn nested(&self) -> bool {
+        false
+    }
+    /// Brings the nested fleet onto `commit` and proves it ([`super::fleet`]); only called when [`Self::nested`].
+    fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
+        Ok(Value::Null)
+    }
+}
+
+/// The `fleet` phase of a nested-fleet Instance; none for a plain one. It runs before any seed is taken, so a fleet that
+/// does not answer never becomes a seed and the previous pair stays.
+fn fleet(
+    m: &mut impl Machine,
+    phases: &mut Phases,
+    commit: &str,
+) -> Result<Option<Value>, ActionError> {
+    if !m.nested() {
+        return Ok(None);
+    }
+    phases
+        .run("fleet", || m.check_fleet(commit).map(Outcome::Done))
+        .map(Some)
 }
 
 /// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
@@ -311,6 +336,8 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
+    // A copy boots its inner fleet as well: the create checks it, as the default's did before its seed.
+    let fleet = fleet(m, &mut phases, &commit)?;
     let seed = if plan.seed {
         let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
         Some(phases.run("seed", || {
@@ -333,6 +360,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
         "units": started["units"],
         "started": started["processes"],
         "conn": conn,
+        "fleet": fleet,
         "seed": seed,
         "phases": phases.into_value(),
     }))
@@ -449,6 +477,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
         if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
+            fleet(m, &mut phases, &commit)?;
             phases.run("seed", || {
                 seed(m, &commit, false, plan.attachments, Some(indexed))
             })?;
@@ -479,6 +508,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
     phases.run("check", || m.check(&commit).map(Outcome::Done))?;
+    let fleet = fleet(m, &mut phases, &commit)?;
     let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
     let seed = phases.run("seed", || seed(m, &commit, true, plan.attachments, indexed))?;
     Ok(json!({
@@ -489,6 +519,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         "processes": installed,
         "units": started["units"],
         "started": started["processes"],
+        "fleet": fleet,
         "seed": seed,
         "phases": phases.into_value(),
     }))
@@ -646,9 +677,44 @@ fn steps(
     })
 }
 
+/// Whether the seed rules own a snapshot name: `seed-`, `next-` (a take not named yet) or `prev-` (a seed of the same
+/// commit moved aside while a new one takes its name).
+pub(super) fn seed_like(name: &str) -> bool {
+    ["seed-", "next-", "prev-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Names the whole `next` as `seed`. When a seed of that name exists it moves aside to `prev` first and goes only once
+/// the new one holds the name, so a failure leaves the current seed under `seed` or `prev`, never neither; a failed
+/// rename puts it back at once, and a run cut off in between gets it back from [`seed`]'s first step.
+fn promote(
+    m: &mut impl Machine,
+    next: &str,
+    seed: &str,
+    prev: &str,
+    replacing: bool,
+) -> Result<(), ActionError> {
+    if !replacing {
+        return m.snapshot_rename(next, seed);
+    }
+    m.snapshot_rename(seed, prev)?;
+    if let Err(e) = m.snapshot_rename(next, seed) {
+        return Err(match m.snapshot_rename(prev, seed) {
+            Ok(()) => e,
+            Err(r) => ActionError::coded(
+                "instance.container_seed_failed",
+                format_args!("{e}. Putting the current seed back failed too: {r}"),
+            ),
+        });
+    }
+    m.snapshot_delete(prev)
+}
+
 /// Takes `seed-<commit>` with the units stopped (Orbit's "Take the seed snapshot"): the new seed waits under
-/// `next-<commit>` until it is whole, then the old one of that name goes and the new one takes the name, so a failed take
-/// never leaves half a seed and never removes the old one. A `next-` an earlier run left whole takes the name first.
+/// `next-<commit>` until it is whole, then takes the name ([`promote`]), so a failed take never leaves half a seed and
+/// never loses the current one, also when it retakes the same commit. A `next-` an earlier run left whole takes the name
+/// first; a `prev-` a run cut off left goes back to `seed-` or, when the new seed holds the name, goes.
 /// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
 /// `detach` takes the attachments out for the snapshot ([`Machine::detach`]) and gives them back before any
 /// unit starts again.
@@ -661,18 +727,30 @@ fn seed(
 ) -> Result<Outcome<Value>, ActionError> {
     let seed = format!("seed-{commit}");
     let next = format!("next-{commit}");
+    let prev = format!("prev-{commit}");
     let mut names = m.snapshots()?;
+    if names.contains(&prev) {
+        if names.contains(&seed) {
+            m.snapshot_delete(&prev)?;
+        } else {
+            m.snapshot_rename(&prev, &seed)?;
+            names.push(seed.clone());
+        }
+        names.retain(|n| n != &prev);
+    }
     let mut finished_earlier = false;
     if names.contains(&next) {
-        if names.contains(&seed) {
-            m.snapshot_delete(&seed)?;
-        }
-        m.snapshot_rename(&next, &seed)?;
+        promote(m, &next, &seed, &prev, names.contains(&seed))?;
         names.retain(|n| n != &next);
-        names.push(seed.clone());
+        if !names.contains(&seed) {
+            names.push(seed.clone());
+        }
         finished_earlier = true;
     }
-    for stale in names.iter().filter(|n| n.starts_with("next-")) {
+    for stale in names
+        .iter()
+        .filter(|n| n.starts_with("next-") || n.starts_with("prev-"))
+    {
         m.snapshot_delete(stale)?;
     }
     let take = indexed.is_some() || (!finished_earlier && (retake || !names.contains(&seed)));
@@ -713,12 +791,7 @@ fn seed(
                 format_args!("restoring the attachments failed: {e}"),
             )
         })?;
-        let named = (if names.contains(&seed) {
-            m.snapshot_delete(&seed)
-        } else {
-            Ok(())
-        })
-        .and_then(|()| m.snapshot_rename(&next, &seed));
+        let named = promote(m, &next, &seed, &prev, names.contains(&seed));
         // The units start again whatever the rename did; a `next-` that stays whole takes the name on the next run.
         let resumed = m.resume_units(&units);
         named?;
@@ -782,6 +855,8 @@ mod tests {
         snapshots_attached: Vec<bool>,
         fail_at: Option<String>,
         calls: Vec<String>,
+        /// A nested-fleet Instance: the `fleet` phase gates its seed.
+        nested: bool,
     }
 
     impl Fake {
@@ -983,6 +1058,13 @@ mod tests {
             self.call(&format!("snapshot_delete:{name}"))?;
             self.snapshots.retain(|n| n != name);
             Ok(())
+        }
+        fn nested(&self) -> bool {
+            self.nested
+        }
+        fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
+            self.call("check_fleet")?;
+            Ok(json!({"guests": ["gateway"]}))
         }
     }
 
@@ -1360,6 +1442,80 @@ mod tests {
         assert!(err.message().contains("The old seed stays."), "{err}");
         assert_eq!(m.snapshots, ["seed-c0"]);
         assert!(m.units_active);
+    }
+
+    /// A nested default checks its fleet before every seed it takes; a fleet that fails keeps the previous pair, and a
+    /// plain Instance never runs the phase.
+    #[test]
+    fn a_nested_fleet_gates_every_seed_and_a_failing_fleet_keeps_the_previous_pair() {
+        let steps = steps();
+        let mut m = Fake {
+            nested: true,
+            ..fresh()
+        };
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        let at = |m: &Fake, call: &str| m.calls.iter().position(|c| c == call).expect(call);
+        assert!(at(&m, "start_units") < at(&m, "check_fleet"));
+        assert!(at(&m, "check_fleet") < at(&m, "snapshot_create:next-c1"));
+        assert_eq!(out["phases"]["fleet"]["state"], "done");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+
+        m.calls.clear();
+        m.origin = "c2".into();
+        m.fail_at = Some("check_fleet".into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(err.to_string().contains("check_fleet broke"), "{err}");
+        assert_eq!(m.snapshots, ["seed-c1"], "the previous pair stays");
+        assert!(
+            !m.calls.iter().any(|c| c.starts_with("snapshot_")),
+            "{:?}",
+            m.calls
+        );
+
+        let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
+        assert_eq!(m.snapshots, ["seed-c2"]);
+
+        let mut plain = fresh();
+        let out = create(&mut plain, &plan(&steps)).unwrap();
+        assert!(!plain.calls.iter().any(|c| c == "check_fleet"));
+        assert!(out["phases"].get("fleet").is_none());
+    }
+
+    /// Retaking the same commit never loses the current seed: it moves aside to `prev-` until the new one holds the name;
+    /// a failed rename puts it back, and a run cut off in between gets it back on the next run.
+    #[test]
+    fn a_same_commit_retake_keeps_the_current_seed_through_every_failure() {
+        let mut m = fresh();
+        m.snapshots = vec!["seed-c1".into()];
+        m.fail_at = Some("snapshot_rename:next-c1:seed-c1".into());
+        assert!(seed(&mut m, "c1", true, false, None).is_err());
+        assert!(
+            m.snapshots.contains(&"seed-c1".to_owned()),
+            "{:?}",
+            m.snapshots
+        );
+        assert!(!m.snapshots.iter().any(|n| n.starts_with("prev-")));
+        assert!(m.units_active);
+        // The whole next- left behind takes the name on the next run; the old seed goes only after.
+        m.calls.clear();
+        seed(&mut m, "c1", true, false, None).unwrap();
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert_eq!(
+            m.calls[..3],
+            [
+                "snapshot_rename:seed-c1:prev-c1",
+                "snapshot_rename:next-c1:seed-c1",
+                "snapshot_delete:prev-c1"
+            ]
+        );
+
+        // A run cut off after the old seed moved aside: the next run puts it back before anything else.
+        let mut m = fresh();
+        m.snapshots = vec!["prev-c1".into()];
+        seed(&mut m, "c1", false, false, None).unwrap();
+        assert_eq!(m.calls[0], "snapshot_rename:prev-c1:seed-c1");
+        assert_eq!(m.snapshots, ["seed-c1"]);
     }
 
     fn deployed(m: &mut Fake, steps: &[Step]) {

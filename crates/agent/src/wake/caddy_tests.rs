@@ -28,7 +28,12 @@ async fn the_first_caddy_visit_wakes_the_instance_and_reaches_the_app() {
             async move { target }.boxed()
         }
 
-        fn wake(&self, id: u64) -> BoxFuture<'static, Result<String, String>> {
+        fn wake(
+            &self,
+            target: Target,
+            _: Option<server::Visit>,
+        ) -> BoxFuture<'static, Result<String, String>> {
+            let id = target.instance_id;
             self.count.fetch_add(1, Ordering::Relaxed);
             let caddy = Arc::clone(&self.caddy);
             let address = self.address.clone();

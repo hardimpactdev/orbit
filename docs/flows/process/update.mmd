@@ -80,7 +80,11 @@ sequenceDiagram
         A->>N: Write root-only env file<br/>mode 0600
         %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, keeping any previous container's file intact until the new container is verified and pruning older files only after success (removing only the candidate file written on refusal or rollback).
       end
+      Note over GW: Omitted egress keeps the recorded policy<br/>an explicit list replaces it
+      %%> A first explicit list activates confinement on an existing ordinary Docker Process. Reject null, unsupported runtimes and malformed grants with 422 validation.failed.
       A->>N: Park current container and create new<br/>swap · stop if desired state is stopped
+      %%> Confined orders require an upgraded target agent and a CDI-enabled Docker Engine reading /etc/cdi. An older agent refuses the order and the Operation reports the target prerequisite. A versioned hook executable survives agent swaps and reboot. The agent restores the base host floor before admitting private traffic from verified bridge ports. Classifier failure leaves the base floor in force.
+      %%> The createRuntime hook installs the immutable output filter before workload execution. For private grants a bounded host helper follows link notifications in the pinned namespace, verifies the filter and classifies its unique Docker endpoint once Docker attaches it. Private forwarding stays closed until then. The agent verifies private access before confirming a running container. A failed verification fails activation and restores a parked container. Replies to accepted inbound traffic pass. New outbound connections require explicit IPv4 grants. A restored container starts with its own policy.
       A->>N: Check new container<br/>5 s stability · health_check
       alt check passed
         N-->>A: running or stopped
@@ -90,6 +94,7 @@ sequenceDiagram
       else check failed and rolled back
         A->>N: Switch back to previous container<br/>previous image, settings, health_check
         A--xGW: Publish receipt (process.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
+        %%> Report the candidate startup or verification failure separately from the verified rollback. Refuse an order that would discard an existing container policy. The confined ownership kind also makes older agents refuse the container on downgrade.
         Note over GW: Restore previous spec<br/>Process active · Operation failed
       else refused before any change
         A--xGW: Publish receipt (process.invalid)<br/>orbit-docker refused the request

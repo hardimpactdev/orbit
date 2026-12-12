@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# The inner fleet of a base: the containers gateway, app-dev and app-prod on network oe-nested (dev/dev-instance.md,
-# "Inner fleet"). Runs as root in the base (omega-base.sh installs it as /root/inner-setup.sh). Idempotent: it skips a
-# container that exists, so to recreate app-dev or app-prod delete it (and its pool volume) first. The app nodes are
-# fresh servers with root login by key: node:add (fanout-fleet.py join) does the rest.
+# The inner fleet of a base: the containers gateway, app-dev and app-prod on network oe-nested (dev/fanout/README.md).
+# Runs as root in the base (orbit-base.sh installs it as /root/inner-setup.sh). Idempotent: it skips a container that
+# exists, so to recreate a guest delete it (and its pool volume) first. The app nodes are fresh Ubuntu 26.04 servers
+# with root login by key: node:add (fanout-fleet.py join) does the rest.
 #
-#   inner-setup.sh          create the missing guests
-#   inner-setup.sh limits   set every existing guest's CPU, memory and swap limits to the table below (omega-base.sh refresh)
+#   inner-setup.sh          create the missing guests and bootstrap gateway services
+#   inner-setup.sh limits   set every existing guest's CPU, memory and swap limits to the table below (orbit-base.sh refresh)
 set -euo pipefail
 
 # The guests: name, address, CPUs, memory, swap, kind. app-prod holds a production Instance's release containers, each
@@ -31,20 +31,28 @@ if [ "${1:-}" = limits ]; then
   exit 0
 fi
 [ $# -eq 0 ] || { echo "usage: inner-setup.sh [limits]" >&2; exit 2; }
-KEY=/home/agent/.ssh/omega-fleet
-if [ ! -f $KEY ]; then
+KEY=/home/agent/.ssh/orbit-fleet
+if [ ! -f "$KEY" ]; then
   install -d -m 700 -o agent -g agent /home/agent/.ssh
-  su - agent -c "ssh-keygen -q -t ed25519 -N '' -C omega-fleet@instance-4401 -f $KEY"
+  su - agent -c "ssh-keygen -q -t ed25519 -N '' -C orbit-fleet@orbit-base -f $KEY"
 fi
-PUB=$(cat $KEY.pub)
-incus network show oe-nested >/dev/null 2>&1 || incus network create oe-nested ipv4.address=10.232.2.1/24 ipv4.nat=true ipv6.address=none raw.dnsmasq=no-resolv
-install -d -m 755 /srv/omega-runtime /srv/omega-agent
-PROXY=http://10.253.0.1:3128
+PUB=$(cat "$KEY.pub")
+if ! incus storage show inner >/dev/null 2>&1; then
+  mountpoint -q /srv/inner-pool || { echo "inner-setup: /srv/inner-pool is not mounted" >&2; exit 1; }
+  # Use a subdirectory subvolume (/srv/inner-pool/pool) so nested Incus creates it directly instead of
+  # inspecting the mount root with `btrfs subvolume list -o` (which requires initial-userns CAP_SYS_ADMIN).
+  incus storage create inner btrfs source=/srv/inner-pool/pool </dev/null
+fi
+incus network show oe-nested >/dev/null 2>&1 || incus network create oe-nested ipv4.address=10.232.2.1/24 ipv4.nat=true ipv6.address=none raw.dnsmasq=no-resolv </dev/null
+install -d -m 755 -o 1000000 -g 1000000 /srv/orbit-runtime /srv/orbit-agent
+# Inner guests always use the container's oe-nested gateway as their proxy, which fanout-inner-proxy.service DNATs to
+# the host's orbitinst0 proxy. That avoids any collision with a nested Instance host's 10.253.0.0/16 bridges on any host.
+PROXY=http://10.232.2.1:3128
 NOPROXY=localhost,127.0.0.1,::1,10.232.2.0/24
 mk() { # name ip cpu mem swap kind
   n=$1
-  incus info $n >/dev/null 2>&1 && { echo "$n exists"; return; }
-  cat > /tmp/ci-$n.yaml <<CI
+  incus info "$n" >/dev/null 2>&1 && { echo "$n exists"; return; }
+  cat > "/tmp/ci-$n.yaml" <<CI
 #cloud-config
 bootcmd:
 - mkdir -p /etc/apparmor.d/disable
@@ -55,12 +63,18 @@ disable_root: false
 apt:
   http_proxy: $PROXY
   https_proxy: $PROXY
-# write_files lands after networkd started: load the proxy route.
-runcmd:
-- [networkctl, reload]
 package_update: true
 packages:
 - openssh-server
+CI
+  if [ "$6" = gw ]; then
+    cat >> "/tmp/ci-$n.yaml" <<CI
+- curl
+- ca-certificates
+- python3
+CI
+  fi
+  cat >> "/tmp/ci-$n.yaml" <<CI
 write_files:
 # As a stock Ubuntu cloud image: password login off in a drop-in, so the packaged sshd_config (with its Include) stays.
 - path: /etc/ssh/sshd_config.d/60-cloudimg-settings.conf
@@ -76,13 +90,6 @@ write_files:
   content: |
     [Service]
     Environment=INCUS_SECURITY_APPARMOR=false
-# The proxy (10.253.0.1) sits in the range a nested Instance host picks its bridge from: a host route keeps it reachable
-# and marks 10.253.0.0/24 as used.
-- path: /etc/systemd/network/10-netplan-eth0.network.d/proxy-route.conf
-  content: |
-    [Route]
-    Destination=10.253.0.1/32
-    Gateway=10.232.2.1
 - path: /root/.ssh/authorized_keys
   permissions: '0600'
   content: |
@@ -90,7 +97,7 @@ write_files:
 CI
   if [ "$6" = gw ]; then
     cat >> "/tmp/ci-$n.yaml" <<CI
-# Explicit Gateway egress drop-in (same file omega-base.sh refresh maintains).
+# Explicit Gateway egress drop-in (same file orbit-base.sh refresh maintains).
 - path: /etc/systemd/system/orbit-gateway.service.d/orbit-egress-proxy.conf
   permissions: '0644'
   content: |
@@ -104,32 +111,131 @@ CI
     Environment="no_proxy=$NOPROXY"
 CI
   fi
-  incus init images:ubuntu/26.04/cloud $n -s inner --no-profiles \
+  incus init images:ubuntu/26.04/cloud "$n" -s inner --no-profiles \
     -c boot.autostart=true -c security.nesting=true \
-    -c limits.cpu=$3 -c limits.memory=$4 -c limits.memory.swap=$5 \
-    -c environment.HTTP_PROXY=$PROXY -c environment.HTTPS_PROXY=$PROXY -c environment.NO_PROXY=$NOPROXY \
-    -c environment.http_proxy=$PROXY -c environment.https_proxy=$PROXY -c environment.no_proxy=$NOPROXY \
-    -c user.omega.role=$n
-  incus config set $n cloud-init.user-data - < /tmp/ci-$n.yaml
-  incus config device add $n eth0 nic network=oe-nested name=eth0 ipv4.address=$2
+    -c "limits.cpu=$3" -c "limits.memory=$4" -c "limits.memory.swap=$5" \
+    -c "environment.HTTP_PROXY=$PROXY" -c "environment.HTTPS_PROXY=$PROXY" -c "environment.NO_PROXY=$NOPROXY" \
+    -c "environment.http_proxy=$PROXY" -c "environment.https_proxy=$PROXY" -c "environment.no_proxy=$NOPROXY" \
+    -c "user.orbit.role=$n" </dev/null
+  incus config set "$n" cloud-init.user-data - < "/tmp/ci-$n.yaml"
+  rm -f "/tmp/ci-$n.yaml"
+  incus config device add "$n" eth0 nic network=oe-nested name=eth0 "ipv4.address=$2" </dev/null
   if [ "$6" = app ]; then
-    incus config set $n security.syscalls.intercept.mknod=true security.syscalls.intercept.setxattr=true
-    incus config device add $n apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true
+    incus config set "$n" security.syscalls.intercept.mknod=true security.syscalls.intercept.setxattr=true </dev/null
+    incus config device add "$n" apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true </dev/null
     # A nested node's Instance host needs a btrfs mount for its Incus pool (crates/agent roles/instances.rs).
-    pool=$([ $n = app-prod ] && echo release-pool || echo instance-pool)
-    incus storage volume create inner $n-$pool 2>/dev/null || true
-    incus config device add $n $pool disk pool=inner source=$n-$pool path=/var/lib/orbit/$pool
+    pool=$([ "$n" = app-prod ] && echo release-pool || echo instance-pool)
+    incus storage volume create inner "$n-$pool" </dev/null 2>/dev/null || true
+    incus config device add "$n" "$pool" disk pool=inner "source=$n-$pool" "path=/var/lib/orbit/$pool" </dev/null
   fi
   # Only the gateway runs from the base's folders: the runtime (Gateway and NATS) and the agent folder node:add copies
   # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
   if [ "$6" != app ]; then
-    incus config device add $n runtime disk source=/srv/omega-runtime path=/opt/orbit-runtime readonly=true shift=false
-    incus config device add $n agent disk source=/srv/omega-agent path=/opt/orbit-agent readonly=true shift=false
+    incus config device add "$n" runtime disk source=/srv/orbit-runtime path=/opt/orbit-runtime readonly=true shift=false </dev/null
+    incus config device add "$n" agent disk source=/srv/orbit-agent path=/opt/orbit-agent readonly=true shift=false </dev/null
   fi
-  incus start $n
+  incus start "$n" </dev/null
+  echo "waiting for cloud-init in $n..."
+  rc=0
+  incus exec "$n" -- cloud-init status --wait >/dev/null 2>&1 </dev/null || rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 2 ] || { echo "inner-setup: cloud-init failed in $n (exit $rc)" >&2; exit 1; }
+  if [ "$6" = app ]; then
+    incus exec "$n" -- sh -c 'test -f /etc/ssh/ssh_host_ed25519_key.pub && (systemctl is-active -q ssh || systemctl is-active -q ssh.socket)' </dev/null \
+      || { echo "inner-setup: sshd or host key not ready in $n" >&2; exit 1; }
+  else
+    incus exec "$n" -- sh -c 'command -v curl >/dev/null && command -v python3 >/dev/null' </dev/null \
+      || { echo "inner-setup: curl/python3 not installed in $n" >&2; exit 1; }
+  fi
 }
+
+bootstrap_gateway() {
+  # Idempotent setup of system users, SSH key, NATS config, gateway.env and systemd units in gateway.
+  incus exec gateway -- sh -s <<'GW'
+set -eu
+id -u nats >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nats
+id -u orbit-gateway >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin orbit-gateway
+install -d -m 0750 -o orbit-gateway -g orbit-gateway /var/lib/orbit
+install -d -m 0700 -o nats -g nats /var/lib/nats
+install -d -m 0750 -o root -g nats /etc/nats
+install -d -m 0755 /etc/orbit /etc/systemd/system/orbit-gateway.service.d
+install -d -m 0700 -o orbit-gateway -g orbit-gateway /etc/orbit/ssh
+if [ ! -f /etc/nats/nats.conf ]; then
+  cat > /etc/nats/nats.conf <<'CONF'
+listen: 0.0.0.0:4222
+jetstream {
+  store_dir: "/var/lib/nats"
+}
+CONF
+  chown root:nats /etc/nats/nats.conf
+  chmod 0640 /etc/nats/nats.conf
+fi
+if [ ! -f /etc/orbit/gateway.env ]; then
+  (umask 077; cat > /etc/orbit/gateway.env <<'ENV'
+ORBIT_DB=/var/lib/orbit/gateway.db
+ORBIT_LISTEN=0.0.0.0:8080
+ORBIT_NATS_URL=nats://127.0.0.1:4222
+ORBIT_SUBJECT_PREFIX=orbit
+ORBIT_AGENT_NATS_URL=nats://10.232.2.11:4222
+ORBIT_DOMAIN_SUFFIX=omega
+ORBIT_SERVING_NODE=gateway
+ORBIT_SERVING_ADDRESS=10.232.2.11
+ORBIT_WIREGUARD_CIDR=10.232.2.0/24
+ORBIT_REALTIME_URL=wss://10.232.2.11:8443
+ORBIT_NATS_WS_PEM=/etc/nats/ws.pem
+ENV
+  )
+fi
+cat > /etc/systemd/system/nats-server.service <<'UNIT'
+[Unit]
+Description=NATS Server (Orbit inner fleet)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nats
+Group=nats
+ExecStart=/opt/orbit-runtime/current/bin/nats-server -c /etc/nats/nats.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat > /etc/systemd/system/orbit-gateway.service <<'UNIT'
+[Unit]
+Description=Orbit Gateway (inner fleet)
+After=network-online.target nats-server.service
+Wants=nats-server.service
+
+[Service]
+Type=simple
+User=orbit-gateway
+Group=orbit-gateway
+EnvironmentFile=/etc/orbit/gateway.env
+StateDirectory=orbit
+ExecStart=/opt/orbit-runtime/current/bin/orbit-gateway
+Restart=always
+RestartSec=2
+ProtectSystem=strict
+ReadWritePaths=/tmp
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+printf '[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n' > /etc/systemd/system/orbit-gateway.service.d/zz-fanout-start-limit.conf
+systemctl daemon-reload
+systemctl enable --quiet nats-server.service orbit-gateway.service
+GW
+  incus file push "$KEY" gateway/etc/orbit/ssh/gateway --mode 0600 </dev/null
+  incus file push "$KEY.pub" gateway/etc/orbit/ssh/gateway.pub --mode 0644 </dev/null
+  incus exec gateway -- chown orbit-gateway:orbit-gateway /etc/orbit/ssh/gateway /etc/orbit/ssh/gateway.pub </dev/null
+}
+
 for row in "${ROWS[@]}"; do
   # shellcheck disable=SC2086 # the table's fields
   mk $row </dev/null
 done
+bootstrap_gateway
 incus list -c ns4 -f csv

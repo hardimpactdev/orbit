@@ -10,7 +10,7 @@ use orbit_proto::{
 };
 use serde_json::Value;
 
-use super::{AGENT_UID, Context, WORKSPACE, container_name, git_at, incus, parse, project};
+use super::{AGENT_UID, Context, WORKSPACE, container_name, git_at, incus, parse, project_of};
 use crate::executor::cancellation;
 
 fn drift() -> ActionError {
@@ -53,7 +53,10 @@ fn checked(system: &NodeSystem, at: &At, checkout: &TaskCheckout) -> Result<(), 
 pub(in crate::executor) fn verify(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let order: TaskCheckout = parse(params)?;
     let system = NodeSystem::new();
-    let at = git_at(&project(&ctx.roles), &container_name(order.instance_id))?;
+    let at = git_at(
+        &project_of(&ctx.roles, order.instance_id)?,
+        &container_name(order.instance_id),
+    )?;
     checked(&system, &at, &order)?;
     Ok(Value::Null)
 }
@@ -72,7 +75,10 @@ pub(in crate::executor) fn export(ctx: &Context, params: &Value) -> Result<Value
     };
     let nats = ctx.nats.as_ref().ok_or_else(failed)?;
     let system = NodeSystem::new();
-    let at = git_at(&project(&ctx.roles), &container_name(checkout.instance_id))?;
+    let at = git_at(
+        &project_of(&ctx.roles, checkout.instance_id)?,
+        &container_name(checkout.instance_id),
+    )?;
     checked(&system, &at, &checkout)?;
     let directory = tempfile::tempdir().map_err(|_| failed())?;
     let bundle = directory.path().join("reviewed.bundle");
@@ -123,7 +129,7 @@ pub(in crate::executor) fn fetch_merge_base(
     if !super::valid_branch(&order.base_branch) || order.base_branch == order.checkout.branch {
         return Err(failed());
     }
-    let project = project(&ctx.roles);
+    let project = project_of(&ctx.roles, order.checkout.instance_id)?;
     let name = container_name(order.checkout.instance_id);
     let at = git_at(&project, &name)?;
     let system = NodeSystem::new();

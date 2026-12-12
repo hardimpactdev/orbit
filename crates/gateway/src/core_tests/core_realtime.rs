@@ -354,6 +354,29 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "working_directory",
         ],
         "schedule.deleted" => vec!["id", "name", "node", "instance_id"],
+        "tool.created" | "tool.updated" => vec![
+            "id",
+            "node",
+            "manager",
+            "package",
+            "display_name",
+            "status",
+            "installed_version",
+            "available_version",
+            "needs_quit",
+            "updates_checked_at",
+            "failed_operation",
+            "error_code",
+            "repository",
+            "desired_version",
+            "version_constraint",
+            "owned",
+            "core",
+            "pinned",
+            "created_at",
+            "updated_at",
+        ],
+        "tool.deleted" => vec!["id", "node", "manager", "package"],
         "operation.created" | "operation.updated" => vec![
             "id",
             "node",
@@ -511,6 +534,30 @@ async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: App
     expected.extend(
         ["schedule.created", "schedule.updated", "schedule.deleted"]
             .map(|kind| (kind, json!(schedule.id))),
+    );
+
+    // tool.* (insert, set_pinned, delete).
+    let tool = db::tools::insert(
+        &db::tools::NewTool {
+            node: "dev",
+            manager: "apt",
+            package: "ripgrep",
+            desired_version: None,
+            version_constraint: None,
+            apt_repository_id: None,
+            release: None,
+            status: "installed",
+            installed_version: Some("14.1.0"),
+            owned: true,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::tools::set_pinned(tool.id, true).await.unwrap();
+    db::tools::delete(tool.id).await.unwrap();
+    expected.extend(
+        ["tool.created", "tool.updated", "tool.deleted"].map(|kind| (kind, json!(tool.id))),
     );
 
     // operation.* (record_operation_*, record_operation_progress_*) and activity.created.

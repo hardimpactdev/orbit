@@ -27,6 +27,29 @@ Enabling the stack refreshes its scraper address on online host nodes that serve
 
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
+## Website efficiency
+
+Open **Orbit Website Efficiency** in Grafana and select a website. The dashboard ships with the Metrics stack. Enable host exporters on the Linux ingress node and the node that serves the production Instance. Each node needs the managed Caddy listener. Orbit reads the local Varnish stream on ingress and the release and sleep state on the production node. Every 15 seconds it publishes changed aggregates to the existing node exporter. Disabling the listener withdraws them.
+
+| Measure | What it counts |
+| --- | --- |
+| Edge requests | Completed Varnish client requests, including assets and errors. Purges and requests served entirely by a CDN are absent. |
+| Pages served from cache | Hits and hits with a background refresh divided by all 2xx HTML and Inertia requests, including bypasses. |
+| Pages without origin work | Hits without a backend fetch divided by the same page requests. |
+| Origin fetches | Misses, passes and background refreshes. An attempted fetch can fail before the application answers. Mean wait measures foreground fetches through receipt of backend headers. |
+| Instance wakes | Successful production wakes started by a request. Concurrent requests share one wake. Manual and scheduled wakes are excluded. Time to ready can exceed the HTTP hold time. |
+| Time asleep | Share of sampled time asleep in the selected range. Brief transitions between samples can be missed. |
+
+The dashboard links a website to its production Instance through the HTTPS upstream host. Wake counts cover the entire Instance, including other domains. Use **Wakes per 1,000 requests** for a single-site Instance. This estimate and time asleep use the Grafana time range. Other counts, shares and means cover the current collection session on each node. Agent restarts and removing a site from collection reset its counters. Check **Varnish reader up** for gaps.
+
+### Find opportunities
+
+Use the request breakdown to spot repeated 404s, asset bypasses from cookies (`pass_cookie`), authorization (`pass_auth`), methods other than GET or HEAD (`pass_method`), and other passes. A `miss_uncacheable` means Varnish found a previous response marked uncacheable. A `refresh` serves a cached response and starts a background fetch. The ingress Varnish rules mark these fetches for the wake socket. Converge ingress after updating the agent to activate this marker. Without the marker, a wake appears as `request`.
+
+Use [Instance analytics](/api/analytics/instance-stats) for visitors and pageviews. Match the tracked domain and `page_key` to `orbit_site_requests_total` and the Instance ID and key to `orbit_site_page_wakes_total`. A pageview can result in several HTTP requests or none at ingress. Never use pageviews as the denominator for a cache rate.
+
+Prometheus receives a path digest. It receives no raw paths, queries, cookies or visitor identifiers. Digests of predictable paths can be guessed. Each site keeps up to 128 distinct HTML or Inertia paths and up to 384 detailed request series. Assets, errors and overflow count under `other`. Each production Instance tracks up to 128 triggering paths across all request types and groups the rest under `other`.
+
 ## Endpoints
 
 | Endpoint | MCP tool | Purpose |

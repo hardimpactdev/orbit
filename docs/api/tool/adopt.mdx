@@ -20,7 +20,7 @@ Unknown fields are refused (`422 validation_failed`).
 | Field | Required | Description |
 | --- | --- | --- |
 | `node` | yes | The node name. |
-| `manager` | yes | `apt`. A `release` package cannot be adopted (`tool.adoption_unsupported`); install it instead. |
+| `manager` | yes | `apt` on Linux, or `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, or `npm` on macOS. `release` and `agent` packages cannot be adopted (`tool.adoption_unsupported`, `tool.core`). |
 | `package` | yes | The package name, with the rules of [`tool:install`](/api/tool/install#request-body). |
 | `desired_version` | no | An exact version. It must equal the installed version (`tool.installed_version_mismatch`). |
 | `version_constraint` | no | A [version constraint](/concepts/tools#version-constraints) the installed version must meet. A Tool that already has one keeps it. |
@@ -46,7 +46,7 @@ The node's agent reports its installed packages at least every 30 seconds. Adopt
 | `agent.online` | Whether the node made a presence put in the last 15 seconds. |
 | `agent.last_seen` | The node's last presence put this Gateway saw, or `null`. |
 
-When the node already has a Tool for this package, adopt updates that record and keeps its ID.
+When the node already has a Tool for this package, adopt updates that record and keeps its ID. On commit, the Gateway publishes `tool.created` or `tool.updated` to [live events](/concepts/live-events) and notifies the node over `orbit.agent.<node>.managed.changed`.
 
 ## Flow
 

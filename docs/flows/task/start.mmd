@@ -1,0 +1,144 @@
+sequenceDiagram
+  %% command: task:start
+  %% kind: tasks.provision
+  %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
+  %% not built yet: core charts the macOS runner needs before it is built: `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and the node-settings chart (`max_concurrent_vms` validation and the wake signal); correct them in stage 2 before stage 3 builds those core and agent contracts
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=core tone=amber
+  %% lane H icon=workflow pill=macos tone=green
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Instance family<br/>clone admission · default deploy
+  participant H as macOS host<br/>orbit-agent · VMPal
+  C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n }`
+  %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
+  Note over G: Authenticate and check the task<br/>switch · top-level · todo · task lock
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, or is `running`/`reviewing` with its Instance (`409 tasks.not_ready`)
+  %%> - no other start, cancel or complete holds the task (`409 extension.busy`)
+  %%> - a task whose Project names a macOS runner node: the node exists (`422 validation.failed`), is a macOS node (`422 validation.failed`, `details.node`), and is online (`503 node.unavailable`); the Project holds a `vm_template` (`422 validation.failed`)
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
+  else admitted
+    G-->>C: 202 Accepted<br/>tasks.provision Operation
+    G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
+    %%> What it does:
+    %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
+    %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
+    alt macOS runner
+      G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
+      %%> What it does:
+      %%> - the Project's task runner is a macOS node (`runner_node`); the copy is a VMPal copy-on-write clone of the Project's `vm_template` on that node, not a seed clone of the Project's default, so `instance.default_seed_in_flight` never applies
+      %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting, default `2` (the Apple Virtualization.framework limit on concurrent VMs); a slot is held by each task Instance from admission until its VM is gone (see `task/slot-release`)
+      %%> - one transaction counts the slots held on the host and the tasks already queued for it, so two starts cannot take the last slot together; a start is admitted only when a slot is free and nothing is queued ahead of it
+      alt no free slot, or tasks queued ahead
+        G->>D: Queue the start in FIFO order<br/>waiting code · message · since · start policy · queued_at
+        %%> What it does:
+        %%> - stores the wait with code `instance.vm_limit_reached`, the requested `allowed_models`/`max_requests` and `queued_at` on the reservation; `task:show` and `task:list` show `start_waiting` with the queue position, and a `task.updated` live event goes out
+        %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
+        G-->>C: Operation succeeded<br/>result.waiting · code · message
+        %%> Result:
+        %%> - `tasks.provision` ends and the task lock goes; the queued start holds no slot and no VM
+        %%> - nothing polls: the next slot release or a higher `max_concurrent_vms` wakes the queue, oldest first (see `task/slot-release`); `task:cancel` removes the entry
+      else slot free
+        G->>D: Take a slot<br/>host · task Instance · taken_at · queued_at
+        %%> What it does:
+        %%> - records `queued_at` as the admission time, so a start that is requeued later by `instance.vm_limit_reached` still sorts ahead of every start that queued after it
+        G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
+        %%> What it does:
+        %%> - sends core's `instance.create` for the reserved `task-{id}-{uuid}` name on the runner node with the typed `vm_template` (`{ name }`, the Project's VMPal template), never a free-form command or path
+        %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS or has no `app-dev` role `409 instance.host_unavailable`, a missing or invalid `vm_template` `422 validation.failed`
+        %%> - the Gateway's own pre-check above answers `422 validation.failed` for a non-macOS runner node, while core's refusal is `409 instance.host_unavailable`: the first guards the task's configuration, the second the node's role for the Instance family
+        alt core refuses at once
+          I--xG: 409 · 422
+          G->>D: Give the slot back, clear the request and any wait
+          %%> What it does:
+          %%> - no Operation and no VM exist, so the slot returns at once and a start queued on this host can use it
+          G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
+          G--xC: Operation failed<br/>refusal code and message
+          %%> Errors:
+          %%> - core refusals such as `422 validation.failed` (unknown node, missing or invalid `vm_template`) or `409 instance.host_unavailable` fail `tasks.provision` and are not retried
+        else core admits the copy
+          I-->>G: Instance ID · instance.create Operation
+          I->>H: Clone the template<br/>VMPal copy-on-write clone · boot · Conn Server
+          alt host is at its own VM limit
+            H--xI: instance.vm_limit_reached<br/>retryable · no VM created
+            I--xG: Operation failed<br/>instance.vm_limit_reached
+            G->>D: Give the slot back and requeue<br/>original queued_at · wait recorded
+            %%> What it does:
+            %%> - the host counted VMs the Gateway does not (see accepted limits in `task/slot-release`); nothing was created, so there is nothing to destroy
+            %%> - the start keeps its original `queued_at`, so it returns to its own FIFO position, and is not flagged `needs_attention`; no retry timer runs, the next release or cap increase wakes it
+            G-->>C: Operation succeeded<br/>result.waiting · instance.vm_limit_reached
+          else clone fails
+            H--xI: Clone or boot failed
+            I--xG: Operation failed
+            G->>D: Give the slot back, clear the request and any wait<br/>reservation kept for a retried start or cancel
+          G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
+            G--xC: Operation failed<br/>tasks.instance_operation_failed
+          else clone succeeds
+            H-->>I: VM running · Conn Server reachable
+            I-->>G: Operation succeeded
+            G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · slot kept
+            G->>G: Start the implementer agent<br/>Conn Server turn
+            G-->>C: Operation succeeded<br/>result.instance_id
+            %%> Result:
+            %%> - the slot stays held for the whole task; the task publishes through the existing `pr_when_done` flow, and the slot returns only when the VM is destroyed
+          end
+        end
+      end
+    else Linux runner (default)
+      G->>I: Clone the Project's default<br/>restricted copy · reserved name
+      alt default is refreshing, failed or catching up
+        I--xG: 409 instance.default_seed_in_flight
+        G->>D: Record the wait<br/>waiting code · message · since · start policy
+        %%> What it does:
+        %%> - stores the refusal and the requested `allowed_models`/`max_requests` on the reservation; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
+        %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
+        G-->>C: Operation succeeded<br/>result.waiting · code · message
+        %%> Result:
+        %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
+        %%> - only a start that was requested waits; a `todo` task nobody started is never picked up
+        opt copy admission may have reopened
+          I-)G: Copy admission may have reopened<br/>Project · after the change commits
+          %%> What it does:
+          %%> - core sends this typed signal after the change commits, and only for a Project's `default`: its `instance.create` or `instance.deploy` ended (succeeded or failed); the public result of its automatic deployment's tick changed (for example `deploying` to `up_to_date` or `gate_pending`); or its automatic deployment was turned on or off or its merge check changed; or `instance:promote` made another Instance the default (a promotion or a rollback)
+          %%> - the signal only says admission may have changed; the clone admission decides, so a failed refresh or a seed behind the branch keeps the task waiting
+          %%> - at Gateway start the extension resumes every requested start once, so a wait that outlived a restart, or a start a restart interrupted, still resumes
+          G->>D: Waits for the task lock<br/>still todo · start still requested
+          %%> What it does:
+          %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends
+          %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
+          G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
+          %%> What it does:
+          %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
+          %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
+          %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`
+        end
+      else clone admitted
+        I-->>G: Instance ID · instance.create Operation
+        G->>I: Wait for the copy<br/>instance.create · 2 h
+        alt copy fails
+          I--xG: Operation failed
+          G->>D: Clear the request and any wait<br/>reservation kept for a retried start or cancel
+          G--xC: Operation failed<br/>tasks.instance_operation_failed
+        else copy succeeds
+          G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared
+          G->>G: Start the implementer agent<br/>Conn Server turn
+          G-->>C: Operation succeeded<br/>result.instance_id
+        end
+      else other refusal
+        I--xG: 409 · 422 · 500
+        G->>D: Clear the request and any wait
+        G--xC: Operation failed<br/>refusal code and message
+        %%> Errors:
+        %%> - core clone refusals such as `instance.default_missing`, `instance.default_elsewhere` or `instance.host_unavailable` fail `tasks.provision` and are not retried
+      end
+    end
+  end

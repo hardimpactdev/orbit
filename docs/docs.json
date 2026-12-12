@@ -103,8 +103,7 @@
               "guides/add-a-node",
               "guides/first-project-and-instance",
               "guides/follow-an-operation",
-              "guides/adopt-a-github-app",
-              "guides/orbit-hud"
+              "guides/adopt-a-github-app"
             ]
           },
           {
@@ -241,6 +240,7 @@
               "api/instance/sleep",
               "api/instance/wake",
               "api/instance/transfer",
+              "api/instance/promote",
               "api/instance/rename",
               "api/instance/logs",
               "api/instance/setup",

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::{Client, ContainerMeta, Failure, Spec};
+use crate::{Client, ContainerMeta, Failure, Previous, Spec};
 
 /// Runs an operation on the Docker socket from a blocking thread.
 ///
@@ -85,6 +85,7 @@ pub struct Held {
     pub name: String,
     old: ContainerMeta,
     candidate: String,
+    verify: fn(&ContainerMeta) -> Result<(), Failure>,
 }
 
 impl Held {
@@ -108,13 +109,14 @@ impl Held {
         if state == State::Running {
             state.apply(client, &self.old.id).await?;
         }
-        if client.inspect(&self.name).await?.is_some_and(|meta| {
-            meta.id == self.old.id && restored_as_before(&self.old.status, &meta.status)
-        }) {
-            Ok(())
-        } else {
-            Err(Failure::new("docker.readback_mismatch"))
-        }
+        let meta = client
+            .inspect(&self.name)
+            .await?
+            .filter(|meta| {
+                meta.id == self.old.id && restored_as_before(&self.old.status, &meta.status)
+            })
+            .ok_or(Failure::new("docker.readback_mismatch"))?;
+        (self.verify)(&meta)
     }
 }
 
@@ -127,16 +129,19 @@ pub fn restored_as_before(before: &str, now: &str) -> bool {
     }
 }
 
-async fn confirm(client: &Client, name: &str, id: &str, state: State) -> Result<(), Failure> {
-    if client
+async fn confirm(
+    client: &Client,
+    name: &str,
+    id: &str,
+    state: State,
+    verify: fn(&ContainerMeta) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let found = client
         .inspect(name)
         .await?
-        .is_some_and(|found| found.id == id && state.matches(&found.status))
-    {
-        Ok(())
-    } else {
-        Err(Failure::new("docker.readback_mismatch"))
-    }
+        .filter(|found| found.id == id && state.matches(&found.status))
+        .ok_or(Failure::new("docker.readback_mismatch"))?;
+    verify(&found)
 }
 
 /// Applies a container spec, keeping a replaced container available for rollback.
@@ -150,13 +155,42 @@ pub async fn converge(
     state: State,
     owner: &BTreeMap<String, String>,
 ) -> Result<(u32, Option<Held>), Failure> {
+    converge_verified(
+        client,
+        name,
+        spec,
+        state,
+        |found| {
+            if owns(found, owner) {
+                Ok(())
+            } else {
+                Err(Failure::new("docker.container_not_owned"))
+            }
+        },
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// Converges a container and verifies runtime-specific state before accepting it or its rollback.
+///
+/// # Errors
+/// Returns engine and verification failures.
+pub async fn converge_verified(
+    client: &Client,
+    name: &str,
+    spec: Spec,
+    state: State,
+    check_current: impl FnOnce(&ContainerMeta) -> Result<(), Failure>,
+    verify: fn(&ContainerMeta) -> Result<(), Failure>,
+) -> Result<(u32, Option<Held>), Failure> {
     let Some(found) = client.inspect(name).await? else {
         let id = client.create(name, spec).await?;
         let started = async {
             if state == State::Running {
                 state.apply(client, &id).await?;
             }
-            confirm(client, name, &id, state).await
+            confirm(client, name, &id, state, verify).await
         }
         .await;
         if let Err(error) = started {
@@ -165,15 +199,14 @@ pub async fn converge(
         }
         return Ok((1, None));
     };
-    if !owns(&found, owner) {
-        return Err(Failure::new("docker.container_not_owned"));
-    }
+    check_current(&found)?;
     if found.image == spec.image && owns(&found, &spec.labels) {
         if state.matches(&found.status) {
+            verify(&found)?;
             return Ok((0, None));
         }
         state.apply(client, &found.id).await?;
-        confirm(client, name, &found.id, state).await?;
+        confirm(client, name, &found.id, state, verify).await?;
         return Ok((1, None));
     }
 
@@ -181,7 +214,11 @@ pub async fn converge(
     let suffix = uuid::Uuid::new_v4().simple();
     let candidate = client
         .create(&format!("{name}.candidate-{suffix}"), spec)
-        .await?;
+        .await
+        .map_err(|error| Failure {
+            previous: Previous::Unchanged,
+            ..error
+        })?;
     if matches!(found.status.as_str(), "running" | "restarting" | "paused")
         && let Err(error) = client.stop(&found.id).await
     {
@@ -200,20 +237,24 @@ pub async fn converge(
         name: name.into(),
         old: found,
         candidate,
+        verify,
     };
     let switched = async {
         client.rename(&held.candidate, name).await?;
         if state == State::Running {
             state.apply(client, &held.candidate).await?;
         }
-        confirm(client, name, &held.candidate, state).await
+        confirm(client, name, &held.candidate, state, verify).await
     }
     .await;
     if let Err(error) = switched {
         held.restore(client)
             .await
             .map_err(|_| Failure::new("docker.rollback_failed"))?;
-        return Err(error);
+        return Err(Failure {
+            previous: Previous::Restored,
+            ..error
+        });
     }
     Ok((1, Some(held)))
 }

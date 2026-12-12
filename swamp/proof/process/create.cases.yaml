@@ -14,6 +14,25 @@ baseline: [operations]
 parallel: 1
 
 cases:
+  - id: invalid-docker-egress-refused
+    batch: standing-fixture
+    covers: [refused, docker-egress]
+    summary: A wildcard destination cannot open all destinations on an ordinary Docker Process.
+    act:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-invalid
+            runtime: docker
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+            egress: [{destination: "0.0.0.0/0", protocol: tcp, port: 443}]
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: list-and-show-processes
     batch: standing-fixture
     read_only: true

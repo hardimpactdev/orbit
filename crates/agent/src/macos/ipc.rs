@@ -11,18 +11,20 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use orbit_proto::managed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, watch};
 
 use super::config::{self, SavedConfig};
 use super::host;
+use super::sync::MacSync;
 use super::wireguard::WireGuardManager;
 
-const MANAGED_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often an active `Orbit.app` push subscription refreshes live local CPU/Mem/Disk rings.
+const SUBSCRIPTION_METRICS_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct NatsHandle {
@@ -49,6 +51,7 @@ pub struct IpcState {
     pub nats_connected: Arc<AtomicBool>,
     pub nats_handle: Arc<RwLock<Option<NatsHandle>>>,
     pub changed: Arc<Notify>,
+    pub sync: Arc<MacSync>,
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
@@ -76,6 +79,7 @@ impl IpcState {
             );
             list.truncate(40);
         }
+        self.sync.notify_ui();
     }
 
     fn saved_clone(&self) -> SavedConfig {
@@ -325,33 +329,103 @@ async fn serve_peer(stream: UnixStream, state: Arc<IpcState>) {
         if line.trim().is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<IpcRequest>(&line) {
-            Ok(req) => handle(state.clone(), req).await,
-            Err(e) => json!({"ok": false, "error": format!("invalid json: {e}")}),
-        };
-        if let Ok(mut bytes) = serde_json::to_vec(&resp) {
-            bytes.push(b'\n');
-            if writer.write_all(&bytes).await.is_err() {
-                break;
+        let req = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(req) => req,
+            Err(e) => {
+                let resp = json!({"ok": false, "error": format!("invalid json: {e}")});
+                if write_json_line(&mut writer, &resp).await.is_err() {
+                    break;
+                }
+                continue;
             }
+        };
+        if req.method == "subscribe" {
+            serve_subscription(&mut writer, state).await;
+            break;
+        }
+        let resp = handle(state.clone(), req).await;
+        if write_json_line(&mut writer, &resp).await.is_err() {
+            break;
         }
     }
 }
 
-async fn fetch_managed(state: &IpcState) -> Result<managed::Inventory, String> {
-    let Some(handle) = state.nats_clone() else {
-        return Err("not connected to Gateway".into());
-    };
-    let subj = managed::subject(&handle.prefix, &handle.node);
-    let reply = tokio::time::timeout(
-        MANAGED_TIMEOUT,
-        handle.client.request(subj, Vec::new().into()),
-    )
-    .await
-    .map_err(|_| "timed out querying Gateway for adopted tools".to_owned())?
-    .map_err(|err| format!("failed to query Gateway for adopted tools: {err}"))?;
-    serde_json::from_slice(&reply.payload)
-        .map_err(|err| format!("invalid managed inventory from Gateway: {err}"))
+async fn write_json_line(writer: &mut OwnedWriteHalf, value: &Value) -> io::Result<()> {
+    let mut bytes =
+        serde_json::to_vec(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await
+}
+
+/// Streams live snapshot updates over a persistent local IPC connection whenever tools, processes,
+/// activity, enrollment, or connectivity change, plus a periodic local CPU/Mem/Disk refresh while
+/// subscribed.
+async fn serve_subscription(writer: &mut OwnedWriteHalf, state: Arc<IpcState>) {
+    let mut rx = state.sync.subscribe();
+    let mut metrics_tick = tokio::time::interval(SUBSCRIPTION_METRICS_INTERVAL);
+    metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // First tick fires immediately; consume it after sending the initial snapshot.
+    metrics_tick.tick().await;
+
+    loop {
+        let state_for_snap = Arc::clone(&state);
+        let Ok(payload) =
+            tokio::task::spawn_blocking(move || snapshot_event_json(&state_for_snap)).await
+        else {
+            break;
+        };
+        if write_json_line(writer, &payload).await.is_err() {
+            break;
+        }
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = metrics_tick.tick() => {}
+        }
+    }
+}
+
+fn status_json(state: &IpcState) -> Value {
+    let saved = state.saved_clone();
+    let networks = state.wireguard.list();
+    let ip = networks
+        .iter()
+        .find(|n| n.active)
+        .and_then(|n| n.ip.clone())
+        .or_else(host::orbit_ip);
+    let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
+    json!({
+        "enrolled": saved.node.is_some() && config::nats_key_path(&state.state_dir).exists(),
+        "online": state.nats_connected.load(Ordering::Relaxed),
+        "node": saved.node.unwrap_or_else(host::local_hostname),
+        "ip": ip,
+        "version": env!("CARGO_PKG_VERSION"),
+        "started_at": state.started_at,
+        "os": "macos",
+        "arch": std::env::consts::ARCH,
+        "os_version": host::os_version(),
+        "metrics": host::host_metrics_summary(),
+        "auto_maintain": saved.auto_maintain,
+        "networks": networks,
+        "activity": activity,
+    })
+}
+
+fn snapshot_event_json(state: &IpcState) -> Value {
+    let snapshot = state.sync.snapshot();
+    json!({
+        "ok": true,
+        "event": "snapshot",
+        "data": {
+            "status": status_json(state),
+            "tools": snapshot.tools,
+            "processes": snapshot.processes,
+            "updates_checked_at": snapshot.updates_checked_at,
+        }
+    })
 }
 
 async fn handle(state: Arc<IpcState>, req: IpcRequest) -> Value {
@@ -363,54 +437,45 @@ async fn handle(state: Arc<IpcState>, req: IpcRequest) -> Value {
 
 async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, String> {
     match req.method.as_str() {
-        "tools.scan" => {
-            let manual = req.params["manual"].as_bool().unwrap_or(false);
-            let managed = match fetch_managed(&state).await {
-                Ok(inv) => inv,
-                Err(err) => {
-                    tracing::debug!(%err, "managed inventory unavailable; hiding unadopted items");
-                    return Ok(json!({ "tools": [], "processes": [] }));
-                }
-            };
-            if managed.tools.is_empty() && managed.processes.is_empty() {
-                if manual {
-                    state.record_activity(
-                        "scan",
-                        "Checked for updates",
-                        Some("0 adopted tools".into()),
-                        "ok",
-                    );
-                }
-                return Ok(json!({ "tools": [], "processes": [] }));
+        "tools.scan" | "tools.check_updates" => {
+            let manual = req.method == "tools.check_updates"
+                || req.params["manual"].as_bool().unwrap_or(false);
+            if !manual {
+                let snap = state.sync.snapshot();
+                return Ok(json!({
+                    "tools": snap.tools,
+                    "processes": snap.processes,
+                    "updates_checked_at": snap.updates_checked_at,
+                }));
             }
+            if let Some(handle) = state.nats_clone()
+                && let Err(err) = state.sync.sync_policy_from_gateway(&handle).await
+            {
+                tracing::debug!(%err, "policy refresh skipped; using cached policy");
+            }
+            let sync = Arc::clone(&state.sync);
             let primary_user = state.saved_clone().primary_user;
-            let (tools, processes) = tokio::task::spawn_blocking(move || {
-                let tools = if managed.tools.is_empty() {
-                    Vec::new()
-                } else {
-                    let scanned = host::scan_tools(primary_user.as_deref())?;
-                    host::filter_managed_tools(scanned, &managed.tools)
-                };
-                let processes = if managed.processes.is_empty() {
-                    Vec::new()
-                } else {
-                    let scanned = host::scan_processes(primary_user.as_deref())?;
-                    host::filter_managed_processes(scanned, &managed.processes)
-                };
-                Ok::<_, String>((tools, processes))
+            let snap = tokio::task::spawn_blocking(move || {
+                sync.refresh_observed_blocking(
+                    primary_user.as_deref(),
+                    host::ScanMode::WithOutdated,
+                )
             })
             .await
             .map_err(|e| format!("panic: {e}"))??;
-            if manual {
-                let outdated = tools.iter().filter(|t| t.outdated).count();
-                state.record_activity(
-                    "scan",
-                    "Checked for updates",
-                    Some(format!("{} tools · {outdated} outdated", tools.len())),
-                    "ok",
-                );
-            }
-            Ok(json!({ "tools": tools, "processes": processes }))
+            let outdated = snap.tools.iter().filter(|t| t.outdated).count();
+            state.changed.notify_one();
+            state.record_activity(
+                "scan",
+                "Checked for updates",
+                Some(format!("{} tools · {outdated} outdated", snap.tools.len())),
+                "ok",
+            );
+            Ok(json!({
+                "tools": snap.tools,
+                "processes": snap.processes,
+                "updates_checked_at": snap.updates_checked_at,
+            }))
         }
         "tools.upgrade" => {
             let names: Vec<String> = req.params["names"]
@@ -421,17 +486,17 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
                         .collect()
                 })
                 .unwrap_or_default();
-            let managed = fetch_managed(&state).await?;
+            let mutation_lock = state.sync.mutation_lock();
+            let _guard = mutation_lock.lock().await;
+            let managed = state.sync.managed_inventory();
+            let current_snapshot = state.sync.snapshot();
             let primary_user = state.saved_clone().primary_user;
             let (upgraded, out) = tokio::task::spawn_blocking(move || {
-                let scanned_managed = if names.is_empty() {
-                    let scanned = host::scan_tools(primary_user.as_deref())?;
-                    host::filter_managed_tools(scanned, &managed.tools)
-                } else {
-                    Vec::new()
-                };
-                let resolved =
-                    host::resolve_managed_upgrades(&names, &scanned_managed, &managed.tools)?;
+                let resolved = host::resolve_managed_upgrades(
+                    &names,
+                    &current_snapshot.tools,
+                    &managed.tools,
+                )?;
                 let out = host::upgrade_managed_tools(primary_user.as_deref(), &resolved)?;
                 let labels: Vec<String> = resolved
                     .into_iter()
@@ -442,6 +507,15 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             .await
             .map_err(|e| format!("panic: {e}"))??;
             if !upgraded.is_empty() {
+                let sync = Arc::clone(&state.sync);
+                let primary_user = state.saved_clone().primary_user;
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync.refresh_observed_blocking(
+                        primary_user.as_deref(),
+                        host::ScanMode::WithOutdated,
+                    )
+                })
+                .await;
                 state.changed.notify_one();
                 state.record_activity("update", "Updated tools", None, "ok");
             }
@@ -457,7 +531,9 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
                 .as_str()
                 .ok_or("params.label is required")?
                 .to_owned();
-            let managed = fetch_managed(&state).await?;
+            let mutation_lock = state.sync.mutation_lock();
+            let _guard = mutation_lock.lock().await;
+            let managed = state.sync.managed_inventory();
             host::resolve_managed_process(&label, &managed.processes)?;
             let primary_user = state.saved_clone().primary_user;
             let label_for_cmd = label.clone();
@@ -467,11 +543,18 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             })
             .await
             .map_err(|e| format!("panic: {e}"))??;
+            let sync = Arc::clone(&state.sync);
+            let primary_user = state.saved_clone().primary_user;
+            let _ = tokio::task::spawn_blocking(move || {
+                sync.refresh_observed_blocking(primary_user.as_deref(), host::ScanMode::LocalOnly)
+            })
+            .await;
             let past = match verb.as_str() {
                 "start" => "Started",
                 "stop" => "Stopped",
                 _ => "Restarted",
             };
+            state.changed.notify_one();
             state.record_activity("restart", format!("{past} {label}"), None, "ok");
             Ok(json!({ "label": label, "output": out.trim() }))
         }
@@ -483,31 +566,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
 
 fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
     match req.method.as_str() {
-        "status" => {
-            let saved = state.saved_clone();
-            let networks = state.wireguard.list();
-            let ip = networks
-                .iter()
-                .find(|n| n.active)
-                .and_then(|n| n.ip.clone())
-                .or_else(host::orbit_ip);
-            let activity = state.activity.lock().map(|g| g.clone()).unwrap_or_default();
-            Ok(json!({
-                "enrolled": saved.node.is_some() && config::nats_key_path(&state.state_dir).exists(),
-                "online": state.nats_connected.load(Ordering::Relaxed),
-                "node": saved.node.unwrap_or_else(host::local_hostname),
-                "ip": ip,
-                "version": env!("CARGO_PKG_VERSION"),
-                "started_at": state.started_at,
-                "os": "macos",
-                "arch": std::env::consts::ARCH,
-                "os_version": host::os_version(),
-                "metrics": host::host_metrics_summary(),
-                "auto_maintain": saved.auto_maintain,
-                "networks": networks,
-                "activity": activity,
-            }))
-        }
+        "status" => Ok(status_json(state)),
         "enroll" => {
             let node = req.params["node"]
                 .as_str()
@@ -564,6 +623,8 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             };
             config::save(&state.state_dir, &updated)?;
             *saved = updated;
+            drop(saved);
+            state.sync.notify_ui();
             Ok(json!({ "auto_maintain": enabled }))
         }
         "networks.list" => Ok(json!({ "networks": state.wireguard.list() })),
@@ -572,6 +633,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
             let name = req.params["name"].as_str();
             let cfg = req.params["config"].as_str().unwrap_or("");
             state.wireguard.import(id, name, cfg)?;
+            state.sync.notify_ui();
             Ok(json!({ "imported": id }))
         }
         "networks.connect" => {
@@ -586,6 +648,7 @@ fn handle_sync(state: &IpcState, req: &IpcRequest) -> Result<Value, String> {
         }
         "networks.disconnect" => {
             state.wireguard.disconnect()?;
+            state.sync.notify_ui();
             Ok(json!({ "active": null }))
         }
         other => Err(format!("unknown ipc method: {other}")),
@@ -600,13 +663,16 @@ mod tests {
 
     fn state(dir: &Path) -> Arc<IpcState> {
         let (enroll_tx, _) = watch::channel(None);
+        let state_dir = dir.to_string_lossy().into_owned();
+        let sync = Arc::new(MacSync::new(&state_dir));
         Arc::new(IpcState {
-            state_dir: dir.to_string_lossy().into_owned(),
+            state_dir,
             started_at: Utc::now(),
             saved: Mutex::new(SavedConfig::default()),
             nats_connected: Arc::new(AtomicBool::new(false)),
             nats_handle: Arc::new(RwLock::new(None)),
             changed: Arc::new(Notify::new()),
+            sync,
             activity: Mutex::new(Vec::new()),
             wireguard: WireGuardManager::new(dir),
             enroll_tx,
@@ -793,6 +859,105 @@ mod tests {
         assert!(
             StdUnixStream::connect(&socket).is_ok(),
             "existing listener socket must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_pushes_initial_and_updated_snapshots_without_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sub.sock");
+        let st = state(dir.path());
+        let listener = bind(&socket).unwrap();
+        tokio::spawn(serve(listener, Arc::clone(&st)));
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        stream
+            .write_all(b"{\"method\":\"subscribe\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let (reader, _writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let first: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["event"], "snapshot");
+        assert_eq!(first["data"]["tools"].as_array().unwrap().len(), 0);
+
+        // Mutating synced state triggers an immediate push without waiting on the metrics tick.
+        st.sync.set_managed(orbit_proto::managed::Inventory {
+            tools: vec![orbit_proto::managed::Tool {
+                id: 1,
+                manager: "brew".into(),
+                package: "ripgrep".into(),
+                display_name: None,
+                pinned: false,
+            }],
+            processes: vec![],
+        });
+        st.sync.apply_scan(
+            host::FullToolScan {
+                items: vec![host::ToolItem {
+                    name: "ripgrep".into(),
+                    kind: "formula".into(),
+                    package: None,
+                    current: "14.1.0".into(),
+                    latest: "14.1.1".into(),
+                    outdated: true,
+                    needs_quit: false,
+                }],
+                observed_managers: vec!["brew".into()],
+                tool_updates: std::collections::BTreeMap::from([(
+                    "brew".into(),
+                    std::collections::BTreeMap::from([(
+                        "ripgrep".into(),
+                        orbit_proto::state::ToolUpdateState {
+                            available_version: Some("14.1.1".into()),
+                            needs_quit: false,
+                        },
+                    )]),
+                )]),
+            },
+            vec![],
+            host::ScanMode::WithOutdated,
+            Utc::now(),
+        );
+
+        let second: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(1), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second["event"], "snapshot");
+        assert_eq!(second["data"]["tools"][0]["name"], "ripgrep");
+        assert_eq!(second["data"]["tools"][0]["outdated"], true);
+    }
+
+    #[tokio::test]
+    async fn offline_upgrade_refuses_unadopted_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let resp = handle(
+            st,
+            IpcRequest {
+                method: "tools.upgrade".into(),
+                params: json!({"names": ["brew:unadopted-pkg"]}),
+            },
+        )
+        .await;
+        assert_eq!(resp["ok"], false);
+        assert!(
+            resp["error"].as_str().unwrap().contains("is not adopted"),
+            "unexpected error: {resp}"
         );
     }
 }

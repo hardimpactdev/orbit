@@ -81,6 +81,9 @@ fn view(t: &Tool) -> Value {
         "display_name": t.display_name,
         "status": t.status,
         "installed_version": t.installed_version,
+        "available_version": t.available_version,
+        "needs_quit": t.needs_quit,
+        "updates_checked_at": t.updates_checked_at,
         "failed_operation": t.failed_operation,
         "error_code": t.error_code,
         "repository": t.repository,
@@ -1112,6 +1115,16 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
             .and_then(|m| m.get(&b.package))
         {
             tdb::set_display_name(id, Some(display_name)).await?;
+        }
+        if let Some(mgr_updates) = node_state.tool_updates.get(&b.manager) {
+            let update = mgr_updates.get(&b.package);
+            tdb::set_update_availability(
+                id,
+                update.and_then(|u| u.available_version.as_deref()),
+                update.is_some_and(|u| u.needs_quit),
+                node_state.tool_updates_checked_at,
+            )
+            .await?;
         }
         Ok((id, outcome))
     })

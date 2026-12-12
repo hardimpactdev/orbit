@@ -64,6 +64,16 @@ packages:
       CONN_SERVER:
         url: https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.3/conn-server-0.7.3-linux-x64.tar.gz
         sha256: 9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08
+  # Claude Code for each development Instance's Conn Server (Claude's Agent SDK runs it), once per node in the runtime
+  # folder (bin/claude). Conn finds it on PATH. The archive is npm's official linux-x64 (glibc) platform package; its
+  # digest is the tarball's, which matches the registry's published sha512 integrity.
+  claude-code:
+    proofs: [agent-execution]
+    version: "2.1.337"
+    artifacts:
+      CLAUDE_CODE:
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz
+        sha256: 707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9
   # Codex CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/codex). Conn finds
   # it on PATH. The static musl build runs on any distribution; its digest is the release asset's.
   codex:

@@ -86,7 +86,7 @@ async fn wake_due<B: Backend>(waker: &Waker<B>, instance_id: u64, delay: Duratio
     let mut deadline = tokio::time::Instant::now() + delay;
     loop {
         tokio::time::sleep_until(deadline).await;
-        if waker.wake(target).await.is_ok() {
+        if waker.wake(target, None).await.is_ok() {
             return;
         }
         deadline = tokio::time::Instant::now() + Duration::from_secs(RETRY_AFTER);
@@ -102,15 +102,19 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct Live(Mutex<Vec<u64>>);
+    struct Live(Mutex<Vec<(u64, Option<crate::wake::server::Visit>)>>);
 
     impl Backend for Live {
         fn resolve(&self, _: &str) -> BoxFuture<'_, Option<Target>> {
             std::future::ready(None).boxed()
         }
 
-        fn wake(&self, id: u64) -> BoxFuture<'static, Result<String, String>> {
-            self.0.lock().unwrap().push(id);
+        fn wake(
+            &self,
+            target: Target,
+            visit: Option<crate::wake::server::Visit>,
+        ) -> BoxFuture<'static, Result<String, String>> {
+            self.0.lock().unwrap().push((target.instance_id, visit));
             std::future::ready(Ok("10.0.4.2:8080".into())).boxed()
         }
     }
@@ -136,7 +140,8 @@ mod tests {
         assert!(live.0.lock().unwrap().is_empty());
         tokio::time::advance(Duration::from_secs(1)).await;
         wake.await;
-        assert_eq!(*live.0.lock().unwrap(), [42]);
+        // A calendar wake carries no visit, so it never counts as a visit wake.
+        assert_eq!(*live.0.lock().unwrap(), [(42, None)]);
     }
 
     #[test]

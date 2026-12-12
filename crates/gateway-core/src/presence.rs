@@ -478,9 +478,18 @@ impl Follower {
             let node_name = observed.node.clone();
             let tools = observed.tools.clone();
             let tool_names = observed.tool_names.clone();
+            let tool_updates = observed.tool_updates.clone();
+            let tool_updates_checked_at = observed.tool_updates_checked_at;
             laravel::task::spawn(async move {
-                match db::tools::refresh_macos_observed(&node_name, &tools, &tool_names, Utc::now())
-                    .await
+                match db::tools::refresh_macos_observed(
+                    &node_name,
+                    &tools,
+                    &tool_names,
+                    &tool_updates,
+                    tool_updates_checked_at,
+                    Utc::now(),
+                )
+                .await
                 {
                     Ok(true) => node_updated(&node_name).await,
                     Ok(false) => {}

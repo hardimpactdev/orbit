@@ -125,7 +125,12 @@ fn instance_from_cgroup(membership: &str, settings: &Settings) -> Option<u64> {
     let root = crate::peer::top_level(membership)?.strip_prefix("lxc.payload.")?;
     let (project, suffix) = root.rsplit_once("_instance-")?;
     let id = suffix.parse::<u64>().ok()?;
-    (id != 0 && suffix == id.to_string() && project == instance::project(settings)).then_some(id)
+    (id != 0
+        && suffix == id.to_string()
+        && instance::dev_projects(settings)
+            .iter()
+            .any(|p| p == project))
+    .then_some(id)
 }
 
 pub(crate) enum Credential {
