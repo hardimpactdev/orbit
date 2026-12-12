@@ -1,3 +1,4 @@
+import { nodeFromList } from "@/lib/nodeHealth";
 import type {
   GatewayStatus,
   OrbitActivity,
@@ -73,21 +74,22 @@ export interface FleetSnapshot {
 }
 
 /** Loads every list the HUD shows. A list that fails is null and named in `errors`; the rest still load. */
-export async function fetchFleetSnapshot(): Promise<FleetSnapshot> {
+export async function fetchFleetSnapshot(scope: "fleet" | "nodes" = "fleet"): Promise<FleetSnapshot> {
+  const fleetOnly = <T,>(read: () => Promise<T>) => scope === "fleet" ? read() : null;
   const results = await Promise.allSettled([
-    getOne<GatewayStatus>("/gateway/status"),
-    listAll<OrbitNode>("/nodes"),
-    listAll<OrbitInstance>("/instances"),
-    listAll<OrbitRoute>("/routes"),
-    listAll<OrbitProcess>("/processes"),
-    listAll<OrbitOperation>("/operations", 200),
-    listAll<OrbitActivity>("/activities", 200),
+    fleetOnly(() => getOne<GatewayStatus>("/gateway/status")),
+    listAll<OrbitNode>("/nodes").then((nodes) => nodes.map(nodeFromList)),
+    fleetOnly(() => listAll<OrbitInstance>("/instances")),
+    fleetOnly(() => listAll<OrbitRoute>("/routes")),
+    fleetOnly(() => listAll<OrbitProcess>("/processes")),
+    fleetOnly(() => listAll<OrbitOperation>("/operations", 200)),
+    fleetOnly(() => listAll<OrbitActivity>("/activities", 200)),
   ]);
   const errors: string[] = [];
   const labels = ["gateway", "nodes", "instances", "routes", "processes", "operations", "activity"];
   const pick = <T,>(i: number): T | null => {
     const r = results[i]!;
-    if (r.status === "fulfilled") return r.value as T;
+    if (r.status === "fulfilled") return r.value as T | null;
     errors.push(`${labels[i]}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
     return null;
   };

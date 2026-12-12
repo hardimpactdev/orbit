@@ -15,7 +15,7 @@ import {
 import { cn, formatDurationMs, formatRelativeTime, shortSha } from "@/lib/format";
 import { formatRoute, parseRoute, SECTION_TITLES } from "@/lib/panelRoute";
 import { applySwUpdate } from "@/lib/swRegister";
-import { useHudStore } from "@/store/hudStore";
+import { refreshLiveNodeInspector, useHudStore } from "@/store/hudStore";
 import type { HudTab, RealtimeLiveness } from "@/types";
 
 /** A 24px icon button with a 14px glyph, quiet until hovered. */
@@ -24,6 +24,9 @@ const ICON_BUTTON =
 
 /** How often the lists load while the live subscription is down. */
 export const POLL_MS = 30_000;
+
+// Heartbeats and reports can advance without a node event.
+const LIVE_NODE_REFRESH_MS = 10_000;
 
 export function realtimeBadge(status: RealtimeLiveness, events: number) {
   switch (status) {
@@ -137,7 +140,7 @@ export function HudPanel() {
     };
   }, [hydrateFromCache, refresh, startRealtime, stopRealtime]);
 
-  // Poll only while the subscription is down.
+  // Refresh the fleet while the subscription is down.
   useEffect(() => {
     if (realtimeStatus === "live" || realtimeStatus === "offline") return;
     const timer = window.setInterval(() => {
@@ -145,6 +148,15 @@ export function HudPanel() {
     }, POLL_MS);
     return () => window.clearInterval(timer);
   }, [realtimeStatus, refresh]);
+
+  const liveNodeInspector = realtimeStatus === "live" && inspector?.kind === "node";
+  useEffect(() => {
+    if (!liveNodeInspector) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshLiveNodeInspector();
+    }, LIVE_NODE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [liveNodeInspector]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

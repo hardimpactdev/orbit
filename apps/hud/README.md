@@ -67,3 +67,10 @@ bun run typecheck && bun test && bun run build
 ```
 
 `proof/` holds screenshots from a run against a fan-out clone's Gateway (`proof/README.md`).
+
+The node inspector shows the Gateway's last heartbeat and last state report separately. It reads
+`GET /api/v1/nodes` when you open a node or refresh. With realtime connected, the HUD refreshes
+just the node list every 10 seconds while a node inspector is visible. Authorized list responses include item-level
+drift. The HUD keeps that detail in memory and discards it when a node update carries only a summary
+or the list read fails. The timestamps age while the drawer stays open. The inspector explains the
+Gateway health result from the list read and hides old report-based item differences after 75 seconds.

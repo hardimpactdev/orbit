@@ -1,3 +1,4 @@
+import { nodeSummary } from "@/lib/nodeHealth";
 import { wsconnect } from "@nats-io/nats-core";
 import { fetchRealtimeConfig, fetchRealtimeGrant } from "@/lib/hudClient";
 import type {
@@ -72,7 +73,9 @@ export function applyRealtimeEvent(
 
   switch (family) {
     case "node": {
-      const next = applyTo({ rows: state.nodes, key: (n) => n.name }, verb, id, event.data, false);
+      const name = String(id);
+      const summary = nodeSummary({ ...event.data, name } as unknown as OrbitNode);
+      const next = applyTo({ rows: state.nodes, key: (n) => n.name }, verb, name, { ...summary }, false);
       return next ? { nodes: next } : {};
     }
     case "instance": {
