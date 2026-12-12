@@ -206,17 +206,7 @@ async fn a_nested_fleet_instance_does_not_transfer(app: Application) {
     dev_node("b", "10.9.0.6", true).await;
     let id = instance_on("a", "shop", "laravel-app", "active").await;
     let d = idb::get(id).await.unwrap().unwrap();
-    let fleet = orbit_proto::nested_fleet::NestedFleet {
-        guests: vec!["gateway".into()],
-        health_url: None,
-        checks: Vec::new(),
-        inner_size: None,
-        memory: None,
-        swap: None,
-    };
-    db::nested_fleets::set(d.project_id, Some(&fleet))
-        .await
-        .unwrap();
+    db::nested_fleets::mark(d.id, false).await.unwrap();
     let (status, res) = post(
         &s,
         &format!("/api/v1/instances/{id}/transfer"),

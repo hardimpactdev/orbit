@@ -1381,7 +1381,11 @@ impl<'a> Node<'a> {
             if first_start {
                 own_machine_id(&self.project, &name)?;
             }
-            start_container(&self.project, &name, first_start.then_some(prep.as_str()))?;
+            start_container(
+                &self.project,
+                &name,
+                first_start.then_some((self.project.as_str(), prep.as_str())),
+            )?;
         }
         if incus::instance(&self.project, &prep)?.is_some_and(|p| p.snapshots.contains(&seal)) {
             snapshot(&self.project, &prep, &seal, orbit_incus::State::Absent)?;

@@ -603,6 +603,64 @@ impl Local {
             .change("POST", &path, Some(&body), None)
     }
 
+    /// Copies a custom volume snapshot `<volume>/<snapshot>` of `source_pool` in `source_project` into a new custom
+    /// volume `target` of `target_pool` in `target_project`, without the source's other snapshots, and waits for Incus to
+    /// finish. Incus clones within one pool and streams between pools.
+    ///
+    /// # Errors
+    ///
+    /// Returns `incus.input_invalid` for invalid resource names or a source that is not `<volume>/<snapshot>`,
+    /// `incus.api_failed` if Incus refuses or fails the copy, or `incus.operation_timeout` past `deadline`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "both ends of the copy are named in full"
+    )]
+    pub fn volume_copy_from(
+        &self,
+        source_project: &str,
+        source_pool: &str,
+        source: &str,
+        target_project: &str,
+        target_pool: &str,
+        target: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        resources(&[
+            source_project,
+            source_pool,
+            target_project,
+            target_pool,
+            target,
+        ])?;
+        validate_copy_source(source)?;
+        if !source.contains('/') {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "the source must be <volume>/<snapshot>",
+            ));
+        }
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom?project={}",
+            encoded(target_pool),
+            encoded(target_project),
+        );
+        let body = json!({
+            "name": target,
+            "type": "custom",
+            "content_type": "filesystem",
+            "source": {
+                "type": "copy",
+                "project": source_project,
+                "pool": source_pool,
+                "name": source,
+                "volume_only": true,
+            },
+        });
+        self.server
+            .until(deadline)
+            .change("POST", &path, Some(&body), None)
+    }
+
     /// Pushes a local custom filesystem volume together with its snapshots to a remote peer Incus
     /// HTTPS server using Incus's native two-step push migration (`mode: "push"`, `refresh: true`,
     /// `volume_only: false`).
@@ -1829,6 +1887,60 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, "incus.input_invalid");
+    }
+
+    /// A nested default is staged from another project's paired volume snapshot into its own project and pool.
+    #[test]
+    fn volume_copy_from_takes_one_snapshot_of_another_project() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/storage-pools/orbit-instances/volumes/custom/inner-orbit-base?project=orbit-instances-nested",
+            json!({"name": "inner-orbit-base", "type": "custom", "content_type": "filesystem"}),
+        );
+        let local = Local::at(&fake.socket());
+        local
+            .volume_snapshot_create(
+                "orbit-instances-nested",
+                "orbit-instances",
+                "inner-orbit-base",
+                "base-20261212-0900-abc",
+                deadline(),
+            )
+            .unwrap();
+        local
+            .volume_copy_from(
+                "orbit-instances-nested",
+                "orbit-instances",
+                "inner-orbit-base/base-20261212-0900-abc",
+                "orbit-instances",
+                "fast",
+                "inner-7",
+                deadline(),
+            )
+            .unwrap();
+        let post = fake
+            .calls()
+            .into_iter()
+            .rfind(|c| c.method == "POST")
+            .expect("copy request");
+        assert_eq!(
+            post.target,
+            "/1.0/storage-pools/fast/volumes/custom?project=orbit-instances"
+        );
+        assert_eq!(post.body["source"]["project"], "orbit-instances-nested");
+        assert_eq!(post.body["source"]["volume_only"], true);
+        // A whole volume (with every snapshot) is not a stage source.
+        assert!(local
+            .volume_copy_from(
+                "p",
+                "a",
+                "inner-orbit-base",
+                "q",
+                "b",
+                "inner-8",
+                deadline()
+            )
+            .is_err());
     }
 
     #[test]

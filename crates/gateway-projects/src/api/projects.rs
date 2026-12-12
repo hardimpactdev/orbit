@@ -691,17 +691,17 @@ fn nested_fleet(value: Value) -> ApiResult<Option<NestedFleet>> {
     Ok(Some(fleet))
 }
 
-/// Sets or clears the Project's fleet. A change is refused while the Project has Instances: their containers and seeds
-/// were made for the fleet they have, and no action carries a change to them.
+/// Sets or clears the Project's fleet. Its plain Instances stay plain whatever it says: only a staged default and the
+/// copies of a nested default are nested. Clearing it is refused while a nested Instance needs it.
 async fn set_nested_fleet(p: &Project, fleet: Option<&NestedFleet>) -> ApiResult<()> {
     if db::nested_fleets::get(p.id).await?.as_ref() == fleet {
         return Ok(());
     }
-    if idb::count_for_project(p.id).await? > 0 {
+    if fleet.is_none() && db::nested_fleets::nested_count(p.id).await? > 0 {
         return Err(ApiError::conflict(
             "project.nested_fleet_in_use",
             format!(
-                "project {} has Instances; destroy them before changing nested_fleet",
+                "project {} has nested Instances; destroy them before clearing nested_fleet",
                 p.slug
             ),
         ));

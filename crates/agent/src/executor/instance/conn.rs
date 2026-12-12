@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::incus::{self, exec, incus_error};
 use super::rebind::sync_model_env;
-use super::{AGENT_UID, WORKSPACE, container_name, parse, project};
+use super::{AGENT_UID, WORKSPACE, container_name, parse, project_of};
 use crate::executor::roles::{self, pins};
 use crate::executor::{Context, instance_lock};
 
@@ -584,7 +584,7 @@ fn cli(project: &str, name: &str, id: u64, args: &[&str]) -> Result<Zeroizing<St
 
 /// The container, refused unless it runs: a frozen or stopped Instance serves no session.
 fn running(ctx: &Context, id: u64) -> Result<Option<(String, String)>, String> {
-    let project = project(&ctx.roles);
+    let project = project_of(&ctx.roles, id)?;
     let name = container_name(id);
     match incus::instance(&project, &name)? {
         None => Ok(None),

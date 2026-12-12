@@ -9,24 +9,19 @@
 //! - The seed is a pair: `seed-<commit>` of the container and of its inner volume. The volume's half is taken first
 //!   and renamed first; [`paired`] counts a seed or `next-` only when both halves hold it, so a half-taken pair is
 //!   retaken on the next run and a copy never starts from one.
-//! - The fleet check ([`check`]) waits for the inner Incus, starts the named guests that are not running and requires
-//!   the health URL's answer. A default whose fleet fails takes no seed, so the previous pair stays.
+//! - A nested default can be staged from a matched pair the fan-out tooling keeps ([`Source`]): the newest `base-*`
+//!   snapshot both halves hold, copied as the Instance's own container and volume. The source is never changed.
+//! - The fleet phase ([`super::fleet`]) brings the inner fleet onto the Instance's commit and proves it before any seed.
 
 use std::time::{Duration, Instant};
 
-use orbit_incus::Session;
 use orbit_incus::{DeviceRequest, Local, PoolQuery, State, VolumeCopyScope, VolumeRequest};
 use orbit_proto::ActionError;
-use orbit_proto::nested_fleet::{self, FleetCheck, NestedFleet};
-use serde_json::{Value, json};
+use orbit_proto::nested_fleet::{self, NestedFleet};
+use serde_json::Value;
 
-use super::incus::{self, incus_error};
+use super::incus::incus_error;
 
-/// The inner Incus and `curl` in the container; a command there runs with an empty environment.
-const INCUS: &str = "/usr/bin/incus";
-const CURL: &str = "/usr/bin/curl";
-
-const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 const UNPAIRED: &str = "instance.default_seed_unpaired";
 
 /// How long one volume request may take: a copy of a large inner volume is a local clone, but the pool may be busy.
@@ -99,15 +94,157 @@ pub fn device(pool: &str, id: u64) -> std::collections::BTreeMap<String, String>
     .collect()
 }
 
-/// The container's snapshots as the seed rules read them: a `seed-` or `next-` name counts only when the inner volume
-/// holds it too. Every other name passes.
+/// The container's snapshots as the seed rules read them: a `seed-`, `next-` or `prev-` name counts only when the inner
+/// volume holds it too. Every other name passes.
 pub fn paired(container: Vec<String>, volume: &[String]) -> Vec<String> {
     container
         .into_iter()
-        .filter(|name| {
-            !(name.starts_with("seed-") || name.starts_with("next-")) || volume.contains(name)
-        })
+        .filter(|name| !super::phases::seed_like(name) || volume.contains(name))
         .collect()
+}
+
+/// How the seed halves of a nested Instance are put right before the seed rules read them ([`reconcile`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Repair {
+    /// Container halves to rename, completing a rename whose volume half moved (the volume always moves first).
+    pub complete: Vec<(String, String)>,
+    /// Halves with no twin, which no seed can use: removed from the container, and from the volume.
+    pub drop_container: Vec<String>,
+    pub drop_volume: Vec<String>,
+}
+
+/// What a run cut off between a pair's two halves left: every rename whose volume half moved is completed on the
+/// container (`seed`→`prev`, `next`→`seed`, `prev`→`seed`), then every seed-rule half without a twin goes. A whole pair is
+/// never touched, so the previous good pair stays whatever was cut off.
+pub fn reconcile(container: &[String], volume: &[String]) -> Repair {
+    const MOVES: [(&str, &str); 3] = [("next-", "seed-"), ("prev-", "seed-"), ("seed-", "prev-")];
+    let seedish = |n: &&String| super::phases::seed_like(n);
+    let mut c: Vec<String> = container.iter().filter(seedish).cloned().collect();
+    let v: Vec<String> = volume.iter().filter(seedish).cloned().collect();
+    let mut repair = Repair::default();
+    let volume_only: Vec<String> = v.iter().filter(|n| !c.contains(n)).cloned().collect();
+    for to in &volume_only {
+        let Some((to_prefix, commit)) = to.split_at_checked(5) else {
+            continue;
+        };
+        let from = MOVES
+            .iter()
+            .filter(|(_, t)| *t == to_prefix)
+            .map(|(f, _)| format!("{f}{commit}"))
+            .find(|f| c.contains(f) && !v.contains(f));
+        if let Some(from) = from {
+            c.retain(|n| n != &from);
+            c.push(to.clone());
+            repair.complete.push((from, to.clone()));
+        }
+    }
+    repair.drop_container = c.iter().filter(|n| !v.contains(n)).cloned().collect();
+    repair.drop_volume = v.iter().filter(|n| !c.contains(n)).cloned().collect();
+    repair
+}
+
+/// A matched pair a nested default is staged from: a container in another Incus project whose `base-*` snapshots each
+/// have a twin of the same name on the custom volume its `inner-pool` device attaches (the fan-out tooling's base). The
+/// node's settings name it; the stage only reads it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Source {
+    pub project: String,
+    pub instance: String,
+}
+
+/// The newest whole pair of a [`Source`], as [`Source::newest_pair`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub snapshot: String,
+    pub pool: String,
+    pub volume: String,
+}
+
+const STAGE_SOURCE: &str = "instance.nested_source_unpaired";
+
+impl Source {
+    /// Checks the names an order carries.
+    pub fn check(&self) -> Result<(), ActionError> {
+        if nested_fleet::valid_source(&format!("{}/{}", self.project, self.instance)) {
+            Ok(())
+        } else {
+            Err(ActionError::coded(
+                "params.adopt",
+                "must name <project>/<instance> outside the default project",
+            ))
+        }
+    }
+
+    /// The newest `base-*` snapshot whose `inner-pool` device names a volume that holds a snapshot of the same name.
+    pub fn newest_pair(&self) -> Result<Pair, ActionError> {
+        let local = Local::default();
+        let path = |rest: &str| {
+            format!(
+                "/1.0/instances/{}{rest}?project={}&recursion=1",
+                self.instance, self.project
+            )
+        };
+        let snapshots: Vec<Value> =
+            local
+                .query(&path("/snapshots"), deadline(60))
+                .map_err(|f| {
+                    ActionError::coded(
+                        STAGE_SOURCE,
+                        format_args!("{}: {}", self.instance, incus_error(f)),
+                    )
+                })?;
+        let mut tried = Vec::new();
+        for snapshot in newest_first(&snapshots) {
+            let Some(device) = snapshot["devices"].get(nested_fleet::DEVICE) else {
+                tried.push(format!(
+                    "{}: no {} device",
+                    snapshot["name"],
+                    nested_fleet::DEVICE
+                ));
+                continue;
+            };
+            let (Some(name), Some(pool), Some(volume)) = (
+                snapshot["name"].as_str(),
+                device["pool"].as_str(),
+                device["source"].as_str(),
+            ) else {
+                continue;
+            };
+            let halves = local
+                .volume_snapshot_list(&self.project, pool, volume, deadline(60))
+                .map_err(|f| {
+                    ActionError::coded(STAGE_SOURCE, format_args!("{volume}: {}", incus_error(f)))
+                })?;
+            if halves.iter().any(|h| h == name) {
+                return Ok(Pair {
+                    snapshot: name.to_owned(),
+                    pool: pool.to_owned(),
+                    volume: volume.to_owned(),
+                });
+            }
+            tried.push(format!("{name}: {volume} has no twin"));
+        }
+        Err(ActionError::coded(
+            STAGE_SOURCE,
+            format_args!(
+                "{}/{} has no base-* snapshot paired with its inner volume ({})",
+                self.project,
+                self.instance,
+                tried.join("; ")
+            ),
+        ))
+    }
+}
+
+/// The `base-*` snapshots of a `recursion=1` snapshot list, newest name first (the fan-out tooling names them
+/// `base-<YYYYMMDD-HHMM>-<sha>`).
+fn newest_first(snapshots: &[Value]) -> Vec<&Value> {
+    let mut base: Vec<&Value> = snapshots
+        .iter()
+        .filter(|s| s["name"].as_str().is_some_and(|n| n.starts_with("base-")))
+        .collect();
+    base.sort_by(|a, b| b["name"].as_str().cmp(&a["name"].as_str()));
+    base
 }
 
 /// One nested Instance's inner volume on the node.
@@ -177,6 +314,27 @@ impl Inner {
                 &format!("{source}/{snapshot}"),
                 &self.volume(),
                 VolumeCopyScope::VolumeOnly,
+                deadline(VOLUME_SECONDS),
+            )
+            .map_err(incus_error)?;
+        Ok(())
+    }
+
+    /// A staged default's inner volume: the source pair's volume half copied as this Instance's own. A volume an
+    /// earlier run left without its container goes first.
+    pub fn copy_from_source(&self, source: &Source, pair: &Pair) -> Result<(), ActionError> {
+        let local = Local::default();
+        if self.names(&local)?.contains(&self.volume()) {
+            self.remove()?;
+        }
+        local
+            .volume_copy_from(
+                &source.project,
+                &pair.pool,
+                &format!("{}/{}", pair.volume, pair.snapshot),
+                &self.project,
+                &self.pool,
+                &self.volume(),
                 deadline(VOLUME_SECONDS),
             )
             .map_err(incus_error)?;
@@ -296,194 +454,15 @@ impl Inner {
     }
 }
 
-/// The guests `incus list --format csv --columns ns` lists as running.
-pub fn running(listed: &str) -> Vec<&str> {
-    listed
-        .lines()
-        .filter_map(|line| line.trim().strip_suffix(",RUNNING"))
-        .collect()
-}
-
-/// The named guests that are not running, and any the inner Incus does not hold.
-fn stopped<'a>(fleet: &'a NestedFleet, listed: &str) -> (Vec<&'a str>, Vec<&'a str>) {
-    let known: Vec<&str> = listed
-        .lines()
-        .filter_map(|line| line.trim().split(',').next())
-        .collect();
-    let up = running(listed);
-    let missing = fleet
-        .guests
-        .iter()
-        .map(String::as_str)
-        .filter(|g| !known.contains(g))
-        .collect();
-    let down = fleet
-        .guests
-        .iter()
-        .map(String::as_str)
-        .filter(|g| known.contains(g) && !up.contains(g))
-        .collect();
-    (down, missing)
-}
-
-fn unhealthy(check: &str, detail: impl std::fmt::Display) -> ActionError {
-    ActionError::coded(UNHEALTHY, format_args!("{check}: {detail}"))
-}
-
-fn list(project: &str, name: &str) -> Result<String, ActionError> {
-    incus::exec(
-        project,
-        name,
-        30,
-        &[INCUS, "list", "--format", "csv", "--columns", "ns"],
-    )
-    .map_err(|e| unhealthy("list", e))
-}
-
-/// The fleet check: the inner Incus is ready, every named guest runs (one that is stopped is started), the health URL
-/// answers 2xx, and then every Project check passes in order (such as converging the inner nodes onto the runtime the
-/// steps built, and proving each runs it). Each command has its own bound; `curl` retries a refused or failed answer itself.
-pub fn check(project: &str, name: &str, fleet: &NestedFleet) -> Result<Value, ActionError> {
-    incus::exec(
-        project,
-        name,
-        90,
-        &[INCUS, "admin", "waitready", "--timeout", "80"],
-    )
-    .map_err(|e| unhealthy("incus", e))?;
-    let (down, missing) = stopped(fleet, &list(project, name)?);
-    if !missing.is_empty() {
-        return Err(unhealthy(
-            "guests",
-            format_args!("the inner Incus has no {}", missing.join(", ")),
-        ));
-    }
-    if !down.is_empty() {
-        let mut argv = vec![INCUS, "start"];
-        argv.extend(&down);
-        incus::exec(project, name, 180, &argv).map_err(|e| unhealthy("start", e))?;
-        let (still, _) = stopped(fleet, &list(project, name)?);
-        if !still.is_empty() {
-            return Err(unhealthy(
-                "guests",
-                format_args!("{} did not start", still.join(", ")),
-            ));
-        }
-    }
-    if let Some(url) = &fleet.health_url {
-        incus::exec(
-            project,
-            name,
-            200,
-            &[
-                CURL,
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--noproxy",
-                "*",
-                "--retry",
-                "30",
-                "--retry-connrefused",
-                "--retry-all-errors",
-                "--retry-delay",
-                "2",
-                "--retry-max-time",
-                "180",
-                "--max-time",
-                "5",
-                "--output",
-                "/dev/null",
-                "--",
-                url,
-            ],
-        )
-        .map_err(|e| unhealthy("health", e))?;
-    }
-    let mut passed = Vec::with_capacity(fleet.checks.len());
-    for c in &fleet.checks {
-        run_check(project, name, c)?;
-        passed.push(c.name.as_str());
-    }
-    Ok(json!({
-        "guests": fleet.guests,
-        "started": down,
-        "health_url": fleet.health_url,
-        "checks": passed,
-    }))
-}
-
-/// The environment a fleet check runs with: a root login's search path, and nothing from the agent.
-const CHECK_ENV: [(&str, &str); 2] = [
-    (
-        "PATH",
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    ),
-    ("HOME", "/root"),
-];
-
-/// One of the Project's fleet checks, as root in the workspace; it must exit 0 within its bound.
-fn run_check(project: &str, name: &str, check: &FleetCheck) -> Result<(), ActionError> {
-    let session = Session {
-        cwd: Some(super::WORKSPACE),
-        environment: &CHECK_ENV,
-        ..Session::default()
-    };
-    incus::exec_in(
-        project,
-        name,
-        check.timeout_seconds,
-        &session,
-        &["/bin/sh", "-c", &check.command],
-    )
-    .map(drop)
-    .map_err(|e| unhealthy(&format!("check {}", check.name), e))
-}
-
-/// Stops the named guests that run, for a consistent seed pair; answers them so [`start`] brings them back.
-pub fn stop(project: &str, name: &str, fleet: &NestedFleet) -> Result<Vec<String>, ActionError> {
-    let listed = list(project, name)?;
-    let up = running(&listed);
-    let stopping: Vec<&str> = fleet
-        .guests
-        .iter()
-        .map(String::as_str)
-        .filter(|g| up.contains(g))
-        .collect();
-    if !stopping.is_empty() {
-        let mut argv = vec![INCUS, "stop", "--timeout", "120"];
-        argv.extend(&stopping);
-        incus::exec(project, name, 180, &argv).map_err(|e| {
-            ActionError::coded(
-                "instance.container_seed_failed",
-                format_args!("stop the inner fleet: {e}"),
-            )
-        })?;
-    }
-    Ok(stopping.into_iter().map(str::to_owned).collect())
-}
-
-/// Starts the guests [`stop`] stopped.
-pub fn start(project: &str, name: &str, guests: &[String]) -> Result<(), ActionError> {
-    if guests.is_empty() {
-        return Ok(());
-    }
-    let mut argv = vec![INCUS, "start"];
-    argv.extend(guests.iter().map(String::as_str));
-    incus::exec(project, name, 180, &argv)
-        .map(drop)
-        .map_err(|e| unhealthy("start", e))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn fleet() -> NestedFleet {
         NestedFleet {
-            guests: vec!["gateway".into(), "app-dev".into(), "app-prod".into()],
-            health_url: None,
-            checks: Vec::new(),
+            api: "http://10.232.2.11:8080".into(),
+            gateway: "gateway".into(),
+            nodes: vec!["app-dev".into(), "app-prod".into()],
             inner_size: Some("64GiB".into()),
             memory: None,
             swap: None,
@@ -532,15 +511,56 @@ mod tests {
         ];
         let volume = ["seed-c1".to_owned(), "seed-c9".to_owned()];
         assert_eq!(paired(container, &volume), ["seed-c1", "other"]);
+        assert!(paired(vec!["prev-c1".to_owned()], &[]).is_empty());
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// Each cut a nested take, rename or delete can leave, put right without losing the whole pair.
+    #[test]
+    fn orphan_halves_are_completed_or_dropped_and_whole_pairs_stay() {
+        // seed→prev cut after the volume half: the container follows, so prev-c1 is whole again.
+        let r = reconcile(&names(&["seed-c1", "keep"]), &names(&["prev-c1"]));
+        assert_eq!(r.complete, [("seed-c1".to_owned(), "prev-c1".to_owned())]);
+        assert!(r.drop_container.is_empty() && r.drop_volume.is_empty());
+        // next→seed cut after the volume half, with the old pair aside as prev: both stay, the new one completes.
+        let r = reconcile(
+            &names(&["next-c1", "prev-c1"]),
+            &names(&["seed-c1", "prev-c1"]),
+        );
+        assert_eq!(r.complete, [("next-c1".to_owned(), "seed-c1".to_owned())]);
+        // A take cut after its volume half, and a delete cut after its container half: both halves go.
+        let r = reconcile(
+            &names(&["seed-c1"]),
+            &names(&["seed-c1", "next-c2", "seed-c0"]),
+        );
+        assert!(r.complete.is_empty());
+        assert_eq!(r.drop_volume, ["next-c2", "seed-c0"]);
+        // A whole pair is never touched.
+        assert_eq!(
+            reconcile(&names(&["seed-c1"]), &names(&["seed-c1"])),
+            Repair::default()
+        );
     }
 
     #[test]
-    fn stopped_and_missing_guests_are_told_apart() {
-        let listed = "gateway,RUNNING\napp-dev,STOPPED\nother,RUNNING\n";
-        let f = fleet();
-        let (down, missing) = stopped(&f, listed);
-        assert_eq!(down, ["app-dev"]);
-        assert_eq!(missing, ["app-prod"]);
-        assert_eq!(running(listed), ["gateway", "other"]);
+    fn a_stage_source_offers_its_base_snapshots_newest_first() {
+        let snapshots = serde_json::json!([
+            {"name": "base-20261210-0900-aaa"},
+            {"name": "manual"},
+            {"name": "base-20261212-0800-bbb"},
+        ]);
+        let names: Vec<&str> = newest_first(snapshots.as_array().unwrap())
+            .into_iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert_eq!(names, ["base-20261212-0800-bbb", "base-20261210-0900-aaa"]);
+        let source = Source {
+            project: "default".into(),
+            instance: "orbit-base".into(),
+        };
+        assert_eq!(source.check().unwrap_err().code(), "params.adopt");
     }
 }

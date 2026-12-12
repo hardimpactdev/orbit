@@ -6,7 +6,7 @@ use super::incus::ExpandedInstance;
 
 use super::super::logs::laravel::Mount;
 use super::super::roles::runtime::Flavor;
-use super::{Context, SHARED, container_name, in_workspace, incus, live_name, project};
+use super::{Context, SHARED, container_name, in_workspace, incus, live_name, project_of};
 
 /// Where Incus mounts its storage pools.
 const POOLS: &str = "/var/lib/incus/storage-pools";
@@ -37,7 +37,7 @@ pub fn log_root(
         return Err("params.application must be inside the workspace".into());
     }
     let (project, name) = match flavor {
-        Flavor::Development => (project(&ctx.roles), container_name(id)),
+        Flavor::Development => (project_of(&ctx.roles, id)?, container_name(id)),
         Flavor::Production => live_name(ctx, id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| {
@@ -83,6 +83,13 @@ fn shared_mount(instance: &ExpandedInstance, project: &str, name: &str) -> Resul
         at: SHARED.into(),
         host: format!("{POOLS}/{pool}/custom/{project}_{volume}"),
     })
+}
+
+/// The root folder of container `name` on the node, where the agent reaches files and sockets inside it.
+pub(super) fn container_root(project: &str, name: &str) -> Result<String, String> {
+    let instance =
+        incus::read(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    root_of(&instance, project, name).map(|(root, _)| root)
 }
 
 fn root_of(

@@ -92,6 +92,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "varnish_memory_mb",
     "varnish_ignore_cookies",
     "nested_fleet",
+    "nested_fleet_source",
 ];
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
@@ -268,6 +269,9 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_bool(map, "nested_fleet")? {
         next.nested_fleet = v;
+    }
+    if let Some(v) = opt_string(map, "nested_fleet_source")? {
+        next.nested_fleet_source = v;
     }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));

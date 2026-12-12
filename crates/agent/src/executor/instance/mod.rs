@@ -28,6 +28,7 @@ pub(super) mod dependencies;
 pub(super) mod dev_env;
 mod env;
 mod environment;
+mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;
 mod machine;
@@ -95,6 +96,32 @@ pub(super) const FLAVOR: Flavor = Flavor::Development;
 
 pub(crate) fn project(s: &Settings) -> String {
     instances::project(s, FLAVOR)
+}
+
+/// The node's Incus project for nested-fleet development Instances ([`instances::nested_project`]).
+pub(crate) fn nested_project(s: &Settings) -> String {
+    instances::nested_project(s)
+}
+
+/// The Incus project of development Instance `id`'s container: the node's nested project when the container is there
+/// (a nested-fleet Instance), else the node's Instance project. A node that hosts no nested fleet asks nothing.
+pub(crate) fn project_of(s: &Settings, id: u64) -> Result<String, String> {
+    if instances::hosts_nested(s) {
+        let nested = nested_project(s);
+        if incus::exists(&nested, &container_name(id))? {
+            return Ok(nested);
+        }
+    }
+    Ok(project(s))
+}
+
+/// Every Incus project a development Instance's container may be in on this node.
+pub(crate) fn dev_projects(s: &Settings) -> Vec<String> {
+    let mut all = vec![project(s)];
+    if instances::hosts_nested(s) {
+        all.push(nested_project(s));
+    }
+    all
 }
 
 /// Updates Conn in existing development Instances while holding each Instance's action lock.
@@ -433,30 +460,33 @@ fn copy_seed(
     s: &Settings,
     instance_id: u64,
     name: &str,
-    source: &str,
-    snapshot: &str,
+    from: &CopyFrom<'_>,
     inner_pool: Option<&str>,
-) -> Result<&'static str, String> {
-    let project = &project(s);
-    let seed = incus::instance(project, source)?
-        .ok_or_else(|| format!("instance.default_seed_missing: {source} not found"))?;
-    if !seed.snapshots.iter().any(|s| s == snapshot) {
+) -> Result<(), String> {
+    let seed = incus::instance(from.project, from.instance)?.ok_or_else(|| {
+        format!(
+            "instance.default_seed_missing: {}/{} not found",
+            from.project, from.instance
+        )
+    })?;
+    if !seed.snapshots.iter().any(|s| s == from.snapshot) {
         return Err(format!(
-            "instance.default_seed_moved: {source} has no snapshot {snapshot}"
+            "instance.default_seed_moved: {} has no snapshot {}",
+            from.instance, from.snapshot
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(
-        s,
-        instance_id,
-        project,
-        name,
-        source,
-        snapshot,
-        inner_pool,
-    ))
-    .map_err(incus::incus_error)?;
-    Ok("seed")
+    orbit_incus::instance_ensure(&copy_order(s, instance_id, name, from, inner_pool))
+        .map_err(incus::incus_error)?;
+    Ok(())
+}
+
+/// The snapshot a container is copied from: its default's seed, or a staged nested default's source pair in another
+/// project of the node's Incus.
+pub(super) struct CopyFrom<'a> {
+    pub project: &'a str,
+    pub instance: &'a str,
+    pub snapshot: &'a str,
 }
 
 /// The copy's create: the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own
@@ -464,10 +494,8 @@ fn copy_seed(
 fn copy_order(
     s: &Settings,
     instance_id: u64,
-    project: &str,
     name: &str,
-    source: &str,
-    snapshot: &str,
+    from: &CopyFrom<'_>,
     inner_pool: Option<&str>,
 ) -> InstanceRequest {
     let mut devices =
@@ -479,7 +507,7 @@ fn copy_order(
         );
     }
     InstanceRequest {
-        project: project.into(),
+        project: project(s),
         name: name.into(),
         timeout_seconds: 600,
         state: InstanceState::Stopped,
@@ -487,9 +515,9 @@ fn copy_order(
         config: Some(settings()),
         devices: Some(devices),
         source: Some(SnapshotSource {
-            project: project.into(),
-            instance: source.into(),
-            snapshot: snapshot.into(),
+            project: from.project.into(),
+            instance: from.instance.into(),
+            snapshot: from.snapshot.into(),
         }),
         ..InstanceRequest::default()
     }
@@ -522,13 +550,13 @@ fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
 /// `instance-container-phase.yml` do). A copy of `unshift`'s seed first has its files shifted back by the seed's ID map
 /// (Orbit's `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start
 /// would shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
-fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(), String> {
+fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
     if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
         incus::mask_wait_online(project, name)?;
     }
     let order = InstanceRequest {
-        unshift: unshift.map(|source| UnshiftSource {
-            project: project.into(),
+        unshift: unshift.map(|(from, source)| UnshiftSource {
+            project: from.into(),
             instance: source.into(),
         }),
         ..InstanceRequest::new(project, name, 120, InstanceState::Running)
@@ -536,6 +564,16 @@ fn start_container(project: &str, name: &str, unshift: Option<&str>) -> Result<(
     };
     if let Err(e) = orbit_incus::instance_ensure(&order).map_err(incus::incus_error) {
         if unshift.is_some() && e.starts_with("incus.idmap_unshift") {
+            // A nested copy's inner volume comes off first: Incus refuses to delete a container that attaches one. The
+            // volume stays for the next create, which copies it again, or for the destroy, which removes it.
+            let _ = orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
+                project: project.into(),
+                instance: name.into(),
+                device: orbit_proto::nested_fleet::DEVICE.into(),
+                state: State::Absent,
+                timeout_ms: 60_000,
+                ..orbit_incus::DeviceRequest::default()
+            });
             let cleanup = InstanceRequest {
                 project: project.into(),
                 name: name.into(),
@@ -975,7 +1013,7 @@ pub fn mailpit_setup(ctx: &Context, params: &Value) -> Result<Value, ActionError
     }
     let effective = ctx.roles.effective();
     let s = &effective;
-    let project = project(s);
+    let project = project_of(s, p.instance_id)?;
     let name = container_name(p.instance_id);
     let container = incus::instance(&project, &name)?.ok_or_else(|| {
         ActionError::coded(
@@ -1162,7 +1200,13 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let p: DestroyParams = parse(params)?;
     check_teardown(&p.teardown_steps)?;
     let s = &ctx.roles;
-    let project = project(s);
+    // A nested-fleet Instance's container and inner volume are in the nested project, also after a create that failed
+    // before its container was there.
+    let project = if p.nested {
+        nested_project(s)
+    } else {
+        project(s)
+    };
     let name = container_name(p.instance_id);
     let existed = incus::exists(&project, &name)?;
     let torn_down = if existed {
@@ -1240,15 +1284,12 @@ mod tests {
     #[test]
     fn a_seed_copy_takes_its_own_nic() {
         let s = &crate::executor::tests::ctx().roles;
-        let order = copy_order(
-            s,
-            9,
-            "orbit-dev",
-            "instance-9",
-            "instance-3",
-            "seed-c1",
-            None,
-        );
+        let from = CopyFrom {
+            project: "orbit-dev",
+            instance: "instance-3",
+            snapshot: "seed-c1",
+        };
+        let order = copy_order(s, 9, "instance-9", &from, None);
         let devices = order.devices.expect("seed devices");
         assert!(!devices.contains_key("inner-pool"));
         let nic = &devices["eth0"];
@@ -1267,14 +1308,18 @@ mod tests {
     #[test]
     fn a_nested_seed_copy_takes_its_own_inner_volume() {
         let s = &crate::executor::tests::ctx().roles;
-        let order = copy_order(
-            s,
-            9,
-            "orbit-dev",
-            "instance-9",
-            "instance-3",
-            "seed-c1",
-            Some("orbit-instances"),
+        let from = CopyFrom {
+            project: "orbit-instances-nested",
+            instance: "orbit-base",
+            snapshot: "base-20261212-0800-abc",
+        };
+        let order = copy_order(s, 9, "instance-9", &from, Some("orbit-instances"));
+        let source = order.source.clone().expect("source");
+        assert_eq!(source.project, "orbit-instances-nested");
+        assert_eq!(
+            order.project,
+            project(s),
+            "the copy lands in the node's own project"
         );
         let inner = &order.devices.expect("seed devices")["inner-pool"];
         assert_eq!(inner["source"], "inner-9");

@@ -861,37 +861,37 @@ async fn update_checks_development_instances(app: Application) {
     );
 }
 
-/// `nested_fleet` is set, shown and cleared while the Project has no Instances, validated member by member, and
-/// refused while Instances hold the setting they were made with.
+/// `nested_fleet` is set, shown, changed and cleared beside plain Instances, which stay plain; it is validated member by
+/// member; clearing it is refused while a nested Instance needs it.
 #[laravel::test(app = crate::app::testing)]
-async fn nested_fleet_is_set_validated_and_held_by_instances(app: Application) {
+async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Application) {
     let s = state(&app).await;
     create(&s, laravel("orbit")).await;
+    let plain = held("orbit", "default", None, false, false).await;
     let (status, body) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["nested_fleet"], Value::Null);
 
     let fleet = json!({
-        "guests": ["gateway", "app-dev", "app-prod"],
-        "health_url": "http://10.232.2.11:8080/health",
-        "checks": [{"name": "converge", "command": "python3 dev/fanout/fanout-fleet.py converge", "timeout_seconds": 900}],
+        "api": "http://10.232.2.11:8080",
+        "nodes": ["app-dev", "app-prod"],
         "inner_size": "64GiB",
         "memory": "32GiB",
     });
     let (status, body) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["data"]["nested_fleet"]["guests"], fleet["guests"]);
-    assert_eq!(body["data"]["nested_fleet"]["memory"], "32GiB");
+    assert_eq!(body["data"]["nested_fleet"]["nodes"], fleet["nodes"]);
+    assert_eq!(body["data"]["nested_fleet"]["gateway"], "gateway");
     assert_eq!(
-        body["data"]["nested_fleet"]["checks"][0]["name"],
-        "converge"
+        db::nested_fleets::instance(plain).await.unwrap(),
+        None,
+        "the plain default stays plain"
     );
 
     for bad in [
-        json!({"guests": []}),
-        json!({"guests": ["gateway"], "image": "x"}),
-        json!({"guests": ["gateway"], "health_url": "http://example.com/"}),
-        json!({"guests": ["gateway"], "checks": [{"name": "c", "command": " ", "timeout_seconds": 5}]}),
+        json!({"api": "http://10.232.2.11:8080", "nodes": []}),
+        json!({"api": "http://10.232.2.11:8080", "nodes": ["a"], "checks": []}),
+        json!({"api": "http://example.com:8080", "nodes": ["a"]}),
         json!(["gateway"]),
     ] {
         let (status, body) = patch(&s, "orbit", json!({"nested_fleet": bad})).await;
@@ -899,23 +899,16 @@ async fn nested_fleet_is_set_validated_and_held_by_instances(app: Application) {
         assert_eq!(code(&body), "validation.failed");
     }
 
-    held("orbit", "default", None, false, false).await;
-    // The same fleet again changes nothing and passes.
-    let (status, _) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
-    assert_eq!(status, StatusCode::OK);
+    let nested = held("orbit", "orbit-base", None, false, false).await;
+    db::nested_fleets::mark(nested, true).await.unwrap();
     let (status, body) = patch(&s, "orbit", json!({"nested_fleet": null})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "project.nested_fleet_in_use");
+    let changed = json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]});
+    let (status, _) = patch(&s, "orbit", json!({"nested_fleet": changed})).await;
     assert_eq!(
-        db::nested_fleets::get(body_id(&s, "orbit").await)
-            .await
-            .unwrap()
-            .map(|f| f.guests.len()),
-        Some(3)
+        status,
+        StatusCode::OK,
+        "a change applies at the next fleet phase"
     );
-}
-
-async fn body_id(s: &TestState, slug: &str) -> i64 {
-    let (_, body) = call(s, Method::GET, &format!("{P}/{slug}"), None).await;
-    body["data"]["id"].as_i64().unwrap()
 }

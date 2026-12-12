@@ -124,6 +124,11 @@ pub struct RoleSettings {
     /// Incus (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`). Off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet: Option<bool>,
+    /// The matched pair a nested default is staged from on this node, `<project>/<instance>` in its Incus (such as
+    /// `orbit-instances-nested/orbit-base`, which the fan-out tooling keeps). Without it a nested default starts from the
+    /// Instance image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_fleet_source: Option<String>,
 }
 
 impl RoleSettings {
@@ -243,6 +248,15 @@ impl RoleSettings {
             return Err(err(
                 "zfs_arc_max",
                 format!("must be at least {MIN_ZFS_ARC_MAX_BYTES} bytes (64 MiB)"),
+            ));
+        }
+        if let Some(source) = &self.nested_fleet_source
+            && !crate::nested_fleet::valid_source(source)
+        {
+            return Err(err(
+                "nested_fleet_source",
+                "must be <project>/<instance> in the node's Incus, not in the default project"
+                    .to_owned(),
             ));
         }
         if let Some(size) = self.release_pool_size

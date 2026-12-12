@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use super::super::roles::Settings;
 use super::super::roles::{instances, runtime::Flavor};
 use super::dev_env::DevEnv;
-use super::{Context, address, container_name, parse, project, start_container, wait_systemd};
+use super::{Context, address, container_name, parse, project_of, start_container, wait_systemd};
 use orbit_caddy::{self as caddy, Dial};
 
 /// The restore pool's size: the smallest the power family allows.
@@ -50,7 +50,10 @@ fn power(s: &Settings) -> Result<&'static Power, String> {
                 Paths {
                     state: format!("{}/power", s.state).into(),
                     incus_socket: INCUS_SOCKET.into(),
-                    projects: vec![project(s), instances::project(s, Flavor::Production)],
+                    projects: super::dev_projects(s)
+                        .into_iter()
+                        .chain([instances::project(s, Flavor::Production)])
+                        .collect(),
                 },
             )
             .map_err(|e| format!("power: {e}"))
@@ -127,7 +130,11 @@ fn sleep_instance(
             return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
         if let Some(ip) = &p.address {
-            super::pin_address(&project(&ctx.roles), &container_name(p.instance_id), ip)?;
+            super::pin_address(
+                &project_of(&ctx.roles, p.instance_id)?,
+                &container_name(p.instance_id),
+                ip,
+            )?;
         }
         sleep_with(
             || swap(&ctx.roles, p.instance_id, true),
@@ -514,7 +521,7 @@ fn wake_container_with_ready(
 ) -> Result<(&'static str, orbit_power::WakeReceipt), String> {
     let id = checked_id(instance_id)?;
     let power = power(&ctx.roles)?;
-    let project = project(&ctx.roles);
+    let project = project_of(&ctx.roles, instance_id)?;
     let name = container_name(instance_id);
     let result = locked(power, &id, || {
         let env = wake_env(wake.env, pending::read(&ctx.roles, instance_id)?);
@@ -758,7 +765,10 @@ pub fn awake(
         ..Wake::headless(visitors)
     };
     let _ = wake_container(ctx, instance_id, wake)?;
-    wait_systemd(&project(&ctx.roles), &container_name(instance_id))
+    wait_systemd(
+        &project_of(&ctx.roles, instance_id)?,
+        &container_name(instance_id),
+    )
 }
 
 /// Wakes an existing development container through `orbit_power` as [`ensure_awake`] does, without waiting for systemd:
@@ -904,7 +914,10 @@ pub fn dev_env(ctx: &Context, instance_id: u64, env: &DevEnv) -> Result<Value, S
             pending::keep(&ctx.roles, instance_id, env)?;
             return Ok(json!({"pending": true}));
         }
-        let (project, name) = (project(&ctx.roles), container_name(instance_id));
+        let (project, name) = (
+            project_of(&ctx.roles, instance_id)?,
+            container_name(instance_id),
+        );
         apply_dev_env(ctx, instance_id, &project, &name, env)
     })
 }

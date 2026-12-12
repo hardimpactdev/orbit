@@ -332,9 +332,20 @@ async fn nested_fleet_turns_on_with_app_dev_and_stays_on_while_it_is_active(app:
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    let (status, res) = patch(&state, "beast", json!({"settings": {"nested_fleet": true}})).await;
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"nested_fleet_source": "default/orbit-base"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let (status, res) = patch(&state, "beast", json!({"settings": {"nested_fleet": true, "nested_fleet_source": "orbit-instances-nested/orbit-base"}})).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["settings"]["nested_fleet"], true);
+    assert_eq!(
+        res["data"]["settings"]["nested_fleet_source"],
+        "orbit-instances-nested/orbit-base"
+    );
     for off in [json!(false), Value::Null] {
         let (status, res) =
             patch(&state, "beast", json!({"settings": {"nested_fleet": off}})).await;

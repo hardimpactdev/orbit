@@ -76,13 +76,14 @@ async fn start(
         }
         app_dev(&state, &i.node, "source").await?;
         app_dev(&state, &body.node, "destination").await?;
-        if i.is_default() && idb::copies(i.id).await? > 0 {
+        // Also a default a promotion replaced: its copies still start from its seed.
+        if !i.is_production() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
                 "instance.default_has_copies",
                 "copies of a default run on its node and use its seed; destroy them first",
             ));
         }
-        if crate::db::nested_fleets::get(i.project_id).await?.is_some() {
+        if crate::db::nested_fleets::instance(i.id).await?.is_some() {
             return Err(ApiError::conflict(
                 "instance.nested_fleet_transfer_unsupported",
                 "a nested-fleet Instance's inner volume does not travel with its container export",
