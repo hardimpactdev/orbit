@@ -401,7 +401,7 @@ async fn private_ipv4_ipv6_and_private_tlds_are_rejected_without_dialing() {
     // 1. Private TLDs must be rejected BEFORE DNS (never added to resolved_hosts).
     for host in [
         "app.orbit",
-        "REVERB.OMEGA.",
+        "REVERB.TEST.",
         "local.test",
         "service.prod",
         "localhost",

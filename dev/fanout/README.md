@@ -26,7 +26,7 @@ Sizes: the base (and so every clone) has a 32 GiB memory limit, 12 GiB swap, and
 limit, and Orbit's capacity check admits a deploy beside a running live release only with 2 x 8 + 8 + 1 = 25 GiB available on
 the node, so a clone runs a dev Instance and a production Instance and deploys it. Limits are ceilings, not reservations: an
 idle clone holds a few GiB, and the guard's memory floor stops new clones before the host runs short. The inner Gateway's
-`gateway.env` has `ORBIT_DOMAIN_SUFFIX=omega`, `ORBIT_REALTIME_URL=wss://10.232.2.11:8443`, and
+`gateway.env` has `ORBIT_DOMAIN_SUFFIX=test`, `ORBIT_REALTIME_URL=wss://10.232.2.11:8443`, and
 `ORBIT_NATS_WS_PEM=/etc/nats/ws.pem`, and the Fleet Root CA is trusted in `gateway`, `app-dev`, and `app-prod`.
 
 The inner fleet is joined: `app-dev` and `app-prod` came in through `node:add`, run the Gateway's agent from their own
@@ -48,23 +48,23 @@ Install on a host: `rsync -a dev/fanout/ <host>:orbit-fanout/` (`orbit-host-copy
 | `orbit-host-copy.sh <shark\|sabre>` | From the Mac: copy or refresh `orbit-base` on Shark or Sabre with `zfs send` to the LAN address, incremental; rebind outer bridge IP (when different) and inner DNAT, then one full converge of the inner nodes before snapshotting |
 | `orbit-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | Relay a built runtime to a clone on a host that never builds (Sabre) |
 | `orbit-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | Clones of the newest `orbit-base` snapshot, on the host |
-| `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `cargo` under the host's cargo slots and the guard; `--sync` builds a local checkout in `~/omega-builds/<task>` on the host |
+| `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `cargo` under the host's cargo slots and the guard; `--sync` builds a local checkout in `~/orbit-builds/<task>` on the host |
 | `fanout-proof.sh --host <host> <clone> <label> -- <command>` | A proof in the foreground: guard, stale-runtime refusal, log and record on the Mac (`~/orbit-proofs`) |
 | `fanout-x.sh --host <host> <clone> -- <command>` | Run a command in a clone as `agent` (or `--root`) |
 | `fanout-guard.sh <host>` | `ok` or `pause`: memory floor, swap growth, load, free disk floor, `/tmp` tmpfs cap |
-| `fanout-prune.sh [--dry-run\|--quiet]` | Safe LRU + age pruner for `~/cargo-target`, `~/omega-builds` targets/mirrors, and dead `/tmp/*-target` dirs |
+| `fanout-prune.sh [--dry-run\|--quiet]` | Safe LRU + age pruner for `~/cargo-target`, `~/orbit-builds` targets/mirrors, and dead `/tmp/*-target` dirs |
 | `fanout-slots.sh`, `fanout-slot-run.sh` | The per-host cargo semaphore |
 | `fanout-common.sh`, `fanout-state.py` | Shared steps; base manifest and clone registry (`/var/lib/orbit-migration/orbit`) |
 
 ## Rules
 
-- **Capacity:** at most 6 running bases and clones on Beast, 4 on Shark, 2 on Sabre. Running `mig-base`, `omega-base`,
+- **Capacity:** at most 6 running bases and clones on Beast, 4 on Shark, 2 on Sabre. Running `mig-base`,
   `orbit-base` and every clone count. `create` refuses at the cap (exit 12) and when the guard says pause (exit 11).
 - **Guard:** nothing new starts when available memory is below the floor (Beast 30 GB, Shark 12 GB, Sabre 4 GB), swap grew more
   than 2 GB since the round's baseline, load5 is above 2x the cores, free disk on `$HOME` is below the floor (Beast/Shark 40 GB,
   Sabre 10 GB), or `/tmp` tmpfs is over 60% full. A new round records a new baseline: `fanout-guard.sh --baseline <host>`.
 - **Disk hygiene:** `fanout-build.sh` and `dev/cargo.sh` invoke `fanout-prune.sh --quiet` to keep `~/cargo-target` (default 60 GB
-  LRU cap, 6h max age), `~/omega-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
+  LRU cap, 6h max age), `~/orbit-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh`, `bash dev/fanout/tests/inner.test.sh`,
   `bash dev/fanout/tests/gateway-proxy.test.sh`, `bash dev/fanout/tests/disk-guard.test.sh`,
   `bash dev/fanout/tests/host-copy.test.sh`, and `bash dev/fanout/tests/fleet.test.sh`.
@@ -114,7 +114,7 @@ dev/fanout/fanout-proof.sh --host beast orbit-beast-1 proof-tool-list -- python3
 ```
 
 A plain checkout on Beast builds on Shark through Shark's slots and guard: `--sync` copies it without `target/` or
-`apps/macos/.build/` to `~/omega-builds/<task>` on Shark over the LAN and runs cargo there.
+`apps/macos/.build/` to `~/orbit-builds/<task>` on Shark over the LAN and runs cargo there.
 
 ```
 dev/fanout/fanout-build.sh shark --sync . --task <task> -- check --locked -p orbit-agent

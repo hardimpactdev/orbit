@@ -398,15 +398,15 @@ mod tests {
 
     #[test]
     fn names_use_the_prefix_and_never_collide_with_stock_orbit() {
-        let s = settings("orbit-omega");
-        assert_eq!(user(&s), "orbit-omega-proxy");
-        assert_eq!(unit(&s), "orbit-omega-proxy.service");
-        assert_eq!(binary(&s), "/opt/orbit-omega-agent/current/bin/orbit-agent");
+        let s = settings("orbit-alt");
+        assert_eq!(user(&s), "orbit-alt-proxy");
+        assert_eq!(unit(&s), "orbit-alt-proxy.service");
+        assert_eq!(binary(&s), "/opt/orbit-alt-agent/current/bin/orbit-agent");
     }
 
     #[test]
     fn proxy_unit_uses_stable_agent_binary_and_hardened_service_without_squid_or_nft() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let cfg = Config::from_settings(&s);
         assert!(cfg.upstream_proxy.is_none());
 
@@ -420,11 +420,11 @@ mod tests {
             "{u}"
         );
         assert!(u.contains("\nStartLimitIntervalSec=0\n"), "{u}");
-        assert!(u.contains("User=orbit-omega-proxy\n"), "{u}");
-        assert!(u.contains("Group=orbit-omega-proxy\n"), "{u}");
+        assert!(u.contains("User=orbit-alt-proxy\n"), "{u}");
+        assert!(u.contains("Group=orbit-alt-proxy\n"), "{u}");
         assert!(
             u.contains(
-                "ExecStart=/opt/orbit-omega-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:3128 --cidr 10.253.2.0/24\n"
+                "ExecStart=/opt/orbit-alt-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:3128 --cidr 10.253.2.0/24\n"
             ),
             "{u}"
         );
@@ -458,7 +458,7 @@ mod tests {
     fn cleanup_legacy_stops_only_own_prefix_squid_and_table_units() {
         let root =
             std::env::temp_dir().join(format!("orbit-legacy-egress-{}", uuid::Uuid::new_v4()));
-        let legacy = LegacyPaths::under(&root, "orbit-omega");
+        let legacy = LegacyPaths::under(&root, "orbit-alt");
         let other = LegacyPaths::under(&root, "orbit");
         std::fs::create_dir_all(&legacy.unit_dir).unwrap();
         std::fs::create_dir_all(root.join("etc/squid")).unwrap();
@@ -509,8 +509,8 @@ mod tests {
         assert_eq!(
             stopped,
             vec![
-                "orbit-omega-instance-egress.service",
-                "orbit-omega-instance-egress-table.service"
+                "orbit-alt-instance-egress.service",
+                "orbit-alt-instance-egress-table.service"
             ]
         );
         assert_eq!(reloads, 1);
@@ -557,31 +557,31 @@ mod tests {
 
     #[test]
     fn legacy_paths_are_absolute_host_paths_under_root() {
-        let legacy = LegacyPaths::under(Path::new("/"), "orbit-omega");
+        let legacy = LegacyPaths::under(Path::new("/"), "orbit-alt");
         assert_eq!(legacy.unit_dir, Path::new("/etc/systemd/system"));
         assert_eq!(
             legacy.squid_config,
-            Path::new("/etc/squid/orbit-omega-instance-egress.conf")
+            Path::new("/etc/squid/orbit-alt-instance-egress.conf")
         );
         assert_eq!(
             legacy.squid_config_new,
-            Path::new("/etc/squid/orbit-omega-instance-egress.conf.new")
+            Path::new("/etc/squid/orbit-alt-instance-egress.conf.new")
         );
         assert_eq!(
             legacy.egress_dir,
-            Path::new("/etc/orbit-omega/instance-egress")
+            Path::new("/etc/orbit-alt/instance-egress")
         );
     }
 
     #[test]
     fn prerequisites_install_no_squid_or_nftables_packages() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let steps = prerequisites(&s);
         assert_eq!(
             steps,
             vec![Step::User {
-                name: "orbit-omega-proxy".into(),
-                home: "/var/lib/orbit-omega/proxy".into(),
+                name: "orbit-alt-proxy".into(),
+                home: "/var/lib/orbit-alt/proxy".into(),
             }]
         );
     }
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(proxy_host("http://user:pass@10.253.2.1:3128"), None);
         assert_eq!(
             no_proxy("10.253.2.1"),
-            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
+            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.test,.prod"
         );
     }
 

@@ -196,8 +196,8 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
             .any(|&(a, b)| (a == first && b == second) || (a == second && b == first))
 }
 
-/// Roles that at most one node in the fleet may hold, ported from Orbit's `RoleRegistry`
-/// (`singleton: true`). `ingress` is per-Cluster in Orbit rather than fleet-wide; Omega has no
+/// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
+/// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
 /// Clusters yet.
 pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "websocket"];
 
@@ -1264,15 +1264,15 @@ mod tests {
 
     #[test]
     fn name_prefixes() {
-        for ok in ["orbit", "orbit-omega", "o1"] {
+        for ok in ["orbit", "orbit-alt", "o1"] {
             assert!(is_name_prefix(ok), "{ok}");
         }
         for bad in [
             "",
             "Orbit",
             "1orbit",
-            "orbit_omega",
-            "orbit.omega",
+            "orbit_alt",
+            "orbit.alt",
             &"a".repeat(27),
         ] {
             assert!(!is_name_prefix(bad), "{bad:?}");
@@ -1289,37 +1289,34 @@ mod tests {
         );
         assert_eq!(subject::receipts_all(p), "orbit.agent.*.receipts");
         assert_eq!(
-            subject::receipt_node("omega", "omega.agent.beast.receipts"),
+            subject::receipt_node("alt", "alt.agent.beast.receipts"),
             Some("beast")
         );
+        assert_eq!(subject::receipt_node("alt", "alt.agent.beast.orders"), None);
         assert_eq!(
-            subject::receipt_node("omega", "omega.agent.beast.orders"),
+            subject::receipt_node("alt", "orbit.agent.beast.receipts"),
             None
         );
-        assert_eq!(
-            subject::receipt_node("omega", "orbit.agent.beast.receipts"),
-            None
-        );
-        assert_eq!(stream::orders("orbit-omega"), "ORBIT_OMEGA_ORDERS");
+        assert_eq!(stream::orders("orbit-alt"), "ORBIT_ALT_ORDERS");
         assert_eq!(stream::receipts(p), "ORBIT_RECEIPTS");
         assert!(is_order_id("4c1f-0a.3"));
         assert!(!is_order_id("../etc"));
         assert!(!is_order_id(""));
         assert_eq!(
-            subject::log_stream("omega", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
-            "omega.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
+            subject::log_stream("alt", "beast", "3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"),
+            "alt.logs.beast.3f9c2a6b0d1e4f5a8b7c6d5e4f3a2b1c"
         );
         assert_eq!(
-            subject::object_read("omega", "beast"),
-            "omega.agent.beast.object"
+            subject::object_read("alt", "beast"),
+            "alt.agent.beast.object"
         );
-        assert_eq!(subject::object_read_all("omega"), "omega.agent.*.object");
+        assert_eq!(subject::object_read_all("alt"), "alt.agent.*.object");
         assert_eq!(
-            subject::object_read_node("omega", "omega.agent.beast.object"),
+            subject::object_read_node("alt", "alt.agent.beast.object"),
             Some("beast")
         );
         assert_eq!(
-            subject::object_read_node("omega", "omega.agent.a.b.object"),
+            subject::object_read_node("alt", "alt.agent.a.b.object"),
             None
         );
         assert_eq!(subject::inbox("beast"), "_INBOX.beast");

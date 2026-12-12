@@ -252,9 +252,7 @@ mod tests {
         };
         let client = client(&request, |name| match name {
             "HTTP_PROXY" => Some(proxy.clone()),
-            "NO_PROXY" => {
-                Some("localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod".into())
-            }
+            "NO_PROXY" => Some("localhost,127.0.0.1,::1,10.253.2.1,.orbit,.test,.prod".into()),
             _ => None,
         })
         .unwrap();

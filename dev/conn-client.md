@@ -1,10 +1,10 @@
-# Conn during the two-Gateway rollout
+# Conn client contract
 
-Conn desktop and iPhone use both Gateways until cutover. Fetch each Gateway's Instance pages separately, using its own API and cursor. Merge the rows for display. Store the source Gateway with each row and key it by `(gateway, instance_id)`. Two rows with ID `42` are distinct if one came from old Orbit and one from Omega. Use the row's Gateway for details, session holds and other Instance actions. Keep Project choices and Operation IDs tied to their source too. [Slice 4 card and decisions](https://github.com/hardimpactdev/orbit-omega-panel/blob/main/data/slice-4.json)
+How Conn desktop and iPhone use the Orbit Gateway API.
 
 ## Identity and errors
 
-Route Omega HTTP API requests under `/api/v1` and MCP requests to `POST /mcp` over WireGuard. The Gateway looks up the connection's source IP. It does not use a forwarded address or an API bearer token. The iPhone is an enrolled operator node, like the Mac. An Instance container acts as its host node. Requests with a forbidden browser origin get 403 `peer.origin_forbidden`. [api/mod.rs](../crates/gateway/src/api/mod.rs) · [access.rs](../crates/gateway/src/access.rs) · [Architecture Charter, Decision 9](../docs/design/architecture-charter.md#9-unified-nats-websocket-auth-for-hud--conn-slices-34--ext-4)
+Route Orbit HTTP API requests under `/api/v1` and MCP requests to `POST /mcp` over WireGuard. The Gateway looks up the connection's source IP. It does not use a forwarded address or an API bearer token. The iPhone is an enrolled operator node, like the Mac. An Instance container acts as its host node. Requests with a forbidden browser origin get 403 `peer.origin_forbidden`. [api/mod.rs](../crates/gateway/src/api/mod.rs) · [access.rs](../crates/gateway/src/access.rs) · [Architecture Charter, Decision 9](../docs/design/architecture-charter.md#9-unified-nats-websocket-auth-for-hud--conn-slices-34--ext-4)
 
 HTTP API errors have `error.code` and `error.message`. Some have `error.details`. Match on the code. An unknown address gets 403, for example on `GET /api/v1/instances` with no body. A node without the required grant gets 403 with the consumer and serving node names. `serving_node` can be null for a collection. [api/mod.rs](../crates/gateway/src/api/mod.rs) · [api/node_access_tests.rs](../crates/gateway/src/api/node_access_tests.rs) · [OpenAPI](../docs/openapi.json)
 
@@ -133,7 +133,7 @@ GET https://api.github.com/repos/acme/shop/pulls?state=open&per_page=100
 
 ## Start a dev Instance for a branch
 
-1. Call `project:list` with `GET /api/v1/projects` on Omega, no body. Optional query fields are `node`, `limit` and `cursor`. For example, `GET /api/v1/projects?limit=50`. The optional node filter finds generic Projects about that node. The 200 response is sorted by name, then ID. Read the selected repository Project's `slug`. Find its active default Instance in the Instance list to get the serving `node`. That node must have an active `app-dev` role and the default must have a ready seed. [api/projects.rs](../crates/gateway/src/api/projects.rs) · [db/projects.rs](../crates/gateway/src/db/projects.rs) · [api/instances.rs](../crates/gateway/src/api/instances.rs) · [OpenAPI](../docs/openapi.json)
+1. Call `project:list` with `GET /api/v1/projects`, no body. Optional query fields are `node`, `limit` and `cursor`. For example, `GET /api/v1/projects?limit=50`. The optional node filter finds generic Projects about that node. The 200 response is sorted by name, then ID. Read the selected repository Project's `slug`. Find its active default Instance in the Instance list to get the serving `node`. That node must have an active `app-dev` role and the default must have a ready seed. [api/projects.rs](../crates/gateway/src/api/projects.rs) · [db/projects.rs](../crates/gateway/src/db/projects.rs) · [api/instances.rs](../crates/gateway/src/api/instances.rs) · [OpenAPI](../docs/openapi.json)
 
    ```json
    {
@@ -205,8 +205,8 @@ Discover the listener with `GET /api/v1/realtime`, no query or body. The 200 res
 ```json
 {
   "data": {
-    "url": "wss://gateway.omega.test:4223",
-    "subject": "omega.events.>",
+    "url": "wss://gateway.orbit:4223",
+    "subject": "orbit.events.>",
     "events": ["node.created", "node.updated", "node.deleted",
       "instance.created", "instance.updated", "instance.deleted",
       "route.created", "route.updated", "route.deleted",
@@ -222,7 +222,7 @@ Call `POST /api/v1/realtime/auth` with no query or body and with the same WireGu
 {"data":{"token":"example-nats-grant","expires_at":1796732100}}
 ```
 
-Open the returned WebSocket URL and pass the grant as the NATS CONNECT token, for example `connect({servers: "wss://gateway.omega.test:4223", token: grant.token})` with a NATS WebSocket client. Subscribe to the returned `subject` only, for example `subscribe("omega.events.>")`. The grant has no publish permission. Mint before every initial connect and reconnect, including reconnects after network changes. Replace the connection and resubscribe before `expires_at`. NATS closes it at expiry. Configure reconnect handling so it cannot reuse a stale token. [nats_auth.rs](../crates/gateway/src/nats_auth.rs) · [realtime.rs](../crates/gateway/src/realtime.rs) · [Architecture Charter, Decision 9](../docs/design/architecture-charter.md#9-unified-nats-websocket-auth-for-hud--conn-slices-34--ext-4)
+Open the returned WebSocket URL and pass the grant as the NATS CONNECT token, for example `connect({servers: "wss://gateway.orbit:4223", token: grant.token})` with a NATS WebSocket client. Subscribe to the returned `subject` only, for example `subscribe("orbit.events.>")`. The grant has no publish permission. Mint before every initial connect and reconnect, including reconnects after network changes. Replace the connection and resubscribe before `expires_at`. NATS closes it at expiry. Configure reconnect handling so it cannot reuse a stale token. [nats_auth.rs](../crates/gateway/src/nats_auth.rs) · [realtime.rs](../crates/gateway/src/realtime.rs) · [Architecture Charter, Decision 9](../docs/design/architecture-charter.md#9-unified-nats-websocket-auth-for-hud--conn-slices-34--ext-4)
 
 Each message on `<prefix>.events.<type>` has `type`, `id` (number or string), `at` (UTC timestamp) and `data` (the committed record snapshot). The Instance event snapshot has no `conn` field. Fetch `instance:show` for Conn details when a row changes. Operation events can prompt a refresh. Read the result through `operation:show`. There is no replay. Refresh from the Gateway after reconnecting. [realtime.rs](../crates/gateway/src/realtime.rs) · [OpenAPI](../docs/openapi.json)
 
@@ -237,8 +237,6 @@ Each message on `<prefix>.events.<type>` has `type`, `id` (number or string), `a
 }
 ```
 
-## Old Gateway and retired paths
+## Retired paths
 
-Keep profiles, panels, settings and push on the old Gateway during the rollout. Extension 4 moves profiles and settings. Push is deferred. Keep the existing adapter for old-Gateway Instances, including production and the `orbit` and `orbit-omega` Projects while they stay there. [Slice 4 decisions](https://github.com/hardimpactdev/orbit-omega-panel/blob/main/data/slice-4.json)
-
-Do not call pairing endpoints, `conn:environment:list`, `conn:project:branches`, reservation or name-check endpoints, or Conn-only create/list endpoints on Omega. The held-session request, core Instance endpoints and direct GitHub reads cover the flow. The Conn thread index is dropped. [Slice 4 card and decisions](https://github.com/hardimpactdev/orbit-omega-panel/blob/main/data/slice-4.json)
+Do not call pairing endpoints, `conn:environment:list`, `conn:project:branches`, reservation or name-check endpoints, or Conn-only create/list endpoints. Orbit does not have them. The held-session request, core Instance endpoints and direct GitHub reads cover the flow. The Conn thread index is dropped.

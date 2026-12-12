@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn bridge_ports_include_egress_and_mailpit_for_dev_only() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = settings("orbit-omega");
+        let mut s = settings("orbit-alt");
         s.state = dir.path().to_str().unwrap().into();
         s.mailpit_smtp_port = 1125;
         assert_eq!(

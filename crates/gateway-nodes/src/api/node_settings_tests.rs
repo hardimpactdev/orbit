@@ -242,8 +242,8 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
             "settings": {
                 "caddy_http_port": 8480,
                 "caddy_https_port": 8444,
-                "instance_project": "omega-instances",
-                "instance_pool": "omega-instances",
+                "instance_project": "alt-instances",
+                "instance_pool": "alt-instances",
                 "zfs_parent_dataset": "fast",
                 "zfs_arc_max": 16_466_888_192_u64,
                 "release_pool_size": 5_368_709_120_u64,
@@ -256,10 +256,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["settings"]["caddy_http_port"], 8480);
     assert_eq!(res["data"]["settings"]["caddy_https_port"], 8444);
-    assert_eq!(
-        res["data"]["settings"]["instance_project"],
-        "omega-instances"
-    );
+    assert_eq!(res["data"]["settings"]["instance_project"], "alt-instances");
     assert_eq!(res["data"]["settings"]["zfs_parent_dataset"], "fast");
     assert_eq!(res["data"]["settings"]["zfs_arc_max"], 16_466_888_192_u64);
     assert_eq!(

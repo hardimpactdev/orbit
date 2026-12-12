@@ -977,9 +977,9 @@ mod tests {
     /// `wal_level=logical` and reachable over its private IPv4 address. `ORBIT_TEST_PG_PREFIX` names the prefix:
     ///
     /// ```sh
-    /// docker run -d --name omegatest-postgres -e POSTGRES_PASSWORD=x \
+    /// docker run -d --name alttest-postgres -e POSTGRES_PASSWORD=x \
     ///   -e POSTGRES_INITDB_ARGS='--auth-local=peer --auth-host=scram-sha-256' postgres:18 -c wal_level=logical
-    /// ORBIT_TEST_PG_PREFIX=omegatest cargo test -p orbit-agent users_on_a_real_server -- --ignored
+    /// ORBIT_TEST_PG_PREFIX=alttest cargo test -p orbit-agent users_on_a_real_server -- --ignored
     /// ```
     #[test]
     #[ignore = "needs a PostgreSQL container; see the doc comment"]

@@ -5,7 +5,7 @@
 #   dev/fanout/fanout-x.sh --host shark orbit-shark-1 -- cargo test --locked -p orbit-gateway
 #   dev/fanout/fanout-x.sh --host sabre --root orbit-sabre-1 -- incus list
 #
-# Adapted from orbit-omega-panel-old scripts/mig-x.sh and scripts/mig-common.sh (the migration weekend): the same argv
+# Adapted from the migration weekend's scripts/mig-x.sh and scripts/mig-common.sh (the migration weekend): the same argv
 # quoting (printf %q, so a command survives the host's login shell and bash unchanged), runuser for agent with its groups, a
 # login shell for the runtime's PATH (cargo, rustc 1.100.1). Dropped: the ORBIT_CHECK_* and Club key variables.
 # Every argument after -- reaches the clone as it is. For pipes or redirects inside the clone, pass a shell:

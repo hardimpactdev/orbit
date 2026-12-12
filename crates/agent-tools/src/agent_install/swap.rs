@@ -619,8 +619,8 @@ mod tests {
             Some("orbit-proxy.service")
         );
         assert_eq!(
-            proxy_unit_for("orbit-omega-agent.service").as_deref(),
-            Some("orbit-omega-proxy.service")
+            proxy_unit_for("orbit-alt-agent.service").as_deref(),
+            Some("orbit-alt-proxy.service")
         );
         assert_eq!(proxy_unit_for("custom.service"), None);
 

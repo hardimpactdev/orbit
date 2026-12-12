@@ -4,14 +4,14 @@
 #
 # Commands:
 #   seed       Beast only, once: make the standalone base `orbit-base` from a full copy of a standalone Ubuntu 26.04
-#              container's root file system (default `omega-base`, copied through a second pool so nothing stays cloned
+#              container's root file system (`--source`, copied through a second pool so nothing stays cloned
 #              from it) paired with a brand-new clean btrfs custom volume `inner-orbit-base` (never copied from an older
 #              btrfs volume). Attaches to `orbitinst0` with ACL `orbit-instances,orbit-base`, sets up the inner proxy
 #              DNAT (10.232.2.1:3128 -> host bridge), resets nested Incus and bootstraps fresh Ubuntu 26.04 inner guests
 #              (`gateway`, `app-dev`, `app-prod`), then refreshes (or snapshots with --no-refresh).
 #   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the
 #              inner base snapshots, a runtime and a healthy Gateway. Otherwise: set the base's memory limit, start it
-#              (capacity rule and guard), keep the inner gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=omega, WSS realtime),
+#              (capacity rule and guard), keep the inner gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=test, WSS realtime),
 #              its egress proxy drop-in (<prefix>-egress-proxy.conf), and the inner guests' limits, bring /srv/workspace
 #              to main at origin/main, ensure the container-local Rust toolchain, build the runtime (gateway and agent,
 #              release, under the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it
@@ -54,7 +54,7 @@ Options:
   --force                refresh: no idle skip; rebuild the runtime even when it fits HEAD
   --no-refresh           seed: snapshot the imported base as it is instead of refreshing it
   --address <ipv4>       seed: the base's address on $NETWORK (default .198 of the bridge's /24)
-  --source <container>   seed: the standalone Ubuntu 26.04 container to copy rootfs from (default $SOURCE_INSTANCE)
+  --source <container>   seed: the standalone Ubuntu 26.04 container to copy rootfs from (required, or FANOUT_SOURCE)
   --base <container>     the base container (default $BASE)
   -h, --help
 
@@ -159,7 +159,7 @@ guard_phase() {
   fi
 }
 
-idle_reason() { # idle_reason <omega-head>
+idle_reason() { # idle_reason <orbit-head>
   local newest
   [ "$FORCE" = 1 ] && { echo "--force"; return; }
   [ "$(status_of "$BASE")" = STOPPED ] || { echo "$BASE is $(status_of "$BASE"), not STOPPED"; return; }
@@ -286,6 +286,7 @@ cmd_seed() {
   exists_volume "inner-$BASE" && die "volume inner-$BASE exists"
   exists_acl "$BASE" && die "ACL $BASE exists"
   exists_acl "$PROXY_ACL" || die "host proxy ACL $PROXY_ACL not found"
+  [ -n "$SOURCE_INSTANCE" ] || die "seed needs --source <container> (or FANOUT_SOURCE)"
   exists_container "$SOURCE_INSTANCE" || die "no source container $SOURCE_INSTANCE in project $PROJECT"
   [ "$(status_of "$SOURCE_INSTANCE")" = RUNNING ] || [ "$(status_of "$SOURCE_INSTANCE")" = STOPPED ] \
     || die "$SOURCE_INSTANCE is $(status_of "$SOURCE_INSTANCE")"
@@ -307,7 +308,7 @@ cmd_seed() {
   2. incus copy $SOURCE_INSTANCE --instance-only -> $STAGE_POOL (full) -> $BASE on $POOL (root $BASE_ROOT_SIZE); delete stage container
   3. unset volatile MAC and ID map keys; ACL $BASE for $bridge_ip/32; eth0 on $NETWORK ($address, ACL $PROXY_ACL,$BASE);
      explicit proxy env vars for $bridge_ip:3128; fence T3 and GitHub token timer at $FENCE_MARKER
-  4. boot $BASE, remove legacy omega files, rebind outer proxy files + DNAT ($INNER_PROXY:3128 -> $bridge_ip:3128),
+  4. boot $BASE, remove stale files, rebind outer proxy files + DNAT ($INNER_PROXY:3128 -> $bridge_ip:3128),
      reset nested Incus cleanly, run inner-setup.sh to bootstrap fresh Ubuntu 26.04 gateway, app-dev and app-prod
   5. refresh (or snapshot with --no-refresh)
 EOF
@@ -399,7 +400,7 @@ print(json.dumps({
   release_lock 2>/dev/null || true
   exec 8>&-
 
-  # 4. Boot $BASE, strip legacy omega artifacts, rebind proxy + DNAT, reset nested Incus and bootstrap fresh Ubuntu 26.04 inner fleet.
+  # 4. Boot $BASE, strip stale artifacts, rebind proxy + DNAT, reset nested Incus and bootstrap fresh Ubuntu 26.04 inner fleet.
   arm_failure_stop
   start_admitted "$BASE"
   wait_outer_systemd "$BASE"
@@ -412,15 +413,10 @@ print(json.dumps({
     echo "$base" > /etc/hostname
     hostname "$base"
     sed -i -E "s/(^127\.0\.1\.1[[:space:]].*)/127.0.1.1 $base/" /etc/hosts || true
-    rm -rf /etc/orbit/omega-fanout /etc/orbit/omega-fanout-base.json \
-      /etc/systemd/system/*.d/zz-omega-fanout.conf \
-      /usr/local/sbin/omega-runtime-refresh \
-      /srv/omega-runtime /srv/omega-agent \
-      /home/agent/.ssh/omega-fleet /home/agent/.ssh/omega-fleet.pub \
-      /srv/workspace/target
+    rm -rf /srv/workspace/target
     systemctl daemon-reload
     mkdir -p /etc/orbit
-    printf "N\n" > /etc/orbit/apparmor-off' clean "$BASE" || die "cannot clean legacy files in $BASE"
+    printf "N\n" > /etc/orbit/apparmor-off' clean "$BASE" || die "cannot clean stale files in $BASE"
   outer_proxy_rebind "$BASE" "$bridge_ip"
   # Re-init nested Incus against the empty /srv/inner-pool volume so no stale DB state from $SOURCE_INSTANCE remains.
   # shellcheck disable=SC2016 # expanded in the container

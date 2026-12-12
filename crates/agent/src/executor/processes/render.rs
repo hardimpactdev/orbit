@@ -366,8 +366,8 @@ mod tests {
         s.required_mount_paths.clear();
         s.restart_policy = "never".into();
         s.command = vec!["php".into(), "artisan".into(), "queue:work".into()];
-        let files = render(&s, "orbit-omega", "/etc/orbit-omega/processes").unwrap();
-        assert_eq!(files.unit, "orbit-omega-process-8-test-worker.service");
+        let files = render(&s, "orbit-alt", "/etc/orbit-alt/processes").unwrap();
+        assert_eq!(files.unit, "orbit-alt-process-8-test-worker.service");
         assert!(files.environment.is_none());
         assert!(files.content.contains("WorkingDirectory=~\n"));
         assert!(files.content.contains("Restart=no\n"));

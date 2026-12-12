@@ -128,8 +128,8 @@ mod tests {
     #[test]
     fn interfaces_fit_linux() {
         assert!(valid_interface("orbit"));
-        assert!(valid_interface("orbit-omega"));
-        assert!(!valid_interface("orbit-omega-dev-1"));
+        assert!(valid_interface("orbit-alt"));
+        assert!(!valid_interface("orbit-alternate-1"));
         assert!(!valid_interface("a/b"));
     }
 }

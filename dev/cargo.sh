@@ -10,14 +10,14 @@
 #
 # Disk & build speed hygiene:
 #   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
-#   - Maps builds inside ~/omega-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
+#   - Maps builds inside ~/orbit-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
 #   - Enables sccache (if installed), CARGO_INCREMENTAL=0, and line-tables-only debuginfo for faster dev/test links.
 #   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses if free disk < 20 GiB.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # Resolve the login user's real home before sourcing slots so workers with an isolated temp HOME still share
-# cargo slots, toolchain, registry, sccache binary/cache, and ~/omega-builds -> ~/cargo-target mapping.
+# cargo slots, toolchain, registry, sccache binary/cache, and ~/orbit-builds -> ~/cargo-target mapping.
 real_home="${HOME:-}"
 if command -v getent >/dev/null 2>&1; then
   passwd_home=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}' || true)
@@ -68,13 +68,13 @@ case "${1:-}" in
     ;;
 esac
 
-# When invoked inside ~/omega-builds/<task> without an explicit target dir, route into ~/cargo-target/<task>.
+# When invoked inside ~/orbit-builds/<task> without an explicit target dir, route into ~/cargo-target/<task>.
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
   for base_home in "${HOME:-}" "$real_home"; do
     [ -n "$base_home" ] || continue
     case "${PWD%/}" in
-      "${base_home%/}/omega-builds/"*)
-        rel=${PWD#"${base_home%/}/omega-builds/"}
+      "${base_home%/}/orbit-builds/"*)
+        rel=${PWD#"${base_home%/}/orbit-builds/"}
         task=${rel%%/*}
         if [ -n "$task" ]; then
           export CARGO_TARGET_DIR="${MIG_CARGO_TARGET_ROOT:-$base_home/cargo-target}/$task"

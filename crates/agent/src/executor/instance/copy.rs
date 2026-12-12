@@ -474,6 +474,6 @@ mod tests {
     #[test]
     fn only_the_configured_prefix_is_touched() {
         let mut fake = seed();
-        assert!(disable_boot_units(&mut fake, "omega").unwrap().is_empty());
+        assert!(disable_boot_units(&mut fake, "alt").unwrap().is_empty());
     }
 }

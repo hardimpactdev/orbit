@@ -533,7 +533,7 @@ mod tests {
         assert!(!subject::own_inbox("a", "_INBOX.a."));
         assert!(!subject::own_inbox("a", "_INBOX.ab.x1"));
         assert!(!subject::own_inbox("a", "_INBOX.b.x1"));
-        assert!(!subject::own_inbox("a", "omega.agent.b.orders"));
+        assert!(!subject::own_inbox("a", "alt.agent.b.orders"));
     }
 
     #[test]
@@ -551,7 +551,7 @@ mod tests {
         let info = |v: serde_json::Value| {
             serde_json::from_value::<jetstream::object_store::ObjectInfo>(v).unwrap()
         };
-        let whole = serde_json::json!({"name": "t1", "bucket": "omega-in-b", "nuid": "N1",
+        let whole = serde_json::json!({"name": "t1", "bucket": "alt-in-b", "nuid": "N1",
             "size": bytes.len(), "chunks": 1, "digest": digest});
         let expected = Expected {
             bytes: bytes.len() as u64,
@@ -566,7 +566,7 @@ mod tests {
             ("deleted", serde_json::json!(true)),
             (
                 "options",
-                serde_json::json!({"link": {"bucket": "omega-in-c", "name": "t1"}}),
+                serde_json::json!({"link": {"bucket": "alt-in-c", "name": "t1"}}),
             ),
         ] {
             let mut other = whole.clone();
@@ -589,23 +589,23 @@ mod tests {
         let info = |v: serde_json::Value| {
             serde_json::from_value::<jetstream::object_store::ObjectInfo>(v).unwrap()
         };
-        let own = serde_json::json!({"name": "op-00000001", "bucket": "omega-out-a",
+        let own = serde_json::json!({"name": "op-00000001", "bucket": "alt-out-a",
             "nuid": "op-00000001", "size": 3, "chunks": 1});
-        assert!(written_by_node(&info(own.clone()), "omega-out-a", "op-00000001").is_ok());
+        assert!(written_by_node(&info(own.clone()), "alt-out-a", "op-00000001").is_ok());
         for (key, value) in [
-            ("bucket", serde_json::json!("omega-in-b")),
+            ("bucket", serde_json::json!("alt-in-b")),
             ("nuid", serde_json::json!("ABCDEF")),
             ("name", serde_json::json!("op-00000002")),
             ("deleted", serde_json::json!(true)),
             (
                 "options",
-                serde_json::json!({"link": {"bucket": "omega-in-b", "name": "dump.sql"}}),
+                serde_json::json!({"link": {"bucket": "alt-in-b", "name": "dump.sql"}}),
             ),
         ] {
             let mut other = own.clone();
             other[key] = value;
             assert!(
-                written_by_node(&info(other), "omega-out-a", "op-00000001").is_err(),
+                written_by_node(&info(other), "alt-out-a", "op-00000001").is_err(),
                 "{key}"
             );
         }

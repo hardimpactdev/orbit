@@ -12,8 +12,8 @@ what proves it. Only a reviewed ref may run, because the ref's code runs in the 
 and imports nothing of the ref. `tools/static-php/build.py check` compares the extensions with the ref's definition. This file is
 not part of the build id.
 
-Ported from hardimpactdev/orbit's tools/static-php/prove.py (66bd35c), without `coverage`: that proof ran Orbit's Gateway Pest
-suite, which Omega does not have. The workflow serves fresh Laravel 11 and 12 apps instead.
+Ported from the PHP Orbit's tools/static-php/prove.py (66bd35c), without `coverage`: that proof ran Orbit's Gateway Pest
+suite, which the Rust Orbit does not have. The workflow serves fresh Laravel 11 and 12 apps instead.
 """
 import argparse
 import json

@@ -196,7 +196,8 @@ fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
     if prefix == "orbit" {
         &[]
     } else {
-        // Legacy `90-orbit-runtime.*` sorts after `90-orbit-omega-runtime.*` and overwrites PATH and proxy settings.
+        // Legacy `90-orbit-runtime.*` sorts after `90-<prefix>-runtime.*` (e.g. `90-orbit-alt-runtime.*`) and overwrites
+        // PATH and proxy settings.
         &[
             "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
             "/etc/profile.d/90-orbit-runtime.sh",
@@ -261,7 +262,7 @@ mod tests {
     /// for node B (10.20.0.1, 2025): every node-bound file names B, and none still names A.
     #[test]
     fn every_node_bound_file_names_the_destination() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let web = Web {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
@@ -272,10 +273,10 @@ mod tests {
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
-            "/etc/systemd/system.conf.d/90-orbit-omega-runtime.conf",
-            "/etc/profile.d/90-orbit-omega-runtime.sh",
-            "/etc/apt/apt.conf.d/90orbit-omega-egress",
-            "/etc/orbit-omega/frankenphp.Caddyfile",
+            "/etc/systemd/system.conf.d/90-orbit-alt-runtime.conf",
+            "/etc/profile.d/90-orbit-alt-runtime.sh",
+            "/etc/apt/apt.conf.d/90orbit-alt-egress",
+            "/etc/orbit-alt/frankenphp.Caddyfile",
         ] {
             assert!(paths(&b).iter().any(|p| p == want), "{want}");
         }
@@ -302,17 +303,15 @@ mod tests {
         }
         let runtime_conf = &b
             .iter()
-            .find(|f| f.path.ends_with("90-orbit-omega-runtime.conf"))
+            .find(|f| f.path.ends_with("90-orbit-alt-runtime.conf"))
             .unwrap()
             .content;
         assert!(
-            runtime_conf
-                .contains("NO_PROXY=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.omega,.test,.prod"),
+            runtime_conf.contains("NO_PROXY=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.test,.prod"),
             "{runtime_conf}"
         );
         assert!(
-            runtime_conf
-                .contains("no_proxy=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.omega,.test,.prod"),
+            runtime_conf.contains("no_proxy=localhost,127.0.0.1,::1,10.20.0.1,.orbit,.test,.prod"),
             "{runtime_conf}"
         );
         let caddy = &b
@@ -344,11 +343,13 @@ mod tests {
         let shell = files(&s, &bun, "10.20.0.1", 2025, None, false)
             .unwrap()
             .into_iter()
-            .find(|f| f.path.ends_with("90-orbit-omega-runtime.sh"))
+            .find(|f| f.path.ends_with("90-orbit-alt-runtime.sh"))
             .unwrap()
             .content;
         assert!(
-            shell.contains("export PATH=/opt/orbit-omega-runtime/bun/1.4/bin:/opt/orbit-omega-runtime/bin:$PATH"),
+            shell.contains(
+                "export PATH=/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin:$PATH"
+            ),
             "{shell}"
         );
         for f in &nested {
@@ -363,7 +364,7 @@ mod tests {
     #[test]
     fn non_default_prefix_clears_legacy_orbit_runtime_drop_ins() {
         assert_eq!(
-            stale_runtime_files("orbit-omega"),
+            stale_runtime_files("orbit-alt"),
             &[
                 "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
                 "/etc/profile.d/90-orbit-runtime.sh",

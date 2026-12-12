@@ -177,7 +177,7 @@ mod tests {
 
     fn names() -> Names<'static> {
         Names {
-            prefix: "orbit-omega",
+            prefix: "orbit-alt",
             path: "/opt/rt/current/php/8.5/bin:/usr/bin",
             php_bin: "/opt/rt/current/php/8.5/bin",
         }
@@ -220,7 +220,7 @@ mod tests {
             "dev mode must not cache assets: {c}"
         );
         let u = web_unit(&names(), &php());
-        assert!(u.contains("ExecStart=/opt/rt/current/php/8.5/bin/frankenphp run --config /etc/orbit-omega/frankenphp.Caddyfile --adapter caddyfile"));
+        assert!(u.contains("ExecStart=/opt/rt/current/php/8.5/bin/frankenphp run --config /etc/orbit-alt/frankenphp.Caddyfile --adapter caddyfile"));
         assert!(u.contains("User=www-data\n"));
     }
 

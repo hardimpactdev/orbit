@@ -126,12 +126,12 @@ struct Operation {
 
 impl Fleet {
     async fn connect() -> Result<Self> {
-        let marker = std::fs::read_to_string("/etc/orbit/omega-fanout")
+        let marker = std::fs::read_to_string("/etc/orbit/orbit-fanout")
             .context("run only inside a dedicated Slice 6 fan-out clone")?;
         let hostname = std::fs::read_to_string("/etc/hostname")?;
         let hostname = hostname.trim();
         ensure!(
-            hostname.starts_with("omega-s6-proof")
+            hostname.starts_with("orbit-s6-proof")
                 && marker
                     .lines()
                     .any(|line| line.strip_prefix("FANOUT_CONTAINER=") == Some(hostname))

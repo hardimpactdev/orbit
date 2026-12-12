@@ -31,7 +31,7 @@
 //!
 //! The fleet tooling's paths are fixed and the agent picks the arguments; nothing a Project or a request names runs.
 //! They are the canonical fan-out tooling's (`dev/fanout`, installed by its `tooling_push`): a source pair made by older
-//! tooling (`omega-runtime-refresh`) fails the phase for the missing tool. The host-side steps of that tooling's runtime
+//! tooling (`orbit-runtime-refresh`) fails the phase for the missing tool. The host-side steps of that tooling's runtime
 //! refresh (`gateway_db_ready`, `nats_auth_ensure`) are not repeated here: the source pair is kept refreshed by it, and
 //! a runtime that would need them fails the Gateway status check instead of being taken into a seed.
 //! The inner Gateway is a separate fleet the outer agent has no NATS link to, so its health is read over its API with

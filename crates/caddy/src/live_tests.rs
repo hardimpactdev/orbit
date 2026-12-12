@@ -1277,7 +1277,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         .unwrap();
     member
         .caddy
-        .reconcile(vec![custom(55, "shop-omega.prod", app_port)], &[])
+        .reconcile(vec![custom(55, "shop-alt.prod", app_port)], &[])
         .await
         .unwrap();
 
@@ -1289,7 +1289,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                 member_sources: vec![],
                 router_sources: vec!["127.0.0.1".into()],
                 proxies: vec![Proxy {
-                    domain: "shop-omega.prod".into(),
+                    domain: "shop-alt.prod".into(),
                     upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
                 }],
             }),
@@ -1298,7 +1298,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         .unwrap();
     let public_site: Site = serde_json::from_value(json!({
         "id": 42, "domain": "shop.example.orbit", "publication": "private",
-        "upstream": "https://shop-omega.prod",
+        "upstream": "https://shop-alt.prod",
     }))
     .unwrap();
     router
@@ -1308,7 +1308,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         .unwrap();
     // Caddy obtains the certificates of the names it serves just after the load, never during a handshake.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        member.certificate("shop-omega.prod").await;
+        member.certificate("shop-alt.prod").await;
         router.certificate("shop.example.orbit").await;
     })
     .await
@@ -1342,7 +1342,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
     );
     assert_eq!(
         String::from_utf8_lossy(&answer.stdout),
-        format!("host=shop-omega.prod;xfh=shop.example.orbit:{port}")
+        format!("host=shop-alt.prod;xfh=shop.example.orbit:{port}")
     );
 
     // A direct private visit through the Cluster Router still sees the private hostname.
@@ -1360,8 +1360,8 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
         .arg(router.dir.path().join("fleet-root.crt"))
         .args([
             "--resolve",
-            &format!("shop-omega.prod:{port}:127.0.0.1"),
-            &format!("https://shop-omega.prod:{port}/"),
+            &format!("shop-alt.prod:{port}:127.0.0.1"),
+            &format!("https://shop-alt.prod:{port}/"),
         ])
         .output()
         .await
@@ -1373,6 +1373,6 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
     );
     assert_eq!(
         String::from_utf8_lossy(&preview.stdout),
-        format!("host=shop-omega.prod;xfh=shop-omega.prod:{port}")
+        format!("host=shop-alt.prod;xfh=shop-alt.prod:{port}")
     );
 }

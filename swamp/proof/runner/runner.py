@@ -588,18 +588,16 @@ def slice5_files(host, root=PROOF_ROOT):
 
 def slice5_fleet(host):
     # Check the outer clone before discovering the inner guests or sending any request.
-    marker = next(
-        (p for p in (Path('/etc/orbit/orbit-fanout'), Path('/etc/orbit/omega-fanout')) if p.is_file()),
-        None,
-    )
+    marker = Path('/etc/orbit/orbit-fanout')
+    marker = marker if marker.is_file() else None
     hostname = socket.gethostname()
-    if not re.fullmatch(r'(?:orbit|omega)-s5-proof-[a-z0-9-]+', hostname) or marker is None:
-        raise spec_module.SpecError('Slice 5 requires a disposable orbit-s5-proof-* (or legacy omega-s5-proof-*) fan-out clone')
+    if not re.fullmatch(r'orbit-s5-proof-[a-z0-9-]+', hostname) or marker is None:
+        raise spec_module.SpecError('Slice 5 requires a disposable orbit-s5-proof-* fan-out clone')
     settings = dict(line.split('=', 1) for line in marker.read_text().splitlines() if '=' in line)
     fanout_base = settings.get('FANOUT_BASE', '')
     fanout_from = settings.get('FANOUT_FROM', '')
     if (settings.get('FANOUT_CONTAINER') != hostname or settings.get('FANOUT_HOST') != host or
-            fanout_base not in ('orbit-base', 'omega-base') or
+            fanout_base != 'orbit-base' or
             not fanout_from.startswith(f'{fanout_base}/base-') or
             'VERSION_ID="26.04"' not in Path('/etc/os-release').read_text().splitlines()):
         raise spec_module.SpecError('clone marker must identify this host and an Ubuntu 26.04 fan-out clone')

@@ -115,7 +115,7 @@ async fn fixture(test: impl AsyncFnOnce(Connection, Fixture)) {
     let dir = tempfile::tempdir().unwrap();
     let manifest = legacy_snapshot(&dir.path().join("orbit.sqlite"), &mock);
     std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
-    let options = SqliteOptions::new().filename(dir.path().join("omega.sqlite"));
+    let options = SqliteOptions::new().filename(dir.path().join("alt.sqlite"));
     let database =
         ConnectionConfig::sqlite(options.clone().create_if_missing(true)).max_connections(1);
     let read_only = ConnectionConfig::sqlite(options.read_only(true)).max_connections(1);

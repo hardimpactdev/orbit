@@ -182,7 +182,6 @@ async fn validate_domain(state: &AppState, domain: &str) -> ApiResult<()> {
     };
     if [
         "orbit",
-        "omega",
         "test",
         "prod",
         "localhost",

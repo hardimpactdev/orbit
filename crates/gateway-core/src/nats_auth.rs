@@ -916,7 +916,7 @@ pub mod tests {
                     let now = chrono::Utc::now().timestamp();
                     let answer = authorize(
                         &keys(),
-                        "omega",
+                        "alt",
                         &req,
                         now,
                         async |k| known.get(&k).cloned(),
@@ -1000,7 +1000,7 @@ pub mod tests {
             let (token, _) = keys().mint_realtime_grant(
                 "gateway-host",
                 std::net::Ipv4Addr::LOCALHOST.into(),
-                "omega",
+                "alt",
                 chrono::Utc::now().timestamp(),
                 None,
                 None,
@@ -1024,10 +1024,7 @@ pub mod tests {
         /// another connection publishes next reaches them.
         pub async fn node_synced(client: &async_nats::Client, node: &str) {
             let consumer = stream::node_consumer(node);
-            let info = format!(
-                "$JS.API.CONSUMER.INFO.{}.{consumer}",
-                stream::orders("omega")
-            );
+            let info = format!("$JS.API.CONSUMER.INFO.{}.{consumer}", stream::orders("alt"));
             synced(client, info).await;
         }
 
@@ -1109,7 +1106,7 @@ mod unit_tests {
         node: &str,
         name: &str,
     ) -> Result<Vec<u8>, orbit_proto::object::ReadError> {
-        let mut reader = orbit_proto::object::Reader::new(client.clone(), "omega", node, name);
+        let mut reader = orbit_proto::object::Reader::new(client.clone(), "alt", node, name);
         let mut out = Vec::new();
         while let Some(chunk) = reader.next().await? {
             out.extend_from_slice(&chunk);
@@ -1126,13 +1123,13 @@ mod unit_tests {
         use orbit_proto::object;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
-        let out_a = gateway_bucket(&live, object::out_bucket("omega", "a")).await;
+        tokio::spawn(crate::objects::serve(live.gateway.clone(), "alt".into()));
+        let out_a = gateway_bucket(&live, object::out_bucket("alt", "a")).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
         let export: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
         let written = object::write(
             &async_nats::jetstream::new(node_a.clone()),
-            &object::out_bucket("omega", "a"),
+            &object::out_bucket("alt", "a"),
             "transfer-0001",
             &mut &export[..],
             u64::MAX,
@@ -1149,10 +1146,10 @@ mod unit_tests {
         );
         crate::objects::copy_to_node(
             &live.gateway,
-            "omega",
+            "alt",
             &out_a,
             true,
-            &object::out_bucket("omega", "a"),
+            &object::out_bucket("alt", "a"),
             "b",
             "transfer-0001",
         )
@@ -1164,7 +1161,7 @@ mod unit_tests {
         );
         crate::objects::put_in(
             &live.gateway,
-            "omega",
+            "alt",
             "b",
             "dump-0001.sql",
             &mut &b"SELECT 1;"[..],
@@ -1190,9 +1187,7 @@ mod unit_tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let violations = live.violations();
         assert!(
-            violations
-                .iter()
-                .any(|v| v.contains("omega.agent.b.object")),
+            violations.iter().any(|v| v.contains("alt.agent.b.object")),
             "{violations:?}"
         );
     }
@@ -1207,16 +1202,16 @@ mod unit_tests {
         use std::time::Duration;
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
-        tokio::spawn(crate::objects::serve(live.gateway.clone(), "omega".into()));
+        tokio::spawn(crate::objects::serve(live.gateway.clone(), "alt".into()));
         let (out_a, in_a) = (
-            object::out_bucket("omega", "a"),
-            object::in_bucket("omega", "a"),
+            object::out_bucket("alt", "a"),
+            object::in_bucket("alt", "a"),
         );
         let out_store = gateway_bucket(&live, out_a.clone()).await;
         gateway_bucket(&live, in_a.clone()).await;
         crate::objects::put_in(
             &live.gateway,
-            "omega",
+            "alt",
             "b",
             "dump-0001.sql",
             &mut &b"secret"[..],
@@ -1225,7 +1220,7 @@ mod unit_tests {
         .unwrap();
         crate::objects::put_in(
             &live.gateway,
-            "omega",
+            "alt",
             "a",
             "mine-0001",
             &mut &b"FORGED-ORDER"[..],
@@ -1244,7 +1239,7 @@ mod unit_tests {
                 .ok()
                 .filter(|v| v.get("error").is_none())
         };
-        for bucket in [&out_a, &in_a, &object::in_bucket("omega", "b")] {
+        for bucket in [&out_a, &in_a, &object::in_bucket("alt", "b")] {
             let stream = format!("OBJ_{bucket}");
             for (api, body) in [
                 (format!("$JS.API.STREAM.INFO.{stream}"), json!({})),
@@ -1269,18 +1264,14 @@ mod unit_tests {
         }
         assert_eq!(
             request(
-                "$JS.API.STREAM.CREATE.OBJ_omega-in-c".into(),
-                json!({"name": "OBJ_omega-in-c"})
+                "$JS.API.STREAM.CREATE.OBJ_alt-in-c".into(),
+                json!({"name": "OBJ_alt-in-c"})
             )
             .await,
             None
         );
         // Stored bytes and relay answers never reach another node's subjects.
-        let mut orders = live
-            .gateway
-            .subscribe("omega.agent.b.orders")
-            .await
-            .unwrap();
+        let mut orders = live.gateway.subscribe("alt.agent.b.orders").await.unwrap();
         live.gateway.flush().await.unwrap();
         let ask = serde_json::to_vec(&object::ReadRequest {
             name: "mine-0001".into(),
@@ -1289,8 +1280,8 @@ mod unit_tests {
         .unwrap();
         client
             .publish_with_reply(
-                subject::object_read("omega", "a"),
-                "omega.agent.b.orders",
+                subject::object_read("alt", "a"),
+                "alt.agent.b.orders",
                 ask.into(),
             )
             .await
@@ -1298,7 +1289,7 @@ mod unit_tests {
         client
             .publish_with_reply(
                 format!("$JS.API.DIRECT.GET.OBJ_{in_a}"),
-                "omega.agent.b.orders",
+                "alt.agent.b.orders",
                 json!({"seq": 1}).to_string().into(),
             )
             .await
@@ -1317,7 +1308,7 @@ mod unit_tests {
                 .unwrap();
         forged["nuid"] = json!("forge-0001");
         forged["options"] =
-            json!({"link": {"bucket": object::in_bucket("omega", "b"), "name": "dump-0001.sql"}});
+            json!({"link": {"bucket": object::in_bucket("alt", "b"), "name": "dump-0001.sql"}});
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Rollup", "sub");
         js.publish_with_headers(
@@ -1331,7 +1322,7 @@ mod unit_tests {
         .unwrap();
         let copied = crate::objects::copy_to_node(
             &live.gateway,
-            "omega",
+            "alt",
             &out_store,
             true,
             &out_a,
@@ -1352,15 +1343,15 @@ mod unit_tests {
         let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
         let live = Live::start(&[("a", &a), ("b", &b)]).await;
         let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
-        let mut own = node_a.subscribe(subject::rpc("omega", "a")).await.unwrap();
-        let mut stolen = node_a.subscribe(subject::rpc("omega", "b")).await.unwrap();
-        let mut b_calls = node_b.subscribe(subject::rpc("omega", "b")).await.unwrap();
+        let mut own = node_a.subscribe(subject::rpc("alt", "a")).await.unwrap();
+        let mut stolen = node_a.subscribe(subject::rpc("alt", "b")).await.unwrap();
+        let mut b_calls = node_b.subscribe(subject::rpc("alt", "b")).await.unwrap();
         Live::node_synced(&node_a, "a").await;
         Live::node_synced(&node_b, "b").await;
         let mut answers = live.gateway.subscribe("_INBOX.gw.call-1").await.unwrap();
         live.gateway.flush().await.unwrap();
         live.gateway
-            .publish_with_reply(subject::rpc("omega", "a"), "_INBOX.gw.call-1", "ask".into())
+            .publish_with_reply(subject::rpc("alt", "a"), "_INBOX.gw.call-1", "ask".into())
             .await
             .unwrap();
         live.gateway.flush().await.unwrap();
@@ -1385,7 +1376,7 @@ mod unit_tests {
         );
         // A call for node b reaches b only.
         live.gateway
-            .publish_with_reply(subject::rpc("omega", "b"), "_INBOX.gw.call-2", "ask".into())
+            .publish_with_reply(subject::rpc("alt", "b"), "_INBOX.gw.call-2", "ask".into())
             .await
             .unwrap();
         live.gateway.flush().await.unwrap();
@@ -1402,7 +1393,7 @@ mod unit_tests {
         );
         // Node a cannot ask node b anything.
         node_a
-            .publish(subject::rpc("omega", "b"), "forged".into())
+            .publish(subject::rpc("alt", "b"), "forged".into())
             .await
             .unwrap();
         node_a.flush().await.unwrap();
@@ -1415,7 +1406,7 @@ mod unit_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let violations = live.violations();
         assert!(
-            violations.iter().any(|v| v.contains("omega.agent.b.rpc")),
+            violations.iter().any(|v| v.contains("alt.agent.b.rpc")),
             "{violations:?}"
         );
     }
@@ -1461,7 +1452,7 @@ mod unit_tests {
             call: orbit_proto::rpc::ProcessLogs,
         ) -> Result<orbit_proto::rpc::ProcessLogsReply, String> {
             Ok(orbit_proto::rpc::ProcessLogsReply {
-                unit: format!("omega-process-{}-{}.service", call.process_id, call.name),
+                unit: format!("alt-process-{}-{}.service", call.process_id, call.name),
                 output: format!("{} lines", call.lines),
             })
         }
@@ -1514,7 +1505,7 @@ mod unit_tests {
         let recipient = key.public();
         let node_a = live.node("a", &a).await;
         tokio::spawn(async move {
-            rpc::serve(node_a, "omega", "a", key, std::sync::Arc::new(Answers)).await
+            rpc::serve(node_a, "alt", "a", key, std::sync::Arc::new(Answers)).await
         });
         let expires = chrono::Utc::now() + chrono::Duration::seconds(30);
         let wait = Duration::from_secs(5);
@@ -1530,7 +1521,7 @@ mod unit_tests {
         let mut answer = None;
         // The call server subscribes on its own task; ask until it does.
         for _ in 0..50 {
-            match rpc::send::<rpc::ProcessLogs>(&live.gateway, "omega", "a", &request, wait).await {
+            match rpc::send::<rpc::ProcessLogs>(&live.gateway, "alt", "a", &request, wait).await {
                 Err(rpc::CallError::NoResponders) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -1543,7 +1534,7 @@ mod unit_tests {
         assert_eq!(
             answer.expect("the node answers").into_result().unwrap(),
             rpc::ProcessLogsReply {
-                unit: "omega-process-7-worker.service".into(),
+                unit: "alt-process-7-worker.service".into(),
                 output: "20 lines".into(),
             }
         );
@@ -1561,7 +1552,7 @@ mod unit_tests {
         assert!(
             !String::from_utf8_lossy(&serde_json::to_vec(&request).unwrap()).contains("pw-sealed")
         );
-        let names = rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "a", &request, wait)
+        let names = rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "a", &request, wait)
             .await
             .unwrap()
             .into_result()
@@ -1569,14 +1560,14 @@ mod unit_tests {
         assert_eq!(names.tables, ["shop", "pw-sealed"]);
         // A call sealed for another node does not open; one to a node without a call server fails at once.
         let other = rpc::request(&tables, "b", &recipient, expires).unwrap();
-        let refused = rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "a", &other, wait)
+        let refused = rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "a", &other, wait)
             .await
             .unwrap()
             .into_result()
             .unwrap_err();
         assert!(refused.starts_with("seal.refused"), "{refused}");
         assert_eq!(
-            rpc::send::<rpc::DatabaseTables>(&live.gateway, "omega", "b", &request, wait).await,
+            rpc::send::<rpc::DatabaseTables>(&live.gateway, "alt", "b", &request, wait).await,
             Err(rpc::CallError::NoResponders)
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1620,7 +1611,7 @@ mod unit_tests {
         let public = node.public_key();
         let response = authorize(
             &keys(),
-            "omega",
+            "alt",
             &request(payload).expect("a readable request"),
             1000,
             async |key: String| (key == public).then(|| ("a".to_owned(), false)),
@@ -1658,22 +1649,22 @@ mod unit_tests {
         assert_eq!(user["exp"], 1000 + LIFETIME_SECS);
         let publish = user["nats"]["pub"]["allow"].as_array().unwrap();
         let subscribe = user["nats"]["sub"]["allow"].as_array().unwrap();
-        assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.OMEGA_ORDERS.node-a")));
-        assert!(publish.contains(&json!("omega.agent.a.receipts")));
-        assert!(publish.contains(&json!("$KV.omega_presence.a")));
-        assert!(publish.contains(&json!("$KV.omega_node_state.a")));
-        assert!(publish.contains(&json!("omega.agent.a.progress")));
-        assert!(publish.contains(&json!("omega.agent.a.schedule_runs")));
-        assert!(publish.contains(&json!("omega.agent.a.power")));
+        assert!(publish.contains(&json!("$JS.API.CONSUMER.MSG.NEXT.ALT_ORDERS.node-a")));
+        assert!(publish.contains(&json!("alt.agent.a.receipts")));
+        assert!(publish.contains(&json!("$KV.alt_presence.a")));
+        assert!(publish.contains(&json!("$KV.alt_node_state.a")));
+        assert!(publish.contains(&json!("alt.agent.a.progress")));
+        assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
+        assert!(publish.contains(&json!("alt.agent.a.power")));
         assert_eq!(
             subscribe,
             &vec![
                 json!("_INBOX.a.>"),
-                json!("omega.agent.a.rpc"),
-                json!("omega.agent.a.managed.changed"),
-                json!("omega.conn.inventory_changed"),
-                json!("$KV.omega_ai_router_guards.a"),
-                json!("omega.model_forwarding.changed")
+                json!("alt.agent.a.rpc"),
+                json!("alt.agent.a.managed.changed"),
+                json!("alt.conn.inventory_changed"),
+                json!("$KV.alt_ai_router_guards.a"),
+                json!("alt.model_forwarding.changed")
             ]
         );
         // One answer per received request, with room for the longest supported call. No inbox publish.
@@ -1704,7 +1695,7 @@ mod unit_tests {
 
     #[test]
     fn a_node_may_not_publish_orders_or_touch_another_node() {
-        let (publish, subscribe) = node_permissions("omega", "a", false);
+        let (publish, subscribe) = node_permissions("alt", "a", false);
         for subject in publish.iter().chain(&subscribe) {
             assert!(!subject.contains(".b."), "{subject}");
             assert!(!subject.contains("node-b"), "{subject}");
@@ -1714,10 +1705,10 @@ mod unit_tests {
         }
         assert!(
             publish.iter().all(|s| s.starts_with("$JS.")
-                || s.starts_with("omega.")
-                || s == "$O.omega-out-a.>"
-                || s == "$KV.omega_presence.a"
-                || s == "$KV.omega_node_state.a"),
+                || s.starts_with("alt.")
+                || s == "$O.alt-out-a.>"
+                || s == "$KV.alt_presence.a"
+                || s == "$KV.alt_node_state.a"),
             "{publish:?}"
         );
         // Presence and state: a put on its own two keys only, and no JetStream API for any KV bucket.
@@ -1725,15 +1716,15 @@ mod unit_tests {
             publish
                 .iter()
                 .filter(|s| s.starts_with("$JS.API."))
-                .all(|s| s.contains(".OMEGA_ORDERS.node-a")),
+                .all(|s| s.contains(".ALT_ORDERS.node-a")),
             "{publish:?}"
         );
         // Managed inventory: node may request its own managed list and receive its own policy notices only.
-        assert!(publish.contains(&"omega.agent.a.managed".to_owned()));
-        assert!(subscribe.contains(&"omega.agent.a.managed.changed".to_owned()));
+        assert!(publish.contains(&"alt.agent.a.managed".to_owned()));
+        assert!(subscribe.contains(&"alt.agent.a.managed.changed".to_owned()));
         // Objects: write into its own out-bucket and ask the relay; no JetStream read API on any bucket.
-        assert!(publish.contains(&"$O.omega-out-a.>".to_owned()));
-        assert!(publish.contains(&"omega.agent.a.object".to_owned()));
+        assert!(publish.contains(&"$O.alt-out-a.>".to_owned()));
+        assert!(publish.contains(&"alt.agent.a.object".to_owned()));
         for subject in &publish {
             assert!(!subject.contains("OBJ_"), "{subject}");
             assert!(!subject.contains("DIRECT"), "{subject}");
@@ -1797,13 +1788,13 @@ mod unit_tests {
     async fn a_realtime_grant_only_receives_record_events_until_its_original_expiry() {
         let keys = keys();
         for (profile, subjects) in [
-            (None, json!(["omega.events.>"])),
-            (Some(7), json!(["omega.events.>", "omega.profiles.7.>"])),
+            (None, json!(["alt.events.>"])),
+            (Some(7), json!(["alt.events.>", "alt.profiles.7.>"])),
         ] {
             let (token, expires_at) = keys.mint_realtime_grant(
                 "laptop",
                 "10.0.0.2".parse().unwrap(),
-                "omega",
+                "alt",
                 900,
                 profile,
                 None,
@@ -1827,7 +1818,7 @@ mod unit_tests {
         let (token, _) = keys.mint_realtime_grant(
             "laptop",
             "10.0.0.2".parse().unwrap(),
-            "omega",
+            "alt",
             900,
             Some(7),
             Some(id),
@@ -1837,13 +1828,13 @@ mod unit_tests {
         let user = verified(&keys.issuer, response["nats"]["jwt"].as_str().unwrap());
         assert_eq!(
             user["nats"]["pub"],
-            json!({"allow": [format!("omega.replay.{id}")]}),
+            json!({"allow": [format!("alt.replay.{id}")]}),
         );
         assert_eq!(
             user["nats"]["sub"]["allow"],
             json!([
-                "omega.events.>",
-                "omega.profiles.7.>",
+                "alt.events.>",
+                "alt.profiles.7.>",
                 format!("_INBOX.realtime-{id}.>")
             ]),
         );
@@ -1855,8 +1846,8 @@ mod unit_tests {
         let keys = keys();
         let node = KeyPair::new_user();
         let peer = "10.0.0.2".parse().unwrap();
-        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "omega", 900, None, None);
-        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "omega", 100, None, None);
+        let (valid, _) = keys.mint_realtime_grant("laptop", peer, "alt", 900, None, None);
+        let (expired, _) = keys.mint_realtime_grant("laptop", peer, "alt", 100, None, None);
         let (other_prefix, _) =
             keys.mint_realtime_grant("laptop", peer, "another", 900, None, None);
         let (body, signature) = valid.split_once('.').unwrap();

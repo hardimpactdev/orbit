@@ -314,16 +314,16 @@ fn bad_peer_lists_are_refused_before_any_change() {
 
 #[test]
 fn the_interface_and_unit_follow_the_name_prefix() {
-    let f = Fixture::new("orbit-omega");
+    let f = Fixture::new("orbit-alt");
     converge(&f.host, &input(two())).unwrap();
-    assert!(f.exists("wireguard/orbit-omega.conf"));
-    assert!(f.exists("wireguard/orbit-omega.key"));
+    assert!(f.exists("wireguard/orbit-alt.conf"));
+    assert!(f.exists("wireguard/orbit-alt.key"));
     assert!(!f.exists("wireguard/orbit.conf"));
-    assert!(f.kernel.exists("orbit-omega"));
-    assert!(f.unit_enabled("orbit-vpn@orbit-omega.service"));
+    assert!(f.kernel.exists("orbit-alt"));
+    assert!(f.unit_enabled("orbit-vpn@orbit-alt.service"));
     assert!(
-        f.read("systemd/orbit-vpn@orbit-omega.service")
-            .contains("--interface orbit-omega")
+        f.read("systemd/orbit-vpn@orbit-alt.service")
+            .contains("--interface orbit-alt")
     );
 }
 
@@ -456,10 +456,10 @@ use std::os::unix::fs::PermissionsExt;
 fn a_unit_another_installation_on_the_same_interface_wrote_stays() {
     let f = Fixture::new("orbit");
     // The other installation's agent binary exists.
-    let other = f.root.join("opt/orbit-omega-agent/current/bin/orbit-agent");
+    let other = f.root.join("opt/orbit-alt-agent/current/bin/orbit-agent");
     fs::create_dir_all(other.parent().unwrap()).unwrap();
     fs::write(&other, "").unwrap();
-    let mut theirs = Host::system("orbit", "orbit-omega");
+    let mut theirs = Host::system("orbit", "orbit-alt");
     theirs.agent = other;
     theirs.systemd = f.host.systemd.clone();
     let text = crate::unit::render(&theirs);

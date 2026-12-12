@@ -104,17 +104,17 @@ check "proxy update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_l
 
 # NO_PROXY change updates file and reloads + restarts.
 : >"$sys_log"
-out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "localhost,127.0.0.1,::1,10.232.2.0/24,.omega" "orbit-gateway"); rc=$?
+out=$(gw_proxy "$dropin_dir" "$INNER_NAME_PREFIX" "http://10.232.2.1:3128" "localhost,127.0.0.1,::1,10.232.2.0/24,.test" "orbit-gateway"); rc=$?
 check "NO_PROXY update exits 0" "$rc" 0
 check "NO_PROXY update runs daemon-reload then try-restart" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-gateway;"
 
-# Custom prefix follows Omega's naming rule (<prefix>-egress-proxy.conf, <prefix>-gateway).
+# Custom prefix follows Orbit's naming rule (<prefix>-egress-proxy.conf, <prefix>-gateway).
 : >"$sys_log"
-omega_dir=$stub/etc/systemd/system/orbit-omega-gateway.service.d
-out=$(gw_proxy "$omega_dir" "orbit-omega" "http://10.253.0.1:3128" "$INNER_NO_PROXY"); rc=$?
+alt_dir=$stub/etc/systemd/system/orbit-alt-gateway.service.d
+out=$(gw_proxy "$alt_dir" "orbit-alt" "http://10.253.0.1:3128" "$INNER_NO_PROXY"); rc=$?
 check "custom prefix exits 0" "$rc" 0
-check "custom prefix file name" "$([ -f "$omega_dir/orbit-omega-egress-proxy.conf" ] && echo yes || echo no)" "yes"
-check "custom prefix restarts <prefix>-gateway" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-omega-gateway;"
+check "custom prefix file name" "$([ -f "$alt_dir/orbit-alt-egress-proxy.conf" ] && echo yes || echo no)" "yes"
+check "custom prefix restarts <prefix>-gateway" "$(tr '\n' ';' <"$sys_log")" "daemon-reload;try-restart orbit-alt-gateway;"
 
 # Validation rejects malformed inputs without writing or restarting.
 : >"$sys_log"

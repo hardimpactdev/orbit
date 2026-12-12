@@ -64,9 +64,9 @@ mod tests {
 
     #[test]
     fn subjects_name_one_key_in_the_prefix_bucket() {
-        assert_eq!(presence_bucket("omega"), "omega_presence");
-        assert_eq!(node_state_bucket("omega"), "omega_node_state");
-        assert_eq!(presence_subject("omega", "a"), "$KV.omega_presence.a");
-        assert_eq!(node_state_subject("omega", "a"), "$KV.omega_node_state.a");
+        assert_eq!(presence_bucket("alt"), "alt_presence");
+        assert_eq!(node_state_bucket("alt"), "alt_node_state");
+        assert_eq!(presence_subject("alt", "a"), "$KV.alt_presence.a");
+        assert_eq!(node_state_subject("alt", "a"), "$KV.alt_node_state.a");
     }
 }

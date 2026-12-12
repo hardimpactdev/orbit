@@ -90,7 +90,7 @@ fn the_base_names_the_admin_socket_storage_and_ports() {
 #[test]
 fn coexistence_ports_trust_loopback_and_serve_private_sites_on_loopback_http() {
     let st = state(&[
-        json!({"id": 42, "domain": "nckrtl.omega", "publication": "private", "upstream": "http://10.253.2.15:8080"}),
+        json!({"id": 42, "domain": "nckrtl.alt", "publication": "private", "upstream": "http://10.253.2.15:8080"}),
         json!({"id": 43, "domain": "shop.example", "publication": "public", "upstream": "http://10.253.2.16:8080"}),
     ]);
     let config = json_of(&config(&base(8480, 8444), &st));
@@ -493,7 +493,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
         intermediate: None,
     });
     let mut router_state = state(&[json!({
-        "id": 42, "domain": "shop.example", "publication": "public", "upstream": "https://shop-omega.prod"
+        "id": 42, "domain": "shop.example", "publication": "public", "upstream": "https://shop-alt.prod"
     })]);
     router_state.clusters.insert(
         2,
@@ -501,7 +501,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
             member_sources: vec![],
             router_sources: vec!["10.44.0.0/24".into(), "10.0.0.8".into()],
             proxies: vec![orbit_proto::cluster::Proxy {
-                domain: "shop-omega.prod".into(),
+                domain: "shop-alt.prod".into(),
                 upstream: "10.0.0.4:8443".into(),
             }],
         },
@@ -517,13 +517,13 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
     assert_eq!(proxy["upstreams"], json!([{"dial": "10.0.0.4:8443"}]));
     assert_eq!(
         proxy["headers"]["request"]["set"]["Host"],
-        json!(["shop-omega.prod"])
+        json!(["shop-alt.prod"])
     );
-    assert_eq!(proxy["transport"]["tls"]["server_name"], "shop-omega.prod");
+    assert_eq!(proxy["transport"]["tls"]["server_name"], "shop-alt.prod");
     assert!(router_cfg["apps"]["http"]["servers"]["orbit"]["trusted_proxies"].is_null());
 
     let mut member_state = state(&[json!({
-        "id": 55, "domain": "shop-omega.prod", "publication": "private", "release": 58
+        "id": 55, "domain": "shop-alt.prod", "publication": "private", "release": 58
     })]);
     member_state.clusters.insert(
         2,

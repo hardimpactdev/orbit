@@ -1,10 +1,10 @@
 //! Operation routes and public Operation views.
 //!
 //! Ported from Orbit's `operation_show.rs` (`public_input`, `summary`, `poll_after_seconds` backoff).
-//! Left out: Orbit-only columns not present on Omega's `operations` table (`target_type`, `target_id`,
+//! Left out: old PHP Orbit columns not present on the `operations` table (`target_type`, `target_id`,
 //! `sequence`, `current_step`, `failed_step`, `attempts`, `triggered_by`, `cancel_requested`,
 //! `caller_node_id`, `caller_node_name`, `overdue_since`, `hold_wait_reason`, `assistance`, `steps`);
-//! Omega exposes live phases under `progress`.
+//! Orbit exposes live phases under `progress`.
 
 use axum::{
     extract::{Path, Query, rejection::QueryRejection},

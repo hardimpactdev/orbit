@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn coexistence_prefix_does_not_touch_stock_varnish_service() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let steps = install(&s);
         assert!(!steps.iter().any(|step| matches!(
             step,
@@ -247,7 +247,7 @@ mod tests {
         )));
         assert!(steps.iter().any(|step| matches!(
             step,
-            Step::Service { unit, .. } if unit == "orbit-omega-varnish.service"
+            Step::Service { unit, .. } if unit == "orbit-alt-varnish.service"
         )));
     }
 

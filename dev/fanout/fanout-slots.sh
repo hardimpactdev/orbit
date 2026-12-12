@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Copied from orbit-omega-panel-old scripts/mig-slots.sh. The slot folder is the weekend's, so Omega and migration builds share
+# Copied from the migration weekend's scripts/mig-slots.sh. The slot folder is the weekend's, so fan-out and migration builds share
 # the host's 2 cargo slots.
 # The per-host cargo semaphore: at most MIG_CARGO_SLOTS (default 3 on >=12-core hosts, else 2) cargo builds or tests
 # at once on a host, as flock slots in $MIG_SLOT_DIR (default /var/lib/orbit-migration/cargo-slots, else

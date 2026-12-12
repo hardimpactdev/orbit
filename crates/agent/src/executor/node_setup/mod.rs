@@ -2,7 +2,7 @@
 //! first heartbeat arrived. Each step is idempotent.
 //!
 //! Ported from Orbit's `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
-//! (`feat/gateway-rust-migration`), combined with Omega's root SSH hardening:
+//! (`feat/gateway-rust-migration`), combined with root SSH hardening:
 //!
 //! 1. Validate request parameters (`login_user`, `public_key`, `harden_ssh`, optional `releases`,
 //!    `packages`, `dns_policy`, `fleet_root_ca`).

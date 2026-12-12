@@ -358,8 +358,8 @@ mod tests {
         let s = RoleSettings {
             caddy_http_port: Some(8480),
             caddy_https_port: Some(8444),
-            instance_project: Some("omega-instances".into()),
-            instance_pool: Some("omega-instances".into()),
+            instance_project: Some("alt-instances".into()),
+            instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(16 * 1024 * 1024 * 1024),
             release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn zfs_dataset_names_check_segments() {
         assert!(is_zfs_dataset("fast"));
-        assert!(is_zfs_dataset("fast/omega-instances"));
+        assert!(is_zfs_dataset("fast/alt-instances"));
         assert!(is_zfs_dataset("tank/sub.1/pool_2:a"));
         assert!(!is_zfs_dataset(""));
         assert!(!is_zfs_dataset("/fast"));

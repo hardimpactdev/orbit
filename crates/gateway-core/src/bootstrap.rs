@@ -93,7 +93,7 @@ pub struct Settings {
     /// Names `/opt/<prefix>-agent`, `/etc/<prefix>`, `<prefix>-agent.service` and the sudo rule.
     pub prefix: String,
     /// Optional WireGuard interface override passed into `agent.env` (`ORBIT_WIREGUARD_INTERFACE`)
-    /// so coexistence nodes (`ORBIT_NAME_PREFIX=orbit-omega`) share the existing `orbit` WireGuard mesh.
+    /// so coexistence nodes (`ORBIT_NAME_PREFIX=orbit-alt`) share the existing `orbit` WireGuard mesh.
     pub wireguard_interface: Option<String>,
     /// The NATS URL agents connect to.
     pub agent_nats_url: String,
@@ -629,18 +629,18 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
-            prefix: "orbit-omega".into(),
+            prefix: "orbit-alt".into(),
             wireguard_interface: None,
             agent_nats_url: "nats://10.232.2.11:4222".into(),
             firewall_ports: crate::firewall::GatewayPorts::default().transport(),
-            subject_prefix: "omega".into(),
+            subject_prefix: "alt".into(),
             key_dir: "/etc/orbit/ssh".into(),
         }
     }
 
     fn agent() -> Agent {
         Agent {
-            path: "/opt/orbit-omega-agent/abc/bin/orbit-agent".into(),
+            path: "/opt/orbit-alt-agent/abc/bin/orbit-agent".into(),
             version: "abc".into(),
             size: 42,
             sha256: "00".repeat(32),
@@ -711,12 +711,12 @@ mod tests {
         assert!(s.contains("--shell /bin/bash"));
         assert!(s.contains("User=root\nGroup=root\n"));
         assert!(s.contains("Restart=always\nRestartSec=2\n"));
-        assert!(s.contains("ExecStart=/opt/orbit-omega-agent/current/bin/orbit-agent"));
+        assert!(s.contains("ExecStart=/opt/orbit-alt-agent/current/bin/orbit-agent"));
         assert!(s.contains(r#"ag="/opt/$p-agent""#));
         assert!(!s.contains("-runtime"));
-        assert!(s.contains("EnvironmentFile=/etc/orbit-omega/agent.env"));
+        assert!(s.contains("EnvironmentFile=/etc/orbit-alt/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service'"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=alt\nORBIT_NATS_CREDENTIALS=/etc/orbit-alt/nats.nkey\nORBIT_NAME_PREFIX=orbit-alt\nORBIT_AGENT_UNIT=orbit-alt-agent.service'"
         ));
         assert!(s.contains(
             r#"ORBIT_FIREWALL_PORTS='\''{"nats":4222,"agent_nats":4222,"realtime":null,"wireguard":51820}'\''"#
@@ -744,7 +744,7 @@ mod tests {
         )));
         assert!(s.contains(r#"[ -e "$ag" ] && ! [ -w "$ag" ]"#));
         assert!(!s.contains(SEND_WIREGUARD));
-        assert!(s.contains("After=network-online.target orbit-vpn@orbit-omega.service"));
+        assert!(s.contains("After=network-online.target orbit-vpn@orbit-alt.service"));
         // The seed arrives on stdin, owned by root and mode 0600, and replaces the old one only when it differs.
         assert!(s.contains(
             "echo orbit:send-credentials\nhead -c 58 | dd of=\"$tmp\" oflag=nofollow status=none"
@@ -1032,11 +1032,9 @@ mod tests {
     fn the_instance_proxy_goes_into_the_agent_config() {
         let mut t = target();
         t.instance_proxy = Some("http://10.253.0.1:3128".into());
-        assert!(
-            render_for(&t).contains(
-                "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
-            )
-        );
+        assert!(render_for(&t).contains(
+            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
+        ));
     }
 
     #[test]
@@ -1052,7 +1050,7 @@ mod tests {
             wireguard_len: Some(123),
         });
         assert!(out.contains(
-            "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
+            "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
         ));
         assert!(out.contains(
             "echo orbit:send-wireguard\n  head -c 123 | dd of=\"$wg_tmp\" oflag=nofollow status=none"

@@ -815,7 +815,7 @@ mod tests {
         let id = fleet().await;
         let i = idb::get(id).await.unwrap().unwrap();
         assert_eq!(
-            attach::current_access(&i, "omega").await.unwrap(),
+            attach::current_access(&i, "alt").await.unwrap(),
             json!({"endpoints": [], "hosts": []})
         );
         let d = ddb::get_database("shop-dev").await.unwrap().unwrap();
@@ -826,7 +826,7 @@ mod tests {
         idb::set_environment(id, &env, Utc::now()).await.unwrap();
         let i = idb::get(id).await.unwrap().unwrap();
         assert_eq!(
-            attach::current_access(&i, "omega").await.unwrap()["endpoints"],
+            attach::current_access(&i, "alt").await.unwrap()["endpoints"],
             json!([{"address": "10.253.0.1", "port": 5433}])
         );
     }

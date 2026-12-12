@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The capacity guard of a fan-out host (the clone cap itself is enforced by orbit-clone.sh create): prints `ok` or `pause` with the reason.
-# Copied from orbit-omega-panel-old scripts/migration-guard.sh (the migration weekend), logic unchanged. The round baseline
+# Copied from the migration weekend's scripts/migration-guard.sh (the migration weekend), logic unchanged. The round baseline
 # (~/.migration-round-baseline.json) is the weekend's: one guard per host for both tool sets.
 #
 #   dev/fanout/fanout-guard.sh shark              # ok shark: ...   or   pause shark: <reasons>

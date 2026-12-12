@@ -16,7 +16,7 @@ pub fn valid_name(n: &str) -> bool {
         })
 }
 
-/// A cron expression: five or more space-separated fields of cron characters. systemd takes none, and Omega fires
+/// A cron expression: five or more space-separated fields of cron characters. systemd takes none, and Orbit fires
 /// Schedules only from systemd timers.
 fn looks_like_cron(calendar: &str) -> bool {
     let fields: Vec<&str> = calendar.split_whitespace().collect();

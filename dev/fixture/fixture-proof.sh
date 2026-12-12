@@ -2,11 +2,11 @@
 # Proves Orbit's standing fixture Project (made by fixture-setup.sh) on an inner fleet, through the Gateway's API and the
 # Instances' own Routes.
 #
-#   dev/fixture/fixture-proof.sh              # both Instances in fan-out clone omega-fixture (run on its host)
+#   dev/fixture/fixture-proof.sh              # both Instances in fan-out clone orbit-fixture (run on its host)
 #   dev/fixture/fixture-proof.sh --release    # also a production deploy of the branch head and a rollback, each proven
 #   FIXTURE_CLONE= dev/fixture/fixture-proof.sh   # inside a clone or base, as root
 #
-# For the default Instance (fixture-dev.omega, app-dev) and the production Instance (fixture.omega, app-prod):
+# For the default Instance (fixture-dev.test, app-dev) and the production Instance (fixture.test, app-prod):
 #   - the Instance is active, and its Processes `web` and `queue` are active (process:list);
 #   - fixture-check.py, run in the inner `gateway` container: the Route answers /up and / over TLS (each node's Caddy
 #     CA), /fixture/status names the Instance's own PostgreSQL database and websocket app and a running `web` Process,

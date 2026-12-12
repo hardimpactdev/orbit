@@ -662,12 +662,12 @@ mod tests {
     #[test]
     fn drift_names_each_database_server_container_that_is_down() {
         let step = Step::DatabaseServersRunning {
-            prefix: "orbit-omega".into(),
+            prefix: "orbit-alt".into(),
             active: "/nonexistent/database-servers.json".into(),
         };
         let facts = |servers: Option<&[(&str, bool)]>| Facts {
             database_servers: BTreeMap::from([(
-                "orbit-omega".into(),
+                "orbit-alt".into(),
                 servers.map(|s| s.iter().map(|(slug, up)| ((*slug).into(), *up)).collect()),
             )]),
             ..Facts::default()
@@ -935,7 +935,7 @@ mod tests {
     fn instance_host_drift_detects_stopped_proxy_edited_unit_dnsmasq_and_stale_profile() {
         let dir = temp("egress-drift");
         let (user, group) = me();
-        let s = roles::tests::settings("orbit-omega");
+        let s = roles::tests::settings("orbit-alt");
         let Some(Step::InstanceHost(host)) =
             roles::instances::install(&s, roles::runtime::Flavor::Development)
                 .into_iter()
@@ -973,13 +973,11 @@ mod tests {
                     config: [
                         (
                             "environment.NO_PROXY".to_owned(),
-                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
-                                .to_owned(),
+                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.test,.prod".to_owned(),
                         ),
                         (
                             "environment.no_proxy".to_owned(),
-                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.omega,.test,.prod"
-                                .to_owned(),
+                            "localhost,127.0.0.1,::1,10.253.2.1,.orbit,.test,.prod".to_owned(),
                         ),
                     ]
                     .into(),

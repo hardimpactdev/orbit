@@ -14,7 +14,7 @@
 # - --clone runs cargo in a fan-out clone as agent, in /srv/workspace or --cwd relative to it, holding a host slot (the clone
 #   keeps its own target/). A relative --manifest-path is relative to /srv/workspace too.
 # - Sabre never builds (exit 2): relay a runtime with orbit-host-copy.sh --runtime.
-# - --sync <dir> --task <name> copies a local checkout (without target/ or apps/macos/.build/) with rsync to ~/omega-builds/<name> on <host> and
+# - --sync <dir> --task <name> copies a local checkout (without target/ or apps/macos/.build/) with rsync to ~/orbit-builds/<name> on <host> and
 #   builds it there under that host's slots and guard. --task defaults to the checkout's branch.
 # From the Mac (or another host) it runs itself on <host> over ssh to the host's LAN address (fanout-common.sh), from
 # ~/orbit-fanout. A route over WireGuard is refused. Exit: cargo's code, 11 paused, 2 usage or connection error.
@@ -63,7 +63,7 @@ if [ -n "$SYNC" ]; then
   fi
   TASK=${TASK:-$BRANCH}
   TASK=$(printf '%s' "$TASK" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)
-  CWD="omega-builds/$TASK"
+  CWD="orbit-builds/$TASK"
   if fanout_is_here "$HOST"; then
     mkdir -p "$HOME/$CWD"
     rsync -a --delete --exclude /target/ --exclude /apps/macos/.build/ "$SYNC/" "$HOME/$CWD/"

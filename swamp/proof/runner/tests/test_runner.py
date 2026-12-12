@@ -77,7 +77,7 @@ class CasesValidationTest(unittest.TestCase):
             self.assertFalse(suite.pending or suite.waiting, path)
 
     def test_slice5_refuses_the_standing_fixture_before_discovery(self):
-        with patch.object(runner.socket, 'gethostname', return_value='omega-fixture'), \
+        with patch.object(runner.socket, 'gethostname', return_value='orbit-fixture'), \
                 patch.object(fleet_module, 'from_environment') as discover:
             with self.assertRaisesRegex(spec_module.SpecError, 'disposable'):
                 runner.slice5_fleet('beast')

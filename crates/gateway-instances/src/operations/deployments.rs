@@ -1,6 +1,6 @@
 //! The deployment history around each deploy and rollback Operation: [`tracked`] opens the run's row when its job
 //! starts (a resumed job keeps it) and fills it in when the job ends, with the phase it stopped in, its error code and
-//! the phases it went through. Ported from Orbit's `InstanceDeploymentRecorder`; Omega keeps no command output.
+//! the phases it went through. Ported from Orbit's `InstanceDeploymentRecorder`; Orbit keeps no command output.
 
 use std::{future::Future, time::Instant};
 

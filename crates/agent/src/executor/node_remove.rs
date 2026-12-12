@@ -719,6 +719,6 @@ mod tests {
             assert!(!valid_unit_name(bad), "{bad:?}");
         }
         assert!(valid_unit_name("orbit-agent.service"));
-        assert!(valid_unit_name("orbit-omega-agent.service"));
+        assert!(valid_unit_name("orbit-alt-agent.service"));
     }
 }

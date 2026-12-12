@@ -1,7 +1,7 @@
 //! `project:source` (`POST /projects/{project}/source`): starts `project.detect`, which reads the Project's source on an
 //! app-dev node (`project.source`) and classifies it ([`super::detect`]): its branch head, the PHP version its Instances
 //! run, whether it is a Laravel application, the rule its source breaks, and the type the source looks like. Orbit read
-//! these facts at Project create and default deploy (`CaptureProjectSourceFactsAction`); Omega answers them in the
+//! these facts at Project create and default deploy (`CaptureProjectSourceFactsAction`); Orbit answers them in the
 //! Operation's result and stores nothing.
 
 use crate::operations::JobError;

@@ -161,12 +161,12 @@ mod tests {
     #[test]
     fn native_exporter_uses_its_wireguard_address_and_namespaced_dropin() {
         let mut settings = super::super::tests::ctx().roles;
-        settings.prefix = "omega".into();
+        settings.prefix = "alt".into();
         settings.wireguard_interface = Some("wg-test".into());
         let input = ExporterConverge::deserialize(json!({"wireguard_ip": "10.6.0.8"})).unwrap();
         assert_eq!(
             dropin(&settings),
-            "/etc/systemd/system/prometheus-node-exporter.service.d/omega.conf"
+            "/etc/systemd/system/prometheus-node-exporter.service.d/alt.conf"
         );
         assert_eq!(
             dropin_content(&input, settings.wireguard_interface()),

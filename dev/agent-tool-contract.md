@@ -1,6 +1,6 @@
 # The agent Tool: the contract the Gateway needs
 
-The agent side is built and proven (`crates/agent/src/executor/agent_install/`). Nick decided on 2026-12-07 that Omega
+The agent side is built and proven (`crates/agent/src/executor/agent_install/`). Nick decided on 2026-12-07 that Orbit
 has no fleet family (no `fleet:rollout`, `fleet:reboot`, `fleet:conn-server:rollout` or `fleet:peer-dns`). The agent is
 a core Tool instead: `orbit-agent`, manager `agent`. Its desired version per node lives in the Gateway database. A
 rollout converges one node, checks it, then converges the rest; the fast converge fans out.
@@ -21,7 +21,7 @@ The Tool:
   "desired_version": "2026.12.07-ab12cd3",
   "package_owned": true,
   "release": {
-    "url": "https://github.com/hardimpactdev/orbit-omega/releases/download/<tag>/orbit-agent-linux-x86_64.tar.gz",
+    "url": "https://github.com/hardimpactdev/orbit/releases/download/<tag>/orbit-agent-linux-x86_64.tar.gz",
     "sha256": "<64 lowercase hex: the tarball's SHA-256>",
     "source": "orbit-agent"
   }

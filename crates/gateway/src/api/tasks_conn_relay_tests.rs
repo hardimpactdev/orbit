@@ -357,7 +357,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
     let nats = live.gateway.clone();
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
-        state.subject_prefix = "omega".into();
+        state.subject_prefix = "alt".into();
         state.bus = Arc::new(Bus::new(nats.clone(), &state.subject_prefix));
     });
     tokio::time::timeout(Duration::from_secs(30), app.scope(async || {
@@ -395,17 +395,17 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         let rpc = {
             let client = client.clone();
             let relay = relay.clone();
-            tokio::spawn(async move { rpc::serve(client, "omega", NODE, seal, Arc::new(Calls(relay))).await.unwrap() })
+            tokio::spawn(async move { rpc::serve(client, "alt", NODE, seal, Arc::new(Calls(relay))).await.unwrap() })
         };
-        let subscriptions = tokio::spawn(relay.follow(client.clone(), "omega", NODE, connected.clone()));
+        let subscriptions = tokio::spawn(relay.follow(client.clone(), "alt", NODE, connected.clone()));
         let mut consumer = async_nats::jetstream::new(state.nats.clone())
-            .get_stream(orbit_proto::stream::conn_observations("omega")).await.unwrap()
+            .get_stream(orbit_proto::stream::conn_observations("alt")).await.unwrap()
             .create_consumer(async_nats::jetstream::consumer::pull::Config::default()).await.unwrap()
             .messages().await.unwrap();
         macro_rules! observation {
             () => {{
                 let message = consumer.next().await.unwrap().unwrap();
-                assert_eq!(message.subject.as_str(), conn::observation_subject("omega", NODE));
+                assert_eq!(message.subject.as_str(), conn::observation_subject("alt", NODE));
                 serde_json::from_slice::<Observation>(&message.payload).unwrap()
             }};
         }

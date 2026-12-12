@@ -102,7 +102,7 @@ mod tests {
 
     use super::*;
 
-    const PREFIX: &str = "omega";
+    const PREFIX: &str = "alt";
 
     async fn schedule() -> sdb::Schedule {
         let i = crate::app::shop_instance().await;

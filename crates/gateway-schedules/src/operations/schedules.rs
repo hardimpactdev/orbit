@@ -32,7 +32,7 @@ use crate::{
     operations::instances::{WORKSPACE, application},
 };
 
-/// The environment of the Instances Omega creates: a Project schedule reaches an Instance when it names it.
+/// The environment of the Instances Orbit creates: a Project schedule reaches an Instance when it names it.
 pub const DEVELOPMENT: &str = "development";
 
 /// The environment a production Instance's Project schedules name.
