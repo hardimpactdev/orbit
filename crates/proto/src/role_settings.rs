@@ -125,8 +125,9 @@ pub struct RoleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet: Option<bool>,
     /// The matched pair a nested default is staged from on this node, `<project>/<instance>` in its Incus (such as
-    /// `orbit-instances-nested/orbit-base`, which the fan-out tooling keeps). Without it a nested default starts from the
-    /// Instance image.
+    /// `orbit-instances-nested/orbit-base`, the source the fan-out tooling keeps for Orbit's default instance). A staged
+    /// default needs this pair: without it the create is refused (`instance.nested_fleet_source_missing`), with no
+    /// fallback to the Instance image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet_source: Option<String>,
 }

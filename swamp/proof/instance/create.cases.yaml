@@ -379,7 +379,7 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default}
           expect: {status: 409, code: project.nested_fleet_required, request: none}
       - api:
           method: PATCH
@@ -389,12 +389,12 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default, branch: main}
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default, branch: main}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default}
           expect: {status: 409, code: instance.nested_fleet_unavailable, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -411,10 +411,10 @@ cases:
   - id: nested-default-staged-promoted-two-copies-retry-and-teardown
     batch: service-fleet
     exclusive: true
-    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming an orbit-base matched pair made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), and GitHub read access to hardimpactdev/orbit for the Project"
+    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), and GitHub read access to hardimpactdev/orbit for the Project"
     covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback]
     timeout: 28800
-    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default adopts orbit-base's newest matched pair into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote makes it the default and keeps the plain one as default-<id>; two copies each pass the fleet phase on their own inner volume; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
+    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
     setup:
       - project_fixture:
           as: proj
@@ -441,7 +441,7 @@ cases:
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default}
           operation_seconds: 14400
           save: {data.input.instance_id: staged}
           expect:

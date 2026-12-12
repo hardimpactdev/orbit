@@ -2126,7 +2126,7 @@ async fn a_staged_default_needs_a_fleet_and_a_node_that_applied_nesting(app: App
     nodes().await;
     project(&s, "orbit", "laravel-app").await;
     let stage =
-        json!({"project": "orbit", "node": "dev", "name": "orbit-base", "stage": "default"});
+        json!({"project": "orbit", "node": "dev", "name": "orbit-default", "stage": "default"});
     let (status, body) = create(&s, stage.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "project.nested_fleet_required");
@@ -2240,7 +2240,7 @@ async fn a_staged_default_is_promoted_and_the_previous_one_rolls_back(app: Appli
     project(&s, "orbit", "laravel-app").await;
     let plain = seeded("orbit", "default", None).await;
     let copy = seeded("orbit", "feature", Some(plain)).await;
-    let staged = seeded("orbit", "orbit-base", None).await;
+    let staged = seeded("orbit", "orbit-default", None).await;
     db::nested_fleets::mark(staged, true).await.unwrap();
 
     let (status, body) = promote(&s, copy).await;

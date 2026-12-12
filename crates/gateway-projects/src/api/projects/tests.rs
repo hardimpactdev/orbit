@@ -899,7 +899,7 @@ async fn nested_fleet_is_set_validated_and_held_by_nested_instances(app: Applica
         assert_eq!(code(&body), "validation.failed");
     }
 
-    let nested = held("orbit", "orbit-base", None, false, false).await;
+    let nested = held("orbit", "orbit-default", None, false, false).await;
     db::nested_fleets::mark(nested, true).await.unwrap();
     let (status, body) = patch(&s, "orbit", json!({"nested_fleet": null})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
