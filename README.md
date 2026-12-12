@@ -13,7 +13,6 @@ node/            files the agent installs on a node
 docs/            Mintlify docs site
 docs/flows/      one Mermaid flow chart per operation (<family>/<command>.mmd), with build.py and check.py
 dev/             sync, build and restart scripts
-apps/hud         Orbit HUD: the live fleet panel (Conn panel and browser page), see apps/hud/README.md
 ```
 
 ## How a feature is built

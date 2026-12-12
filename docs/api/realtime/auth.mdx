@@ -8,7 +8,7 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access and same-origin browser checks (see [Authentication](/api/overview#authentication)).
-- **Purpose**: Every NATS WebSocket client—including Orbit HUD and Conn—calls `POST /api/v1/realtime/auth` to obtain a short-lived token before opening or reconnecting a NATS WebSocket stream. WebSocket connections are never admitted by WireGuard IP alone.
+- **Purpose**: Every NATS WebSocket client—including Conn and its Orbit Panel—calls `POST /api/v1/realtime/auth` to obtain a short-lived token before opening or reconnecting a NATS WebSocket stream. WebSocket connections are never admitted by WireGuard IP alone.
 - **Execution**:
   1. Verifies the caller's active WireGuard peer identity, browser origin (`403 peer.origin_forbidden` on cross-origin requests), and Gateway access (`403 node_access.required`).
   2. Signs an HMAC-SHA256 grant bound to the calling node, its canonical WireGuard peer address, the Gateway's subject prefix, and a 15-minute (`900` second) expiry.
@@ -22,7 +22,7 @@ description: "Mint a 15-minute peer-bound scoped NATS WebSocket grant for subscr
 <div className="flow-at" data-chart="realtime/auth"></div>
 
 <Accordion title="Changes from Orbit">
-- Unified 15-minute peer-bound NATS WebSocket grant used by every NATS WebSocket client (Orbit HUD and Conn), replacing Reverb channel broadcasting auth.
+- Unified 15-minute peer-bound NATS WebSocket grant used by every NATS WebSocket client (Conn and its Orbit Panel), replacing Reverb channel broadcasting auth.
 - HTTP API only; no CLI command or MCP tool is wired for `realtime:auth`.
 </Accordion>
 

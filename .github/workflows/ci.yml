@@ -32,7 +32,6 @@ jobs:
       nats_packages: ${{ steps.plan.outputs.nats_packages }}
       doctests: ${{ steps.plan.outputs.doctests }}
       docs: ${{ steps.plan.outputs.docs }}
-      hud: ${{ steps.plan.outputs.hud }}
       proof: ${{ steps.plan.outputs.proof }}
       swamp: ${{ steps.plan.outputs.swamp }}
       releases: ${{ steps.plan.outputs.releases }}
@@ -179,25 +178,6 @@ jobs:
       - name: macOS security unit tests
         run: "cargo test --locked --package orbit-agent --bin orbit-agent macos::"
 
-  hud:
-    name: HUD
-    needs: plan
-    if: needs.plan.outputs.hud == 'true' && needs.plan.outputs.proved != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: apps/hud
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun test
-      - run: bun run build
-
   docs:
     name: Docs
     needs: plan
@@ -247,7 +227,7 @@ jobs:
 
   release-binaries:
     name: Build ${{ matrix.binary }}
-    needs: [plan, rust, nats, macos-agent, hud, docs, swamp]
+    needs: [plan, rust, nats, macos-agent, docs, swamp]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
@@ -255,7 +235,6 @@ jobs:
       && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
       && (needs.nats.result == 'success' || needs.nats.result == 'skipped')
       && (needs.macos-agent.result == 'success' || needs.macos-agent.result == 'skipped')
-      && (needs.hud.result == 'success' || needs.hud.result == 'skipped')
       && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
       && (needs.swamp.result == 'success' || needs.swamp.result == 'skipped')
     runs-on: ubuntu-24.04
@@ -331,7 +310,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, hud, docs, swamp, release-binaries, publish]
+    needs: [plan, rust, nats, macos-agent, docs, swamp, release-binaries, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -341,7 +320,6 @@ jobs:
           RUST: ${{ needs.rust.result }}
           NATS: ${{ needs.nats.result }}
           MACOS: ${{ needs.macos-agent.result }}
-          HUD: ${{ needs.hud.result }}
           DOCS: ${{ needs.docs.result }}
           SWAMP: ${{ needs.swamp.result }}
           RELEASE: ${{ needs.release-binaries.result }}
@@ -350,7 +328,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PLAN" == success ]]
-          for result in "$RUST" "$NATS" "$MACOS" "$HUD" "$DOCS" "$SWAMP" "$RELEASE" "$PUBLISH"; do
+          for result in "$RUST" "$NATS" "$MACOS" "$DOCS" "$SWAMP" "$RELEASE" "$PUBLISH"; do
             [[ "$result" == success || "$result" == skipped ]]
           done
           # Pushes with binaries must publish before this check can pass.
