@@ -822,6 +822,19 @@ pub(crate) async fn record_deploy(
     }
 }
 
+/// Records a default's manual deploy `queued` behind the copies that hold its seed. It holds the default at once; the
+/// automatic deployment worker claims it ([`super::auto_deploy::start_seed_waiting_deploy`]) once no copy holds the seed.
+pub(crate) async fn record_seed_waiting_deploy(
+    i: &Instance,
+    commit: Option<&str>,
+    origin: &str,
+) -> crate::db::Result<crate::db::Operation> {
+    debug_assert!(i.is_default());
+    let input =
+        json!({"instance_id": i.id, "commit": commit, "origin": origin, WAITS_FOR_SEED: true});
+    super::record_queued_deploy(&i.node, input).await
+}
+
 /// Runs the production release or the default's whole deploy action and records deployment history.
 pub async fn deploy(state: AppState, id: i64, commit: Option<String>, origin: String) -> JobResult {
     let (i, p) = load(id).await?;

@@ -153,6 +153,144 @@ cases:
             json:
               - {path: data, len: 2}
 
+  - id: manual-refresh-queues-behind-a-copy-and-holds-later-copies
+    batch: service-fleet
+    exclusive: true
+    covers: [main, conflict, seed-hold, queued-refresh]
+    timeout: 1500
+    summary: >-
+      While a copy is being created from the default's seed, a manual deploy of the default is accepted queued
+      (waits_for_seed) instead of swapping the seed; a later copy refuses 409 instance.default_seed_in_flight
+      (refreshing) and another deploy refuses 409 operation.target_busy, both without starting an Operation. Once
+      the copy succeeds, the queued deploy starts on its own and succeeds, and a copy is admitted again.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 600
+          save: {data.input.instance_id: default_id}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-hold}
+          save: {data.id: copy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.seed_instance_id, equals: "${default_id}"}
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          save: {data.id: deploy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.deploy}
+              - {path: data.status, equals: queued}
+              - {path: data.input.waits_for_seed, equals: true}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-wait}
+          expect:
+            status: 409
+            code: instance.default_seed_in_flight
+            request: none
+            json:
+              - {path: error.details.reason, equals: refreshing}
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          expect: {status: 409, code: operation.target_busy, request: none}
+      - api:
+          method: GET
+          path: "operations/${copy_operation}"
+          operation_seconds: 300
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: "operations/${deploy_operation}"
+          operation_seconds: 600
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+    expect:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-after}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+
+  - id: fresh-copy-runs-the-pinned-claude-code
+    batch: service-fleet
+    exclusive: true
+    covers:
+      - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.337/claude, linked by claude/current and bin/claude"
+      - "A fresh feature copy's Conn Server environment (PATH php/<minor>/bin, then /opt/orbit-runtime/bin) resolves claude to that pinned release and runs it, with nothing installed in the container"
+      - "Both runtime PATH shapes, a container's own selection (/opt/orbit-runtime/bin) and the default profile's (/opt/orbit-runtime/current/bin), resolve claude to the same pinned release; none resolves under /usr/local"
+    timeout: 900
+    summary: >-
+      Create a default and a feature copy from its seed, then run claude as the copy's Conn Server would and through both
+      runtime PATH shapes: each resolves (readlink -f) to the release Core YAML pins and reports its version.
+    setup:
+      - project_fixture: {as: proj, slug: proof-claude}
+      - instance_fixture: {as: base, project: "${proj.slug}", node: app-dev, name: default}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: claude-copy}
+    act:
+      - node_sh:
+          on: app-dev
+          timeout: 120
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -s
+          stdin: |
+            # Runs claude as the Conn Server would (its environment, as agent), then through both runtime PATH shapes: a
+            # container's own selection (bin) and the default profile's (current/bin). Each prints where claude resolves.
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            cd /home/agent
+            INNER='
+            check() {
+              p=$(command -v claude) || { echo "$1-missing"; return; }
+              echo "$1-resolved=$(readlink -f "$p")"
+              echo "$1-version=$(claude --version)"
+              case "$p" in /usr/local/*) echo "$1-local=$p";; esac
+            }
+            check conn
+            (PATH=/opt/orbit-runtime/bin:/usr/bin:/bin; check bin)
+            (PATH=/opt/orbit-runtime/current/bin:/usr/bin:/bin; check current)
+            if [ -e /usr/local/bin/claude ]; then echo local-claude=present; else echo local-claude=absent; fi
+            '
+            xargs -0 -a "/proc/$pid/environ" sh -c 'exec env -i "$@" setpriv --reuid=agent --regid=agent --init-groups sh -c "$0"' "$INNER"
+          contains:
+            - "conn-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
+            - "conn-version=2.1.337 (Claude Code)"
+            - "bin-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
+            - "bin-version=2.1.337 (Claude Code)"
+            - "current-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
+            - "current-version=2.1.337 (Claude Code)"
+            - local-claude=absent
+          lacks:
+            - "-missing"
+            - "-local="
+            - /usr/local
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.337/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
+          contains:
+            - root 755 /opt/orbit-runtime/claude/2.1.337/claude
+            - "2.1.337"
+            - ../claude/current/claude
+
   - id: attach-on-create-invalid-databases-refused
     batch: service-fleet
     timeout: 900

@@ -784,6 +784,17 @@ pub async fn claim_operation(id: Uuid) -> Result<bool> {
     .await
 }
 
+/// The Instances whose manual deploy is queued behind copies of their seed.
+pub async fn seed_waiting_deploys() -> Result<Vec<i64>> {
+    sql("SELECT json_extract(params, '$.instance_id') FROM operations
+         WHERE status = 'queued' AND kind = 'instance.deploy' AND json_extract(params, '$.waits_for_seed') = 1")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
 /// The queued deploy currently holding this Instance, if any.
 pub async fn queued_deploy(instance_id: i64) -> Result<Option<Operation>> {
     sql(
@@ -858,6 +869,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .into_iter()
             .filter_map(|instance| instance.1.parse().ok())
             .collect();
+    // A copy's end frees its default's seed: a deploy that waited for it can start.
+    instances.extend(crate::operations::kinds::instances::seed_instance(
+        &op.kind, &op.input,
+    ));
     let nodes = node_operation_targets(op);
     if !nodes.is_empty() {
         let defaults = instances::auto_deploying()

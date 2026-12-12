@@ -312,6 +312,51 @@ pub fn decide(live: &str, facts: &Facts, h: &History, now: DateTime<Utc>) -> Dec
     }
 }
 
+/// Why new copies of a Project's default wait for its seed: its newest refresh failed (the previous seed stays, and the
+/// failure is surfaced until a deploy of the default succeeds, whether or not automatic deployment is on), or, while
+/// automatic deployment is on and not paused, the seed is behind a commit the policy is deploying or waiting to deploy.
+/// `None` lets copies start from the current seed. `rows` are the default's deployments in any order.
+pub fn seed_wait(default: &Instance, rows: &[Deployment]) -> Option<(&'static str, Value)> {
+    if !default.is_default() {
+        return None;
+    }
+    let newest = rows
+        .iter()
+        .filter(|d| {
+            d.kind == kind::DEPLOY
+                && d.status != ddb::status::RUNNING
+                && d.error_code.as_deref() != Some("deployment.paused")
+        })
+        .max_by_key(|d| d.id);
+    if let Some(d) = newest.filter(|d| d.status == ddb::status::FAILED) {
+        return Some((
+            "refresh_failed",
+            json!({"deployment_id": d.id, "commit": d.commit, "failed_step": d.failed_step,
+                "error_code": d.error_code}),
+        ));
+    }
+    if !default.auto_deploy.enabled {
+        return None;
+    }
+    let mut ordered: Vec<Deployment> = rows.to_vec();
+    ordered.sort_by_key(|d| d.id);
+    if history(&ordered, default.auto_deploy.resumed_after)
+        .pause
+        .is_some()
+    {
+        return None;
+    }
+    let last = default.auto_deploy.state.as_ref()?;
+    let commit = last["commit"].as_str();
+    let behind = match last["result"].as_str()? {
+        // Until the tick after the deploy ends has read the branch again, a newer merge may be waiting.
+        "started" | "deploying" => true,
+        "busy" => commit.is_some_and(|c| Some(c) != default.seed_commit.as_deref()),
+        _ => false,
+    };
+    behind.then(|| ("catching_up", json!({"commit": commit})))
+}
+
 /// The Instance's history rows, oldest first.
 async fn rows(instance_id: i64) -> Result<Vec<Deployment>, String> {
     let mut rows = ddb::for_instance(instance_id).await.map_err(db_err)?;
@@ -811,6 +856,7 @@ async fn admit_checked(
         if state
             .locks
             .held_by(&ops::instance_key(id), &ops::busy_kinds())
+            || ops::seed_held(state, id)
         {
             return Ok(Err((
                 "operation.target_busy",
@@ -856,7 +902,7 @@ pub async fn admit(
     admit_checked(state, &i, commit, Utc::now()).await
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum WakeInstance {
     IfBusy,
     Evaluate,
@@ -917,7 +963,7 @@ impl AutoDeployWake {
         std::mem::take(&mut *self.pending.lock().expect("auto-deploy wake"))
     }
 
-    #[cfg(feature = "test-fixtures")]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn run_notified(&self, state: &AppState) -> bool {
         if futures::poll!(std::pin::pin!(self.notify.notified())).is_pending() {
             return false;
@@ -1061,10 +1107,52 @@ async fn wait_for_timer(fallback: Option<&mut Interval>, deadline: Option<DateTi
     }
 }
 
+/// Starts default `id`'s manual deploy queued behind copies once no copy holds its seed. The claim moves it from
+/// `queued` to `running` once, so a second wake never starts it twice.
+pub async fn start_seed_waiting_deploy(state: &AppState, id: i64) -> Result<(), String> {
+    if ops::seed_held(state, id) {
+        return Ok(());
+    }
+    let Some(mut op) = db::queued_deploy(id).await.map_err(db_err)? else {
+        return Ok(());
+    };
+    if !ops::waits_for_seed(&op) || !db::claim_operation(op.id).await.map_err(db_err)? {
+        return Ok(());
+    }
+    op.status = db::Status::Running;
+    let commit = op.input["commit"].as_str().map(str::to_owned);
+    let origin = op.input["origin"]
+        .as_str()
+        .unwrap_or(ddb::origin::MANUAL)
+        .to_owned();
+    super::run(state, op, move |s| ops::deploy(s, id, commit, origin));
+    Ok(())
+}
+
+async fn start_seed_waiting_deploys(state: &AppState, targets: &Pending) {
+    let ids = if targets.all {
+        match db::seed_waiting_deploys().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(%err, "auto-deploy: list deploys queued behind copies");
+                return;
+            }
+        }
+    } else {
+        targets.instances.keys().copied().collect()
+    };
+    for id in ids {
+        if let Err(err) = start_seed_waiting_deploy(state, id).await {
+            tracing::warn!(instance = id, %err, "auto-deploy: start a deploy queued behind copies");
+        }
+    }
+}
+
 async fn evaluate_targets(state: &AppState, targets: &Pending, webhook_configured: bool) {
     if !targets.all && targets.instances.is_empty() {
         return;
     }
+    start_seed_waiting_deploys(state, targets).await;
     match idb::auto_deploying().await {
         Ok(instances) => {
             for i in instances {
@@ -1503,5 +1591,151 @@ mod tests {
             (sha(3), true, Gate::Passed),
         ]);
         assert_eq!(decide(&sha(1), &f, &blocked, now), Decision::Deploy(sha(3)));
+    }
+
+    fn default_with(enabled: bool, resumed_after: i64, last: Option<Value>) -> Instance {
+        let now = Utc::now();
+        Instance {
+            id: 1,
+            project_id: 1,
+            node: "dev".into(),
+            worker_node: None,
+            name: crate::db::instances::DEFAULT.into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            status: idb::status::ACTIVE.into(),
+            source_instance_id: None,
+            seed_snapshot: Some(format!("seed-{}", sha(1))),
+            seed_commit: Some(sha(1)),
+            auto_deploy: idb::AutoDeploy {
+                enabled,
+                merge_check: None,
+                resumed_after,
+                state: last,
+            },
+            container: None,
+            address: None,
+            starting_commit: None,
+            environment: serde_json::Map::new(),
+            created_at: now,
+            updated_at: now,
+            kind: "development".into(),
+            candidate_instance_id: None,
+            release_live: None,
+            release_old: None,
+            release_artifact: None,
+            deployment_branch: None,
+            shared_paths: None,
+            power: idb::power::AWAKE.into(),
+            never_sleep: false,
+            php_version: None,
+            bun_version: None,
+        }
+    }
+
+    #[test]
+    fn copies_wait_for_a_failed_seed_always_and_a_lagging_one_under_automatic_deployment() {
+        let failure = failed(3, 2, Some("steps"), "deployment.step_failed");
+        let ok = row(
+            4,
+            kind::DEPLOY,
+            origin::AUTOMATIC,
+            2,
+            1,
+            ddb::status::SUCCEEDED,
+        );
+        let reason = |i: &Instance, rows: &[Deployment]| seed_wait(i, rows).map(|(r, _)| r);
+
+        // A failed refresh holds copies with automatic deployment off too.
+        assert_eq!(
+            reason(
+                &default_with(false, 0, None),
+                std::slice::from_ref(&failure)
+            ),
+            Some("refresh_failed")
+        );
+        let (r, details) =
+            seed_wait(&default_with(true, 0, None), std::slice::from_ref(&failure)).unwrap();
+        assert_eq!(r, "refresh_failed");
+        assert_eq!(details["deployment_id"], 3);
+        // Rows in any order: the newest finished deploy decides, and a later success clears the failure.
+        assert_eq!(
+            reason(&default_with(true, 0, None), &[ok.clone(), failure.clone()]),
+            None
+        );
+        // Enabling again (resuming after the failure) does not clear it.
+        assert_eq!(
+            reason(&default_with(true, 3, None), std::slice::from_ref(&failure)),
+            Some("refresh_failed")
+        );
+        // A superseded run neither fails nor clears the refresh.
+        let mut superseded = failed(5, 3, None, "deployment.paused");
+        superseded.finished_at = Some(Utc::now());
+        assert_eq!(
+            reason(&default_with(true, 0, None), &[failure.clone(), superseded]),
+            Some("refresh_failed")
+        );
+        // A running deploy is the lock's to report; the row alone does not decide.
+        let mut running = row(
+            6,
+            kind::DEPLOY,
+            origin::AUTOMATIC,
+            3,
+            2,
+            ddb::status::RUNNING,
+        );
+        running.finished_at = None;
+        assert_eq!(
+            reason(&default_with(true, 0, None), &[ok.clone(), running]),
+            None
+        );
+
+        let deploying = Some(json!({"result": "deploying", "commit": sha(2)}));
+        assert_eq!(
+            reason(
+                &default_with(true, 0, deploying.clone()),
+                std::slice::from_ref(&ok)
+            ),
+            Some("catching_up")
+        );
+        // A manual deploy paused the policy: the seed is the caller's, and nothing is catching up.
+        let manual = row(
+            7,
+            kind::DEPLOY,
+            origin::MANUAL,
+            2,
+            1,
+            ddb::status::SUCCEEDED,
+        );
+        assert_eq!(
+            reason(&default_with(true, 0, deploying), &[ok, manual]),
+            None
+        );
+        // Production Instances have no copies.
+        let mut prod = default_with(true, 0, None);
+        prod.kind = idb::kind::PRODUCTION.into();
+        assert_eq!(reason(&prod, &[failure]), None);
+    }
+
+    #[test]
+    fn copy_ends_coalesce_into_one_check_of_a_busy_default() {
+        let wake = AutoDeployWake::default();
+        for _ in 0..3 {
+            wake.instance(1, AutoDeployWakeReason::OperationFinished);
+            wake.instance(2, AutoDeployWakeReason::OperationFinished);
+        }
+        let pending = wake.take();
+        assert_eq!(pending.instances.len(), 2);
+        let busy = default_with(true, 0, Some(json!({"result": "busy", "commit": sha(2)})));
+        let mut idle = default_with(
+            true,
+            0,
+            Some(json!({"result": "up_to_date", "commit": sha(1)})),
+        );
+        idle.id = 2;
+        assert_eq!(pending.target(&busy), Some(WakeInstance::Evaluate));
+        assert_eq!(pending.target(&idle), None);
+        assert!(wake.take().instances.is_empty());
     }
 }
