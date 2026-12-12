@@ -1,6 +1,14 @@
-//! Typed bootstrap data for a restricted development seed clone.
+//! Typed bootstrap data for a restricted development seed clone, and the macOS VMPal template contract
+//! of `instance.create`.
 
 use serde::{Deserialize, Serialize};
+
+/// Retryable refusal code of `instance.create` when the macOS host is at its own VM limit.
+///
+/// The host answers it before any VM exists, so there is nothing to destroy. The Gateway gives the task's slot
+/// back and requeues the start at its original place (`task/start`, `task/slot-release`); it never flags the
+/// task as needing attention and runs no retry timer.
+pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";
 
 /// A file installed under the agent user's home before workspace setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,4 +19,78 @@ pub struct AgentHomeFile {
     pub content: String,
     /// Whether the agent user can run the file.
     pub executable: bool,
+}
+
+/// The VMPal template a macOS `instance.create` clones, sent as the `vm_template` param.
+///
+/// It names the template and nothing else: never a free-form command or path. The Incus `source`
+/// (`instance_id`, `snapshot`) is a separate param and stays as it is; a Linux order carries no `vm_template`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmTemplate {
+    /// The name of the Project's VMPal template on the macOS node.
+    pub name: String,
+}
+
+/// The `vm_template` param of an `instance.create` order, read apart from the rest of its params.
+///
+/// Params without `vm_template`, such as every Linux order, read as `None`; other params are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmTemplateParam {
+    /// The template to clone; absent for a Linux order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_template: Option<VmTemplate>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn error_code_is_the_charted_wire_string() {
+        assert_eq!(INSTANCE_VM_LIMIT_REACHED, "instance.vm_limit_reached");
+    }
+
+    #[test]
+    fn vm_template_round_trips() {
+        let template = VmTemplate {
+            name: "macos-base".into(),
+        };
+        let value = serde_json::to_value(&template).expect("serialize");
+        assert_eq!(value, json!({ "name": "macos-base" }));
+        let back: VmTemplate = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(back, template);
+    }
+
+    #[test]
+    fn linux_create_params_carry_no_vm_template() {
+        let linux = json!({
+            "instance_id": 7,
+            "application": "app",
+            "source": { "instance_id": 3, "snapshot": "seed-abc" },
+        });
+        let param: VmTemplateParam = serde_json::from_value(linux).expect("deserialize");
+        assert_eq!(param.vm_template, None);
+    }
+
+    #[test]
+    fn macos_create_params_carry_the_template() {
+        let macos = json!({ "instance_id": 7, "vm_template": { "name": "macos-base" } });
+        let param: VmTemplateParam = serde_json::from_value(macos).expect("deserialize");
+        assert_eq!(
+            param.vm_template,
+            Some(VmTemplate {
+                name: "macos-base".into()
+            })
+        );
+        let value = serde_json::to_value(&param).expect("serialize");
+        assert_eq!(value, json!({ "vm_template": { "name": "macos-base" } }));
+    }
+
+    #[test]
+    fn absent_template_is_not_serialized() {
+        let value = serde_json::to_value(VmTemplateParam::default()).expect("serialize");
+        assert_eq!(value, json!({}));
+    }
 }
