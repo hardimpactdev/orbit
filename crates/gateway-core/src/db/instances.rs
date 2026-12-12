@@ -626,6 +626,7 @@ pub async fn set_auto_deploy(
         .bind(ts(now))
         .statement()
         .await?;
+    crate::extensions::copy_admission_may_reopen(id).await?;
     realtime::updated(Record::Instance(id)).await
 }
 
@@ -637,6 +638,7 @@ pub async fn set_merge_check(id: i64, merge_check: Option<&str>, now: DateTime<U
         .bind(ts(now))
         .statement()
         .await?;
+    crate::extensions::copy_admission_may_reopen(id).await?;
     realtime::updated(Record::Instance(id)).await
 }
 
@@ -648,6 +650,8 @@ pub async fn set_auto_deploy_state(id: i64, state: &Value, public_changed: bool)
         .statement()
         .await?;
     if public_changed {
+        // A tick result such as `deploying` turning `up_to_date` or `gate_pending` may let waiting copies start.
+        crate::extensions::copy_admission_may_reopen(id).await?;
         realtime::updated(Record::Instance(id)).await?;
     }
     Ok(())

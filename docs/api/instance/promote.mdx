@@ -20,6 +20,7 @@ curl -X POST https://gateway.example/api/v1/instances/131/promote
 - The previous default is not destroyed while its copies remain (`409 instance.default_has_copies`). To roll back, promote it again.
 - If another Instance is already named `default-<id>`, the name the replaced default would take, the promotion is refused with `409 instance.promote_name_conflict` and nothing changes.
 - Routes stay with their Instances.
+- Once the swap commits, waiting task starts of the Project are checked again through normal copy admission, so a start held by the replaced default's seed (after a failed refresh, say) resumes from the new default. Cancelled starts and `todo` tasks that were never started are left alone.
 - **Automatic deployment does not move with the name.** Enable it on the new default with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable). The replaced default keeps its setting, but it is not deployed while it is not the default.
 - Processes do not change: the staged default already ran the Project's development Processes as the default runs them, and the replaced default keeps running its own, as any copy does.
 

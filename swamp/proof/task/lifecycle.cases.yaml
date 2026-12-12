@@ -6,7 +6,6 @@ commands:
   - task:show
   - task:update
   - task:destroy
-  - task:start
   - task:complete
   - task:cancel
   - task:agent:list

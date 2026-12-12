@@ -102,13 +102,26 @@ impl Extension for Tasks {
 
     fn reconcile_runtime(&self) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            if host.extension_enabled(SLUG).await? {
+                workflow::reconcile(&*host).await?;
+                // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
+                // whether they wait on.
+                lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
+            }
+            relay::invalidate(&*host).await
+        })
+    }
+
+    fn copy_admission_may_have_reopened(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
             let host = laravel::resolve::<dyn Host>()
                 .await
                 .map_err(database_error)?;
-            if host.extension_enabled(SLUG).await? {
-                workflow::reconcile(&*host).await?;
-            }
-            relay::invalidate(&*host).await
+            lifecycle::resume_waiting(&host.into(), Some(project), lifecycle::Claim::Wait).await
         })
     }
 

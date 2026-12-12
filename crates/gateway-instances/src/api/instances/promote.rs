@@ -70,6 +70,9 @@ async fn promote(Path(id): Path<String>) -> ApiResult {
             }
         }
         db::nested_fleets::promote(p.id, i.id, current.map(|c| c.id), Utc::now()).await?;
+        // Once the swap commits, copy admission for the Project may have reopened: the default whose seed gate held new
+        // copies (a failed refresh, say) is no longer the default. Waiting task starts recheck through normal admission.
+        orbit_gateway_core::extensions::copy_admission_may_reopen(i.id).await?;
         Ok(i.id)
     })
     .await?;

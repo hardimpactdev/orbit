@@ -229,6 +229,15 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
+    /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
+    /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps
+    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Gateway waits
+    /// for the hook in a background task, so it may wait for the extension's own locks.
+    fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })

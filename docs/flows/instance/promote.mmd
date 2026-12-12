@@ -32,5 +32,7 @@ sequenceDiagram
     %%> - Routes stay with their Instances; automatic deployment stays with its Instance too, so it is enabled on the new default separately (`instance:auto-deploy:enable`)
     %%> - Processes do not change: the staged default already runs the Project's development Processes as the default, and the replaced default keeps its own as a copy does
     D-->>GW: Promoted Instance
+    %%> After it commits:
+    %%> - sends enabled extensions the typed signal that copy admission for the Project may have reopened, because the default whose seed gate held new copies (for example after a failed refresh) is no longer the default; the tasks extension rechecks its requested, waiting task starts through normal copy admission (a cancelled start, a start that already ended and other `todo` tasks are left alone)
     GW-->>C: 200 OK<br/>the Instance · default · nested · previous_default
   end

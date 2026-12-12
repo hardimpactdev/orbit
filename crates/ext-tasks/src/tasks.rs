@@ -126,9 +126,15 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
     let status = status_of(r)?;
-    let instance = store::task_instance(r.id)
-        .await?
-        .and_then(|i| i.instance_id);
+    let binding = store::task_instance(r.id).await?;
+    let instance = binding.as_ref().and_then(|i| i.instance_id);
+    let start_waiting = binding.and_then(|i| i.waiting).map(|w| {
+        json!({
+            "code": w.code,
+            "message": w.message,
+            "since": w.since,
+        })
+    });
     let readiness = if status == TaskStatus::Backlog {
         json!(brief::readiness(
             &r.brief,
@@ -143,6 +149,7 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "parent_id": null,
         "project": project_view(project.as_ref(), r.project_id),
         "instance_id": instance,
+        "start_waiting": start_waiting,
         "title": r.title,
         "brief": r.brief,
         "status": r.status,
