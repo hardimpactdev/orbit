@@ -725,15 +725,15 @@ mod tests {
 
     #[test]
     fn units_follow_orbit_with_the_prefix() {
-        let u = units("orbit-omega", "10.253.4.1", 1125);
+        let u = units("orbit-alt", "10.253.4.1", 1125);
         let names: Vec<&str> = u.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
             [
-                "orbit-omega-mail-1025.socket",
-                "orbit-omega-mail-1025.service",
-                "orbit-omega-mail-2525.socket",
-                "orbit-omega-mail-2525.service"
+                "orbit-alt-mail-1025.socket",
+                "orbit-alt-mail-1025.service",
+                "orbit-alt-mail-2525.socket",
+                "orbit-alt-mail-2525.service"
             ]
         );
         assert_eq!(

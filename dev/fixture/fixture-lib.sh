@@ -2,7 +2,7 @@
 # Shared helpers for fixture-setup.sh and fixture-proof.sh. Source it; it runs nothing.
 #
 # Where the inner fleet is:
-#   FIXTURE_CLONE    fan-out clone that holds the fleet (default omega-fixture). Empty: run inside a clone or base as root,
+#   FIXTURE_CLONE    fan-out clone that holds the fleet (default orbit-fixture). Empty: run inside a clone or base as root,
 #                    where `incus exec gateway` reaches the inner Gateway directly.
 #   FIXTURE_PROJECT  Incus project of the clone on the host (default orbit-instances-nested).
 #
@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-FIXTURE_CLONE=${FIXTURE_CLONE-omega-fixture}
+FIXTURE_CLONE=${FIXTURE_CLONE-orbit-fixture}
 FIXTURE_PROJECT=${FIXTURE_PROJECT:-orbit-instances-nested}
 
 # Names the fixture uses. Override for another fleet layout.
@@ -20,8 +20,8 @@ FIXTURE_BRANCH=${FIXTURE_BRANCH:-main}
 FIXTURE_DEV_NODE=${FIXTURE_DEV_NODE:-app-dev}
 FIXTURE_PROD_NODE=${FIXTURE_PROD_NODE:-app-prod}
 FIXTURE_DB_NODE=${FIXTURE_DB_NODE:-app-dev}
-FIXTURE_DEV_DOMAIN=${FIXTURE_DEV_DOMAIN:-fixture-dev.omega}
-FIXTURE_PROD_DOMAIN=${FIXTURE_PROD_DOMAIN:-fixture.omega}
+FIXTURE_DEV_DOMAIN=${FIXTURE_DEV_DOMAIN:-fixture-dev.test}
+FIXTURE_PROD_DOMAIN=${FIXTURE_PROD_DOMAIN:-fixture.test}
 FIXTURE_PROD_NAME=${FIXTURE_PROD_NAME:-production}
 
 fx_log() { printf '[fixture] %s\n' "$*" >&2; }

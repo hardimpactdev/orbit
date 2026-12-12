@@ -3,7 +3,7 @@
 //!
 //! Rules follow Orbit's `ScheduleDefinitionRequest` and its actions: a name, one or two environments, and a spec
 //! `{command, calendar, timeout_seconds}` that passes the Schedule rules. An update replaces all three. Orbit allows only
-//! `production`; Omega's Instances are development ones, so `development` is allowed too, as for Project processes. The
+//! `production`; Orbit's Instances are development ones, so `development` is allowed too, as for Project processes. The
 //! command is a secret: the spec is stored encrypted and a list leaves the command out.
 
 use axum::{

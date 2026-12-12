@@ -9,7 +9,7 @@
 #   1. $MIG_CARGO_TARGET_ROOT/* (default ~/cargo-target/*):
 #        - deletes unused entries older than --max-age-hours (default 6h),
 #        - then evicts oldest unused entries (LRU) until total size <= --max-target-gb (default 60G).
-#   2. $MIG_OMEGA_BUILDS_ROOT (default ~/omega-builds):
+#   2. $MIG_BUILDS_ROOT (default ~/orbit-builds):
 #        - deletes stale *-target and */target dirs older than --max-age-hours (or LRU to keep <= --max-builds-gb, default 20G),
 #        - deletes stale synced build dirs older than --sync-age-hours (default 24h), never touching bin/.
 #   3. $MIG_TMP_ROOT/*-target (default /tmp/*-target):
@@ -59,7 +59,7 @@ mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
 exec python3 -I - \
   "$DRY_RUN" "$QUIET" "$MAX_TARGET_GB" "$MAX_BUILDS_GB" "$MAX_AGE_HOURS" "$SYNC_AGE_HOURS" "$MIN_AGE_MIN" "$EMERGENCY_FREE_GB" "$LOCK_FILE" \
   "${MIG_CARGO_TARGET_ROOT:-$HOME/cargo-target}" \
-  "${MIG_OMEGA_BUILDS_ROOT:-$HOME/omega-builds}" \
+  "${MIG_BUILDS_ROOT:-$HOME/orbit-builds}" \
   "${MIG_TMP_ROOT:-/tmp}" \
   "${MIG_SLOT_DIR:-}" <<'PY'
 import fcntl
@@ -322,7 +322,7 @@ if os.path.isdir(target_root):
                 total_target -= sz
 
 
-# 3. Prune ~/omega-builds: targets first (age + budget), then stale synced checkouts
+# 3. Prune ~/orbit-builds: targets first (age + budget), then stale synced checkouts
 if os.path.isdir(builds_root):
     target_candidates = []
     try:
@@ -336,7 +336,7 @@ if os.path.isdir(builds_root):
                 age = now - mt
                 in_use = age < min_age_sec or is_in_use(entry.path)
                 if not in_use and age >= effective_max_age:
-                    remove_entry(entry.path, f"omega-builds target age {age/3600:.1f}h")
+                    remove_entry(entry.path, f"orbit-builds target age {age/3600:.1f}h")
                 else:
                     target_candidates.append((mt, entry.path, in_use, dir_size_bytes(entry.path)))
                 continue
@@ -362,7 +362,7 @@ if os.path.isdir(builds_root):
     except OSError:
         pass
 
-    # Enforce budget on remaining omega-builds targets (no double counting)
+    # Enforce budget on remaining orbit-builds targets (no double counting)
     total_builds = 0
     try:
         for entry in os.scandir(builds_root):
@@ -378,7 +378,7 @@ if os.path.isdir(builds_root):
                 break
             if in_use or not os.path.exists(path):
                 continue
-            if remove_entry(path, f"omega-builds budget >{max_builds_gb_s}G", sz):
+            if remove_entry(path, f"orbit-builds budget >{max_builds_gb_s}G", sz):
                 total_builds -= sz
 
 

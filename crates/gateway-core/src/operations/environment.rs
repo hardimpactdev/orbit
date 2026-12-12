@@ -8,7 +8,7 @@
 //! restart fails these short Operations. The result names keys and never a value.
 //!
 //! Admission checks the stored configuration as Orbit's `InstanceEnvironmentValidator` does: key names, value size, the
-//! number of keys and the size of the file they make. Omega stores each value as written, so a value holds no
+//! number of keys and the size of the file they make. Orbit stores each value as written, so a value holds no
 //! `{{instance.*}}` placeholder to expand, and a value is one line, as the node's `.env` editor writes it.
 
 use crate::operations::JobError;

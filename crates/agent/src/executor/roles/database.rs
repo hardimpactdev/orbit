@@ -85,22 +85,22 @@ mod tests {
 
     #[test]
     fn the_role_installs_docker_and_pins_all_three_engines() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let steps = install(&s);
         assert_eq!(steps.len(), 5);
         assert_eq!(steps[1], Step::Packages(vec!["docker.io|docker-ce".into()]));
         assert!(matches!(&steps[3], Step::Service { unit, .. } if unit == "docker.service"));
 
         let pg = server(&s.prefix, Driver::Pgsql, "main-pg", 5432);
-        assert_eq!(pg.container, "orbit-omega-db-main-pg");
+        assert_eq!(pg.container, "orbit-alt-db-main-pg");
         assert!(pg.image.starts_with("postgres@sha256:"));
 
         let my = server(&s.prefix, Driver::Mysql, "main-my", 3306);
-        assert_eq!(my.container, "orbit-omega-db-main-my");
+        assert_eq!(my.container, "orbit-alt-db-main-my");
         assert!(my.image.starts_with("mysql@sha256:"));
 
         let vk = server(&s.prefix, Driver::Redis, "main-vk", 6379);
-        assert_eq!(vk.container, "orbit-omega-db-main-vk");
+        assert_eq!(vk.container, "orbit-alt-db-main-vk");
         assert!(vk.image.starts_with("valkey/valkey@sha256:"));
     }
 
@@ -127,12 +127,12 @@ mod tests {
 
     #[test]
     fn servers_come_back_after_a_reboot() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let steps = install(&s);
         assert_eq!(
             steps[0],
             Step::Sysctl {
-                owned: Owned::root("/etc/sysctl.d/60-orbit-omega-nonlocal-bind.conf", 0o644),
+                owned: Owned::root("/etc/sysctl.d/60-orbit-alt-nonlocal-bind.conf", 0o644),
                 key: "net.ipv4.ip_nonlocal_bind".into(),
                 value: "1".into(),
             }
@@ -144,7 +144,7 @@ mod tests {
         };
         assert_eq!(
             owned.path,
-            "/etc/systemd/system/docker.service.d/orbit-omega-database.conf"
+            "/etc/systemd/system/docker.service.d/orbit-alt-database.conf"
         );
         assert!(content.contains("\n[Unit]\n"), "{content}");
         assert!(content.contains("\nWants=incus.service\n"), "{content}");
@@ -152,7 +152,7 @@ mod tests {
         let docker = at(&|st| matches!(st, Step::Service { unit, .. } if unit == "docker.service"));
         let running = at(&|st| {
             *st == Step::DatabaseServersRunning {
-                prefix: "orbit-omega".into(),
+                prefix: "orbit-alt".into(),
                 active: active_servers_file(&s.state),
             }
         });
@@ -161,8 +161,8 @@ mod tests {
         // Removing the role takes its own files and nothing else under /etc/sysctl.d.
         let removed = uninstall(&s, false);
         for path in [
-            "/etc/systemd/system/docker.service.d/orbit-omega-database.conf",
-            "/etc/sysctl.d/60-orbit-omega-nonlocal-bind.conf",
+            "/etc/systemd/system/docker.service.d/orbit-alt-database.conf",
+            "/etc/sysctl.d/60-orbit-alt-nonlocal-bind.conf",
         ] {
             assert!(
                 removed.contains(&Step::Remove { path: path.into() }),

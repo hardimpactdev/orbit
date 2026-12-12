@@ -92,9 +92,9 @@ POOL="${FANOUT_POOL:-orbit-instances}"
 NETWORK="${FANOUT_NETWORK:-orbitinst0}"
 PROXY_ACL="${FANOUT_PROXY_ACL:-orbit-instances}"
 STATE="${FANOUT_STATE:-/var/lib/orbit-migration/orbit}"
-# Earlier registries: their clone addresses stay reserved so new clones never collide.
+# Earlier registries ($MIG_STATE and every */clones.json under it): their clone addresses stay reserved so new clones never
+# collide.
 MIG_STATE="${MIGRATION_STATE:-/var/lib/orbit-migration}"
-LEGACY_OMEGA_STATE="${FANOUT_LEGACY_OMEGA_STATE:-/var/lib/orbit-migration/omega}"
 BASE="${FANOUT_BASE:-orbit-base}"
 # The base's memory, swap, root disk and inner volume limits, which every clone copies. The inner guests' sizes are in
 # inner-setup.sh; the inner app-prod takes 28 GiB so a production deploy passes Orbit's capacity check beside a running
@@ -107,11 +107,11 @@ INNER_VOLUME_SIZE="${FANOUT_INNER_VOLUME_SIZE:-30GiB}"
 # Inner guests always use the container's oe-nested gateway ($INNER_PROXY:3128), DNATed to the host bridge proxy, so
 # inner guests never collide with any host's orbitinst0 subnet (including Beast and Sabre sharing 10.253.2.1/24).
 INNER_NAME_PREFIX="${FANOUT_INNER_PREFIX:-orbit}"
-INNER_DOMAIN_SUFFIX=omega
+INNER_DOMAIN_SUFFIX=test
 INNER_PROXY=10.232.2.1
 INNER_NO_PROXY=localhost,127.0.0.1,::1,10.232.2.0/24
 # The standalone Ubuntu 26.04 container whose rootfs seeds orbit-base on Beast (read only; never a live Orbit Instance).
-SOURCE_INSTANCE="${FANOUT_SOURCE:-omega-base}"
+SOURCE_INSTANCE="${FANOUT_SOURCE:-}"
 ORBIT_REPO="${FANOUT_ORBIT_REPO:-https://github.com/hardimpactdev/orbit.git}"
 ORBIT_BRANCH="${FANOUT_ORBIT_BRANCH:-main}"
 WORKSPACE=/srv/workspace
@@ -191,7 +191,7 @@ state_ready() {
 }
 
 # One writer at a time for the records, snapshot publication and clone allocation. The weekend's lock file is the same one,
-# so an Omega clone and a migration clone never take the same slot or address at once.
+# so a fan-out clone and a migration clone never take the same slot or address at once.
 with_lock() {
   [ "$DRY_RUN" = 1 ] && return 0
   state_ready
@@ -203,7 +203,7 @@ with_lock() {
 release_lock() { [ "$DRY_RUN" = 1 ] || exec 9>&-; }
 
 # The capacity rule: Beast 6, Shark 4, Sabre 2 running containers, counting every
-# running base (mig-base, omega-base, orbit-base) and every clone of any family, in every Incus project.
+# running base (mig-base, orbit-base) and every clone of any family, in every Incus project.
 clone_usage() {
   local cap rows running count
   case "$FANOUT_HOST" in
@@ -214,7 +214,7 @@ clone_usage() {
   cap=${FANOUT_CLONE_CAP:-$cap}
   rows=$(incus list --format csv --all-projects -c ns,user.migration-clone.base,user.fanout-clone.base) || return
   running=$(awk -F, \
-    '$2 ~ /^(RUNNING|STARTING|FREEZING|FROZEN)$/ && ($1 ~ /^mig-/ || $1 == "omega-base" || $1 == "orbit-base" || $3 != "" || $4 != "") {print $1}' <<<"$rows")
+    '$2 ~ /^(RUNNING|STARTING|FREEZING|FROZEN)$/ && ($1 ~ /^mig-/ || $1 == "orbit-base" || $3 != "" || $4 != "") {print $1}' <<<"$rows")
   count=$(printf '%s' "$running" | grep -c . || true)
   printf '%s %s\n' "$count" "$cap"
   printf '%s\n' "$running"

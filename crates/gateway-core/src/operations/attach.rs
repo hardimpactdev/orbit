@@ -922,7 +922,7 @@ mod tests {
             &["DB".into(), "REPORTING".into()],
             &env,
             listener,
-            "omega",
+            "alt",
             &[],
         );
         assert_eq!(
@@ -932,11 +932,11 @@ mod tests {
         );
         assert_eq!(
             a["hosts"],
-            json!([{"address": "10.253.0.1", "name": "reverb.omega"}])
+            json!([{"address": "10.253.0.1", "name": "reverb.alt"}])
         );
         // Elsewhere the first websocket node by name, at its private address; with nothing attached, nothing.
         assert_eq!(listener_for("far", &records).unwrap().node, "a-ws");
-        let none = access("far", &[], &env, None, "omega", &[]);
+        let none = access("far", &[], &env, None, "alt", &[]);
         assert_eq!(none, json!({"endpoints": [], "hosts": []}));
     }
 
@@ -952,9 +952,9 @@ mod tests {
             created_at: Utc::now(),
             revision: 2,
         };
-        let v = reverb_values(&app, "omega");
+        let v = reverb_values(&app, "alt");
         assert_eq!(v.keys().count(), REVERB_KEYS.len());
-        assert_eq!(v["REVERB_HOST"], "reverb.omega");
+        assert_eq!(v["REVERB_HOST"], "reverb.alt");
         assert_eq!(v["REVERB_PORT"], "8443");
         assert_eq!(v["REVERB_SCHEME"], "https");
         assert_eq!(v["BROADCAST_CONNECTION"], "reverb");

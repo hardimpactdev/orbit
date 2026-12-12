@@ -114,7 +114,10 @@ for inst in json.load(sys.stdin):
   fi
   mstate registry-addresses 2>/dev/null || true
   [ -f "$MIG_STATE/clones.json" ] && python3 -c 'import json,sys; [print(r.get("address","")) for r in json.load(open(sys.argv[1])).get("clones",{}).values()]' "$MIG_STATE/clones.json" 2>/dev/null || true
-  [ -f "$LEGACY_OMEGA_STATE/clones.json" ] && python3 -c 'import json,sys; [print(r.get("address","")) for r in json.load(open(sys.argv[1])).get("clones",{}).values()]' "$LEGACY_OMEGA_STATE/clones.json" 2>/dev/null || true
+  # Every family registry under $MIG_STATE (earlier fan-out families included) keeps its clone addresses reserved.
+  for registry in "$MIG_STATE"/*/clones.json; do
+    [ -f "$registry" ] && python3 -c 'import json,sys; [print(r.get("address","")) for r in json.load(open(sys.argv[1])).get("clones",{}).values()]' "$registry" 2>/dev/null || true
+  done
 }
 
 pick_address() {

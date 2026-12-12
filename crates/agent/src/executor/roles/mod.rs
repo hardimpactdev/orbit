@@ -35,7 +35,7 @@ pub struct Settings {
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
     /// Optional WireGuard interface name override (`ORBIT_WIREGUARD_INTERFACE`), defaulting to `prefix`.
-    /// Used on coexistence hosts (`ORBIT_NAME_PREFIX=orbit-omega`) that share the live `orbit` WireGuard mesh.
+    /// Used on coexistence hosts (`ORBIT_NAME_PREFIX=orbit-alt`) that share the live `orbit` WireGuard mesh.
     pub wireguard_interface: Option<String>,
     /// Caddy's HTTP and HTTPS ports (owned by Gateway `RoleSettings`, default 80 / 443).
     pub http_port: u16,
@@ -938,13 +938,13 @@ pub(crate) mod tests {
 
     #[test]
     fn every_name_uses_the_prefix() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         for (plan, steps) in all_plans(&s) {
             for step in &steps {
                 for name in names(step, &s) {
                     let ok = name
                         .split('/')
-                        .any(|part| part == "orbit-omega" || part.starts_with("orbit-omega-"));
+                        .any(|part| part == "orbit-alt" || part.starts_with("orbit-alt-"));
                     assert!(ok, "{plan}: {name} does not use the prefix");
                 }
             }

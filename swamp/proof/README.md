@@ -78,7 +78,7 @@ fan-out clones.
 
 `slice5.txt` lists the sharded proof suites assigned across Beast, Sabre, and Shark. Use `--plan` to see the assignment.
 
-Create a fresh disposable proof clone (`orbit-s5-proof-*` or legacy `omega-s5-proof-*`) on each host. Install the same
+Create a fresh disposable proof clone (`orbit-s5-proof-*`) on each host. Install the same
 Gateway and agent revision across the three clones and take `base` snapshots of the inner guests and both attached
 Instance pools. The runner requires a clone marker, the local Incus remote, and the isolated guest addresses, and checks
 Ubuntu 26.04 on the outer clone and managed app guests.

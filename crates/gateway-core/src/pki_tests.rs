@@ -216,7 +216,7 @@ async fn a_stored_intermediate_serves_until_renewal_or_a_new_root_or_domain() {
     };
     assert!(current(&stored, "r", "orbit", now));
     assert!(!current(&stored, "r2", "orbit", now));
-    assert!(!current(&stored, "r", "omega", now));
+    assert!(!current(&stored, "r", "alt", now));
     assert!(!current(&stored, "r", "orbit", now + TimeDelta::days(2)));
 }
 
@@ -279,7 +279,7 @@ async fn a_node_keeps_its_intermediate_until_the_root_changes() {
     assert_eq!(der(&moved.root), der(RSA_ROOT));
     // Another domain makes another intermediate too.
     assert_ne!(
-        for_node("n1", "omega").await.unwrap().intermediate,
+        for_node("n1", "alt").await.unwrap().intermediate,
         moved.intermediate
     );
     // A node without a Caddy gets none.

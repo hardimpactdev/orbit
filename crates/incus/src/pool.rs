@@ -434,19 +434,19 @@ mod ensure_tests {
         let fake = Fake::new();
         let input = json!({
             "socket": fake.socket(),
-            "pool": "omega-instances",
+            "pool": "alt-instances",
             "driver": "zfs",
-            "source": "fast/omega-instances",
-            "config": {"user.orbit-omega.instance-host": "true"},
+            "source": "fast/alt-instances",
+            "config": {"user.orbit-alt.instance-host": "true"},
             "timeout_ms": 5000,
         });
         assert_eq!(incus_fixture!(pool_ensure, &input), Ok(1));
         let doc = fake
-            .doc("/1.0/storage-pools/omega-instances")
+            .doc("/1.0/storage-pools/alt-instances")
             .expect("the zfs pool");
         assert_eq!(doc["driver"], "zfs");
-        assert_eq!(doc["config"]["source"], "fast/omega-instances");
-        assert_eq!(doc["config"]["user.orbit-omega.instance-host"], "true");
+        assert_eq!(doc["config"]["source"], "fast/alt-instances");
+        assert_eq!(doc["config"]["user.orbit-alt.instance-host"], "true");
         assert_eq!(incus_fixture!(pool_ensure, &input), Ok(0));
     }
 
@@ -455,15 +455,15 @@ mod ensure_tests {
         let fake = Fake::new();
         for source in [
             "fast",
-            "/fast/omega-instances",
+            "/fast/alt-instances",
             "fast/",
-            "fast//omega",
+            "fast//alt",
             "fast/../other",
             "fast/a b",
         ] {
             let input = json!({
                 "socket": fake.socket(),
-                "pool": "omega-instances",
+                "pool": "alt-instances",
                 "driver": "zfs",
                 "source": source,
                 "timeout_ms": 5000,

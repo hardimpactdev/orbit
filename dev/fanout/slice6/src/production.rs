@@ -274,7 +274,7 @@ pub(crate) async fn run(fleet: &Fleet) -> Result<()> {
     );
     let (first, second) = (commits[0], commits[1]);
 
-    let domain = format!("{}.omega", fleet.name);
+    let domain = format!("{}.test", fleet.name);
     let cloned = fleet
         .succeeded(
             Method::POST,
@@ -605,7 +605,7 @@ async fn ingress_switch(fleet: &Fleet) -> Result<()> {
         let router = axum::Router::new().fallback(move || async move { body });
         tasks.spawn(async move { axum::serve(listener, router).await });
     }
-    let domain = format!("ingress-{}.omega", fleet.name);
+    let domain = format!("ingress-{}.test", fleet.name);
     let created = fleet
         .succeeded(
             Method::POST,

@@ -152,7 +152,7 @@ mod tests {
              ORBIT_DEV_SERVER_ORIGIN=https://shop.orbit/__orbit/vite\n"
         );
         assert_eq!(render(None).unwrap(), "# Managed by Orbit.\n");
-        assert_eq!(path("orbit-omega"), "/etc/orbit-omega/instance.env");
+        assert_eq!(path("orbit-alt"), "/etc/orbit-alt/instance.env");
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
 
     impl Target for Fake {
         fn write(&mut self, path: &str, content: &str) -> Result<bool, String> {
-            assert_eq!(path, "/etc/orbit-omega/instance.env");
+            assert_eq!(path, "/etc/orbit-alt/instance.env");
             let changed = self.file.as_deref() != Some(content);
             self.file = Some(content.to_owned());
             Ok(changed)
@@ -214,7 +214,7 @@ mod tests {
             running: true,
             ran: Vec::new(),
         };
-        let out = apply("orbit-omega", &mut c, &env("new.orbit")).unwrap();
+        let out = apply("orbit-alt", &mut c, &env("new.orbit")).unwrap();
         assert_eq!(
             c.file.as_deref(),
             Some(render(Some("new.orbit")).unwrap().as_str())
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(out["changed"], true);
         assert_eq!(
             out["restarted"],
-            json!(["orbit-omega-process-9-vite.service"])
+            json!(["orbit-alt-process-9-vite.service"])
         );
         assert_eq!(
             c.ran,
@@ -230,11 +230,11 @@ mod tests {
                 "systemctl",
                 "try-restart",
                 "--",
-                "orbit-omega-process-9-vite.service"
+                "orbit-alt-process-9-vite.service"
             ]]
         );
 
-        let again = apply("orbit-omega", &mut c, &env("new.orbit")).unwrap();
+        let again = apply("orbit-alt", &mut c, &env("new.orbit")).unwrap();
         assert_eq!(again["changed"], false);
         assert_eq!(c.ran.len(), 1);
     }
@@ -247,7 +247,7 @@ mod tests {
             running: false,
             ran: Vec::new(),
         };
-        let out = apply("orbit-omega", &mut c, &env("a.orbit")).unwrap();
+        let out = apply("orbit-alt", &mut c, &env("a.orbit")).unwrap();
         assert_eq!(out["changed"], true);
         assert_eq!(out["restarted"], json!([]));
         assert!(c.ran.is_empty());

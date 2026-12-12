@@ -2,7 +2,7 @@
 //! `orbit-firewall`).
 //!
 //! The table is `<prefix>_firewall` in the `inet` family, with `-` in the name prefix written as `_`: `orbit_firewall`,
-//! or `orbit_omega_firewall` on a node shared with another Orbit installation. The rules file is in
+//! or `orbit_alt_firewall` on a node shared with another Orbit installation. The rules file is in
 //! `/var/lib/<prefix>/agent/firewall`. The agent touches no other table.
 //!
 //! - On pure Orbit nodes (no external active `ufw`), the table enforces default-drop `input` and `forward` with
@@ -1334,7 +1334,7 @@ pub(crate) mod tests {
     #[test]
     fn the_table_follows_the_name_prefix() {
         assert_eq!(table("orbit"), "orbit_firewall");
-        assert_eq!(table("orbit-omega"), "orbit_omega_firewall");
+        assert_eq!(table("orbit-alt"), "orbit_alt_firewall");
         assert!(orbit_firewall::policy::table_name(&table(&"a-".repeat(13))));
     }
 

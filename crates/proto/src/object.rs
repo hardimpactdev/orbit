@@ -246,15 +246,15 @@ mod tests {
 
     #[test]
     fn buckets_and_subjects() {
-        assert_eq!(in_bucket("omega", "beast"), "omega-in-beast");
-        assert_eq!(out_bucket("omega", "beast"), "omega-out-beast");
+        assert_eq!(in_bucket("alt", "beast"), "alt-in-beast");
+        assert_eq!(out_bucket("alt", "beast"), "alt-out-beast");
         assert_eq!(
-            chunk_subject("omega-out-beast", "op-00000042"),
-            "$O.omega-out-beast.C.op-00000042"
+            chunk_subject("alt-out-beast", "op-00000042"),
+            "$O.alt-out-beast.C.op-00000042"
         );
         assert_eq!(
-            meta_subject("omega-out-beast", "op-00000042"),
-            "$O.omega-out-beast.M.b3AtMDAwMDAwNDI="
+            meta_subject("alt-out-beast", "op-00000042"),
+            "$O.alt-out-beast.M.b3AtMDAwMDAwNDI="
         );
         assert!(is_out_name("0b9f3c1e-op-42"));
         assert!(!is_out_name("short"));

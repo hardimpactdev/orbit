@@ -844,7 +844,7 @@ mod tests {
         async fn gateway(app: &Application, live: &Live) -> AppState {
             let mut s = (*state(app).await).clone();
             s.nats = live.gateway.clone();
-            s.subject_prefix = "omega".into();
+            s.subject_prefix = "alt".into();
             s.presence = Presence::default();
             s.node_states = crate::converge::NodeStates::default();
             for node in ["a", "b"] {
@@ -911,19 +911,19 @@ mod tests {
         async fn live_nats_a_node_puts_only_its_own_keys_and_reads_none(_app: Application) {
             let (a, b) = (KeyPair::new_user(), KeyPair::new_user());
             let live = Live::start(&[("a", &a), ("b", &b)]).await;
-            let (presence, node_states) = buckets(&live.gateway, "omega").await.unwrap();
+            let (presence, node_states) = buckets(&live.gateway, "alt").await.unwrap();
             let (node_a, node_b) = (live.node("a", &a).await, live.node("b", &b).await);
             let (js_a, js_b) = (
                 jetstream::new(node_a.clone()),
                 jetstream::new(node_b.clone()),
             );
-            kv::put(&js_a, kv::presence_subject("omega", "a"), beat("a"))
+            kv::put(&js_a, kv::presence_subject("alt", "a"), beat("a"))
                 .await
                 .unwrap();
-            kv::put(&js_a, kv::node_state_subject("omega", "a"), node_state("a"))
+            kv::put(&js_a, kv::node_state_subject("alt", "a"), node_state("a"))
                 .await
                 .unwrap();
-            kv::put(&js_b, kv::presence_subject("omega", "b"), beat("b"))
+            kv::put(&js_b, kv::presence_subject("alt", "b"), beat("b"))
                 .await
                 .unwrap();
             assert!(presence.entry("a").await.unwrap().is_some());
@@ -931,9 +931,9 @@ mod tests {
 
             // Another node's keys.
             for subject in [
-                kv::presence_subject("omega", "b"),
-                kv::node_state_subject("omega", "b"),
-                kv::presence_subject("omega", "c"),
+                kv::presence_subject("alt", "b"),
+                kv::node_state_subject("alt", "b"),
+                kv::presence_subject("alt", "c"),
             ] {
                 let put = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -952,7 +952,7 @@ mod tests {
                 headers.insert(header, value);
                 let put = js_a
                     .publish_with_headers(
-                        kv::presence_subject("omega", "a"),
+                        kv::presence_subject("alt", "a"),
                         headers,
                         beat("a").into(),
                     )
@@ -978,7 +978,7 @@ mod tests {
                     .ok()
                     .filter(|v| v.get("error").is_none())
             };
-            for bucket in [kv::presence_bucket("omega"), kv::node_state_bucket("omega")] {
+            for bucket in [kv::presence_bucket("alt"), kv::node_state_bucket("alt")] {
                 let stream = format!("KV_{bucket}");
                 for (api, body) in [
                     (format!("$JS.API.STREAM.INFO.{stream}"), json!({})),
@@ -1010,7 +1010,7 @@ mod tests {
             }
             assert!(
                 !matches!(
-                    tokio::time::timeout(quick, js_a.get_key_value(kv::presence_bucket("omega")))
+                    tokio::time::timeout(quick, js_a.get_key_value(kv::presence_bucket("alt")))
                         .await,
                     Ok(Ok(_))
                 ),
@@ -1019,15 +1019,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let violations = live.violations();
             assert!(
-                violations
-                    .iter()
-                    .any(|v| v.contains("$KV.omega_presence.b")),
+                violations.iter().any(|v| v.contains("$KV.alt_presence.b")),
                 "{violations:?}"
             );
             assert!(
                 violations
                     .iter()
-                    .any(|v| v.contains("$JS.API.STREAM.INFO.KV_omega_presence")),
+                    .any(|v| v.contains("$JS.API.STREAM.INFO.KV_alt_presence")),
                 "{violations:?}"
             );
         }
@@ -1049,10 +1047,10 @@ mod tests {
             node_updates(&s).await;
 
             let a_beat = beat("a");
-            kv::put(&js_a, kv::presence_subject("omega", "a"), a_beat.clone())
+            kv::put(&js_a, kv::presence_subject("alt", "a"), a_beat.clone())
                 .await
                 .unwrap();
-            kv::put(&js_a, kv::node_state_subject("omega", "a"), node_state("a"))
+            kv::put(&js_a, kv::node_state_subject("alt", "a"), node_state("a"))
                 .await
                 .unwrap();
             until(&s.presence, Duration::from_secs(5), |p| p.is_online("a")).await;
@@ -1069,7 +1067,7 @@ mod tests {
 
             // The next put changes nothing in the database: no event, no write.
             let first_seen = s.presence.last_seen("a");
-            kv::put(&js_a, kv::presence_subject("omega", "a"), a_beat)
+            kv::put(&js_a, kv::presence_subject("alt", "a"), a_beat)
                 .await
                 .unwrap();
             until(&s.presence, Duration::from_secs(5), |p| {
@@ -1087,10 +1085,10 @@ mod tests {
             // b keeps putting; a stops. a goes offline at its deadline, b stays online.
             let putting = tokio::spawn(async move {
                 loop {
-                    kv::put(&js_b, kv::presence_subject("omega", "b"), beat("b"))
+                    kv::put(&js_b, kv::presence_subject("alt", "b"), beat("b"))
                         .await
                         .unwrap();
-                    kv::put(&js_b, kv::node_state_subject("omega", "b"), node_state("b"))
+                    kv::put(&js_b, kv::node_state_subject("alt", "b"), node_state("b"))
                         .await
                         .unwrap();
                     tokio::time::sleep(Duration::from_secs(orbit_proto::HEARTBEAT_INTERVAL_SECS))

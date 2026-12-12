@@ -1,5 +1,5 @@
 //! Tests for `node.setup`, ported from `apps/agent/src/commands/node_bootstrap/tests.rs`
-//! (`feat/gateway-rust-migration`) plus Omega's prefix, `StrictModes`, and parameter validation.
+//! (`feat/gateway-rust-migration`) plus the name prefix, `StrictModes`, and parameter validation.
 
 use std::{
     cell::RefCell,
@@ -438,7 +438,7 @@ fn defaults_include_all_orbit_base_packages_and_resolute_release() {
 
 #[test]
 fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys() {
-    let (_d, files, mut host, cfg, input) = fixture("orbit-omega");
+    let (_d, files, mut host, cfg, input) = fixture("orbit-alt");
     let out = apply(&files, &mut host, &cfg, &input).unwrap();
     assert_eq!(out["os"], json!({"id": "ubuntu", "codename": "resolute"}));
     assert_eq!(out["dns_suspended"], true);
@@ -451,7 +451,7 @@ fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys
     let keys = home.join(".ssh/authorized_keys");
     assert_eq!(fs::read_to_string(&keys).unwrap(), "ssh-ed25519 GATEWAY\n");
     assert_eq!(fs::metadata(&keys).unwrap().mode() & 0o777, 0o600);
-    let sudoers = files.path("/etc/sudoers.d/orbit-omega-orbit");
+    let sudoers = files.path("/etc/sudoers.d/orbit-alt-orbit");
     assert_eq!(
         fs::read_to_string(&sudoers).unwrap(),
         "orbit ALL=(ALL) NOPASSWD: ALL\n"
@@ -481,7 +481,7 @@ fn restores_owned_dns_before_account_creation_and_repeats_without_duplicate_keys
             .unwrap();
         assert_eq!(
             s.events[create - 1],
-            ["/usr/bin/resolvectl", "domain", "orbit-omega", "~."]
+            ["/usr/bin/resolvectl", "domain", "orbit-alt", "~."]
         );
         assert_eq!((&*s.dns, &*s.domain), ("10.44.0.1", "~."));
     }

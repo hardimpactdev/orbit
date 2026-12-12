@@ -91,7 +91,7 @@ fn kind(flavor: Flavor) -> &'static str {
 }
 
 /// The Incus project of the flavor's containers. For development Instances, honors the node's
-/// `instance_project` setting (for example `omega-instances` on Beast) when set.
+/// `instance_project` setting (for example `alt-instances`) when set.
 pub fn project(s: &Settings, flavor: Flavor) -> String {
     let s = s.effective();
     match flavor {
@@ -3324,54 +3324,54 @@ mod tests {
         assert_eq!(project(&s, Flavor::Production), "orbit-releases");
         assert_eq!(bridge(&s), "orbitinst0");
         assert_eq!(image(&s), "orbit-instance");
-        let s = settings("orbit-omega");
-        assert_eq!(bridge(&s), "orbitomegainst0");
+        let s = settings("orbit-alt");
+        assert_eq!(bridge(&s), "orbitaltinst0");
         assert!(bridge(&settings("a-very-long-prefix-name")).len() <= 15);
         assert_eq!(
             nested_pool_source(&s, Flavor::Development),
-            "/var/lib/orbit-omega/instance-pool"
+            "/var/lib/orbit-alt/instance-pool"
         );
         assert_eq!(
             nested_pool_source(&s, Flavor::Production),
-            "/var/lib/orbit-omega/release-pool"
+            "/var/lib/orbit-alt/release-pool"
         );
     }
 
     #[test]
     fn containers_find_the_runtime_php_first() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         // Until a container records its own selection it runs the default PHP minor through `current/...`.
         assert_eq!(
             path(&s),
-            "/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            "/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         );
         let p = prepare(&s, Flavor::Development);
         assert!(p.contains(
-            "DefaultEnvironment=PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:"
+            "DefaultEnvironment=PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:"
         ));
         assert!(p.contains(
-            "export PATH=/opt/orbit-omega-runtime/current/php/8.5/bin:/opt/orbit-omega-runtime/current/bin:$PATH"
+            "export PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:$PATH"
         ));
         assert!(p.contains("install -d -o agent -g www-data -m 2770 /srv/workspace"));
-        assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
-        assert!(p.contains("VP_HOME=/var/lib/orbit-omega/vite-plus-home VP_NO_UPDATE_CHECK=1"));
+        assert!(p.contains("/etc/sudoers.d/orbit-alt-agent"));
+        assert!(p.contains("VP_HOME=/var/lib/orbit-alt/vite-plus-home VP_NO_UPDATE_CHECK=1"));
         assert!(p.contains(
-            "install -d -o agent -g www-data -m 2770 /var/lib/orbit-omega/vite-plus-home/js_runtime"
+            "install -d -o agent -g www-data -m 2770 /var/lib/orbit-alt/vite-plus-home/js_runtime"
         ));
-        assert!(p.contains("install -d -o agent -g www-data -m 2770 /var/lib/orbit-omega/vite-plus-home/js_runtime/node"));
+        assert!(p.contains("install -d -o agent -g www-data -m 2770 /var/lib/orbit-alt/vite-plus-home/js_runtime/node"));
         assert!(p.contains(&format!(
-            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-omega/vite-plus-home/js_runtime/node/{0}",
+            "ln -s /opt/orbit-alt-runtime/current/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-alt/vite-plus-home/js_runtime/node/{0}",
             pins::NODE_VERSION
         )));
         assert!(p.contains(
-            "ln -s /opt/orbit-omega-runtime/current/vite-plus-home/$part /var/lib/orbit-omega/vite-plus-home/$part"
+            "ln -s /opt/orbit-alt-runtime/current/vite-plus-home/$part /var/lib/orbit-alt/vite-plus-home/$part"
         ));
         // The parts vp reads; `cache`, `package_manager`, and `js_runtime/node` stay writable in the container.
         assert!(p.contains(&format!(
             "for part in bin current {} config.json; do",
             pins::VITE_PLUS_VERSION
         )));
-        assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-omega-egress"));
+        assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-alt-egress"));
     }
 
     #[test]
@@ -3385,12 +3385,8 @@ mod tests {
         );
         assert!(p.contains("chmod 0644 /etc/apt/apt.conf.d/90orbit-egress"));
         assert!(p.contains("HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128"));
-        assert!(
-            p.contains("NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod")
-        );
-        assert!(
-            p.contains("no_proxy=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod")
-        );
+        assert!(p.contains("NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"));
+        assert!(p.contains("no_proxy=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"));
         assert!(p.contains("NODE_USE_ENV_PROXY=1"));
 
         // Execute the rendered apt proxy line in a temp dir and verify apt-config parses it.
@@ -3425,7 +3421,7 @@ mod tests {
     /// both with shared package cache enabled (idmapped-capable dev node) and disabled (nested/unsupported node).
     #[test]
     fn node_bound_files_match_what_the_image_writes() {
-        let mut s = settings("orbit-omega");
+        let mut s = settings("orbit-alt");
         let proxy = "http://10.253.0.1:3128";
         s.instance_proxy = Some(proxy.into());
         for pkg_cache in [true, false] {
@@ -3458,7 +3454,7 @@ mod tests {
             }
             let profile_sh = &files
                 .iter()
-                .find(|(p, _)| p.ends_with("90-orbit-omega-runtime.sh"))
+                .find(|(p, _)| p.ends_with("90-orbit-alt-runtime.sh"))
                 .unwrap()
                 .1;
             if pkg_cache {
@@ -3518,20 +3514,20 @@ mod tests {
 
     #[test]
     fn image_prepare_disables_dns_and_masks_wait_online() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let p = prepare(&s, Flavor::Development);
         assert!(
-            p.contains("/etc/netplan/90-orbit-omega-no-dns.yaml"),
+            p.contains("/etc/netplan/90-orbit-alt-no-dns.yaml"),
             "missing netplan no-dns config:\n{p}"
         );
         assert!(p.contains("use-dns: false"), "{p}");
         assert!(p.contains("use-domains: false"), "{p}");
         assert!(
-            p.contains("chmod 0600 /etc/netplan/90-orbit-omega-no-dns.yaml"),
+            p.contains("chmod 0600 /etc/netplan/90-orbit-alt-no-dns.yaml"),
             "{p}"
         );
         assert!(
-            p.contains("/etc/systemd/resolved.conf.d/90-orbit-omega-no-dns.conf"),
+            p.contains("/etc/systemd/resolved.conf.d/90-orbit-alt-no-dns.conf"),
             "missing resolved no-dns drop-in:\n{p}"
         );
         assert!(p.contains("[Resolve]"), "{p}");
@@ -3546,18 +3542,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orbit-no-dns-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("netplan")).unwrap();
         std::fs::create_dir_all(dir.join("resolved.conf.d")).unwrap();
-        let expected = container_no_dns_files("orbit-omega");
-        let netplan_out = dir.join("netplan/90-orbit-omega-no-dns.yaml");
-        let resolved_out = dir.join("resolved.conf.d/90-orbit-omega-no-dns.conf");
+        let expected = container_no_dns_files("orbit-alt");
+        let netplan_out = dir.join("netplan/90-orbit-alt-no-dns.yaml");
+        let resolved_out = dir.join("resolved.conf.d/90-orbit-alt-no-dns.conf");
         for (needle, from, to, want) in [
             (
-                "90-orbit-omega-no-dns.yaml",
+                "90-orbit-alt-no-dns.yaml",
                 expected[0].0.as_str(),
                 &netplan_out,
                 expected[0].2,
             ),
             (
-                "90-orbit-omega-no-dns.conf",
+                "90-orbit-alt-no-dns.conf",
                 expected[1].0.as_str(),
                 &resolved_out,
                 expected[1].2,
@@ -3776,7 +3772,7 @@ exit 0
 
     /// A fake Incus holding the development host's project and pool, and the removal that acts on them.
     fn host_fixture(folder: &std::path::Path) -> (orbit_incus::fake::Fake, Removal) {
-        let s = settings("omega");
+        let s = settings("alt");
         let f = Flavor::Development;
         let removal = Removal {
             project: project(&s, f),
@@ -3796,7 +3792,7 @@ exit 0
         } else {
             json!({})
         };
-        json!({"name": "omega-instances", "config": config, "used_by": used_by})
+        json!({"name": "alt-instances", "config": config, "used_by": used_by})
     }
 
     #[test]
@@ -3926,27 +3922,27 @@ exit 0
             answer
         };
         let own = [
-            "/1.0/images/f00d?project=omega-instances",
-            "/1.0/profiles/default?project=omega-instances",
+            "/1.0/images/f00d?project=alt-instances",
+            "/1.0/profiles/default?project=alt-instances",
         ];
         // No container, and only the project's own images and profile on the role's pool.
         assert_eq!(check(&[], Some(&own), true), Ok(()));
         // An Instance container refuses.
         let err = check(
-            &["/1.0/instances/dev-1?project=omega-instances"],
+            &["/1.0/instances/dev-1?project=alt-instances"],
             Some(&own),
             true,
         )
         .unwrap_err();
         assert!(
-            err.starts_with("instance.host_busy: Incus project omega-instances"),
+            err.starts_with("instance.host_busy: Incus project alt-instances"),
             "{err}"
         );
         // Anything outside the project on the role's own pool refuses.
         let other = [own[0], "/1.0/instances/web?project=default"];
         let err = check(&[], Some(&other), true).unwrap_err();
         assert!(
-            err.starts_with("instance.host_busy: Incus pool omega-instances"),
+            err.starts_with("instance.host_busy: Incus pool alt-instances"),
             "{err}"
         );
         // An operator's pool is never removed, so its users do not matter.
@@ -4276,21 +4272,21 @@ exit 0
 
     #[test]
     fn custom_project_and_pool_override_dev_names_without_touching_prod() {
-        let mut s = settings("orbit-omega");
-        s.instance_project = Some("omega-instances".into());
-        assert_eq!(project(&s, Flavor::Development), "omega-instances");
-        assert_eq!(pool(&s, Flavor::Development), "omega-instances");
-        assert_eq!(project(&s, Flavor::Production), "orbit-omega-releases");
-        assert_eq!(pool(&s, Flavor::Production), "orbit-omega-releases");
+        let mut s = settings("orbit-alt");
+        s.instance_project = Some("alt-instances".into());
+        assert_eq!(project(&s, Flavor::Development), "alt-instances");
+        assert_eq!(pool(&s, Flavor::Development), "alt-instances");
+        assert_eq!(project(&s, Flavor::Production), "orbit-alt-releases");
+        assert_eq!(pool(&s, Flavor::Production), "orbit-alt-releases");
 
-        s.instance_pool = Some("omega-fast".into());
-        assert_eq!(project(&s, Flavor::Development), "omega-instances");
-        assert_eq!(pool(&s, Flavor::Development), "omega-fast");
+        s.instance_pool = Some("alt-fast".into());
+        assert_eq!(project(&s, Flavor::Development), "alt-instances");
+        assert_eq!(pool(&s, Flavor::Development), "alt-fast");
     }
 
     #[test]
     fn the_project_admits_only_the_bridge_and_isolated_containers() {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
             .into_iter()
             .find(|st| matches!(st, Step::InstanceHost(_)))
@@ -4298,7 +4294,7 @@ exit 0
             panic!("no host step")
         };
         let config = project_config(&host);
-        assert_eq!(config["restricted.networks.access"], "orbitomegainst0");
+        assert_eq!(config["restricted.networks.access"], "orbitaltinst0");
         assert_eq!(config["restricted.containers.privilege"], "isolated");
         assert_eq!(config["limits.virtual-machines"], "0");
         let Some(Step::InstanceHost(releases)) = install(&s, Flavor::Production)
@@ -4455,11 +4451,11 @@ exit 0
         );
         assert_eq!(
             real.config["environment.NO_PROXY"],
-            "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod"
+            "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"
         );
         assert_eq!(
             real.config["environment.no_proxy"],
-            "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.omega,.test,.prod"
+            "localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"
         );
         assert_eq!(
             real.config["environment.VP_HOME"],
@@ -4559,7 +4555,7 @@ exit 0
         for other in [
             "instance-0",
             "instance-x",
-            "omega-build",
+            "alt-build",
             "prepare-7",
             "image-build",
         ] {
@@ -4659,7 +4655,7 @@ exit 0
     }
 
     fn nested_host(dir: &std::path::Path) -> Host {
-        let s = settings("orbit-omega");
+        let s = settings("orbit-alt");
         let Some(Step::InstanceHost(mut host)) = install(&s, Flavor::Development)
             .into_iter()
             .find(|st| matches!(st, Step::InstanceHost(_)))
@@ -4674,7 +4670,7 @@ exit 0
     fn a_fresh_nested_node_gets_its_pool_folder_and_a_pool_the_role_owns() {
         let dir = std::env::temp_dir().join(format!("orbit-pool-{}", uuid::Uuid::new_v4()));
         let host = nested_host(&dir);
-        assert_eq!(host.pool, "orbit-omega-instances");
+        assert_eq!(host.pool, "orbit-alt-instances");
         let btrfs = |_: &str| Some("btrfs".to_owned());
         let no_zfs = |_: &str| Ok(false);
         let order = pool_order(&host, None, true, btrfs, no_zfs).expect("the pool order");
@@ -4682,14 +4678,14 @@ exit 0
         assert!(folder.is_dir());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(folder.permissions().mode() & 0o777, 0o711);
-        assert_eq!(order.pool, "orbit-omega-instances");
+        assert_eq!(order.pool, "orbit-alt-instances");
         assert_eq!(order.driver, "btrfs");
         assert_eq!(
             order.source.as_deref(),
             Some(format!("{}/pool", host.nested_source).as_str())
         );
         assert_eq!(order.size, None);
-        assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
+        assert_eq!(order.config["user.orbit-alt.instance-host"], "true");
         // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
         assert_eq!(
             pool_order(&host, None, true, btrfs, no_zfs),
@@ -4697,12 +4693,12 @@ exit 0
         );
         let fake = orbit_incus::fake::Fake::new();
         fake.insert(
-            "/1.0/storage-pools/orbit-omega-instances",
-            json!({"name": "orbit-omega-instances", "driver": "btrfs", "config": {}}),
+            "/1.0/storage-pools/orbit-alt-instances",
+            json!({"name": "orbit-alt-instances", "driver": "btrfs", "config": {}}),
         );
         let existing = orbit_incus::pool_read(&PoolQuery {
             socket: Some(fake.socket()),
-            pool: "orbit-omega-instances".into(),
+            pool: "orbit-alt-instances".into(),
             timeout_ms: 5_000,
         })
         .expect("pool read");
@@ -4716,8 +4712,8 @@ exit 0
     #[test]
     fn a_real_node_with_zfs_parent_dataset_creates_a_tagged_zfs_pool() {
         let dir = std::env::temp_dir().join(format!("orbit-zfs-pool-{}", uuid::Uuid::new_v4()));
-        let mut s = settings("orbit-omega");
-        s.instance_project = Some("omega-instances".into());
+        let mut s = settings("orbit-alt");
+        s.instance_project = Some("alt-instances".into());
         s.zfs_parent_dataset = Some("fast".into());
         let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
             .into_iter()
@@ -4727,11 +4723,11 @@ exit 0
         };
         let order = pool_order(&host, None, false, |_| None, |ds| Ok(ds == "fast"))
             .expect("the zfs pool order");
-        assert_eq!(order.pool, "omega-instances");
+        assert_eq!(order.pool, "alt-instances");
         assert_eq!(order.driver, "zfs");
-        assert_eq!(order.source.as_deref(), Some("fast/omega-instances"));
+        assert_eq!(order.source.as_deref(), Some("fast/alt-instances"));
         assert_eq!(order.size, None);
-        assert_eq!(order.config["user.orbit-omega.instance-host"], "true");
+        assert_eq!(order.config["user.orbit-alt.instance-host"], "true");
 
         // Missing parent dataset refuses before any Incus call.
         let err = pool_order(&host, None, false, |_| None, |_| Ok(false)).unwrap_err();
@@ -4746,18 +4742,18 @@ exit 0
             None,
             false,
             |_| None,
-            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+            |ds| Ok(ds == "fast" || ds == "fast/alt-instances"),
         )
         .unwrap_err();
         assert!(err.starts_with("instance.host_unavailable:"), "{err}");
-        assert!(err.contains("fast/omega-instances"), "{err}");
+        assert!(err.contains("fast/alt-instances"), "{err}");
         assert!(!dir.exists());
     }
 
     #[test]
     fn converge_pool_refuses_preexisting_zfs_dataset_and_keeps_owned_pool_converging() {
-        let mut s = settings("orbit-omega");
-        s.instance_project = Some("omega-instances".into());
+        let mut s = settings("orbit-alt");
+        s.instance_project = Some("alt-instances".into());
         s.zfs_parent_dataset = Some("fast".into());
         let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
             .into_iter()
@@ -4773,11 +4769,11 @@ exit 0
             Some(&fake.socket()),
             false,
             |_| None,
-            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+            |ds| Ok(ds == "fast" || ds == "fast/alt-instances"),
         )
         .unwrap_err();
         assert!(err.starts_with("instance.host_unavailable:"), "{err}");
-        assert!(err.contains("fast/omega-instances"), "{err}");
+        assert!(err.contains("fast/alt-instances"), "{err}");
         assert!(
             fake.calls().iter().all(|c| c.method == "GET"),
             "refused before any Incus write: {:?}",
@@ -4798,19 +4794,19 @@ exit 0
         assert_eq!(
             created
                 .config
-                .get("user.orbit-omega.instance-host")
+                .get("user.orbit-alt.instance-host")
                 .map(String::as_str),
             Some("true")
         );
 
-        // 3. Re-converge on existing owned pool (like real Beast's fast/omega-instances): succeeds with 0 changes.
+        // 3. Re-converge on existing owned pool (like fast/alt-instances): succeeds with 0 changes.
         let calls_before = fake.calls().len();
         let (changes, again) = converge_pool(
             &host,
             Some(&fake.socket()),
             false,
             |_| None,
-            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+            |ds| Ok(ds == "fast" || ds == "fast/alt-instances"),
         )
         .expect("owned ZFS pool converges");
         assert_eq!(changes, 0);
@@ -4821,15 +4817,15 @@ exit 0
                 .all(|c| c.method == "GET")
         );
 
-        // 4. Existing Incus pool on fast/omega-instances owned by another prefix or unowned: fails closed.
+        // 4. Existing Incus pool on fast/alt-instances owned by another prefix or unowned: fails closed.
         let foreign = orbit_incus::fake::Fake::new();
         foreign.insert(
-            "/1.0/storage-pools/omega-instances",
+            "/1.0/storage-pools/alt-instances",
             json!({
-                "name": "omega-instances",
+                "name": "alt-instances",
                 "driver": "zfs",
                 "config": {
-                    "source": "fast/omega-instances",
+                    "source": "fast/alt-instances",
                     "user.orbit.instance-host": "true"
                 }
             }),
@@ -4839,7 +4835,7 @@ exit 0
             Some(&foreign.socket()),
             false,
             |_| None,
-            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+            |ds| Ok(ds == "fast" || ds == "fast/alt-instances"),
         )
         .unwrap_err();
         assert!(err.starts_with("instance.host_unavailable:"), "{err}");
@@ -4849,14 +4845,14 @@ exit 0
     #[test]
     fn bridge_order_disables_dnsmasq_dns_on_fresh_and_existing_bridges() {
         let fake = orbit_incus::fake::Fake::new();
-        let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
+        let mut order = bridge_order("orbitaltinst0", "10.253.2.1/24");
         order.socket = Some(fake.socket());
         assert_eq!(order.config["raw.dnsmasq"], "port=0");
 
         // Fresh bridge gets raw.dnsmasq=port=0.
         assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
         let doc = fake
-            .doc("/1.0/networks/orbitomegainst0?project=default")
+            .doc("/1.0/networks/orbitaltinst0?project=default")
             .expect("bridge");
         assert_eq!(doc["config"]["raw.dnsmasq"], "port=0");
         assert_eq!(orbit_incus::network_ensure(&order), Ok(0));
@@ -4864,9 +4860,9 @@ exit 0
         // Existing bridge from an earlier install without raw.dnsmasq is patched on converge.
         let existing = orbit_incus::fake::Fake::new();
         existing.insert(
-            "/1.0/networks/orbitomegainst0?project=default",
+            "/1.0/networks/orbitaltinst0?project=default",
             json!({
-                "name": "orbitomegainst0",
+                "name": "orbitaltinst0",
                 "type": "bridge",
                 "managed": true,
                 "description": "",
@@ -4878,12 +4874,12 @@ exit 0
                 "used_by": []
             }),
         );
-        let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
+        let mut order = bridge_order("orbitaltinst0", "10.253.2.1/24");
         order.socket = Some(existing.socket());
         assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
         assert!(existing.calls().iter().any(|c| c.method == "PATCH"));
         let doc = existing
-            .doc("/1.0/networks/orbitomegainst0?project=default")
+            .doc("/1.0/networks/orbitaltinst0?project=default")
             .expect("patched bridge");
         assert_eq!(doc["config"]["raw.dnsmasq"], "port=0");
         assert_eq!(orbit_incus::network_ensure(&order), Ok(0));
@@ -5708,7 +5704,7 @@ exit 0
         ];
         let mut seen = Vec::new();
         let changed =
-            converge_existing_instances_no_dns(&items, "omega-instances", |name, running| {
+            converge_existing_instances_no_dns(&items, "alt-instances", |name, running| {
                 seen.push((name.to_owned(), running));
                 Ok(name == "instance-2")
             })
@@ -5719,7 +5715,7 @@ exit 0
             vec![("instance-1".into(), true), ("instance-2".into(), false)]
         );
 
-        let err = converge_existing_instances_no_dns(&items, "omega-instances", |name, _| {
+        let err = converge_existing_instances_no_dns(&items, "alt-instances", |name, _| {
             if name == "instance-1" {
                 Err("incus.exec_failed".into())
             } else {
@@ -5727,7 +5723,7 @@ exit 0
             }
         })
         .unwrap_err();
-        assert!(err.contains("omega-instances/instance-1"), "{err}");
+        assert!(err.contains("alt-instances/instance-1"), "{err}");
     }
 
     #[derive(Default)]

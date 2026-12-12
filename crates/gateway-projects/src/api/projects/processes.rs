@@ -568,7 +568,7 @@ fn validate_spec(
     }
 
     // A new project process may name a known preset (vite or vp-dev); an edit keeps the preset
-    // it has. Omega has no capture step, so a vp-dev process is created like any other.
+    // it has. Orbit has no capture step, so a vp-dev process is created like any other.
     let stored_preset = stored.and_then(|s| s.get("preset")).and_then(Value::as_str);
     if spec.contains_key("preset") || stored_preset.is_some() {
         let expected = if stored.is_some() {
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn a_new_vp_dev_process_takes_its_canonical_command() {
-        // nckrtl's vp-dev comes over as a new Project process: Omega has no capture step.
+        // nckrtl's vp-dev comes over as a new Project process: Orbit has no capture step.
         assert_eq!(
             check(&["development"], Value::Object(vp_dev_spec())),
             Vec::<String>::new()

@@ -1,6 +1,6 @@
 //! Tails `storage/logs/laravel.log`, or the newest `laravel-*.log`, of an Instance's application folder.
 //!
-//! Ported from the old Orbit agent's `apps/agent/src/logs/laravel.rs` (ADR 0153). An Omega Instance's application
+//! Ported from the old Orbit agent's `apps/agent/src/logs/laravel.rs` (ADR 0153). An Orbit Instance's application
 //! lives in its container, so the agent reads it through the container's root folder on the node: the application
 //! folder and `storage` may be links, and they resolve inside that root (`RESOLVE_IN_ROOT`), never on the node.
 //! A production release mounts its shared volume (`/srv/shared`) inside the container, and its `storage` links there; a

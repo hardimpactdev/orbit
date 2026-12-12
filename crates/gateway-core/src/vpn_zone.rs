@@ -325,9 +325,9 @@ mod tests {
             ],
             peers: vec![("prod-1".into(), ip("10.44.0.9"))],
             routes: vec![
-                ("shop.omega".into(), "dev".into()),
+                ("shop.alt".into(), "dev".into()),
                 ("Docs.Example.com.".into(), "dev".into()),
-                ("gone.omega".into(), "fresh".into()),
+                ("gone.alt".into(), "fresh".into()),
             ],
             clusters: vec![],
             clustered_nodes: BTreeSet::new(),
@@ -342,11 +342,11 @@ mod tests {
         assert_eq!(z.records["dev.orbit"], ip("10.44.0.3"));
         assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
         assert_eq!(z.records["reverb.orbit"], ip("10.44.0.3"));
-        assert_eq!(z.records["shop.omega"], ip("10.44.0.3"));
+        assert_eq!(z.records["shop.alt"], ip("10.44.0.3"));
         assert_eq!(z.records["docs.example.com"], ip("10.44.0.3"));
         // A node without an address answers nothing, and neither do its Routes.
         assert!(!z.records.contains_key("fresh.orbit"));
-        assert!(!z.records.contains_key("gone.omega"));
+        assert!(!z.records.contains_key("gone.alt"));
         // Every node and hub peer with an address is a requester.
         assert_eq!(z.requesters[&ip("10.44.0.9")], "prod-1");
         assert_eq!(z.requesters.len(), 5);
@@ -458,7 +458,7 @@ mod tests {
             .push(node("gw2", "10.44.0.7", &[("gateway", "pending")]));
         f.imported.push(Imported {
             kind: "record".into(),
-            name: "shop.omega".into(),
+            name: "shop.alt".into(),
             address: ip("10.44.0.99"),
             requester: String::new(),
         });
@@ -469,17 +469,17 @@ mod tests {
             requester: String::new(),
         });
         let z = build(&f);
-        assert_eq!(z.records["shop.omega"], ip("10.44.0.3"));
+        assert_eq!(z.records["shop.alt"], ip("10.44.0.3"));
         assert_eq!(z.records["legacy.example"], ip("10.44.0.99"));
         assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
     }
 
     #[test]
     fn names_are_checked_as_the_agent_checks_them() {
-        assert!(valid_name("shop.omega"));
+        assert!(valid_name("shop.alt"));
         assert!(!valid_name("_acme.example"));
         assert!(!valid_name("-a.example"));
-        assert!(!valid_name("Shop.omega"));
+        assert!(!valid_name("Shop.alt"));
         assert!(!valid_name("a..b"));
         assert!(!valid_name(""));
         assert_eq!(normalize("Docs.Example.COM."), "docs.example.com");

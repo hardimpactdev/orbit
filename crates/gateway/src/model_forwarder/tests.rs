@@ -83,8 +83,8 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
     let key = nkeys::KeyPair::new_user();
     let prod_key = nkeys::KeyPair::new_user();
     let live = Live::start(&[(NODE, &key), (PROD_NODE, &prod_key)]).await;
-    // The test auth callout expects omega, and the HTTP relay checks the application's prefix.
-    let prefix = "omega";
+    // The test auth callout expects alt, and the HTTP relay checks the application's prefix.
+    let prefix = "alt";
     let nats = live.gateway.clone();
     let gateway = bind().await;
     let relay_address = gateway.local_addr().unwrap();

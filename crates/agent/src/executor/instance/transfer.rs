@@ -3,7 +3,7 @@
 //!
 //! Orbit moved a host checkout: Swamp packed it on the source, copied the archive to its own node and on to the
 //! destination over pinned SSH, bound to its SHA-256 and size, and unpacked it there; container Instances were refused.
-//! Omega's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
+//! Orbit's Instances are containers, so the archive is the container's Incus export, and NATS carries it in place of
 //! Swamp: the source agent writes it into its own out-bucket (`bucket`, publish only), the Gateway checks it and copies
 //! it into the destination's in-bucket, and the destination agent reads it back through the Gateway's object relay,
 //! checks the same SHA-256 and size, and imports it ([`orbit_proto::object`]). The bytes never enter an action's

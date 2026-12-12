@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn resolve_settings_persists_role_settings_and_overlays_effective_settings() {
-        let mut base = roles::tests::settings("orbit-omega");
+        let mut base = roles::tests::settings("orbit-alt");
         base.state = std::env::temp_dir()
             .join(format!("orbit-role-settings-{}", uuid::Uuid::new_v4()))
             .to_string_lossy()
@@ -475,8 +475,8 @@ mod tests {
         let rs = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
             caddy_https_port: Some(8444),
-            instance_project: Some("omega-instances".into()),
-            instance_pool: Some("omega-instances".into()),
+            instance_project: Some("alt-instances".into()),
+            instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
             release_pool_size: None,
@@ -489,11 +489,11 @@ mod tests {
         assert_eq!(eff.https_port, 8444);
         assert_eq!(
             roles::instances::project(&base, roles::runtime::Flavor::Development),
-            "omega-instances"
+            "alt-instances"
         );
         assert_eq!(
             roles::instances::pool(&base, roles::runtime::Flavor::Development),
-            "omega-instances"
+            "alt-instances"
         );
         // Reloading from disk via base.effective() sees the exact same values.
         let reloaded = base.effective();
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn resolve_settings_clears_only_override_and_single_override_without_startup_fallback() {
-        let mut base = roles::tests::settings("orbit-omega");
+        let mut base = roles::tests::settings("orbit-alt");
         base.state = std::env::temp_dir()
             .join(format!("orbit-role-clear-{}", uuid::Uuid::new_v4()))
             .to_string_lossy()
@@ -516,8 +516,8 @@ mod tests {
         base.https_port = 8444;
         base.mailpit_smtp_port = 1125;
         base.mailpit_ui_port = 8125;
-        base.instance_project = Some("omega-instances".into());
-        base.instance_pool = Some("omega-instances".into());
+        base.instance_project = Some("alt-instances".into());
+        base.instance_pool = Some("alt-instances".into());
         base.zfs_parent_dataset = Some("fast".into());
         base.zfs_arc_max = Some(4 * 1024 * 1024 * 1024);
 
@@ -526,8 +526,8 @@ mod tests {
             caddy_https_port: Some(8444),
             mailpit_smtp_port: Some(1125),
             mailpit_ui_port: Some(8125),
-            instance_project: Some("omega-instances".into()),
-            instance_pool: Some("omega-instances".into()),
+            instance_project: Some("alt-instances".into()),
+            instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
             release_pool_size: None,
@@ -542,8 +542,8 @@ mod tests {
             caddy_https_port: Some(8444),
             mailpit_smtp_port: None,
             mailpit_ui_port: Some(8125),
-            instance_project: Some("omega-instances".into()),
-            instance_pool: Some("omega-instances".into()),
+            instance_project: Some("alt-instances".into()),
+            instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
             release_pool_size: None,
@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn persisted_beast_role_settings_survive_agent_restart_and_converge() {
-        let mut beast = roles::tests::settings("orbit-omega");
+        let mut beast = roles::tests::settings("orbit-alt");
         beast.state = std::env::temp_dir()
             .join(format!("orbit-beast-settings-{}", uuid::Uuid::new_v4()))
             .to_string_lossy()
@@ -609,8 +609,8 @@ mod tests {
         let beast_rs = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
             caddy_https_port: Some(8444),
-            instance_project: Some("omega-instances".into()),
-            instance_pool: Some("omega-instances".into()),
+            instance_project: Some("alt-instances".into()),
+            instance_pool: Some("alt-instances".into()),
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: None,
             release_pool_size: None,
@@ -625,8 +625,8 @@ mod tests {
         let eff = beast.effective();
         assert_eq!(eff.http_port, 8480);
         assert_eq!(eff.https_port, 8444);
-        assert_eq!(eff.instance_project.as_deref(), Some("omega-instances"));
-        assert_eq!(eff.instance_pool.as_deref(), Some("omega-instances"));
+        assert_eq!(eff.instance_project.as_deref(), Some("alt-instances"));
+        assert_eq!(eff.instance_pool.as_deref(), Some("alt-instances"));
         assert_eq!(eff.zfs_parent_dataset.as_deref(), Some("fast"));
         assert_eq!(eff.zfs_arc_max, None);
         assert_eq!(eff.mailpit_smtp_port, 1125);
@@ -639,11 +639,8 @@ mod tests {
         assert_eq!(converged.https_port, 8444);
         assert_eq!(converged.mailpit_smtp_port, 1125);
         assert_eq!(converged.mailpit_ui_port, 8125);
-        assert_eq!(
-            converged.instance_project.as_deref(),
-            Some("omega-instances")
-        );
-        assert_eq!(converged.instance_pool.as_deref(), Some("omega-instances"));
+        assert_eq!(converged.instance_project.as_deref(), Some("alt-instances"));
+        assert_eq!(converged.instance_pool.as_deref(), Some("alt-instances"));
         assert_eq!(converged.zfs_parent_dataset.as_deref(), Some("fast"));
 
         fs::remove_dir_all(&beast.state).unwrap();
@@ -653,7 +650,7 @@ mod tests {
     fn seed_role_settings_from_agent_env_once_preserves_custom_ports_across_restart() {
         let dir = std::env::temp_dir().join(format!("orbit-seed-env-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let mut base = roles::tests::settings("orbit-omega");
+        let mut base = roles::tests::settings("orbit-alt");
         base.state = dir.join("state").to_string_lossy().into_owned();
         let agent_env = dir.join("agent.env");
         fs::write(

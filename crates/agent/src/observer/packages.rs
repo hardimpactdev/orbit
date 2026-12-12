@@ -360,7 +360,7 @@ pub const MANAGERS: &[&str] = &["apt", "composer", "vp", "brew"];
 /// The managers whose packages `tool.install`, `tool.update`, `tool.remove` and `tool.converge` write.
 pub const WRITABLE: &[&str] = &["apt", "release"];
 
-/// Where each manager keeps its packages, first match wins. `opt` is the agent's `/opt/<prefix>`, so Omega reads its own
+/// Where each manager keeps its packages, first match wins. `opt` is the agent's `/opt/<prefix>`, so each prefix reads its own
 /// Composer and Vite+ scopes, never the running Orbit's.
 pub fn candidates(manager: &str, opt: &str) -> Vec<String> {
     match manager {
@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_names_every_manager_and_reads_only_omega_scopes() {
+    fn scan_names_every_manager_and_reads_only_alt_scopes() {
         let opt = dir("scan-opt");
         std::fs::create_dir_all(opt.join("composer/vendor/composer")).unwrap();
         std::fs::write(

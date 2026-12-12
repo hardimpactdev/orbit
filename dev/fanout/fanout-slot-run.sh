@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run one command under the host's cargo semaphore (dev/fanout/fanout-slots.sh: at most 2 cargo builds or tests per host) and
 # capacity guard: refuses with exit 11 on pause, waits for a slot, runs, frees the slot.
-# Copied from orbit-omega-panel-old scripts/mig-slot-run.sh.
+# Copied from the migration weekend's scripts/mig-slot-run.sh.
 #
 #   dev/fanout/fanout-slot-run.sh "<label>" -- <command> [args...]
 #

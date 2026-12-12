@@ -178,10 +178,7 @@ def managed_gateway(run, args):
     if not getattr(run.fleet, 'slice5_clone', False):
         raise steps.Infra('managed_gateway requires the disposable slice5 runner')
     source = Path('/home/agent/s5-gateway-build')
-    version_file = next(
-        (p for p in (Path('/srv/orbit-runtime/current/VERSION'), Path('/srv/omega-runtime/current/VERSION')) if p.is_file()),
-        Path('/srv/orbit-runtime/current/VERSION'),
-    )
+    version_file = Path('/srv/orbit-runtime/current/VERSION')
     commit = version_file.read_text().splitlines()[0].removeprefix('commit=')
     if not source.is_file() or not re.fullmatch(r'[a-f0-9]{40}', commit):
         return ['prepare /home/agent/s5-gateway-build from the running clone runtime commit']

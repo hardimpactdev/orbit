@@ -38,9 +38,9 @@ fn link_up_get_and_delete_address_the_link() {
     assert_eq!((link.index, link.up), (9, true));
     assert_eq!(&payload[12..16], &1u32.to_ne_bytes(), "only IFF_UP changes");
 
-    let (kind, flags, _, payload) = one(&get_link(2, "orbit-omega"));
+    let (kind, flags, _, payload) = one(&get_link(2, "orbit-alt"));
     assert_eq!((kind, flags), (RTM_GETLINK, nl::F_REQUEST | nl::F_ACK));
-    assert_eq!(parse_link(&payload).unwrap().0, "orbit-omega");
+    assert_eq!(parse_link(&payload).unwrap().0, "orbit-alt");
 
     let (kind, _, _, payload) = one(&delete_link(3, 9));
     assert_eq!(kind, RTM_DELLINK);

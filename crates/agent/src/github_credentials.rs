@@ -283,12 +283,12 @@ mod tests {
         roles.state = dir.path().to_str().unwrap().into();
         let matches = |cgroup| instance_from_cgroup(cgroup, &roles);
         let default = "0::/lxc.payload.orbit-instances_instance-42/user.slice";
-        let configured = "0::/lxc.payload.omega-instances_instance-42/user.slice";
+        let configured = "0::/lxc.payload.alt-instances_instance-42/user.slice";
         assert_eq!(matches(default), Some(42));
         assert_eq!(matches(configured), None);
         roles
             .save_role_settings(&orbit_proto::RoleSettings {
-                instance_project: Some("omega-instances".into()),
+                instance_project: Some("alt-instances".into()),
                 ..Default::default()
             })
             .unwrap();

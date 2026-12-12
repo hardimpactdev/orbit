@@ -1,4 +1,4 @@
-//! Conn's Omega flow through the HTTP router, with a fake agent for node actions.
+//! Conn's Orbit flow through the HTTP router, with a fake agent for node actions.
 
 use std::{sync::Arc, time::Duration};
 
@@ -26,7 +26,7 @@ const DEV: &str = "dev";
 const HOST: &str = "10.44.0.5";
 const CLIENT: [u8; 4] = [10, 44, 0, 13];
 const SESSION: &str = "/api/v1/conn/environments/env-default/session";
-const REALTIME_URL: &str = "wss://gateway.omega.test:4223";
+const REALTIME_URL: &str = "wss://gateway.alt.test:4223";
 const SESSION_ID: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {

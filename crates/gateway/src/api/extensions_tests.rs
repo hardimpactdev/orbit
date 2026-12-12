@@ -1624,14 +1624,14 @@ async fn live_nats_probe_committed_settings_are_published_to_real_nats(app: Appl
     let id = create_project(&s).await;
     assert_eq!(switch(&s, "probe", "enable").await.0, StatusCode::OK);
 
-    let topic = "omega.events.probe.setting_changed";
+    let topic = "alt.events.probe.setting_changed";
     let client = server.realtime().await;
     let mut subscription = client.subscribe(topic).await.unwrap();
     client.flush().await.unwrap();
 
     let mut publisher = (*s).clone();
     publisher.nats = server.gateway.clone();
-    publisher.subject_prefix = "omega".into();
+    publisher.subject_prefix = "alt".into();
     let publisher = tokio::spawn(crate::realtime::run(publisher));
 
     assert_eq!(

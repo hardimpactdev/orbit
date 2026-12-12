@@ -25,7 +25,7 @@ fn apply(host: &Host, input: &Input) -> Result<Value, String> {
 
 #[test]
 fn refuses_an_address_owned_by_another_interface_before_creating_a_key() {
-    let f = Fixture::new("orbit-omega");
+    let f = Fixture::new("orbit-alt");
     f.kernel
         .add_link("orbit", Some("wireguard"), &["10.6.0.4/24", "10.6.0.5/32"]);
     assert_eq!(
@@ -34,7 +34,7 @@ fn refuses_an_address_owned_by_another_interface_before_creating_a_key() {
     );
     assert!(!f.host.key().exists());
     assert!(!f.host.config().exists());
-    assert!(!f.kernel.exists("orbit-omega"));
+    assert!(!f.kernel.exists("orbit-alt"));
 }
 
 #[test]
@@ -436,11 +436,11 @@ fn counts_only_usable_servers_off_the_link_as_an_uplink() {
     ));
     assert!(
         usable_uplink(
-            "Link 9 (orbit-omega): 10.7.0.1\nLink 3 (orbit): 10.6.0.1\n",
-            "orbit-omega",
+            "Link 9 (orbit-alt): 10.7.0.1\nLink 3 (orbit): 10.6.0.1\n",
+            "orbit-alt",
             "10.7.0.1"
         ),
-        "the old Orbit's link is an uplink for Omega"
+        "the other installation's link is an uplink for this one"
     );
 }
 

@@ -27,19 +27,16 @@ fn links(steps: &[Step]) -> BTreeMap<&str, &str> {
 
 #[test]
 fn one_runtime_folder_follows_orbit_names() {
-    let s = settings("orbit-omega");
-    assert_eq!(root(&s), "/opt/orbit-omega-runtime");
-    assert_eq!(
-        vite_plus_home(&s),
-        "/opt/orbit-omega-runtime/vite-plus-home"
-    );
+    let s = settings("orbit-alt");
+    assert_eq!(root(&s), "/opt/orbit-alt-runtime");
+    assert_eq!(vite_plus_home(&s), "/opt/orbit-alt-runtime/vite-plus-home");
     assert_eq!(
         php_bin(&root(&s), "8.5"),
-        "/opt/orbit-omega-runtime/php/8.5/bin"
+        "/opt/orbit-alt-runtime/php/8.5/bin"
     );
     assert_eq!(
         phpactor(&s),
-        "/opt/orbit-omega-runtime/phpactor/current/phpactor.phar"
+        "/opt/orbit-alt-runtime/phpactor/current/phpactor.phar"
     );
     let one = view(["8.5"], "24.24.0");
     assert!(super::super::is_lower_hex_12(&one));
@@ -233,8 +230,8 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
 
 #[test]
 fn the_agent_folder_is_apart_from_the_runtime_folder() {
-    let s = settings("orbit-omega");
-    assert_eq!(s.agent_folder(), "/opt/orbit-omega-agent");
+    let s = settings("orbit-alt");
+    assert_eq!(s.agent_folder(), "/opt/orbit-alt-agent");
     assert_ne!(s.agent_folder(), root(&s));
 }
 

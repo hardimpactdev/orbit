@@ -40,11 +40,11 @@ limits >/dev/null; check "a missing guest fails" "$?" 1
 printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\n' "$stub" >"$stub/systemctl"; chmod +x "$stub/systemctl"
 env_sh=$(FANOUT_HOST=beast PROG=t bash -c '. "$1/fanout-common.sh"; printf %s "$GATEWAY_ENV_SH"' t "$HERE")
 env_file=$stub/gateway.env
-gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" omega gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem 2>&1; }
+gw_env() { env PATH="$stub:$PATH" sh -c "$env_sh" env "$env_file" test gateway 10.232.2.11 10.232.2.0/24 wss://10.232.2.11:8443 /etc/nats/ws.pem 2>&1; }
 
 printf 'APP_KEY=base64:k\n' >"$env_file"
 gw_env >/dev/null
-check "the suffix is added" "$(grep -c '^ORBIT_DOMAIN_SUFFIX=omega$' "$env_file")" 1
+check "the suffix is added" "$(grep -c '^ORBIT_DOMAIN_SUFFIX=test$' "$env_file")" 1
 check "the Gateway serving node is added" "$(grep '^ORBIT_SERVING_NODE=' "$env_file")" "ORBIT_SERVING_NODE=gateway"
 check "the Gateway serving address is added" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "the inner WireGuard subnet is added" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
@@ -57,7 +57,7 @@ check "a second run prints nothing" "$(gw_env)" ""
 check "a second run restarts nothing" "$(cat "$stub/systemctl.log" 2>/dev/null)" ""
 printf 'ORBIT_DOMAIN_SUFFIX=orbit\nORBIT_SERVING_ADDRESS=10.232.2.99\nORBIT_WIREGUARD_CIDR=10.44.0.0/24\n' >"$env_file"
 gw_env >/dev/null
-check "another suffix is replaced" "$(grep '^ORBIT_DOMAIN_SUFFIX=' "$env_file")" "ORBIT_DOMAIN_SUFFIX=omega"
+check "another suffix is replaced" "$(grep '^ORBIT_DOMAIN_SUFFIX=' "$env_file")" "ORBIT_DOMAIN_SUFFIX=test"
 check "another serving address is replaced" "$(grep '^ORBIT_SERVING_ADDRESS=' "$env_file")" "ORBIT_SERVING_ADDRESS=10.232.2.11"
 check "another WireGuard subnet is replaced" "$(grep '^ORBIT_WIREGUARD_CIDR=' "$env_file")" "ORBIT_WIREGUARD_CIDR=10.232.2.0/24"
 check "a missing key is made" "$(grep -c '^APP_KEY=base64:' "$env_file")" 1

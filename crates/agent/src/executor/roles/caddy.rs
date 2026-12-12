@@ -583,15 +583,15 @@ mod tests {
 
     #[test]
     fn the_base_configuration_uses_the_prefix_and_the_coexistence_ports() {
-        let mut s = settings("orbit-omega");
+        let mut s = settings("orbit-alt");
         s.http_port = 8081;
         s.https_port = 8444;
         let config: serde_json::Value = serde_json::from_str(&base_config_content(&s)).unwrap();
         assert_eq!(
             config["admin"]["listen"],
-            "unix//run/orbit-omega-caddy/admin.sock|0600"
+            "unix//run/orbit-alt-caddy/admin.sock|0600"
         );
-        assert_eq!(config["storage"]["root"], "/var/lib/orbit-omega/caddy");
+        assert_eq!(config["storage"]["root"], "/var/lib/orbit-alt/caddy");
         assert_eq!(config["apps"]["http"]["http_port"], 8081);
         assert_eq!(config["apps"]["http"]["https_port"], 8444);
         assert_eq!(

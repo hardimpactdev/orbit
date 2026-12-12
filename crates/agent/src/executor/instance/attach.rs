@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(
             hosts_file(
                 "10.0.0.9 reverb.orbit # orbit\n",
-                "orbit-omega",
+                "orbit-alt",
                 &BTreeSet::new()
             ),
             "10.0.0.9 reverb.orbit # orbit\n"

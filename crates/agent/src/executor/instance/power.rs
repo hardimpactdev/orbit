@@ -1034,10 +1034,10 @@ mod tests {
     #[test]
     fn the_wake_socket_is_under_the_agents_run_folder() {
         let s = Settings {
-            prefix: "orbit-omega".into(),
+            prefix: "orbit-alt".into(),
             ..crate::executor::tests::ctx().roles
         };
-        assert_eq!(wake_socket(&s), "/run/orbit-omega/wake.sock");
+        assert_eq!(wake_socket(&s), "/run/orbit-alt/wake.sock");
     }
 
     /// Visits go to `wake.sock` before the freeze. A freeze that fails with the container still running swaps them

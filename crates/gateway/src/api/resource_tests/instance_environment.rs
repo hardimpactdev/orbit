@@ -55,7 +55,7 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         .collect();
     Ok(
         json!({"environment": {"status": "changed", "written": keys, "added": [], "kept": [],
-        "unchanged": [], "removed": []}, "restarted": ["orbit-omega-frankenphp.service"]}),
+        "unchanged": [], "removed": []}, "restarted": ["orbit-alt-frankenphp.service"]}),
     )
 }
 

@@ -21,10 +21,10 @@ Agent settings: `ORBIT_MAILPIT_SMTP_PORT` (default `1025`), `ORBIT_MAILPIT_UI_PO
 
 ### The web UI Route
 
-The Gateway records one private Route per app-dev node for Mailpit's UI, for example `mailpit.<node>.omega` (plain Orbit: `mailpit.<node>.orbit`), and sends it in `route.caddy_converge` as an ordinary site. No new agent rendering is needed:
+The Gateway records one private Route per app-dev node for Mailpit's UI, for example `mailpit.<node>.orbit`, and sends it in `route.caddy_converge` as an ordinary site. No new agent rendering is needed:
 
 ```json
-{"id": 31, "domain": "mailpit.beast.omega", "publication": "private", "upstream": "127.0.0.1:8125", "tls": "internal"}
+{"id": 31, "domain": "mailpit.beast.orbit", "publication": "private", "upstream": "127.0.0.1:8125", "tls": "internal"}
 ```
 
 The Gateway reads the UI port from the node's settings (the same value as the agent's `ORBIT_MAILPIT_UI_PORT`). It creates the Route when the node gets app-dev and destroys it when app-dev goes.
@@ -74,7 +74,7 @@ It is idempotent: a second run on a healthy Instance answers `running`, `unchang
 
 ## Old → new
 
-| Old Orbit (hardimpactdev/orbit `main`) | Omega |
+| Old PHP Orbit | Rust Orbit |
 | --- | --- |
 | `apps/gateway/config/instances.php` `mailpit` (`process`, `port`) | `ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT`; Mailpit is the app-dev role's, not a node Docker Process |
 | `apps/gateway/app/Domain/Instances/DevelopmentMail.php` (`endpoint`, `units`) | `agent/src/executor/instance/mail.rs` (`units`); the endpoint is the bridge address the agent reads |
@@ -100,9 +100,9 @@ Unit tests: `instance/mail.rs` (units, socket rows, links, conflicts, the origin
 
 Live, Beast (throwaway Ubuntu 26.04 container on `mvrbr0`, nesting, ufw active, NATS JetStream, laravel/laravel): `role.add app-dev` installed Mailpit (SMTP `10.253.0.1:1025`, UI `127.0.0.1:8025`, ufw `orbitinst0-mail`), a second run changed nothing, the UI Route served Mailpit over HTTPS. The whole `instance.create` ran phase `mail` before the setup steps, changed the stock line, and a setup step's `Mail::raw` with the stock `.env` arrived in Mailpit during the create. `instance.mailpit_setup` repaired a stopped Mailpit, a wrong proxy target, a disabled socket held by its running proxy service, and the line; left `MAIL_MAILER=ses`; honoured `mail: project`; skipped a foreign unit; refused a stopped container. `instance.destroy` removed the mail record.
 
-Live, Sabre (fan-out clone `omega-s5-mailpit`, runtime built in Shark clone `omega-s5-mailpit-build` and relayed; a fresh inner node `mailpit-node` with the agent, sealed orders from the inner Gateway's NATS user): the same role, Route and repair cases, plus Orbit's cases `foreign-v4-port` (`mail_port_in_use`), `socket-listen-drift` with a unit drop-in (`mail_unit_conflict`), and raw SMTP through both `127.0.0.1:2525` and `127.0.0.1:1025` in the container landing in Mailpit. The lab egress is proxy-only, so it needed lab-only settings (Incus without AppArmor, a dnsmasq catch-all on the lab bridge, `.curlrc` and Incus proxies) and the Laravel create could not fetch from GitHub there (`orbit-git` runs with a cleared environment).
+Live, Sabre (a fan-out clone, runtime built in a Shark clone and relayed; a fresh inner node `mailpit-node` with the agent, sealed orders from the inner Gateway's NATS user): the same role, Route and repair cases, plus Orbit's cases `foreign-v4-port` (`mail_port_in_use`), `socket-listen-drift` with a unit drop-in (`mail_unit_conflict`), and raw SMTP through both `127.0.0.1:2525` and `127.0.0.1:1025` in the container landing in Mailpit. The lab egress is proxy-only, so it needed lab-only settings (Incus without AppArmor, a dnsmasq catch-all on the lab bridge, `.curlrc` and Incus proxies) and the Laravel create could not fetch from GitHub there (`orbit-git` runs with a cleared environment).
 
-From the original mail-update proof cases, live checks cover `smtp-and-edit`, `already-smtp-replay`, `foreign-mail-unit`, `foreign-v4-port`, `socket-listen-drift`, `dnat-drift` (as a wrong proxy target), `stopped`. Unit tests cover `missing-mailer`, `ambiguous-mailer`, `crlf-mailer`, `foreign-env-link`, `missing-proxy` (error path). Gateway-side cases (`missing-instance`, `invalid-key`, `lifecycle-busy`, `busy`, `access`, `timed-out`, `cancelled`, `production`, `checkout`, `missing-endpoint`, `reserved-port`) belong to the `instance:mailpit:setup` endpoint. Not ported: `legacy-app-account`, `nested-app-memberships`, `interrupted-refresh*` (Orbit's durable refresh obligation; Omega re-runs the whole action), `foreign-v6-port`, `monorepo` root `.env` (the Gateway sends `application`), `oversized-dotenv`.
+From the original mail-update proof cases, live checks cover `smtp-and-edit`, `already-smtp-replay`, `foreign-mail-unit`, `foreign-v4-port`, `socket-listen-drift`, `dnat-drift` (as a wrong proxy target), `stopped`. Unit tests cover `missing-mailer`, `ambiguous-mailer`, `crlf-mailer`, `foreign-env-link`, `missing-proxy` (error path). Gateway-side cases (`missing-instance`, `invalid-key`, `lifecycle-busy`, `busy`, `access`, `timed-out`, `cancelled`, `production`, `checkout`, `missing-endpoint`, `reserved-port`) belong to the `instance:mailpit:setup` endpoint. Not ported: `legacy-app-account`, `nested-app-memberships`, `interrupted-refresh*` (the old PHP Orbit's durable refresh obligation; Orbit re-runs the whole action), `foreign-v6-port`, `monorepo` root `.env` (the Gateway sends `application`), `oversized-dotenv`.
 
 ## Flow (from Orbit's `docs/cli/instance/mail-update.mmd`)
 
@@ -137,10 +137,10 @@ sequenceDiagram
 
 ## Left out
 
-- The bridge and NIC ACL rules and the bridge helper call (`instance_bridge.py`) for the Mailpit address: Omega's containers have no ACLs. The node's ufw rule replaces them.
+- The bridge and NIC ACL rules and the bridge helper call (`instance_bridge.py`) for the Mailpit address: Orbit's containers have no ACLs. The node's ufw rule replaces them.
 - The `started` exception for a copy whose systemd does not answer yet: `instance.create` waits for systemd before it sets up mail.
 - The staged `.env` publication that kept ACLs and xattrs: the file is written through Incus with its owner and mode, as `instance.connection_environment` writes it.
 - `config:clear` as `www-data` and the app-account move: the shared refresh removes `bootstrap/cache/config.php` and try-restarts the active `<prefix>-*.service` units.
-- The `instance:migrate` mail phase (`mail-result.json`): Omega has no migrate.
-- From `feat/gateway-rust-migration`: the receipt-plan form (one primitive per step, etags, `from_revision`), the container ACL rule (`incus.acl.ensure` with "Orbit development SMTP") and the bridge endpoint step, and the seed manifest's mail-socket links (`apps/agent/crates/instance`). Omega runs the whole action in the agent, has the guard ACL, and takes no seed manifest.
+- The `instance:migrate` mail phase (`mail-result.json`): Orbit has no migrate.
+- From `feat/gateway-rust-migration`: the receipt-plan form (one primitive per step, etags, `from_revision`), the container ACL rule (`incus.acl.ensure` with "Orbit development SMTP") and the bridge endpoint step, and the seed manifest's mail-socket links (`apps/agent/crates/instance`). Orbit runs the whole action in the agent, has the guard ACL, and takes no seed manifest.
 - Old Orbit had no Mailpit installer (an operator made the `mailpit` Docker Process), so the role's install is new.

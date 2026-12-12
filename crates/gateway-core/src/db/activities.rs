@@ -1,5 +1,5 @@
 //! Activity rows: one per API call, as Orbit's `activity_log` records commands. Ported from the old Rust Gateway's
-//! `activity_list.rs`, `activity_http.rs` and `read_audit.rs`, on an Omega `activities` table.
+//! `activity_list.rs`, `activity_http.rs` and `read_audit.rs`, on Orbit's `activities` table.
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;

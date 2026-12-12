@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn mailpit_runs_the_release_tool_with_the_bridge_and_loopback_addresses() {
-        let mut s = settings("orbit-omega");
+        let mut s = settings("orbit-alt");
         s.mailpit_smtp_port = 1125;
         s.mailpit_ui_port = 8125;
         let steps = install(&s);
@@ -146,14 +146,14 @@ mod tests {
                 _ => None,
             })
             .expect("a bind step");
-        assert_eq!(bind.bridge, "orbitomegainst0");
-        assert_eq!(bind.file.path, "/etc/orbit-omega/mailpit.env");
+        assert_eq!(bind.bridge, "orbitaltinst0");
+        assert_eq!(bind.file.path, "/etc/orbit-alt/mailpit.env");
         let env = environment(&bind, "10.253.4.1");
         assert!(env.contains("MP_SMTP_BIND_ADDR=10.253.4.1:1125\n"));
         assert!(env.contains("MP_UI_BIND_ADDR=127.0.0.1:8125\n"));
-        assert!(env.contains("MP_DATABASE=/var/lib/orbit-omega/mailpit/mailpit.db\n"));
+        assert!(env.contains("MP_DATABASE=/var/lib/orbit-alt/mailpit/mailpit.db\n"));
         assert!(steps.contains(&Step::Release {
-            prefix: "orbit-omega".into(),
+            prefix: "orbit-alt".into(),
             package: "mailpit".into(),
             version: pins::MAILPIT_VERSION.into(),
             artifact: pins::MAILPIT_TARBALL,
@@ -168,9 +168,9 @@ mod tests {
                 _ => None,
             })
             .expect("a unit");
-        assert!(unit.contains("ExecStart=/opt/orbit-omega/tools/bin/mailpit\n"));
-        assert!(unit.contains("User=orbit-omega-mailpit\n"));
-        assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/mailpit.env\n"));
+        assert!(unit.contains("ExecStart=/opt/orbit-alt/tools/bin/mailpit\n"));
+        assert!(unit.contains("User=orbit-alt-mailpit\n"));
+        assert!(unit.contains("EnvironmentFile=/etc/orbit-alt/mailpit.env\n"));
         // SMTP binds the bridge's address: the unit pulls the socket-activated Incus into the boot and starts after
         // it, and restarts should the address still come late.
         assert!(
@@ -185,10 +185,10 @@ mod tests {
         assert!(unit.contains("\nRestart=always\n"), "{unit}");
         // The service restarts when its settings or its binary change.
         assert!(steps.contains(&Step::Service {
-            unit: "orbit-omega-mailpit.service".into(),
+            unit: "orbit-alt-mailpit.service".into(),
             restart_when: vec![
-                "/etc/orbit-omega/mailpit.env".into(),
-                "/opt/orbit-omega/tools/bin/mailpit".into()
+                "/etc/orbit-alt/mailpit.env".into(),
+                "/opt/orbit-alt/tools/bin/mailpit".into()
             ],
             reload_when: vec![],
         }));

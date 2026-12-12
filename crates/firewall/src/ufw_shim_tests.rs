@@ -91,7 +91,7 @@ fn ensures_exact_two_scoped_bridge_rules_and_is_idempotent() {
     fs::write(dir.join("rules"), "ufw allow 22/tcp comment 'host-ssh'\n").expect("seed");
 
     assert!(status(&ufw).unwrap());
-    assert!(bridge_rules(&ufw, "orbitomegainst0", Change::Ensure).unwrap());
+    assert!(bridge_rules(&ufw, "orbitaltinst0", Change::Ensure).unwrap());
 
     let rules = fs::read_to_string(dir.join("rules")).expect("read rules");
     let lines: Vec<&str> = rules.lines().collect();
@@ -99,8 +99,8 @@ fn ensures_exact_two_scoped_bridge_rules_and_is_idempotent() {
         lines,
         [
             "ufw allow 22/tcp comment 'host-ssh'",
-            "ufw allow in on orbitomegainst0 comment 'orbitomegainst0-in'",
-            "ufw route allow in on orbitomegainst0 out on docker0 comment 'orbitomegainst0-docker'",
+            "ufw allow in on orbitaltinst0 comment 'orbitaltinst0-in'",
+            "ufw route allow in on orbitaltinst0 out on docker0 comment 'orbitaltinst0-docker'",
         ]
     );
     assert!(
@@ -109,22 +109,20 @@ fn ensures_exact_two_scoped_bridge_rules_and_is_idempotent() {
     );
 
     // Repeating is a no-op.
-    assert!(!bridge_rules(&ufw, "orbitomegainst0", Change::Ensure).unwrap());
+    assert!(!bridge_rules(&ufw, "orbitaltinst0", Change::Ensure).unwrap());
 
     // Removal deletes only our two rules, using `route delete` for the route rule.
-    assert!(bridge_rules(&ufw, "orbitomegainst0", Change::Remove).unwrap());
+    assert!(bridge_rules(&ufw, "orbitaltinst0", Change::Remove).unwrap());
     assert_eq!(
         fs::read_to_string(dir.join("rules")).expect("read after remove"),
         "ufw allow 22/tcp comment 'host-ssh'\n"
     );
     let calls = fs::read_to_string(dir.join("calls")).expect("read calls");
-    assert!(
-        calls.contains("--force delete allow in on orbitomegainst0 comment orbitomegainst0-in")
-    );
+    assert!(calls.contains("--force delete allow in on orbitaltinst0 comment orbitaltinst0-in"));
     assert!(calls.contains(
-        "--force route delete allow in on orbitomegainst0 out on docker0 comment orbitomegainst0-docker"
+        "--force route delete allow in on orbitaltinst0 out on docker0 comment orbitaltinst0-docker"
     ));
-    assert!(!bridge_rules(&ufw, "orbitomegainst0", Change::Remove).unwrap());
+    assert!(!bridge_rules(&ufw, "orbitaltinst0", Change::Remove).unwrap());
 
     let _ = fs::remove_dir_all(&dir);
 }

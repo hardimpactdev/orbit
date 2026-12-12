@@ -21,17 +21,11 @@ Every feature and every behavior change goes through the four stages in `AGENTS.
 
 Optimize for steady, correct slice delivery — **never let verification overhead freeze implementation**:
 
-- Advance slices in panel order (Slices 1 → 6 and Extensions) and finish open blockers in earlier slices first. Keep implementation moving while review polish and fan-out proofs run.
+- Advance slices in order and finish open blockers in earlier slices first. Keep implementation moving while review polish and fan-out proofs run.
 - A slice's **implementation milestone** (stage 3) is complete when its planned workstreams have landed on `main` through the merge gate and passed **1 blockers-only Charter review pass** (with confirmed blockers fixed). The slice's features are done when their stage 4 proofs pass.
 - **Fan-out proofs (stage 4) run asynchronously** through the `proof-verify` Swamp workflow, which drives [`dev/fanout/fanout-proof.sh`](fanout/fanout-proof.sh). Update proof clones with `orbit-clone.sh runtime` or `orbit-host-copy.sh --runtime`. Run a full `orbit-base.sh refresh` only when OS packages or base image layers change.
 - **No mid-slice architectural resets:** `docs/design/architecture-charter.md` is locked. Implement straight through on the Charter stack.
 - **Never hold an orchestrator turn open with an in-session `schedule` cron or polling loop:** Dispatch work to sub-orchestrators or workers and **end your turn cleanly** so Conn can wake you immediately when sub-orchestrators finish or when Nick messages you. Holding a turn open with a recurring native `schedule` watchdog blocks all incoming user messages and subagent completions in the queue.
-
-## The plan is the panel
-
-- The plan lives in `hardimpactdev/orbit-omega-panel` (`~/apps/orbit-omega-panel` on Nick's Mac). Each slice is `data/slice-<n>.json` or `data/ext-<name>.json` (`workstreams`, `needs`, `families`, `done`, `decisions`).
-- Every decision is made. Do not reopen it and do not ask Nick. When something is uncovered, follow `docs/design/architecture-charter.md` and first principles, note it in the hand-back, and continue.
-- **Truthful `running` status:** Set a workstream's `status` to `running` *only* while an active worker thread is executing it; immediately flip it to `done`, `paused`, or `planned` when the worker finishes or pauses. Stage only your slice file, pull with rebase, push, and run `bun run manifest && bun run install:conn`. Batch adjacent panel edits when practical.
 
 ## Fast worker loop vs. single merge gate
 
@@ -55,10 +49,10 @@ The biggest waste in multi-agent Rust work is making every worker run `--workspa
 
 Route work to the fastest machine that can build it — **stop routing Gateway-only tasks to Beast**:
 
-- **Nick's Mac (16 cores, Apple Silicon):** Default host for **all** `crates/gateway`, `crates/proto`, `docs/`, and read-only review tasks. `orbit-gateway` and `orbit-proto` compile and test natively on macOS (`cargo test -p orbit-gateway`) with zero Linux slot contention. Give each Mac worker its own clean clone under `/tmp/omega-<task>` (delete when done). Keep load under 16.
+- **Nick's Mac (16 cores, Apple Silicon):** Default host for **all** `crates/gateway`, `crates/proto`, `docs/`, and read-only review tasks. `orbit-gateway` and `orbit-proto` compile and test natively on macOS (`cargo test -p orbit-gateway`) with zero Linux slot contention. Give each Mac worker its own clean clone under `/tmp/orbit-<task>` (delete when done). Keep load under 16.
 - **Beast (14 cores, 122 GiB RAM) and Shark (12 cores, 61 GiB RAM):** Use **only** for Linux crates (`crates/agent`, `crates/incus`, `crates/firewall`, `crates/host`, `crates/power`, `crates/proxy`, `crates/docker`, `crates/git`) and container proofs.
   - Every compiling `cargo` call goes through `dev/cargo.sh` (which enforces **3 shared cargo slots** on >=12-core hosts via `dev/fanout/fanout-slots.sh`, uses warm `sccache`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only`, and prunes stale targets). Do **not** add an extra manual Beast load gate below 14 when `dev/cargo.sh` is managing slots.
-  - **HTTPS remotes on Beast clones:** Always create Beast clones with `protocol: "https"` (`https://github.com/hardimpactdev/orbit-omega.git`) under `/fast/apps/orbit-omega-<slice>-<n>` so workers running with an isolated temp `HOME` can `git fetch origin` cleanly without SSH key failures. Reuse finished clones.
+  - **HTTPS remotes on Beast clones:** Always create Beast clones with `protocol: "https"` (`https://github.com/hardimpactdev/orbit.git`) under `/fast/apps/orbit-<task>` so workers running with an isolated temp `HOME` can `git fetch origin` cleanly without SSH key failures. Reuse finished clones.
   - Never put `CARGO_TARGET_DIR` in `/tmp` on Linux (RAM-backed tmpfs). Never use `sudo` on Beast.
 - **Sabre:** Strictly for fan-out proof clones — never compiles Rust.
 - **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Locked model composition (apply to all new spawns; let running agents finish):
@@ -90,7 +84,7 @@ Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce
 
 ## Stop points
 
-Stop and report to Nick before any step that mutates the running old Orbit or his daily tools: moving real Projects, nodes, or production workloads to Omega, switching Conn or any client to Omega, or retiring anything in old Orbit. Build and verify everything cleanly up to that point.
+Stop and report to Nick before any step that mutates live production workloads or his daily tools: moving real Projects, nodes, or production workloads, switching Conn or any client to another Gateway, or retiring anything live. Build and verify everything cleanly up to that point.
 
 ## Hand-back
 

@@ -27,7 +27,7 @@ Activity lists changes and failures; a successful read appears only with `includ
 `GET /api/v1/realtime` answers:
 
 ```json
-{"data": {"url": "wss://gateway.omega:4223", "subject": "omega.events.>", "events": ["node.created", "..."]}}
+{"data": {"url": "wss://gateway.orbit:4223", "subject": "orbit.events.>", "events": ["node.created", "..."]}}
 ```
 
 Mint a 15-minute peer-bound NATS WebSocket grant with `POST /api/v1/realtime/auth` (returns

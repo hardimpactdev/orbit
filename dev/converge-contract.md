@@ -72,7 +72,7 @@ Tools are wired into converge. The Tool family's records (`db::tools`, `docs/api
 
 ## 5. Drift record (no doctor endpoint)
 
-Orbit Omega has no doctor endpoint. Drift comes from the reports in section 1: the Gateway records the newest report per node on arrival (`NodeStates::record`) and compares it with what the node should have now, item by item, whenever the node is read (`converge::items`, `converge::health`). Comparing at read time means a role added or removed since the report shows at once, without waiting for the next report. The comparison is the same rule the skip uses.
+Orbit has no doctor endpoint. Drift comes from the reports in section 1: the Gateway records the newest report per node on arrival (`NodeStates::record`) and compares it with what the node should have now, item by item, whenever the node is read (`converge::items`, `converge::health`). Comparing at read time means a role added or removed since the report shows at once, without waiting for the next report. The comparison is the same rule the skip uses.
 
 | Field | Values |
 | --- | --- |
@@ -92,9 +92,9 @@ Agent liveness is the presence bucket (`online`, `last_seen`) next to it. Reads:
 
 ## 7. Measured on Beast (2026-12-07)
 
-Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). Orbit Omega: throwaway Ubuntu 26.04 Incus containers on Beast (one with the Gateway and NATS; n1 and n3 with `websocket`, n2 with `websocket` and `database`). "Before" is `main` at `b5184c6` (request/reply actions), which has no converge entry point; its converge is `node:role:add` again for each role (roles marked `failed` first), roles one after another per node, nodes in parallel. "After" is this change on `main` with JetStream orders and receipts. Beast had a load average near 20 from other work, so the times are rough.
+Old PHP Orbit: `operation:list --kind=node.converge` on the running fleet (100 newest). Rust Orbit: throwaway Ubuntu 26.04 Incus containers on Beast (one with the Gateway and NATS; n1 and n3 with `websocket`, n2 with `websocket` and `database`). "Before" is `main` at `b5184c6` (request/reply actions), which has no converge entry point; its converge is `node:role:add` again for each role (roles marked `failed` first), roles one after another per node, nodes in parallel. "After" is this change on `main` with JetStream orders and receipts. Beast had a load average near 20 from other work, so the times are rough.
 
-| Case | Orbit | Omega before | Omega after |
+| Case | Old PHP Orbit | Rust Orbit before | Rust Orbit after |
 | --- | --- | --- | --- |
 | No-op, 1 node | 9 to 19 s | 0.32 s (1 role) | 0.3 ms Operation, no request sent (35 to 38 ms over HTTP with polling) |
 | No-op, 3 nodes | 9 nodes one after another: 523 s (nightly run, 02:05 to 02:14) | 0.61 s | 0.3 ms, no request sent |
@@ -119,4 +119,4 @@ A full install is bound by downloads (Caddy, static PHP, Composer, the Reverb re
 | `docs/cli/node/converge.mmd`, `role-converge.mmd`, `docs/cli/tool/converge.mmd` | `docs/flows/node/converge.mmd`, `role-converge.mmd`, `docs/flows/tool/converge.mmd` | Admission rules, scope, busy refusal, role status after success and failure (an active role stays active on failure). |
 | `apps/gateway-rust/src/families/node_tool/scope.rs` (`Converge` with captured digests) | `gateway/src/converge.rs` (`plan`) | Compare each item with the record; skip when equal. |
 
-Left out: Orbit's phases that Omega has no counterpart for (agent, software, network, CI seed listener, CLI plan, Swamp run folders); the Gateway-held `converge_digests` column (the agent keeps the record next to what it describes, so a node rebuilt from scratch never inherits a stale record); the end check as a separate phase (the observer runs it continuously); `base` scope (Swamp sets up the base at node add); `agent_footprint.rs` and `recipe*` (agent self-install and the machine recipe: Swamp's job at node add, and s5-3's agent install); old Gateway handlers (receipt plans admitted by PHP, not usable).
+Left out: the old PHP Orbit's phases that Orbit has no counterpart for (agent, software, network, CI seed listener, CLI plan, Swamp run folders); the Gateway-held `converge_digests` column (the agent keeps the record next to what it describes, so a node rebuilt from scratch never inherits a stale record); the end check as a separate phase (the observer runs it continuously); `base` scope (Swamp sets up the base at node add); `agent_footprint.rs` and `recipe*` (agent self-install and the machine recipe: Swamp's job at node add, and s5-3's agent install); old Gateway handlers (receipt plans admitted by PHP, not usable).

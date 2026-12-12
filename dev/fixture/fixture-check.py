@@ -2,8 +2,8 @@
 
 Input on stdin, one JSON object (no secret: the Route's and Reverb's certificate authorities are public):
 
-    {"label": "dev", "domain": "fixture-dev.omega", "address": "10.232.2.12", "port": 443, "route_ca": "<PEM>",
-     "reverb": {"host": "reverb.omega", "address": "10.232.2.12", "port": 8443, "ca": "<PEM>", "key": "<app key>"},
+    {"label": "dev", "domain": "fixture-dev.test", "address": "10.232.2.12", "port": 443, "route_ca": "<PEM>",
+     "reverb": {"host": "reverb.test", "address": "10.232.2.12", "port": 8443, "ca": "<PEM>", "key": "<app key>"},
      "expect": {"database": "fixture_dev", "app_id": "<app id>", "version": "1" | null}}
 
 Checks, in order:

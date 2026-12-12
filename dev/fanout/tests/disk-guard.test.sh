@@ -49,9 +49,9 @@ mkdir -p "$p_root/cargo-target/old-branch/debug" \
          "$p_root/cargo-target/fresh-branch/debug" \
          "$p_root/cargo-target/lru-old/debug" \
          "$p_root/cargo-target/lru-newer/debug" \
-         "$p_root/omega-builds/bin" \
-         "$p_root/omega-builds/stale-task/target/debug" \
-         "$p_root/omega-builds/recent-task/target/debug" \
+         "$p_root/orbit-builds/bin" \
+         "$p_root/orbit-builds/stale-task/target/debug" \
+         "$p_root/orbit-builds/recent-task/target/debug" \
          "$p_root/tmp/dead-s6-target/debug" \
          "$p_root/tmp/not-cargo-target"
 
@@ -59,9 +59,9 @@ dd if=/dev/zero of="$p_root/cargo-target/old-branch/debug/a" bs=1024 count=64 2>
 dd if=/dev/zero of="$p_root/cargo-target/fresh-branch/debug/a" bs=1024 count=64 2>/dev/null
 dd if=/dev/zero of="$p_root/cargo-target/lru-old/debug/a" bs=1024 count=2048 2>/dev/null
 dd if=/dev/zero of="$p_root/cargo-target/lru-newer/debug/a" bs=1024 count=2048 2>/dev/null
-dd if=/dev/zero of="$p_root/omega-builds/stale-task/target/debug/a" bs=1024 count=64 2>/dev/null
+dd if=/dev/zero of="$p_root/orbit-builds/stale-task/target/debug/a" bs=1024 count=64 2>/dev/null
 dd if=/dev/zero of="$p_root/tmp/dead-s6-target/debug/a" bs=1024 count=64 2>/dev/null
-touch "$p_root/omega-builds/bin/nats-server"
+touch "$p_root/orbit-builds/bin/nats-server"
 touch "$p_root/tmp/not-cargo-target/keep.txt"
 
 python3 - "$p_root" <<'PY'
@@ -80,16 +80,16 @@ set_age(os.path.join(root, "cargo-target/old-branch"), 10)
 set_age(os.path.join(root, "cargo-target/fresh-branch"), 0.1)
 set_age(os.path.join(root, "cargo-target/lru-old"), 3)
 set_age(os.path.join(root, "cargo-target/lru-newer"), 2)
-set_age(os.path.join(root, "omega-builds/bin"), 100)
-set_age(os.path.join(root, "omega-builds/stale-task"), 30)
-set_age(os.path.join(root, "omega-builds/recent-task"), 0.1)
+set_age(os.path.join(root, "orbit-builds/bin"), 100)
+set_age(os.path.join(root, "orbit-builds/stale-task"), 30)
+set_age(os.path.join(root, "orbit-builds/recent-task"), 0.1)
 set_age(os.path.join(root, "tmp/dead-s6-target"), 2)
 set_age(os.path.join(root, "tmp/not-cargo-target"), 48)
 PY
 
 # Budget 0.0025G (~2.6MB) forces lru-old (2MB) eviction while keeping lru-newer (2MB) + fresh-branch (64KB)
 env MIG_CARGO_TARGET_ROOT="$p_root/cargo-target" \
-    MIG_OMEGA_BUILDS_ROOT="$p_root/omega-builds" \
+    MIG_BUILDS_ROOT="$p_root/orbit-builds" \
     MIG_TMP_ROOT="$p_root/tmp" \
     MIG_PRUNE_LOCK="$p_root/prune.lock" \
     MIG_PRUNE_EMERGENCY_FREE_GB=0 \
@@ -99,9 +99,9 @@ check "prune removed old-branch target (>6h)" "$( [ -e "$p_root/cargo-target/old
 check "prune kept fresh-branch target (<30m)" "$( [ -d "$p_root/cargo-target/fresh-branch" ] && echo kept || echo gone )" kept
 check "prune evicted lru-old over budget" "$( [ -e "$p_root/cargo-target/lru-old" ] && echo exists || echo gone )" gone
 check "prune kept lru-newer within budget" "$( [ -d "$p_root/cargo-target/lru-newer" ] && echo kept || echo gone )" kept
-check "prune preserved omega-builds/bin" "$( [ -f "$p_root/omega-builds/bin/nats-server" ] && echo kept || echo gone )" kept
-check "prune removed stale-task mirror (>24h)" "$( [ -e "$p_root/omega-builds/stale-task" ] && echo exists || echo gone )" gone
-check "prune kept recent-task mirror (<30m)" "$( [ -d "$p_root/omega-builds/recent-task/target" ] && echo kept || echo gone )" kept
+check "prune preserved orbit-builds/bin" "$( [ -f "$p_root/orbit-builds/bin/nats-server" ] && echo kept || echo gone )" kept
+check "prune removed stale-task mirror (>24h)" "$( [ -e "$p_root/orbit-builds/stale-task" ] && echo exists || echo gone )" gone
+check "prune kept recent-task mirror (<30m)" "$( [ -d "$p_root/orbit-builds/recent-task/target" ] && echo kept || echo gone )" kept
 check "prune removed /tmp cargo target" "$( [ -e "$p_root/tmp/dead-s6-target" ] && echo exists || echo gone )" gone
 check "prune ignored non-cargo /tmp/*-target" "$( [ -f "$p_root/tmp/not-cargo-target/keep.txt" ] && echo kept || echo gone )" kept
 

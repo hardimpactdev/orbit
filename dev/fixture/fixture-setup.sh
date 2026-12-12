@@ -2,20 +2,20 @@
 # Creates Orbit's standing fixture Project on an inner fleet through the Gateway's API only, and brings it to its
 # wanted state. Safe to run again: each step checks what exists and changes only what differs.
 #
-#   dev/fixture/fixture-setup.sh                          # the fleet in fan-out clone omega-fixture (run on its host)
-#   FIXTURE_CLONE=omega-other dev/fixture/fixture-setup.sh
+#   dev/fixture/fixture-setup.sh                          # the fleet in fan-out clone orbit-fixture (run on its host)
+#   FIXTURE_CLONE=orbit-other dev/fixture/fixture-setup.sh
 #   FIXTURE_CLONE= dev/fixture/fixture-setup.sh           # inside a clone or base, as root
 #
 # What it makes (names in fixture-lib.sh):
 #   Project `fixture` (laravel-app, hardimpactdev/orbit-fixture-laravel-php, root public), its setup steps, dev deploy
 #   steps and the Project processes `web` and `queue`; a PostgreSQL server on the database node when it has none; the
 #   databases `fixture-dev` and `fixture-prod` (each with its own owner login); the websocket apps `fixture-dev` and
-#   `fixture-prod`; the default Instance on app-dev at fixture-dev.omega and the production Instance on app-prod at
-#   fixture.omega (instance:clone of the default, release containers), each with its own database and websocket app.
+#   `fixture-prod`; the default Instance on app-dev at fixture-dev.test and the production Instance on app-prod at
+#   fixture.test (instance:clone of the default, release containers), each with its own database and websocket app.
 #   The default deploys the branch head; the production Instance gets its first release when it has none.
 #
 # Needs: app-dev with app-dev, database and websocket active; app-prod with app-prod active; the Gateway's domain suffix
-# `omega` (ORBIT_DOMAIN_SUFFIX), so both domains are private Routes.
+# `test` (ORBIT_DOMAIN_SUFFIX), so both domains are private Routes.
 
 set -euo pipefail
 # shellcheck source=fixture-lib.sh
@@ -197,6 +197,6 @@ fx_log "production Instance $prod at https://$FIXTURE_PROD_DOMAIN, live $live"
 
 for domain in "$FIXTURE_DEV_DOMAIN" "$FIXTURE_PROD_DOMAIN"; do
 	publication=$(fx_api GET "/routes?limit=100" | fx_json "next((r['publication'] for r in d['data'] if r['domain'] == '$domain'), None)")
-	[[ $publication == private ]] || fx_die "Route $domain is ${publication:-missing}, not private: set ORBIT_DOMAIN_SUFFIX=omega for the Gateway"
+	[[ $publication == private ]] || fx_die "Route $domain is ${publication:-missing}, not private: set ORBIT_DOMAIN_SUFFIX=test for the Gateway"
 done
 fx_log "ready: run dev/fixture/fixture-proof.sh"

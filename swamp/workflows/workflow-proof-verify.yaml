@@ -48,7 +48,7 @@ jobs:
                   shark) ADDR=192.168.6.40 ;;
                   sabre) ADDR=192.168.6.30 ;;
                 esac
-                ssh -o BatchMode=yes "$ADDR" "if [ -x ~/orbit-fanout/fanout-guard.sh ]; then ~/orbit-fanout/fanout-guard.sh $HOST; else ~/omega-fanout/fanout-guard.sh $HOST; fi"
+                ssh -o BatchMode=yes "$ADDR" "~/orbit-fanout/fanout-guard.sh $HOST"
               fi
             env:
               HOST: ${{ inputs.host }}

@@ -94,8 +94,8 @@ fn unit(content: &str) -> String {
 fn unit_names_take_the_prefix_and_refuse_bad_names() {
     assert_eq!(unit_name("orbit", 7, "web").unwrap(), UNIT);
     assert_eq!(
-        unit_name("orbit-omega", 12, "queue-1").unwrap(),
-        "orbit-omega-process-12-queue-1.service"
+        unit_name("orbit-alt", 12, "queue-1").unwrap(),
+        "orbit-alt-process-12-queue-1.service"
     );
     for (id, name) in [
         (0, "web"),

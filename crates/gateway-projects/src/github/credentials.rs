@@ -203,7 +203,7 @@ mod tests {
         store_app(TEST_KEY).await;
 
         let gateway = live.gateway.clone();
-        let requests = crate::objects::node_requests(&gateway, "omega")
+        let requests = crate::objects::node_requests(&gateway, "alt")
             .await
             .unwrap();
         gateway.flush().await.unwrap();
@@ -211,7 +211,7 @@ mod tests {
         let relay = laravel::task::spawn(async move {
             crate::objects::relay(
                 gateway,
-                "omega",
+                "alt",
                 Some((&api, |api, node, request| {
                     Box::pin(answer(api, node, request))
                 })),
@@ -227,7 +227,7 @@ mod tests {
         let body = serde_json::to_vec(&request(shop, Some("a/shop.git"))).unwrap();
         let denied = other
             .request_with_headers(
-                subject::object_read("omega", "other"),
+                subject::object_read("alt", "other"),
                 headers.clone(),
                 body.clone().into(),
             )
@@ -238,7 +238,7 @@ mod tests {
             Reply::Denied
         ));
         let answer = dev
-            .request_with_headers(subject::object_read("omega", "dev"), headers, body.into())
+            .request_with_headers(subject::object_read("alt", "dev"), headers, body.into())
             .await
             .unwrap();
         let Reply::SealedToken(sealed) = serde_json::from_slice(&answer.payload).unwrap() else {

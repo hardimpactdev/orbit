@@ -525,8 +525,8 @@ async fn live_nats_factory_instance_dependencies_round_trip_through_the_agent_rp
     let app = crate::app::testing_mcp_from(
         crate::app::testing_builder(move |state| {
             state.nats = nats.clone();
-            state.subject_prefix = "omega".into();
-            state.bus = Arc::new(Bus::new(nats.clone(), "omega"));
+            state.subject_prefix = "alt".into();
+            state.bus = Arc::new(Bus::new(nats.clone(), "alt"));
         })
         .with_envs([("ORBIT_FACTORY_OSV_QUERY_URL", format!("{api}/querybatch"))]),
     );
@@ -544,7 +544,7 @@ async fn live_nats_factory_instance_dependencies_round_trip_through_the_agent_rp
         }, now).await.unwrap();
         let path = format!("/api/v1/instances/{}/dependencies", instance.id);
         let client = live.node(NODE, &node_key).await;
-        let subscriber = rpc::serve(client.clone(), "omega", NODE, seal, Arc::new(Workspace(instance.id.try_into().unwrap())));
+        let subscriber = rpc::serve(client.clone(), "alt", NODE, seal, Arc::new(Workspace(instance.id.try_into().unwrap())));
         tokio::pin!(subscriber);
         tokio::select! {
             biased;

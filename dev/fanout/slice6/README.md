@@ -10,20 +10,20 @@ Build the proof executable from this checkout.
 dev/cargo.sh build --locked -p orbit-slice6-proof
 ```
 
-Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `omega-clone.sh runtime`. Relay the built Gateway and agent to the other clones with `omega-host-copy.sh --runtime`.
+Set each clone's checkout to the same full runtime SHA. Build and install it on the first clone with `orbit-clone.sh runtime`. Relay the built Gateway and agent to the other clones with `orbit-host-copy.sh --runtime`.
 
 ```sh
-dev/fanout/omega-clone.sh runtime omega-s6-proof-release
-dev/fanout/omega-host-copy.sh --runtime beast:omega-s6-proof-release beast:omega-s6-proof-ingress
-dev/fanout/omega-host-copy.sh --runtime beast:omega-s6-proof-release beast:omega-s6-proof-services
+dev/fanout/orbit-clone.sh runtime orbit-s6-proof-release
+dev/fanout/orbit-host-copy.sh --runtime beast:orbit-s6-proof-release beast:orbit-s6-proof-ingress
+dev/fanout/orbit-host-copy.sh --runtime beast:orbit-s6-proof-release beast:orbit-s6-proof-services
 ```
 
 Copy the executable into each clone and run its case group. For example, run the production group as follows.
 
 ```sh
 incus file push --mode=0755 --project orbit-instances-nested \
-  target/debug/orbit-slice6-proof omega-s6-proof-release/usr/local/bin/orbit-slice6-proof
-dev/fanout/fanout-proof.sh --host beast omega-s6-proof-release slice6-production \
+  target/debug/orbit-slice6-proof orbit-s6-proof-release/usr/local/bin/orbit-slice6-proof
+dev/fanout/fanout-proof.sh --host beast orbit-s6-proof-release slice6-production \
   -- orbit-slice6-proof production
 ```
 

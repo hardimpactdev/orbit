@@ -1941,7 +1941,7 @@ mod tests {
             assert!(normalize_domain(bad).is_none(), "{bad:?}");
         }
         assert!(crate::api::valid_domain_suffix("orbit"));
-        assert!(crate::api::valid_domain_suffix("omega"));
+        assert!(crate::api::valid_domain_suffix("alt"));
         assert!(crate::api::valid_domain_suffix("dev.orbit"));
         for bad_suffix in ["", "*.orbit", "Orbit", "a..b", "-a", "a-"] {
             assert!(
@@ -1951,12 +1951,12 @@ mod tests {
         }
         for label in ["gateway", "reverb"] {
             assert!(is_reserved_domain(&format!("{label}.orbit"), "orbit"));
-            assert!(is_reserved_domain(&format!("{label}.omega"), "omega"));
-            assert!(is_reserved_domain(&format!("{label}.orbit"), "omega"));
+            assert!(is_reserved_domain(&format!("{label}.alt"), "alt"));
+            assert!(is_reserved_domain(&format!("{label}.orbit"), "alt"));
             assert!(!is_reserved_domain(&format!("sub.{label}.orbit"), "orbit"));
         }
         assert!(!is_reserved_domain("shop.orbit", "orbit"));
-        assert!(!is_reserved_domain("shop.omega", "omega"));
+        assert!(!is_reserved_domain("shop.alt", "alt"));
     }
 
     #[test]

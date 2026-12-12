@@ -13,7 +13,7 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     let live = Live::with_websocket_roles(&[("ws", &ws, true), ("worker", &worker, false)]).await;
     let mut state = (*app.resolve::<AppState>().await).clone();
     state.nats = live.gateway.clone();
-    state.subject_prefix = "omega".into();
+    state.subject_prefix = "alt".into();
     db::insert_node("ws", "10.0.0.7", &["websocket".into()], chrono::Utc::now())
         .await
         .unwrap();
@@ -43,10 +43,10 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
         live.node("ws", &ws).await,
         live.node("worker", &worker).await,
     );
-    let mut updates = ws.subscribe(wire::subject("omega", ">")).await.unwrap();
-    let mut refused = worker.subscribe(wire::subject("omega", ">")).await.unwrap();
+    let mut updates = ws.subscribe(wire::subject("alt", ">")).await.unwrap();
+    let mut refused = worker.subscribe(wire::subject("alt", ">")).await.unwrap();
     let mut other_inbox = worker.subscribe("_INBOX.worker.registry").await.unwrap();
-    let mut other_bucket = ws.subscribe("$KV.omega_other.>").await.unwrap();
+    let mut other_bucket = ws.subscribe("$KV.alt_other.>").await.unwrap();
     Live::node_synced(&ws, "ws").await;
     Live::node_synced(&worker, "worker").await;
 
@@ -67,10 +67,10 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     assert!(SealKey::generate().open_sealed(&sealed["ws"]).is_err());
     assert_eq!(sealed.len(), 1);
     live.gateway
-        .publish("$KV.omega_other.private", "other".into())
+        .publish("$KV.alt_other.private", "other".into())
         .await
         .unwrap();
-    let topic = wire::snapshot_subject("omega", "ws");
+    let topic = wire::snapshot_subject("alt", "ws");
     let body = serde_json::to_vec(&wire::PageRequest::default()).unwrap();
     let response = ws
         .request(topic.clone(), body.clone().into())
@@ -87,7 +87,7 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
         .await
         .unwrap();
     ws.publish(
-        format!("$JS.API.STREAM.INFO.KV_{}", wire::bucket("omega")),
+        format!("$JS.API.STREAM.INFO.KV_{}", wire::bucket("alt")),
         "{}".into(),
     )
     .await
@@ -104,9 +104,9 @@ async fn live_nats_websocket_registry_has_role_scoped_push_and_private_snapshot_
     .expect_err("the denied subjects stay quiet");
     let violations = live.violations();
     for denied in [
-        "$JS.API.STREAM.INFO.KV_omega_websocket_apps",
-        "$KV.omega_websocket_apps.>",
-        "$KV.omega_other.>",
+        "$JS.API.STREAM.INFO.KV_alt_websocket_apps",
+        "$KV.alt_websocket_apps.>",
+        "$KV.alt_other.>",
     ] {
         assert!(
             violations.iter().any(|entry| entry.contains(denied)),

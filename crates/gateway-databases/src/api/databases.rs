@@ -1672,7 +1672,7 @@ async fn show(Path(slug): Path<String>) -> ApiResult {
     Ok(data(view(d).await?))
 }
 
-/// The fields `database:update` takes (Orbit's `DatabaseConnectionFieldRules::updateKeys`, for what an Omega
+/// The fields `database:update` takes (the PHP Orbit's `DatabaseConnectionFieldRules::updateKeys`, for what an Orbit
 /// connection holds: `node` names the server's node).
 const UPDATE_FIELDS: [&str; 6] = ["driver", "node", "port", "database", "username", "password"];
 

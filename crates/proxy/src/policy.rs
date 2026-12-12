@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 /// Default private routing TLDs rejected before DNS lookup.
-pub const DEFAULT_PRIVATE_TLDS: &[&str] = &["orbit", "omega", "test", "prod"];
+pub const DEFAULT_PRIVATE_TLDS: &[&str] = &["orbit", "test", "prod"];
 
 /// Non-global IPv4 ranges rejected at the socket boundary (RFC 1122, RFC 1918, RFC 6598,
 /// RFC 3927, RFC 6890, RFC 5737, RFC 2544, RFC 5771, broadcast/reserved).
@@ -545,12 +545,11 @@ mod tests {
         for blocked in [
             "app.orbit",
             "APP.ORBIT.",
-            "reverb.omega",
-            "db.internal.omega.",
+            "reverb.test",
+            "db.internal.prod.",
             "site.test",
             "api.prod",
             "orbit",
-            "omega",
             "localhost",
             "sub.localhost.",
         ] {
