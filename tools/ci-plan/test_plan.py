@@ -98,9 +98,9 @@ class PlannerTests(unittest.TestCase):
                 if path.endswith("ci.yml"):
                     self.assertTrue(result.docs)
 
-    def test_docs_hud_migrations_config_and_proofs_map_to_their_surfaces(self):
-        result = plan(self.workspace, None, {"docs/start.mdx", "apps/hud/src/App.tsx"})
-        self.assertTrue(result.docs and result.hud)
+    def test_docs_migrations_config_and_proofs_map_to_their_surfaces(self):
+        result = plan(self.workspace, None, {"docs/start.mdx"})
+        self.assertTrue(result.docs)
         self.assertEqual(result.packages, [])
         self.assertEqual(result.releases, [])
         result = plan(self.workspace, None, {"crates/gateway/database/migrations/old.rs"})

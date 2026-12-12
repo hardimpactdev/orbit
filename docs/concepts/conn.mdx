@@ -14,7 +14,7 @@ description: "Gateway extension for Conn profiles, per-section versioned setting
 
 ## Unified realtime WebSocket auth and JetStream replay
 
-Both Orbit HUD and Conn connect to the Gateway's NATS TLS WebSocket listener using one unified authentication and event delivery model:
+Conn, including its Orbit Panel, connects to the Gateway's NATS TLS WebSocket listener using one unified authentication and event delivery model:
 
 - **Unified 15-minute WS grant:** Call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute signed NATS WebSocket grant bound to the calling node's WireGuard address (and, for Conn grants, verified against the caller's bound profile). WebSocket connections are admitted strictly by valid grant tokens—never by WireGuard IP alone.
 - **Fleet Root CA WSS:** The Gateway auto-issues the NATS WebSocket TLS leaf certificate from the Fleet Root CA and writes the TLS WebSocket stanza into `nats-config`. Discover the WSS URL and subjects via [`realtime:show`](/api/realtime/show).
