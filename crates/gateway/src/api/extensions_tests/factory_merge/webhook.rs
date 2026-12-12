@@ -94,19 +94,22 @@ async fn factory_insights_records_a_signed_merge_with_project_auto_merge_off() {
             StatusCode::UNAUTHORIZED
         );
         let (_, before) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
-        assert_eq!(before["data"], json!([]));
+        assert_eq!(before["data"]["projects"], json!([]));
+        assert_eq!(before["data"]["current"]["merged"], 0);
 
         accepted(&s, "pull_request", &event, "ignored").await;
         accepted(&s, "pull_request", &event, "ignored").await;
         let (status, after) = call(&s, Method::GET, "/api/v1/task-insights", None).await;
         assert_eq!(status, StatusCode::OK, "{after}");
-        assert_eq!(after["data"][0]["project_id"], project);
+        // The merged task is still open, so it counts at its merge.
+        assert_eq!(after["data"]["current"]["merged"], 1);
+        assert_eq!(after["data"]["projects"][0]["project_id"], project);
         assert_eq!(
-            after["data"][0]["throughput"],
+            after["data"]["projects"][0]["throughput"],
             json!({"completed": 0, "failed": 0, "merged": 1})
         );
         assert_eq!(
-            after["data"][0]["cycle_time_seconds"],
+            after["data"]["projects"][0]["cycle_time_seconds"],
             json!({"samples": 1, "p50": 42.0, "p90": 42.0, "p95": 42.0})
         );
     })

@@ -2,7 +2,7 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use orbit_extension::{
     Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest, TaskPullRequest,
     task_merge::TaskMergeQueue,
@@ -151,20 +151,45 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         workflow::record_publish(task, None).await?;
         match &result {
             Ok(pull) => {
-                let text = serde_json::to_string(pull)
-                    .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
-                store::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)
-                            ON CONFLICT (task_id) DO UPDATE SET pull_request = excluded.pull_request")?
-                    .bind(task).bind(text).statement().await.map_err(crate::database_error)?;
+                record(task, pull, Utc::now()).await?;
                 store::clear(task, Utc::now()).await?;
             }
             Err(error) => {
-                store::flag(task, AttentionReason::PublishFailed, Some(&error.message), Utc::now()).await?;
+                store::flag(
+                    task,
+                    AttentionReason::PublishFailed,
+                    Some(&error.message),
+                    Utc::now(),
+                )
+                .await?;
             }
         }
         workflow::changed(task).await
-    }).await?;
+    })
+    .await?;
     result.map(|_| ())
+}
+
+/// Stores the published pull request. A new commit on the same pull request keeps the time it was first published.
+async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostResult<()> {
+    let text = serde_json::to_string(pull)
+        .map_err(|error| crate::database_error(laravel::Error::msg(error.to_string())))?;
+    store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (task_id) DO UPDATE SET
+             published_at = CASE
+                 WHEN json_extract(task_publications.pull_request, '$.number')
+                    = json_extract(excluded.pull_request, '$.number')
+                 THEN task_publications.published_at ELSE excluded.published_at END,
+             pull_request = excluded.pull_request",
+    )?
+    .bind(task)
+    .bind(text)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
 }
 
 async fn publish(
@@ -231,5 +256,73 @@ async fn step<T: Send + 'static>(
             "tasks.publish_failed",
             format!("{kind} did not finish."),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use laravel::Application;
+
+    use super::*;
+
+    fn pull(number: u64, commit: char) -> TaskPullRequest {
+        TaskPullRequest {
+            number,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            commit: Commit::parse(&commit.to_string().repeat(40)).unwrap(),
+        }
+    }
+
+    async fn published_at(task: i64) -> Option<String> {
+        store::sql("SELECT published_at FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .scalar::<String>()
+            .await
+            .unwrap()
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn a_publication_keeps_its_first_time_until_another_pull_request_replaces_it(
+        _app: Application,
+    ) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let first = Utc::now();
+        let task = store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status: "backlog",
+                deliverables: None,
+                issue: None,
+                pr_mode: None,
+                runner: None,
+                ready_at: None,
+            },
+            first,
+        )
+        .await
+        .unwrap();
+
+        record(task, &pull(7, 'a'), first).await.unwrap();
+        assert_eq!(published_at(task).await, Some(store::ts(first)));
+        record(task, &pull(7, 'b'), first + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(published_at(task).await, Some(store::ts(first)));
+        let stored = pull_request(task).await.unwrap().unwrap();
+        assert_eq!((stored.number, stored.commit), (7, pull(7, 'b').commit));
+
+        let later = first + TimeDelta::hours(2);
+        record(task, &pull(8, 'c'), later).await.unwrap();
+        assert_eq!(published_at(task).await, Some(store::ts(later)));
     }
 }

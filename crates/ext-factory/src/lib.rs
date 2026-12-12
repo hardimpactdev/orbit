@@ -99,7 +99,7 @@ impl Extension for Factory {
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
-        services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summary));
+        services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
         services.instance_as::<dyn TaskGroupFinished>(Arc::new(routine::Rounds));
     }

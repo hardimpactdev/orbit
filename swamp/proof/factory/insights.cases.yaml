@@ -15,7 +15,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "GET /api/v1/task-insights answers a delivery summary array for valid period filters (24h, 7d, 30d)"
+      - "GET /api/v1/task-insights answers the delivery report object (period, current, previous, weekly, daily, hourly, breakdowns.model, projects) for valid period filters (24h, 7d, 30d)"
       - "GET /api/v1/task-insights refuses invalid period or non-positive project_id with 422 validation_failed"
       - "GET /api/v1/projects/{project}/dependencies returns 404 project.not_found for an unknown Project"
       - "GET /api/v1/instances/{instance}/dependencies returns 404 instance.not_found for an unknown Instance"
@@ -33,11 +33,49 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data, type: array}
+              - {path: data.period, equals: 7d}
+              - {path: data.current, type: object}
+              - {path: data.previous, type: object}
+              - {path: data.current.delivery_time_ms, is_null: true}
+              - {path: data.weekly, type: array}
+              - {path: data.daily, type: array}
+              - {path: data.hourly, type: array}
+              - {path: data.breakdowns.model, type: array}
+              - {path: data.projects, type: array}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 24h}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 24h}
+              - {path: data.daily, equals: []}
+              - {path: data.hourly, type: array}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 30d}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.period, equals: 30d}
+              - {path: data.daily, type: array}
+              - {path: data.hourly, equals: []}
       - api:
           method: GET
           path: task-insights
           query: {period: 99d}
+          expect:
+            status: 422
+            code: validation_failed
+            request: none
+      - api:
+          method: GET
+          path: task-insights
+          query: {project_id: 0}
           expect:
             status: 422
             code: validation_failed

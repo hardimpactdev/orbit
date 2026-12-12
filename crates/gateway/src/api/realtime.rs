@@ -159,11 +159,15 @@ mod tests {
                     response[key].as_object().is_some_and(|fields| {
                         fields.iter().any(|(name, schema)| {
                             let name = name.to_ascii_lowercase();
-                            // Task usage reports token counts as integers.
-                            if schema["type"] == "integer"
+                            // Task usage and task insights report token counts as integers.
+                            let integer = schema["type"] == "integer"
+                                || schema["type"] == json!(["integer", "null"]);
+                            if integer
                                 && matches!(
                                     name.as_str(),
-                                    "inputtokens"
+                                    "tokens"
+                                        | "tokens_per_merged_pr"
+                                        | "inputtokens"
                                         | "cachedinputtokens"
                                         | "cachecreationtokens"
                                         | "outputtokens"
