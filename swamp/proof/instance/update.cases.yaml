@@ -55,13 +55,20 @@ cases:
     batch: prod-fleet
     exclusive: true
     covers:
-      - "PATCH /api/v1/instances/{instance} sets and clears the FrankenPHP metrics override without touching the node"
-      - "PATCH /api/v1/instances/{instance} refuses a non-boolean metrics value with 422 validation.failed"
-    summary: Opt a development Instance into FrankenPHP scraping and reset its default.
+      - "PATCH /api/v1/instances/{instance} sets, disables, and clears the FrankenPHP metrics override on a sleeping Instance"
+      - "PATCH /api/v1/instances/{instance} refuses a non-boolean metrics value or an unknown field with 422 validation.failed"
+    summary: Toggle FrankenPHP metrics on a sleeping development Instance with its agent paused.
     setup:
       - project_fixture: {as: proj, slug: proof-inst-metrics}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: metrics-dev}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/sleep"
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
     act:
+      - agent_pause: {on: app-dev, paused: true}
       - api:
           method: PATCH
           path: "instances/${inst.id}"
@@ -79,12 +86,45 @@ cases:
       - api:
           method: PATCH
           path: "instances/${inst.id}"
+          body: {metrics: false, unknown_field: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.metrics, equals: true}
+              - {path: data.power, equals: asleep}
+      - api:
+          method: PATCH
+          path: "instances/${inst.id}"
+          body: {metrics: false}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.metrics, equals: false}
+      - api:
+          method: PATCH
+          path: "instances/${inst.id}"
+          body: {metrics: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.metrics, equals: true}
+      - api:
+          method: PATCH
+          path: "instances/${inst.id}"
           body: {metrics: null}
           expect:
             status: 200
             request: none
             json:
               - {path: data.metrics, equals: false}
+      - agent_pause: {on: app-dev, paused: false}
     expect: []
 
   - id: update-runtime-minor-overrides-without-touching-the-node
