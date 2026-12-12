@@ -15,6 +15,7 @@ import registry
 API_EXPECT = {'status', 'code', 'headers', 'json', 'text', 'operation', 'request', 'request_id', 'lacks_value'}
 MCP_EXPECT = {'status', 'code', 'headers', 'json', 'operation', 'request', 'request_id'}
 API_OPERATION_SECONDS = 180
+API_UNTIL_INTERVAL = 2
 CLEANUP_SECONDS = 30
 BASELINE_PROVIDERS = ('operations',)
 
@@ -409,7 +410,8 @@ def _op_ids(run):
     'api',
     ('setup', 'act', 'expect'),
     {'method', 'path'},
-    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds'},
+    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds',
+     'until_seconds'},
 )
 def api(run, args):
     """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
@@ -440,12 +442,22 @@ def api(run, args):
         'follow': (args.get('follow_path') or 'data.id') if 'operation' in expect else None,
         'seconds': int(args.get('operation_seconds') or API_OPERATION_SECONDS),
     }
-    try:
-        answer = run.fleet.api(request)
-    except fleet_module.FleetError as error:
-        raise Infra(str(error)) from error
+    until = args.get('until_seconds')
+    if until is not None and (method != 'GET' or not expect.get('json') or 'operation' in expect):
+        raise Infra(f'{label}: until_seconds needs a GET with json expectations and no operation')
+    deadline = time.monotonic() + int(until or 0)
+    while True:
+        try:
+            answer = run.fleet.api(request)
+        except fleet_module.FleetError as error:
+            raise Infra(str(error)) from error
+        failures = check_reply(run, label, args, answer, answer.get('body'))
+        # A read-only wait for a condition the Gateway reaches on its own, such as a resumed start: retry until the
+        # expectations hold or the bound passes, then report the last answer.
+        if not failures or until is None or time.monotonic() >= deadline:
+            break
+        time.sleep(API_UNTIL_INTERVAL)
     record_evidence(run, 'api', request, answer)
-    failures = check_reply(run, label, args, answer, answer.get('body'))
     if expect.get('lacks_value'):
         value = environment_value(request)
         if not value:

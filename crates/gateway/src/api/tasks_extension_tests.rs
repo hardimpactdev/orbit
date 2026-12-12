@@ -883,6 +883,22 @@ async fn provisions() -> i64 {
         .unwrap()
 }
 
+/// The newest `tasks.provision` Operation.
+async fn last_provision() -> db::Operation {
+    let id = db::sql(
+        "SELECT id FROM operations WHERE kind = 'tasks.provision' ORDER BY rowid DESC LIMIT 1",
+    )
+    .unwrap()
+    .scalar::<String>()
+    .await
+    .unwrap()
+    .unwrap();
+    db::get_operation(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
 /// Waits until every copy-admission signal sent so far was handled, then until no start, cancel or resume holds the
 /// task, so the resume a signal started has ended.
 async fn task_settled(app: &Application, task: &Value) {
@@ -1089,12 +1105,27 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 4);
     still_waiting(&s, &waiting).await;
+    // The resumed Operation records its result like a requested start.
+    let resumed = last_provision().await;
+    assert_eq!(resumed.status, db::Status::Succeeded, "{resumed:?}");
+    let result = resumed.result.unwrap();
+    assert_eq!(result["task_id"], waiting, "{result}");
+    assert_eq!(
+        result["waiting"]["code"], "instance.default_seed_in_flight",
+        "{result}"
+    );
 
     // The deploy ends (automatic deployment is off): its signal resumes only the requested start.
     deploy_ends(default, &deploy, C2, true).await;
     task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 5);
     resumed_into_failed_copy(&s, project, &waiting, &name).await;
+    let resumed = last_provision().await;
+    assert_eq!(resumed.status, db::Status::Failed, "{resumed:?}");
+    assert_eq!(
+        resumed.error_code.as_deref(),
+        Some("tasks.instance_operation_failed")
+    );
     // A later signal neither retries the failure nor picks up a task nobody started.
     db::instances::set_auto_deploy(default, true, 0, chrono::Utc::now())
         .await
@@ -1189,6 +1220,12 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
     task_settled(&app, &first).await;
     assert_eq!(provisions().await, 2);
     still_waiting(&s, &first).await;
+    let parked = last_provision().await.result.unwrap();
+    assert_eq!(parked["task_id"], first, "{parked}");
+    assert_eq!(
+        parked["waiting"]["code"], "instance.default_seed_in_flight",
+        "{parked}"
+    );
 
     // The tick reads the branch again: `up_to_date` is a public change, and its signal resumes the start.
     assert_eq!(tick().await, "up_to_date");
@@ -1218,12 +1255,23 @@ async fn automatic_deployment_ticks_reopen_waiting_starts(app: Application) {
     task_settled(&app, &second).await;
     still_waiting(&s, &second).await;
     // Ticks after the failure change their public result, and the failed refresh keeps the start waiting.
-    let before = provisions().await;
     let after_failure = tick().await;
     assert_ne!(after_failure, "started");
     task_settled(&app, &second).await;
     still_waiting(&s, &second).await;
-    assert!(provisions().await >= before);
+    // Every resume after the failure re-parked: the failed refresh is never bypassed.
+    let parked = last_provision().await.result.unwrap();
+    assert_eq!(parked["task_id"], second, "{parked}");
+    assert_eq!(
+        parked["waiting"]["code"], "instance.default_seed_in_flight",
+        "{parked}"
+    );
+    assert!(
+        db::instances::by_name(project, &name)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // A deploy of the default that succeeds recovers the seed, and its signal resumes the start.
     let deploy = running_deploy(default).await;

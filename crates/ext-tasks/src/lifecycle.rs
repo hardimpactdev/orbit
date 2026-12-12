@@ -269,13 +269,12 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
         return Ok(());
     }
     let worker = Arc::clone(&host);
-    host.start_internal_operation(
+    // The same Operation as a requested start, so a resumed one records its `waiting` or started result too.
+    host.start_operation_with_output(
         PROVISION,
         lock,
         Box::pin(async move {
-            attempt(&worker, id, None, Trigger::Resumed)
-                .await
-                .map(|_| ())
+            OperationOutput::new(attempt(&worker, id, None, Trigger::Resumed).await?)
         }),
     )
     .await?;
@@ -292,7 +291,11 @@ async fn attempt(
 ) -> HostResult<Outcome> {
     match provision(&**host, id, start).await {
         Ok(Provisioned::Instance(instance)) => {
-            workflow::start(host, id).await?;
+            if let Err(error) = workflow::start(host, id).await {
+                // The copy is ready; the implementer's first turn is what failed.
+                turn_failed(id, trigger, &error).await?;
+                return Err(error);
+            }
             Ok(Outcome::Started {
                 task_id: id,
                 instance_id: instance,
@@ -307,6 +310,28 @@ async fn attempt(
             Err(error)
         }
     }
+}
+
+/// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
+/// attention for the turn, not the start. A requested start reports it to its caller, who retries with `task:start`.
+async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
+    if trigger != Trigger::Resumed {
+        return Ok(());
+    }
+    tasks::transaction(async {
+        if store::flag(
+            id,
+            AttentionReason::TurnFailed,
+            Some(&error.message),
+            Utc::now(),
+        )
+        .await?
+        {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs

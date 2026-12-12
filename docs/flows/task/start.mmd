@@ -52,6 +52,8 @@ sequenceDiagram
         G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
         %%> What it does:
         %%> - a refusal of `instance.default_seed_in_flight` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
+        %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
+        %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`
       end
     else clone admitted
       I-->>G: Instance ID · instance.create Operation

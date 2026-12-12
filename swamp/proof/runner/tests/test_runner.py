@@ -205,6 +205,29 @@ class CasesValidationTest(unittest.TestCase):
                 'expect': {'status': 200, 'json': [{'path': '', 'type': 'array', 'len': 0}]},
             }), [])
 
+    def test_api_until_seconds_repeats_a_read_until_its_expectations_hold(self):
+        def answer(state):
+            return {'status': 200, 'headers': {}, 'request_id': None, 'body': {'data': {'state': state}},
+                    'text': None, 'secs': 0.01, 'operation': None, 'operation_error': None}
+
+        step = {'method': 'GET', 'path': 'tasks/1', 'until_seconds': 30,
+                'expect': {'status': 200, 'json': [{'path': 'data.state', 'equals': 'done'}]}}
+        original = steps.API_UNTIL_INTERVAL
+        steps.API_UNTIL_INTERVAL = 0
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake = FakeFleet(responses=[answer('waiting'), answer('waiting'), answer('done'), answer('late')])
+                self.assertEqual(steps.api(runner.Run(fake, None, tmp, target='gateway'), step), [])
+                self.assertEqual(len(fake.api_calls), 3)
+                fake = FakeFleet(responses=[answer('waiting')] * 2)
+                failures = steps.api(runner.Run(fake, None, tmp, target='gateway'), dict(step, until_seconds=0))
+                self.assertEqual(len(fake.api_calls), 1)
+                self.assertTrue(failures)
+                with self.assertRaisesRegex(steps.Infra, 'until_seconds'):
+                    steps.api(runner.Run(FakeFleet(), None, tmp, target='gateway'), dict(step, method='POST'))
+        finally:
+            steps.API_UNTIL_INTERVAL = original
+
     def test_read_only_rejects_writes_even_when_no_operation_is_expected(self):
         for method in ('POST', 'put', 'PATCH', 'DELETE'):
             step = spec_module.Step('api', {'method': method, 'path': 'github/app',

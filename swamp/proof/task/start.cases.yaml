@@ -17,10 +17,11 @@ cases:
       - "task:show shows start_waiting and keeps the task todo with no Instance; task:update refuses 409 tasks.provisioning"
       - "a repeated start is admitted (no lock held) and keeps waiting"
       - "an untouched todo task is never started"
-      - "after the default's deploy succeeds, a new tasks.provision clones the reserved name and the wait ends"
+      - "after the default's deploy succeeds, the task-bound resume clones the reserved name: the task's own record shows its Instance and no wait"
+      - "provisioning is proved without the implementer's provider: the task is running on its own copy; a failed first turn shows as turn_failed and is not counted as success"
     summary: >-
       Hold the default's deploy by pausing the app-dev agent, start a todo task and see it wait, release the agent,
-      and see the start resume on its own after the deploy succeeds.
+      and wait on the task itself until its start resumed into its own copy.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -69,6 +70,7 @@ cases:
                   - {path: data.kind, equals: tasks.provision}
                 operation:
                   - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${task_id}"}
                   - {path: result.waiting.code, equals: instance.default_seed_in_flight}
           - api:
               method: POST
@@ -104,19 +106,30 @@ cases:
                 status: 200
                 operation:
                   - {path: status, equals: succeeded}
-          # Core told the tasks extension; the newest tasks.provision is the resumed start.
+          # The task's own record, not the newest Operation: its resume has cloned the reserved copy.
           - api:
               method: GET
-              path: operations
-              query: {kind: tasks.provision, limit: 1}
-              follow_path: data.0.id
-              operation_seconds: 900
+              path: "tasks/${task_id}"
+              until_seconds: 900
+              save: {data.instance_id: task_instance}
               expect:
                 status: 200
-                operation:
-                  - {path: kind, equals: tasks.provision}
-                  - {path: status, not_null: true}
+                request: none
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
         expect:
+          - api:
+              method: GET
+              path: "instances/${task_instance}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${task_id}-"}
+                  - {path: data.status, equals: active}
+          # Provisioning only. The implementer's first turn needs a provider the clone may not have; a failed turn
+          # shows as turn_failed and is not counted as a successful implementation.
           - api:
               method: GET
               path: "tasks/${task_id}"
@@ -124,8 +137,9 @@ cases:
                 status: 200
                 request: none
                 json:
-                  - {path: data.instance_id, not_null: true}
-                  - {path: data.start_waiting, is_null: true}
+                  # `running` is recorded with the copy, before the implementer's turn: a turn that fails cannot pass
+                  # as a failed start, and a failed start never reaches it.
+                  - {path: data.status, in: [running, reviewing, waiting_for_review]}
           - api:
               method: GET
               path: "tasks/${untouched_id}"
@@ -136,6 +150,120 @@ cases:
                   - {path: data.status, equals: todo}
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting, is_null: true}
+          # Both tasks end, so the Project can go at cleanup.
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: POST
+              path: "tasks/${untouched_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+
+  - id: start-waits-through-a-failed-refresh-and-resumes-on-recovery
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1500
+    covers:
+      - "after a failed deploy of the default, a requested start waits (refresh_failed) and is never copied from the previous seed"
+      - "the failed refresh keeps the start waiting through the signals of later changes"
+      - "the deploy that recovers the seed resumes the task-bound start into its own copy"
+    summary: >-
+      Fail the default's deploy with a commit not on its branch, start a todo task and see it wait, then deploy the
+      branch head and wait on the task until its start resumed.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${proj.id}"
+            title: Proof start after a failed refresh
+            status: todo
+            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
+            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
+          save: {data.id: task_id}
+          expect: {status: 201, request: none}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              body: {commit: ffffffffffffffffffffffffffffffffffffffff}
+              operation_seconds: 600
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${task_id}"}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
+                  - {path: data.needs_attention, equals: false}
+      - act:
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              operation_seconds: 600
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              until_seconds: 900
+              save: {data.instance_id: task_instance}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${task_instance}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${task_id}-"}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  # `running` is recorded with the copy, before the implementer's turn: a turn that fails cannot pass
+                  # as a failed start, and a failed start never reaches it.
+                  - {path: data.status, in: [running, reviewing, waiting_for_review]}
           - api:
               method: POST
               path: "tasks/${task_id}/cancel"
