@@ -166,8 +166,42 @@ cases:
           path: nodes/app-prod
           save: {data.wireguard_ip: prod_ip}
           expect: {status: 200}
-      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: "."}
+      # The inner fleet uses eth0 for its private addresses. Admit only the Gateway's exporter probes.
+      - api:
+          method: GET
+          path: nodes/gateway
+          save: {data.wireguard_ip: gateway_ip}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/firewall-rules
+          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/firewall-rules
+          body: {action: allow, protocol: tcp, port: "19103", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-app, root: public}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: "proof-metrics.${gateway.domain_suffix}", instance_id: "${inst.id}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
       - node_sh:
           on: app-dev
           cmd: "printf '%s' '${inst.id}'"
