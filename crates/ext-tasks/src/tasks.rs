@@ -17,6 +17,7 @@ use crate::brief::{self, SubtaskBrief};
 use crate::deliverable::{Deliverable, Errors};
 use crate::model::{SubtaskStatus, TaskStatus};
 use crate::publish::{self, Mode};
+use crate::runner::{self, Runner};
 use crate::store::{self, Filter, New, Row};
 use crate::trim_text;
 
@@ -155,6 +156,7 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "status": r.status,
         "issue": r.issue,
         "pr_mode": publish::mode(r).await?,
+        "runner": runner::view(runner::effective(r).await?.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
@@ -442,6 +444,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             "status",
             "issue",
             "pr_mode",
+            "runner",
             "deliverables",
             "subtasks",
         ],
@@ -481,9 +484,14 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
         }
     };
     let pr_mode = optional_mode(&mut e, map.get("pr_mode")).and_then(ModeChange::mode);
+    // A runner refusal keeps its own `validation.failed` code, so it does not join the field errors.
+    let runner = runner::field(map)?.and_then(runner::Change::runner);
     let own = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let subtasks = parse_subtasks(&mut e, map.get("subtasks"));
     e.finish()?;
+    if let Some(runner) = &runner {
+        runner::check_set("runner", runner).await?;
+    }
     let (Some(project_id), Some(title), Some(brief), Some(status), Some(issue)) =
         (project_id, title, brief, status, issue)
     else {
@@ -497,6 +505,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             status,
             issue,
             pr_mode,
+            runner,
             deliverables: own,
             subtasks: subtasks.unwrap_or_default(),
         })
@@ -513,6 +522,7 @@ struct NewTaskGroup {
     status: TaskStatus,
     issue: Option<i64>,
     pr_mode: Option<Mode>,
+    runner: Option<Runner>,
     deliverables: Option<Vec<Deliverable>>,
     subtasks: Vec<NewSubtask>,
 }
@@ -538,6 +548,7 @@ pub(crate) async fn create_ready(
         status: TaskStatus::Todo,
         issue: None,
         pr_mode: None,
+        runner: None,
         deliverables: Some(vec![Deliverable::Review {
             id: "review".into(),
             description: draft.review.into(),
@@ -556,6 +567,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         status,
         issue,
         pr_mode,
+        runner,
         deliverables,
         subtasks,
     } = group;
@@ -594,6 +606,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
             deliverables: deliverables.as_deref(),
             issue,
             pr_mode,
+            runner: runner.as_ref(),
             ready_at: (status == TaskStatus::Todo).then_some(now),
         },
         now,
@@ -610,6 +623,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
                 deliverables: Some(&s.deliverables),
                 issue: None,
                 pr_mode: None,
+                runner: None,
                 ready_at: None,
             },
             now,
@@ -752,6 +766,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
                 deliverables: Some(&deliverables),
                 issue: None,
                     pr_mode: None,
+                    runner: None,
                 ready_at: None,
             },
             now,
@@ -786,6 +801,7 @@ struct Changes {
     status: Option<String>,
     position: Option<i64>,
     pr_mode: Option<ModeChange>,
+    runner: Option<runner::Change>,
     deliverables: Option<Vec<Deliverable>>,
 }
 
@@ -803,7 +819,14 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
     let known: &[&str] = if subtask {
         &["title", "brief", "position", "deliverables"]
     } else {
-        &["title", "brief", "status", "deliverables", "pr_mode"]
+        &[
+            "title",
+            "brief",
+            "status",
+            "deliverables",
+            "pr_mode",
+            "runner",
+        ]
     };
     for key in map.keys() {
         if !known.contains(&key.as_str()) {
@@ -850,12 +873,14 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
     let pr_mode = optional_mode(&mut e, map.get("pr_mode"));
     let deliverables = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     e.finish()?;
+    let runner = if subtask { None } else { runner::field(map)? };
     Ok(Changes {
         title,
         brief,
         status,
         position,
         pr_mode,
+        runner,
         deliverables,
     })
 }
@@ -914,6 +939,19 @@ async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
             ));
         }
         task.pr_mode = mode.mode().map(|mode| mode.as_str().to_owned());
+    }
+    if let Some(change) = c.runner {
+        if !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
+            return Err(Refusal::conflict(
+                "tasks.runner_locked",
+                "The task's runner changes only in backlog or todo.",
+            ));
+        }
+        let runner = change.runner();
+        if let Some(runner) = &runner {
+            runner::check_set("runner", runner).await?;
+        }
+        task.runner = runner;
     }
     task.title = c.title.unwrap_or(task.title);
     task.brief = c.brief.unwrap_or(task.brief);

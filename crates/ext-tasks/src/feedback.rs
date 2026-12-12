@@ -75,6 +75,7 @@ pub(crate) async fn append(group: &Row, feedback: &GitHubFeedback) -> HostResult
             deliverables: Some(&deliverables),
             issue: None,
             pr_mode: None,
+            runner: None,
             ready_at: None,
         },
         Utc::now(),

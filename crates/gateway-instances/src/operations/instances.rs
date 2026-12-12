@@ -464,6 +464,9 @@ async fn create_phases(
     let started = Instant::now();
     let (i, p) = load(id).await?;
     require_online(state, &i.node).await?;
+    if let Some(template) = idb::vm_template(id).await.map_err(db_err)? {
+        return create_vm(state, &i, template, files, started).await;
+    }
     let container_step = match load_step(STEP_CREATE_CONTAINER).await? {
         Some(saved) => saved,
         None => {
@@ -651,6 +654,73 @@ async fn create_phases(
         crate::objects::delete(state, crate::objects::Place::SeedArchives, name).await;
     }
     Ok(out)
+}
+
+/// A macOS Instance: one whole-action `instance.create` order that carries the typed `vm_template` and no `source`.
+/// The VM runs Conn Server only, so the create has no Route, Schedule, database or seed phase. Its one phase is
+/// checkpointed, so a Gateway restart records the answer of an order that already ran instead of sending it again.
+async fn create_vm(
+    state: &AppState,
+    i: &Instance,
+    template: String,
+    files: Option<&[orbit_proto::instance::AgentHomeFile]>,
+    started: Instant,
+) -> JobResult {
+    let made = match load_step(STEP_CREATE_CONTAINER).await? {
+        Some(saved) => saved,
+        None => {
+            let params = json!({
+                "instance_id": i.id,
+                "instance_name": i.name,
+                "branch": i.branch,
+                "vm_template": orbit_proto::instance::VmTemplate { name: template },
+                "agent_home_files": files,
+                "conn": conn_params(i, &project_by_id(i.project_id).await?).await?,
+            });
+            let made = send_action(state, &i.node, action::INSTANCE_CREATE, params).await?;
+            let field = |k: &str| {
+                made[k]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(format!("create: the answer has no {k}"))
+            };
+            let (container, address) = (field("container")?, field("address")?);
+            let branch = made["branch"]
+                .as_str()
+                .or(i.branch.as_deref())
+                .unwrap_or_default();
+            let commit = made["commit"].as_str().unwrap_or_default();
+            idb::set_container(i.id, &container, &address, branch, commit, Utc::now())
+                .await
+                .map_err(db_err)?;
+            let environment = made["conn"]["environment_id"]
+                .as_str()
+                .ok_or("create: the answer has no Conn environment id")?;
+            crate::db::conn::set_environment_id(i.id, environment, Utc::now())
+                .await
+                .map_err(db_err)?;
+            let saved = json!({
+                "container": container,
+                "address": address,
+                "branch": branch,
+                "commit": commit,
+                "conn_environment_id": environment,
+                "phases": made["phases"],
+            });
+            record_step(STEP_CREATE_CONTAINER, &saved).await?;
+            saved
+        }
+    };
+    Ok(json!({
+        "instance_id": i.id,
+        "container": made["container"],
+        "address": made["address"],
+        "branch": made["branch"],
+        "commit": made["commit"],
+        "conn": {"environment_id": made["conn_environment_id"], "url": conn_url(i.id).await?},
+        "phases": made["phases"],
+        "seconds": secs(started),
+    }))
 }
 
 /// The databases `instance.create` attaches, read and checked before its order.

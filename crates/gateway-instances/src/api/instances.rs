@@ -212,6 +212,8 @@ struct Create {
     bun_version: Option<String>,
     /// `stage: "default"`: a nested default staged beside the Project's default, which a promotion makes the default.
     stage_default: bool,
+    /// A macOS runner: the Instance is a `VMPal` clone of the typed template on that node, not a copy of the default.
+    runner: Option<orbit_extension::MacRunner>,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -406,6 +408,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         php_version,
         bun_version,
         stage_default,
+        runner: None,
     })
 }
 
@@ -510,6 +513,42 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
         return Err(ApiError::conflict(
             "instance.placement_conflict",
             "Instance placement is immutable.",
+        ));
+    }
+    Ok(())
+}
+
+/// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it (`422 validation.failed`),
+/// and its node is a macOS node that is online (`409 instance.host_unavailable`). A macOS node needs no `app-dev` role.
+fn check_runner(
+    state: &AppState,
+    c: &Create,
+    runner: &orbit_extension::MacRunner,
+    node: &db::Node,
+) -> ApiResult<()> {
+    if !orbit_extension::MacRunner::valid_template(&runner.vm_template.name) {
+        return Err(ApiError::validation(
+            "vm_template",
+            "must be 1 to 64 ASCII letters, digits, `.`, `_` or `-`, not start with `-`, and be neither `.` nor `..`",
+        ));
+    }
+    for (field, given) in [
+        ("stage", c.stage_default),
+        ("seed_archive", c.seed_archive.is_some()),
+        ("databases", !c.databases.is_empty()),
+        ("domain", c.domain.is_some()),
+    ] {
+        if given {
+            return Err(ApiError::validation(
+                field,
+                "a macOS Instance clones a VM template and takes no stage, seed archive, databases or domain",
+            ));
+        }
+    }
+    if node.platform != "macos" || !state.presence.is_online(&node.name) {
+        return Err(ApiError::conflict(
+            "instance.host_unavailable",
+            format!("node {} is not an online macOS node", node.name),
         ));
     }
     Ok(())
@@ -775,6 +814,24 @@ pub async fn clone_restricted(
             "a restricted clone needs its own Instance name",
         ));
     }
+    // A macOS runner clones its typed VMPal template on its own node; no default, seed or Linux role is involved.
+    if let Some(runner) = clone.runner {
+        let request = Create {
+            project: project.slug,
+            node: runner.node.clone(),
+            name: clone.name,
+            branch: None,
+            root: None,
+            domain: None,
+            seed_archive: None,
+            databases: Vec::new(),
+            php_version: None,
+            bun_version: None,
+            stage_default: false,
+            runner: Some(runner),
+        };
+        return create_instance(state, request, Some(clone.files)).await;
+    }
     let seed = idb::by_name(project.id, DEFAULT).await?.ok_or_else(|| {
         ApiError::conflict(
             "instance.default_missing",
@@ -794,6 +851,7 @@ pub async fn clone_restricted(
         php_version: seed.php_version,
         bun_version: seed.bun_version,
         stage_default: false,
+        runner: None,
     };
     create_instance(state, request, Some(clone.files)).await
 }
@@ -828,7 +886,9 @@ async fn create_instance(
         let node = db::get_node(&c.node)
             .await?
             .ok_or_else(|| ApiError::validation("node", format!("node {} not found", c.node)))?;
-        if !node
+        if let Some(runner) = &c.runner {
+            check_runner(state, &c, runner, &node)?;
+        } else if !node
             .roles
             .iter()
             .any(|r| r.role == "app-dev" && r.status == "active")
@@ -883,6 +943,9 @@ async fn create_instance(
                 ));
             }
             true
+        } else if c.runner.is_some() {
+            // A macOS Instance clones a template, never a default, so no nested fleet is involved.
+            false
         } else {
             match idb::by_name(p.id, DEFAULT).await? {
                 Some(d) if name != DEFAULT => db::nested_fleets::instance(d.id).await?.is_some(),
@@ -919,6 +982,14 @@ async fn create_instance(
                     "An Instance's guest credential restrictions are immutable.",
                 ));
             }
+            // A retry clones the template its Instance was made from.
+            let template = c.runner.as_ref().map(|r| r.vm_template.name.as_str());
+            if idb::vm_template(existing.id).await?.as_deref() != template {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "An Instance's VM template is immutable.",
+                ));
+            }
             let mut input = json!({
                 "instance_id": existing.id,
                 "project": c.project,
@@ -930,6 +1001,9 @@ async fn create_instance(
             }
             if let Some(files) = &files {
                 input["agent_home_files"] = json!(files);
+            }
+            if let Some(runner) = &c.runner {
+                input["vm_template"] = json!(runner.vm_template);
             }
             match existing.status.as_str() {
                 status::CREATING => {
@@ -944,7 +1018,9 @@ async fn create_instance(
                     }
                     let source = retry_source(&existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
-                    check_development_processes(p.id).await?;
+                    if c.runner.is_none() {
+                        check_development_processes(p.id).await?;
+                    }
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
                     if let Some(domain) = &c.domain {
@@ -990,7 +1066,9 @@ async fn create_instance(
                     }
                     let source = retry_source(&existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
-                    check_development_processes(p.id).await?;
+                    if c.runner.is_none() {
+                        check_development_processes(p.id).await?;
+                    }
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
                     let now = Utc::now();
@@ -1009,8 +1087,14 @@ async fn create_instance(
                 }
             }
         }
-        let default = source_default(&p, &node.name, &name, c.stage_default).await?;
-        check_development_processes(p.id).await?;
+        // A macOS Instance clones its template, so there is no default to copy and no systemd Process to check.
+        let default = if c.runner.is_some() {
+            None
+        } else {
+            let default = source_default(&p, &node.name, &name, c.stage_default).await?;
+            check_development_processes(p.id).await?;
+            default
+        };
         check_create_databases_reachable(&node.name, &c.databases).await?;
         let new = NewInstance {
             project_id: p.id,
@@ -1052,6 +1136,9 @@ async fn create_instance(
         if files.is_some() {
             idb::restrict_guest(instance.id).await?;
         }
+        if let Some(runner) = &c.runner {
+            idb::set_vm_template(instance.id, &runner.vm_template.name).await?;
+        }
         // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the T3 port.
         let address = super::private_address(&node)?;
         if cdb::reserve(
@@ -1086,6 +1173,9 @@ async fn create_instance(
         }
         if let Some(files) = &files {
             input["agent_home_files"] = json!(files);
+        }
+        if let Some(runner) = &c.runner {
+            input["vm_template"] = json!(runner.vm_template);
         }
         hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
@@ -1330,3 +1420,6 @@ pub mod tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod macos_runner_tests;

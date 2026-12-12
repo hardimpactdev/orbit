@@ -145,3 +145,101 @@ cases:
                 status: 404
                 code: not_found
                 request: none
+
+  - id: macos-runner-target-is-validated-when-configured
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "PATCH /projects/{project} task_runner refuses an unknown node with 422 validation.failed"
+      - "PATCH /projects/{project} task_runner refuses a Linux node (no macOS platform) with 422 validation.failed and details.node"
+      - "PATCH /projects/{project} task_runner refuses a vm_template that is empty, longer than 64 characters, a path, or . and .. with 422 validation.failed"
+      - "POST /tasks and PATCH /tasks/{task} refuse an invalid runner with 422 validation.failed; a task without a runner shows runner null"
+      - "a refused runner changes nothing: project:show keeps task_runner null, the task keeps runner null and no Instance, and PATCH /tasks/{task} runner null is accepted"
+    summary: >-
+      A fleet with Linux nodes only cannot host a macOS runner, so every runner target is refused at configuration time
+      (422) and the Project and its tasks keep their Linux behavior.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-runner-proj}
+      - task_fixture: {as: plain, project_id: "${proj.id}", title: Proof runner-less task}
+    stages:
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: proof-no-such-mac, vm_template: mac-base}}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: app-dev, vm_template: mac-base}}
+              expect:
+                status: 422
+                code: validation.failed
+                request: none
+                json:
+                  - {path: error.details.node, equals: app-dev}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: app-dev, vm_template: ".."}}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: app-dev, vm_template: a/b}}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: app-dev, vm_template: ""}}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {node: app-dev, vm_template: mac-base, command: "rm -rf /"}}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof rejected runner
+                brief: A task whose runner names a Linux node is refused.
+                runner: {node: app-dev, vm_template: mac-base}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${plain.id}"
+              body: {runner: {node: proof-no-such-mac, vm_template: mac-base}}
+              expect: {status: 422, code: validation.failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_runner, is_null: true}
+          - api:
+              method: GET
+              path: "tasks/${plain.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.runner, is_null: true}
+                  - {path: data.instance_id, is_null: true}
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${plain.id}"
+              body: {runner: null}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.runner, is_null: true}
+        expect: []

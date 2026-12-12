@@ -1,0 +1,349 @@
+//! A macOS runner target for tasks: its configuration (`task_runner` on a Project, `runner` on a task), its admission at
+//! `task:start`, the typed `vm_template` order `tasks.provision` sends, and the clean failure of a refused start.
+
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use orbit_proto::action;
+use serde_json::{Value, json};
+
+use super::{T, code, command, create, lifecycle_done, provisions, ready, reserved, show, update};
+use crate::api::tests::{TestState, call};
+use crate::bus::{Bus, fake::Agent};
+use crate::db::{self, conn as cdb};
+
+const MAC: &str = "nick";
+
+fn answering(state: &mut crate::AppState) {
+    let agent = Agent::new(|kind, params| match kind {
+        action::INSTANCE_CREATE => Ok(json!({
+            "container": format!("vm-{}", params["instance_id"]),
+            "address": "192.168.64.5",
+            "conn": {"environment_id": format!("env-{}", params["instance_id"])},
+        })),
+        _ => Ok(json!({})),
+    });
+    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+}
+
+fn mac_app() -> Application {
+    crate::app::testing_with(answering)
+}
+
+/// A Gateway whose macOS node has one free Conn port.
+fn one_port_app() -> Application {
+    crate::app::testing_with(|state| {
+        answering(state);
+        state.conn_ports = (3800, 3800);
+    })
+}
+
+/// A node with no role, of `platform`, reachable at a private address, online when `online`.
+async fn node(s: &TestState, name: &str, platform: &str, online: bool) {
+    db::insert_node(name, "10.44.0.20", &[], Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_platform(name, platform)
+        .await
+        .unwrap();
+    db::record_seal_key(name, &s.bus.agent().unwrap().seal_key(name))
+        .await
+        .unwrap();
+    if online {
+        crate::presence::test_seen(name, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+}
+
+async fn set_project_runner(s: &TestState, runner: Value) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::PATCH,
+        "/api/v1/projects/shop",
+        Some(json!({"task_runner": runner})),
+    )
+    .await
+}
+
+fn runner(node: &str, template: &str) -> Value {
+    json!({"node": node, "vm_template": template})
+}
+
+async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
+    let mut body = json!({
+        "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
+        "deliverables": command(),
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let (status, body) = create(s, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["data"].clone()
+}
+
+async fn start(s: &TestState, task: &Value) -> (StatusCode, Value) {
+    call(s, Method::POST, &format!("{T}/{}/start", task["id"]), None).await
+}
+
+async fn count(sql: &'static str) -> i64 {
+    db::sql(sql)
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Waits until the macOS node received `n` `instance.create` orders.
+async fn created(s: &TestState, n: usize) {
+    for _ in 0..500 {
+        if creates(s).len() >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!(
+        "the macOS node got {} of {n} instance.create orders",
+        creates(s).len()
+    );
+}
+
+/// The `instance.create` orders the macOS node received.
+fn creates(s: &TestState) -> Vec<crate::bus::fake::Run> {
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == action::INSTANCE_CREATE)
+        .collect()
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_configuration_is_checked_when_it_is_set(app: Application) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    node(&s, "dev", "linux", true).await;
+
+    // A Project without a runner shows none, and so does an existing task.
+    let (_, shown) = call(&s, Method::GET, "/api/v1/projects/shop", None).await;
+    assert_eq!(shown["data"]["task_runner"], Value::Null);
+    let before = todo(&s, project, json!({})).await;
+    assert_eq!(before["runner"], Value::Null);
+
+    for (bad, expected, node_detail) in [
+        (
+            runner("ghost", "mac-base"),
+            "validation.failed",
+            Some("ghost"),
+        ),
+        (runner("dev", "mac-base"), "validation.failed", Some("dev")),
+        (runner(MAC, ".."), "validation.failed", None),
+        (runner(MAC, "."), "validation.failed", None),
+        (runner(MAC, "a/b"), "validation.failed", None),
+        (runner(MAC, "-foo"), "validation.failed", None),
+        (runner(MAC, "--help"), "validation.failed", None),
+        (runner(MAC, ""), "validation.failed", None),
+        (runner(MAC, &"a".repeat(65)), "validation.failed", None),
+        (json!({"node": MAC}), "validation.failed", None),
+        (json!("nick"), "validation.failed", None),
+        (
+            json!({"node": MAC, "vm_template": "mac-base", "command": "rm -rf /"}),
+            "validation.failed",
+            None,
+        ),
+    ] {
+        let (status, body) = set_project_runner(&s, bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert_eq!(code(&body), expected, "{bad}");
+        assert_eq!(
+            body["error"]["details"]["node"].as_str(),
+            node_detail,
+            "{bad}: {body}"
+        );
+        let (status, body) = create(
+            &s,
+            json!({"project_id": project, "title": "Fix", "brief": "x", "runner": bad}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert_eq!(code(&body), expected, "{bad}");
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+
+    // A valid runner is stored, shown, inherited by tasks and replaced by a task's own.
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["task_runner"], runner(MAC, "mac-base"));
+    assert_eq!(
+        show(&s, &before["id"]).await["runner"],
+        runner(MAC, "mac-base")
+    );
+    let own = todo(&s, project, json!({"runner": runner(MAC, "mac-other")})).await;
+    assert_eq!(own["runner"], runner(MAC, "mac-other"));
+    let (status, body) = update(&s, &own["id"], json!({"runner": runner("dev", "mac-base")})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = update(&s, &own["id"], json!({"runner": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["runner"], runner(MAC, "mac-base"));
+
+    // null clears the Project's runner: its tasks run on Linux Instances again.
+    let (status, body) = set_project_runner(&s, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["task_runner"], Value::Null);
+    assert_eq!(show(&s, &before["id"]).await["runner"], Value::Null);
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: Application) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = todo(&s, project, json!({})).await;
+
+    // The node went offline after it was configured.
+    s.presence.forget(MAC);
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(code(&body), "node.unavailable");
+
+    // It came back as a Linux node, then it was removed from the Gateway.
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    db::node_settings::set_platform(MAC, "linux").await.unwrap();
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+    assert_eq!(body["error"]["details"]["node"], MAC);
+    db::sql("UPDATE task_project_runners SET node = 'ghost'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+
+    // Each refusal came before the reservation: nothing was reserved, started or sent.
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert_eq!(provisions().await, 0);
+    assert!(creates(&s).is_empty());
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["start_waiting"], Value::Null);
+}
+
+#[laravel::test(app = one_port_app)]
+async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservation(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The node's one Conn port is another Instance's, so core refuses the copy after the start was admitted.
+    let other = orbit_gateway_test_support::instance_on(MAC, "blog", "laravel-app", "active").await;
+    cdb::reserve(other, MAC, "10.44.0.20", s.conn_ports, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = todo(&s, project, json!({})).await;
+
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Failed,
+        "{done:?}"
+    );
+    let record = db::get_operation(done.id).await.unwrap().unwrap();
+    assert_eq!(record.error_code.as_deref(), Some("conn.port_unavailable"));
+
+    // No retry, no wait and no orphan: the reservation, the request and any Instance are gone.
+    assert_eq!(provisions().await, 1);
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert!(creates(&s).is_empty());
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["instance_id"], Value::Null);
+    assert_eq!(shown["start_waiting"], Value::Null);
+    assert_eq!(shown["needs_attention"], false);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM instances WHERE name LIKE 'task-%'").await,
+        0
+    );
+    // The task can be reconfigured, and a start after the port frees goes through on a new reservation.
+    let (status, body) = update(&s, &task["id"], json!({"status": "backlog"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    update(&s, &task["id"], json!({"status": "todo"})).await;
+    db::sql("DELETE FROM conn_environments WHERE instance_id = ?1")
+        .unwrap()
+        .bind(other)
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(app: Application) {
+    let (s, project) = ready(&app).await;
+    // The macOS node has no role, and the Project has no Linux default, node or seed.
+    node(&s, MAC, "macos", true).await;
+    assert_eq!(count("SELECT COUNT(*) FROM instances").await, 0);
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let inherits = todo(&s, project, json!({})).await;
+    let own = todo(&s, project, json!({"runner": runner(MAC, "mac-other")})).await;
+
+    for task in [&inherits, &own] {
+        let (status, body) = start(&s, task).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    // What follows the copy (the model guard, the implementer's turn) is not this test's concern; the copy is.
+    created(&s, 2).await;
+
+    let orders = creates(&s);
+    assert_eq!(orders.len(), 2, "{orders:?}");
+    // Each task's order names the template its own runner or its Project's selects, and its reserved name.
+    for (task, template) in [(&inherits, "mac-base"), (&own, "mac-other")] {
+        let name = reserved(&task["id"]).await.unwrap();
+        assert!(name.starts_with("task-"), "{name}");
+        let order = orders
+            .iter()
+            .find(|order| order.params["instance_name"] == name.as_str())
+            .unwrap_or_else(|| panic!("no order for {name}: {orders:?}"));
+        assert_eq!(order.node, MAC);
+        assert_eq!(order.params["vm_template"], json!({"name": template}));
+        assert!(order.params.get("source").is_none(), "{}", order.params);
+        assert!(
+            order.params["agent_home_files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty()),
+            "the receipt files still reach the guest"
+        );
+        let instance = db::instances::by_name(project, &name)
+            .await
+            .unwrap()
+            .expect("the reserved name is an Instance of the Project");
+        assert_eq!(instance.node, MAC);
+        assert_eq!(instance.source_instance_id, None);
+        assert!(db::instances::restricted_guest(instance.id).await.unwrap());
+        assert_eq!(
+            db::instances::vm_template(instance.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(template)
+        );
+    }
+}

@@ -228,6 +228,36 @@ pub struct RestrictedClone {
     pub name: String,
     /// Files to install in the agent user's home before workspace setup.
     pub files: Vec<AgentHomeFile>,
+    /// The macOS node and `VMPal` template that run the Instance instead of a clone of the Project's default.
+    /// `None` clones the default onto its own node.
+    pub runner: Option<MacRunner>,
+}
+
+/// A macOS node and the typed `VMPal` template its Instance clones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacRunner {
+    /// The macOS node that hosts the VM.
+    pub node: String,
+    /// The `VMPal` template on that node; the order carries it as the typed `vm_template` param.
+    pub vm_template: orbit_proto::instance::VmTemplate,
+}
+
+impl MacRunner {
+    /// The most characters a template name holds.
+    pub const TEMPLATE_MAX: usize = 64;
+
+    /// The one rule for a `VMPal` template name: 1 to 64 ASCII letters, digits, `.`, `_` or `-`, not starting with `-`,
+    /// and neither `.` nor `..`, so a name is never a path and the `VMPal` CLI never reads it as a flag.
+    #[must_use]
+    pub fn valid_template(name: &str) -> bool {
+        (1..=Self::TEMPLATE_MAX).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !name.starts_with('-')
+            && name != "."
+            && name != ".."
+    }
 }
 
 /// A node-owned Process, with its lifecycle facts.
