@@ -1273,6 +1273,8 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
         agent_tool("mac").await.desired_version.as_deref(),
         Some("v2")
     );
+    // The accepted update holds node `mac` until it settles; wait so the next refusals do not see `node.busy`.
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
 
     let (status, answer) = post(
         &state,
