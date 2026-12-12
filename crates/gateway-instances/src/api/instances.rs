@@ -499,18 +499,41 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             ),
         )
     })?;
+    let in_flight = |reason: &str, message: &str, more: Value| {
+        let mut details =
+            json!({"reason": reason, "instance_id": d.id, "seed_commit": d.seed_commit});
+        if let (Value::Object(details), Value::Object(more)) = (&mut details, more) {
+            details.extend(more);
+        }
+        ApiError::conflict("instance.default_seed_in_flight", message).with_details(details)
+    };
     if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
+        return Err(in_flight(
+            "seeding",
             "the default Instance has no seed yet; wait for its create to finish",
+            Value::Null,
         ));
     }
     // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
     if crate::operations::instances::busy(d.id, &[ops::DEPLOY]).await {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
-            "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+        return Err(in_flight(
+            "refreshing",
+            "The Project's default is retaking its seed in a deployment, or one waits to start; create the clone when that deployment ends.",
+            Value::Null,
         ));
+    }
+    if let Some((reason, more)) =
+        crate::operations::auto_deploy::seed_wait(&d, &db::deployments::for_instance(d.id).await?)
+    {
+        let message = if reason == "refresh_failed" {
+            format!(
+                "The default's newest seed refresh (deployment {}) failed; the previous seed is kept. Fix the cause and deploy the default again (POST /api/v1/instances/{}/deploy); copies start once a deploy succeeds.",
+                more["deployment_id"], d.id
+            )
+        } else {
+            "The default's automatic deployment is bringing its seed up to the branch; create the clone once it has caught up.".to_owned()
+        };
+        return Err(in_flight(reason, &message, more));
     }
     if d.node != node {
         return Err(ApiError::conflict(
@@ -519,6 +542,13 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
         ));
     }
     Ok(Some(d))
+}
+
+/// A copy's `instance.create` holds its default's seed while it runs, so no deploy swaps the seed under it.
+fn hold_seed(input: &mut Value, default: Option<&Instance>) {
+    if let Some(d) = default {
+        input["seed_instance_id"] = json!(d.id);
+    }
 }
 
 async fn check_development_processes(project_id: i64) -> ApiResult<()> {
@@ -760,7 +790,8 @@ async fn create_instance(
                     {
                         return Ok(CreateOutcome::Replay(existing.id, op));
                     }
-                    ready_default(&p, &node.name, &name).await?;
+                    let default = ready_default(&p, &node.name, &name).await?;
+                    hold_seed(&mut input, default.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -802,7 +833,8 @@ async fn create_instance(
                             format!("instance {} is busy", existing.id),
                         ));
                     }
-                    ready_default(&p, &node.name, &name).await?;
+                    let default = ready_default(&p, &node.name, &name).await?;
+                    hold_seed(&mut input, default.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -897,6 +929,7 @@ async fn create_instance(
         if let Some(files) = &files {
             input["agent_home_files"] = json!(files);
         }
+        hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
         Ok(CreateOutcome::Start(instance.id, op))
     })
@@ -1103,14 +1136,22 @@ async fn deploy(
             ));
         }
         let manual = crate::db::deployments::origin::MANUAL;
-        let op = ops::record_deploy(&i, commit.as_deref(), manual).await?;
+        // Copies are cloning the default's seed: the deploy queues and holds the default, so no later copy starts,
+        // and the default's automatic deployment worker starts it when the last copy ends.
+        let op = if i.is_default() && ops::seed_held(&state, i.id) {
+            ops::record_seed_waiting_deploy(&i, commit.as_deref(), manual).await?
+        } else {
+            ops::record_deploy(&i, commit.as_deref(), manual).await?
+        };
         Ok((i.id, op))
     })
     .await?;
-    let manual = crate::db::deployments::origin::MANUAL;
-    operations::run(&state, op.clone(), move |s| {
-        ops::deploy(s, id, commit, manual.to_owned())
-    });
+    if !ops::waits_for_seed(&op) {
+        let manual = crate::db::deployments::origin::MANUAL;
+        operations::run(&state, op.clone(), move |s| {
+            ops::deploy(s, id, commit, manual.to_owned())
+        });
+    }
     Ok(accepted(op))
 }
 
