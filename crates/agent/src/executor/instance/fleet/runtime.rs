@@ -1,22 +1,35 @@
-//! The `runtime` step of the fleet phase: where the inner Gateway's runtime for the Instance's commit comes from.
+//! The `runtime` step of the fleet phase: where the inner Gateway's runtime for the Instance's commit comes from, and
+//! what proves it.
+//!
+//! **Identity** ([`Identity`]): what the Gateway's guest actually holds and runs: the runtime id `current` names, the
+//! SHA-256 of its `orbit-gateway` and `nats-server`, of the executables their units run, and of the Gateway's agent.
+//! A runtime counts only when both units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
+//! (`current` or `VERSION` moved, the units still on the old binaries, or the agent folder not moved yet) never does.
 //!
 //! In order, the first that holds:
 //!
-//! 1. **Version:** the runtime's `VERSION` names the commit. It stays.
-//! 2. **Record:** the provenance record ([`super::provenance`], written only after a proof) names the running runtime,
-//!    the Gateway's agent and the commit. It stays: a copy of a seed whose runtime was kept for its commit.
-//! 3. **Unchanged:** for an eligible checkout ([`eligible`]), the record names the running runtime and agent, and CI's
-//!    own release planner (`tools/ci-plan/plan.py <recorded commit>`, the rule main's CI publishes by) finds neither
-//!    binary's release inputs changed since the recorded commit. It stays, with its build identity: a docs-only merge
-//!    neither builds, publishes, restarts nor converges.
-//! 4. **Per binary**, for an eligible checkout: the newest complete `builds-main` pair on the commit's first-parent chain
-//!    whose release inputs the planner finds unchanged, downloaded by the agent and verified twice (by the agent, and in
-//!    the container: the SHA-256, the Gateway's `--version`, the agent tarball's single `orbit-agent`). A binary without
-//!    a usable pair is built locally (`cargo build --locked --release -p <package>`). A pair that is missing, unreadable
-//!    or does not verify is never installed: that binary is built, and the answer says why.
-//! 5. Anything else builds both binaries locally, as before.
+//! 1. **Record:** the provenance record ([`super::provenance`], written only after a proof) names the identity and the
+//!    commit. It stays: a copy of a seed, on any branch, at its seed's commit.
+//! 2. **Version:** `VERSION` names the commit and `current` holds exactly the workspace's `target/release` binaries.
+//! 3. **Repair:** a pending publish of the commit ([`Pending`], written before `orbit-runtime-refresh` runs and dropped
+//!    after the proof) whose binaries are still in `target/release`: the publish runs again, with no build or download.
+//! 4. **Unchanged:** for an eligible checkout ([`eligible`]: a clean work tree at the commit, x86_64), the record names
+//!    the identity, its commit lies on `main`'s first-parent chain, and CI's release planner *as that main commit holds
+//!    it* (`git show <commit>:tools/ci-plan/plan.py`, never the checked-out branch's) finds neither binary's release
+//!    inputs changed since. It stays, with its build identity: a docs-only merge neither builds, publishes, restarts nor
+//!    converges, and neither does a branch that changes no release input.
+//! 5. **Per binary**, for an eligible checkout:
+//!    - the recorded binary, still in `target/release`, when the planner finds its inputs unchanged since the record;
+//!    - else the newest complete `builds-main` pair on the commit's first-parent chain at a `main` commit whose planner
+//!      finds its inputs unchanged, downloaded by the agent and verified twice (by the agent, and in the container: the
+//!      SHA-256, the Gateway's `--version`, the agent tarball's single `orbit-agent`). A pair that is missing,
+//!      unreadable or does not verify is never installed, and the answer says why;
+//!    - else the local build (`cargo build --locked --release -p <package>`).
+//! 6. Anything else builds both binaries locally.
 //!
 //! The binaries go into the workspace's `target/release`, which the fan-out tooling's `orbit-runtime-refresh` publishes.
+//! The fleet phase then reads the identity again: `VERSION` must name the commit, `current` and the Gateway's agent must
+//! hold the binaries that were published, and both units must run them.
 
 use orbit_proto::ActionError;
 use orbit_proto::nested_fleet::budget;
@@ -40,7 +53,7 @@ pub enum Built {
     Published { commit: String, sha256: String },
     /// The local release build of `commit`.
     Build { commit: String },
-    /// Whatever made the runtime whose `VERSION` names `commit`, before any record.
+    /// The workspace's release build that the runtime whose `VERSION` names `commit` holds, before any record.
     Version { commit: String },
 }
 
@@ -51,10 +64,100 @@ pub struct Record {
     pub commit: String,
     /// `readlink /opt/orbit-runtime/current` in the Gateway's guest.
     pub runtime_id: String,
+    /// The SHA-256 of the runtime's `orbit-gateway`.
+    pub gateway_sha256: String,
     /// The SHA-256 of the Gateway's agent.
     pub agent_sha256: String,
     pub gateway: Built,
     pub agent: Built,
+}
+
+impl Record {
+    fn names(&self, id: &Identity) -> bool {
+        self.runtime_id == id.runtime_id
+            && self.gateway_sha256 == id.gateway
+            && self.agent_sha256 == id.agent
+    }
+
+    fn built(&self, binary: Binary) -> (&Built, &str) {
+        match binary {
+            Binary::Gateway => (&self.gateway, &self.gateway_sha256),
+            Binary::Agent => (&self.agent, &self.agent_sha256),
+        }
+    }
+}
+
+/// A publish of `commit` that has not been proved yet: the binaries handed to `orbit-runtime-refresh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub commit: String,
+    pub gateway_sha256: String,
+    pub agent_sha256: String,
+    pub gateway: Built,
+    pub agent: Built,
+}
+
+/// What the Gateway's guest holds and runs. Empty strings where it holds or runs nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Identity {
+    /// The runtime id `current` names.
+    pub runtime_id: String,
+    /// The SHA-256 of `current/bin/orbit-gateway` and `current/bin/nats-server`.
+    pub gateway: String,
+    pub nats: String,
+    /// The SHA-256 of the executable each unit's main process runs.
+    pub running_gateway: String,
+    pub running_nats: String,
+    /// The SHA-256 of the Gateway's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
+    pub agent: String,
+}
+
+/// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it.
+pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
+echo "runtime_id $(readlink "$rt")"
+for f in orbit-gateway nats-server; do echo "current_$f $(sha256sum "$rt/bin/$f" 2>/dev/null | cut -d' ' -f1)"; done
+for u in orbit-gateway nats-server; do
+  pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
+  [ "${pid:-0}" -gt 0 ] && echo "running_$u $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
+done
+echo "agent $(sha256sum /opt/orbit-agent/current/bin/orbit-agent 2>/dev/null | cut -d' ' -f1)"
+true
+"#;
+
+impl Identity {
+    /// Parses [`IDENTITY`]'s output.
+    #[must_use]
+    pub fn parse(out: &str) -> Self {
+        let mut id = Self::default();
+        for line in out.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            let value = value.trim().to_owned();
+            match key {
+                "runtime_id" => id.runtime_id = value,
+                "current_orbit-gateway" => id.gateway = value,
+                "current_nats-server" => id.nats = value,
+                "running_orbit-gateway" => id.running_gateway = value,
+                "running_nats-server" => id.running_nats = value,
+                "agent" => id.agent = value,
+                _ => {}
+            }
+        }
+        id
+    }
+
+    /// Both units run `current`'s binaries, and the Gateway has an agent.
+    #[must_use]
+    pub fn consistent(&self) -> bool {
+        let hex = |d: &str| published::is_hex(d, 64);
+        !self.runtime_id.is_empty()
+            && hex(&self.gateway)
+            && hex(&self.nats)
+            && hex(&self.agent)
+            && self.running_gateway == self.gateway
+            && self.running_nats == self.nats
+    }
 }
 
 /// The step's outcome: how the runtime holds the commit, and each binary's source for the record.
@@ -65,7 +168,9 @@ pub struct Runtime {
     pub kept: Option<&'static str>,
     pub gateway: Built,
     pub agent: Built,
-    /// Why a published pair was not used, binary by binary.
+    /// What a publish handed over: the SHA-256 of `orbit-gateway` and `orbit-agent`, which the identity must then show.
+    pub expected: Option<(String, String)>,
+    /// Why a faster source was not used.
     pub notes: Vec<String>,
 }
 
@@ -78,115 +183,190 @@ impl Runtime {
             "notes": self.notes,
         })
     }
+
+    fn kept(why: &'static str, gateway: Built, agent: Built, notes: Vec<String>) -> Self {
+        Self {
+            published: false,
+            kept: Some(why),
+            gateway,
+            agent,
+            expected: None,
+            notes,
+        }
+    }
 }
 
-/// What the Machine knows about the commit: it is on `main`'s first-parent chain in the node's mirror, and the
+/// What the Machine knows: which commits are trusted (on `main`'s first-parent chain in the node's mirror), and the
 /// repository's published builds when it has them.
 pub struct Origin<'a> {
-    pub main: bool,
+    pub on_main: Box<dyn FnMut(&str) -> bool + 'a>,
     pub releases: Option<&'a mut dyn Releases>,
 }
 
 #[cfg(test)]
 impl Origin<'_> {
-    /// No published builds and no reuse beyond the `VERSION` and the record: a local build.
+    /// No trusted commit and no published builds: the record, the `VERSION` or a local build.
     pub fn local() -> Self {
         Self {
-            main: false,
+            on_main: Box::new(|_| false),
             releases: None,
         }
     }
 }
 
-/// The step; see the module. `live` is the running runtime's id and the Gateway's agent SHA-256, `version` the commit
-/// its `VERSION` names, `record` the provenance record as read.
-#[allow(clippy::too_many_arguments)]
+/// What the step reads before it decides.
+pub(super) struct Found<'a> {
+    pub version: Option<&'a str>,
+    pub identity: &'a Identity,
+    pub record: Option<Record>,
+    pub pending: Option<Pending>,
+}
+
+/// The step; see the module.
 pub(super) fn ensure(
     sh: &mut impl Inside,
     budget: &Budget,
     commit: &str,
-    version: Option<&str>,
-    live: (&str, &str),
-    record: Option<Record>,
-    origin: Origin<'_>,
+    found: Found<'_>,
+    mut origin: Origin<'_>,
     staging: &str,
+    pending_path: &str,
 ) -> Result<Runtime, ActionError> {
-    let record = record.filter(|r| r.runtime_id == live.0 && r.agent_sha256 == live.1);
-    let kept = |why, record: Option<&Record>| {
-        let (gateway, agent) = record.map_or_else(
-            || {
-                let v = Built::Version {
-                    commit: commit.to_owned(),
-                };
-                (v.clone(), v)
-            },
-            |r| (r.gateway.clone(), r.agent.clone()),
-        );
-        Runtime {
-            published: false,
-            kept: Some(why),
-            gateway,
-            agent,
-            notes: Vec::new(),
-        }
-    };
-    if version == Some(commit) {
-        return Ok(kept("version", record.as_ref()));
-    }
-    if let Some(r) = record.as_ref().filter(|r| r.commit == commit) {
-        return Ok(kept("record", Some(r)));
-    }
+    let id = found.identity;
     let mut notes = Vec::new();
-    let eligible = if !origin.main {
-        notes.push(format!(
-            "the commit is not on {BRANCH}'s first-parent chain"
+    let consistent = id.consistent();
+    if !consistent {
+        notes.push(
+            "the Gateway's guest does not run its runtime's binaries, or has no agent: an unfinished publish".into(),
+        );
+    }
+    // A record counts only for the identity it was proved with, and only while that identity runs.
+    let record = found.record.filter(|r| consistent && r.names(id));
+    if let Some(r) = record.as_ref().filter(|r| r.commit == commit) {
+        return Ok(Runtime::kept(
+            "record",
+            r.gateway.clone(),
+            r.agent.clone(),
+            notes,
         ));
-        false
-    } else if let Err(why) = eligible(sh, commit) {
-        notes.push(why);
-        false
-    } else {
-        true
-    };
-    if eligible && let Some(r) = &record {
-        match plan(sh, &r.commit) {
-            Ok(changed) if changed.is_empty() => return Ok(kept("unchanged", Some(r))),
-            Ok(changed) => notes.push(format!("{} changed since {}", changed.join(", "), r.commit)),
-            Err(e) => notes.push(format!("no release plan since {}: {e}", r.commit)),
+    }
+    let target = release_digests(sh);
+    if consistent && found.version == Some(commit) {
+        if target.as_ref() == Some(&(id.gateway.clone(), id.agent.clone())) {
+            let v = Built::Version {
+                commit: commit.to_owned(),
+            };
+            return Ok(Runtime::kept("version", v.clone(), v, notes));
         }
+        notes.push(
+            "VERSION names the commit, but the runtime does not hold the workspace's release build"
+                .into(),
+        );
     }
-    let build = |c: &str| Built::Build {
-        commit: c.to_owned(),
+    // An unfinished publish of this commit whose binaries are still in place: publish them again.
+    if let Some(p) = found.pending.filter(|p| p.commit == commit)
+        && target.as_ref() == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
+    {
+        notes.push("an unfinished publish of the commit runs again".into());
+        return publish(sh, budget, pending_path, p, notes);
+    }
+
+    let eligible = match eligible(sh, commit) {
+        Ok(()) => true,
+        Err(why) => {
+            notes.push(why);
+            false
+        }
     };
-    let mut sources = [build(commit), build(commit)];
-    let mut fetched: Vec<(Binary, String)> = Vec::new();
-    if eligible && origin.releases.is_none() {
-        notes.push(format!("the repository has no {}", published::TAG));
-    }
-    if eligible && let Some(releases) = origin.releases {
-        budget.secs(sh, 0, "runtime")?;
-        let chain = first_parents(sh, commit);
-        for (i, binary) in Binary::ALL.into_iter().enumerate() {
-            match candidate(sh, releases, binary, commit, chain.as_deref()) {
-                Ok(from) => match install_check(sh, releases, binary, &from, staging) {
-                    Ok(f) => {
-                        sources[i] = Built::Published {
-                            commit: from.clone(),
-                            sha256: f.sha256.clone(),
-                        };
-                        fetched.push((binary, from));
-                    }
-                    Err(e) => notes.push(format!("{}: {e}", binary.package())),
-                },
-                Err(e) => notes.push(format!("{}: {e}", binary.package())),
+    // What changed since the record's commit, by the planner of that trusted commit.
+    let mut since_record: Option<(&Record, Vec<String>)> = None;
+    if eligible && let Some(r) = &record {
+        if !(origin.on_main)(&r.commit) {
+            notes.push(format!(
+                "the recorded {} is not on {BRANCH}'s first-parent chain",
+                r.commit
+            ));
+        } else {
+            match plan(sh, &r.commit) {
+                Ok(changed) if changed.is_empty() => {
+                    return Ok(Runtime::kept(
+                        "unchanged",
+                        r.gateway.clone(),
+                        r.agent.clone(),
+                        notes,
+                    ));
+                }
+                Ok(changed) => {
+                    notes.push(format!("{} changed since {}", changed.join(", "), r.commit));
+                    since_record = Some((r, changed));
+                }
+                Err(e) => notes.push(format!("no release plan since {}: {e}", r.commit)),
             }
         }
     }
-    // The local build of whatever has no usable published pair, before the published binaries go in beside it.
+
+    let build = Built::Build {
+        commit: commit.to_owned(),
+    };
+    let mut sources = [build.clone(), build];
+    // Which binaries still need the local build: a reused or published one does not, whatever its recorded source.
+    let mut needs_build = [true, true];
+    let mut fetched: Vec<Binary> = Vec::new();
+    let mut chain = None;
+    if eligible && origin.releases.is_none() {
+        notes.push(format!("the repository has no {}", published::TAG));
+    }
+    for (i, binary) in Binary::ALL.into_iter().enumerate() {
+        if !eligible {
+            break;
+        }
+        // The recorded binary, unchanged since its proof and still in target/release.
+        if let Some((r, changed)) = &since_record
+            && !changed.iter().any(|c| c == binary.package())
+        {
+            let (built, digest) = r.built(binary);
+            let held = target.as_ref().map(|(g, a)| match binary {
+                Binary::Gateway => g,
+                Binary::Agent => a,
+            });
+            if held.map(String::as_str) == Some(digest) {
+                sources[i] = built.clone();
+                needs_build[i] = false;
+                continue;
+            }
+        }
+        let Some(releases) = origin.releases.as_deref_mut() else {
+            continue;
+        };
+        budget.secs(sh, 0, "runtime")?;
+        let chain = chain.get_or_insert_with(|| first_parents(sh, commit));
+        match candidate(
+            sh,
+            releases,
+            &mut origin.on_main,
+            binary,
+            commit,
+            chain.as_deref(),
+        ) {
+            Ok(from) => match install_check(sh, releases, binary, &from, staging) {
+                Ok(f) => {
+                    sources[i] = Built::Published {
+                        commit: from,
+                        sha256: f.sha256,
+                    };
+                    needs_build[i] = false;
+                    fetched.push(binary);
+                }
+                Err(e) => notes.push(format!("{}: {e}", binary.package())),
+            },
+            Err(e) => notes.push(format!("{}: {e}", binary.package())),
+        }
+    }
+    // The local build of whatever has no other source, before the published binaries go in beside it.
     let packages: Vec<&str> = Binary::ALL
         .iter()
-        .zip(&sources)
-        .filter(|(_, s)| matches!(s, Built::Build { .. }))
+        .zip(needs_build)
+        .filter(|(_, needed)| *needed)
         .map(|(b, _)| b.package())
         .collect();
     tool(sh, RUNTIME_REFRESH, "runtime")?;
@@ -197,21 +377,67 @@ pub(super) fn ensure(
         sh.outer(secs, &["su", "-", "agent", "-c", &command])
             .map_err(|e| unhealthy("build", e))?;
     }
-    for (binary, _) in &fetched {
+    for binary in &fetched {
         install(sh, *binary).map_err(|e| unhealthy("runtime", e))?;
     }
     let _ = sh.outer(30, &["rm", "-rf", "--", staging]);
+    let (gateway_sha256, agent_sha256) = release_digests(sh).ok_or_else(|| {
+        unhealthy(
+            "runtime",
+            format_args!("{RELEASE} does not hold both binaries"),
+        )
+    })?;
+    let [gateway, agent] = sources;
+    let pending = Pending {
+        commit: commit.to_owned(),
+        gateway_sha256,
+        agent_sha256,
+        gateway,
+        agent,
+    };
+    publish(sh, budget, pending_path, pending, notes)
+}
+
+/// Records `pending`, then hands `target/release` to `orbit-runtime-refresh`.
+fn publish(
+    sh: &mut impl Inside,
+    budget: &Budget,
+    pending_path: &str,
+    pending: Pending,
+    notes: Vec<String>,
+) -> Result<Runtime, ActionError> {
+    tool(sh, RUNTIME_REFRESH, "runtime")?;
+    let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
+    super::write(sh, pending_path, &text).map_err(|e| unhealthy("runtime", e))?;
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
         .map_err(|e| unhealthy("runtime", e))?;
-    let [gateway, agent] = sources;
     Ok(Runtime {
         published: true,
         kept: None,
-        gateway,
-        agent,
+        expected: Some((pending.gateway_sha256, pending.agent_sha256)),
+        gateway: pending.gateway,
+        agent: pending.agent,
         notes,
     })
+}
+
+/// The SHA-256 of `target/release/orbit-gateway` and `orbit-agent`; none unless both are there.
+fn release_digests(sh: &mut impl Inside) -> Option<(String, String)> {
+    let out = sh
+        .outer(
+            120,
+            &[
+                "sha256sum",
+                "--",
+                &format!("{RELEASE}/orbit-gateway"),
+                &format!("{RELEASE}/orbit-agent"),
+            ],
+        )
+        .ok()?;
+    let mut digests = out.lines().filter_map(|l| l.split_whitespace().next());
+    let (g, a) = (digests.next()?, digests.next()?);
+    (published::is_hex(g, 64) && published::is_hex(a, 64)).then(|| (g.to_owned(), a.to_owned()))
 }
 
 /// A clean work tree at `commit` in an x86_64 container: the planner reads the tree, and the published builds are
@@ -255,13 +481,17 @@ fn commit_id(c: &str) -> Result<&str, String> {
     }
 }
 
-/// The binaries whose release inputs changed from `base` to the checked-out commit, as main's CI decides what it
-/// publishes (`plan.py`'s `releases`).
+/// The binaries whose release inputs changed from the trusted `base` to the checked-out tree, as main's CI decides what
+/// it publishes (`plan.py`'s `releases`). The planner is `base`'s own copy, run isolated from a private folder, so a
+/// branch that changes the planner cannot change the answer.
 pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, String> {
+    let base = commit_id(base)?;
     let out = as_agent(
         sh,
         180,
-        &format!("python3 tools/ci-plan/plan.py {}", commit_id(base)?),
+        &format!(
+            "d=$(mktemp -d) && git show {base}:tools/ci-plan/plan.py > \"$d/plan.py\" && python3 -I \"$d/plan.py\" {base}; rc=$?; rm -rf \"$d\"; exit $rc"
+        ),
     )?;
     let line = out
         .lines()
@@ -302,6 +532,7 @@ fn first_parents(sh: &mut impl Inside, commit: &str) -> Option<Vec<String>> {
 fn candidate(
     sh: &mut impl Inside,
     releases: &mut dyn Releases,
+    on_main: &mut dyn FnMut(&str) -> bool,
     binary: Binary,
     commit: &str,
     chain: Option<&[String]>,
@@ -316,10 +547,14 @@ fn candidate(
     }
     let from = found.ok_or_else(|| {
         format!(
-            "{} has no build in the last {DEPTH} commits on {BRANCH}",
+            "{} has no build in the last {DEPTH} commits of the chain",
             published::TAG
         )
     })?;
+    // A published build counts only at a trusted main commit, whose own planner then judges the checked-out tree.
+    if !on_main(&from) {
+        return Err(format!("{from} is not on {BRANCH}'s first-parent chain"));
+    }
     if from != commit {
         let changed = plan(sh, &from)?;
         if changed.iter().any(|p| p == binary.package()) {

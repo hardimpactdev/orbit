@@ -5,11 +5,13 @@
 //! command), and the fleet tooling as root in the container:
 //!
 //! 1. The inner Incus is ready and every inner guest runs (a stopped one is started).
-//! 2. **Runtime** ([`runtime`]): the inner Gateway's runtime (`/opt/orbit-runtime/current/VERSION` in its guest) names
-//!    the Instance's commit, or is kept for it (its provenance record names the commit, or CI's release planner finds
-//!    neither binary changed since the recorded one), or is published with the fan-out tooling the fleet carries
-//!    ([`RUNTIME_REFRESH`]) from verified `builds-main` binaries and the local release build of the rest; a published
-//!    runtime must then name the commit.
+//! 2. **Runtime** ([`runtime`]): the Gateway's guest must hold and run one runtime (both units on `current`'s binaries,
+//!    an agent beside it). It is kept for the commit when its provenance record names that identity and the commit (a
+//!    copy of a seed, on any branch), when `VERSION` names the commit and `current` holds the workspace's own build, or
+//!    when the release planner of a trusted main commit finds neither binary changed since the recorded one. Otherwise a
+//!    pending publish of the commit is completed, or the runtime is published with the fan-out tooling the fleet carries
+//!    ([`RUNTIME_REFRESH`]) from the recorded binaries, verified `builds-main` binaries and the local build of the rest;
+//!    a published runtime must then name the commit and the guest must hold and run exactly what was handed over.
 //! 3. The inner Gateway answers `/api/v1/gateway/status` with its database and NATS up.
 //! 4. **Agents:** every node runs the Gateway's agent (the SHA-256 of its running process's executable is that of
 //!    `/opt/orbit-agent/current/bin/orbit-agent` in the Gateway's guest). The agent puts it on every node that does not
@@ -21,8 +23,8 @@
 //!    and roles onto the new agent. A healthy Gateway or a new agent binary alone does not show that.
 //! 6. **Proof:** every node is online, every role it holds is active, its health is `healthy` (the inner Gateway found
 //!    every item it reported, its runtimes included, as wanted) and it runs the Gateway's agent. Only then is the
-//!    converged runtime and agent recorded ([`marker`]), with where each binary came from ([`provenance`]), so the seed
-//!    and its copies carry the record.
+//!    converged runtime and agent recorded ([`marker`]), with the identity proved and where each binary came from
+//!    ([`provenance`]), so the seed and its copies carry the record; the pending publish is then dropped.
 //!
 //! Every step is bounded ([`orbit_proto::nested_fleet::budget`]) and the phase as a whole is bounded by
 //! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Gateway's wait for the order covers with a margin.
@@ -380,6 +382,8 @@ pub struct Records {
     pub marker: String,
     /// [`provenance`]: the commit they were proved for, and each binary's source.
     pub provenance: String,
+    /// A publish not proved yet ([`runtime::Pending`]), which a retry of the same commit completes.
+    pub pending: String,
     /// Where a published build is checked before it goes into `target/release`.
     pub staging: String,
 }
@@ -390,6 +394,7 @@ impl Records {
         Self {
             marker: marker(prefix),
             provenance: provenance(prefix),
+            pending: format!("{}.pending", provenance(prefix)),
             staging: staging(prefix),
         }
     }
@@ -516,26 +521,33 @@ pub fn converge(
         }
     }
 
-    // 2. The runtime for the commit: kept, or published from verified published builds and the local build.
+    // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
     let version = runtime_commit(sh, fleet);
-    let live_runtime = runtime_id(sh, fleet).unwrap_or_default();
-    let live_agent = agent_digest(sh, &fleet.gateway).unwrap_or_default();
+    let before = identity(sh, fleet);
     let record = sh
         .outer(30, &["cat", &records.provenance])
         .ok()
         .and_then(|text| serde_json::from_str::<runtime::Record>(text.trim()).ok());
+    let pending = sh
+        .outer(30, &["cat", &records.pending])
+        .ok()
+        .and_then(|text| serde_json::from_str::<runtime::Pending>(text.trim()).ok());
     let rt = runtime::ensure(
         sh,
         &budget,
         commit,
-        version.as_deref(),
-        (&live_runtime, &live_agent),
-        record,
+        runtime::Found {
+            version: version.as_deref(),
+            identity: &before,
+            record,
+            pending,
+        },
         origin,
         &records.staging,
+        &records.pending,
     )?;
     let mut changed = Vec::new();
-    if rt.published {
+    if let Some((gateway, agent)) = &rt.expected {
         changed.push("runtime");
         let built = runtime_commit(sh, fleet);
         if built.as_deref() != Some(commit) {
@@ -544,6 +556,18 @@ pub fn converge(
                 format_args!(
                     "the inner Gateway runs the build of {}, not {commit}",
                     built.as_deref().unwrap_or("nothing")
+                ),
+            ));
+        }
+        let after = identity(sh, fleet);
+        if !after.consistent() || after.gateway != *gateway || after.agent != *agent {
+            return Err(unhealthy(
+                "runtime",
+                format_args!(
+                    "the Gateway's guest does not hold and run the published binaries (orbit-gateway {} runs {}, agent {}); a retry publishes them again",
+                    short(&after.gateway),
+                    short(&after.running_gateway),
+                    short(&after.agent),
                 ),
             ));
         }
@@ -622,9 +646,18 @@ pub fn converge(
     if !problems.is_empty() {
         return Err(unhealthy("nodes", problems.join("; ")));
     }
+    // The record names what was proved: the identity read now, which must still be the one the step settled on.
+    let proved = identity(sh, fleet);
+    if !proved.consistent() || proved.runtime_id != runtime_id || proved.agent != wanted {
+        return Err(unhealthy(
+            "runtime",
+            "the Gateway's guest changed its runtime during the proof",
+        ));
+    }
     let provenance = runtime::Record {
         commit: commit.to_owned(),
         runtime_id,
+        gateway_sha256: proved.gateway,
         agent_sha256: wanted,
         gateway: rt.gateway.clone(),
         agent: rt.agent.clone(),
@@ -632,6 +665,7 @@ pub fn converge(
     let provenance = serde_json::to_string(&provenance).map_err(|e| unhealthy("record", e))?;
     write(sh, &records.provenance, &provenance).map_err(|e| unhealthy("record", e))?;
     write(sh, &records.marker, &marked).map_err(|e| unhealthy("record", e))?;
+    let _ = sh.outer(30, &["rm", "-f", "--", &records.pending]);
     Ok(json!({
         "commit": commit,
         "started": started,
@@ -640,6 +674,22 @@ pub fn converge(
         "runtime": rt.value(),
         "nodes": fleet.nodes,
     }))
+}
+
+/// What the Gateway's guest holds and runs ([`runtime::Identity`]); empty members where a read fails.
+fn identity(sh: &mut impl Inside, fleet: &NestedFleet) -> runtime::Identity {
+    sh.in_guest(&fleet.gateway, 60, &["sh", "-c", runtime::IDENTITY])
+        .map(|out| runtime::Identity::parse(&out))
+        .unwrap_or_default()
+}
+
+/// The first 12 hex digits of a digest, or `none`.
+fn short(digest: &str) -> &str {
+    if digest.is_empty() {
+        "none"
+    } else {
+        &digest[..digest.len().min(12)]
+    }
 }
 
 /// The id of the runtime the inner Gateway's guest runs (`readlink /opt/orbit-runtime/current`).
@@ -746,7 +796,16 @@ mod tests {
     const C2: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
     const C3: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
     const RECORD: &str = "/var/lib/orbit/nested-fleet-runtime";
+    const PENDING: &str = "/var/lib/orbit/nested-fleet-runtime.pending";
     const MARKER: &str = "/var/lib/orbit/nested-fleet-converged";
+    /// The SHA-256 of the Gateway binaries in play: the one a fixture starts with, a local build, a published one; the
+    /// local and published agent; NATS.
+    const G0: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const BUILT_GW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const BUILT_AG: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const PUB_GW: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const PUB_AG: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+    const NATS: &str = "6666666666666666666666666666666666666666666666666666666666666666";
 
     fn records() -> Records {
         Records::of("orbit")
@@ -794,9 +853,46 @@ mod tests {
         silent: Vec<String>,
         /// Health reads move on only after a converge.
         converged: bool,
+        /// The runtime's `orbit-gateway` (empty: [`G0`]) and what its unit runs (none: the same).
+        gateway_bin: String,
+        running_gateway: Option<String>,
+        /// The SHA-256 of `target/release/orbit-gateway` and `orbit-agent`, when both are there.
+        target: Option<(String, String)>,
+        pending: String,
+        /// How many publishes fail after `current` and `VERSION` moved, before the Gateway restarts and the agent
+        /// folder moves; and whether the units never pick up a new runtime.
+        refresh_breaks: u32,
+        units_stuck: bool,
+        /// The bases the planner ran from, each run with its own copy of the planner.
+        planned: Vec<String>,
     }
 
     impl Fleet {
+        fn current_gateway(&self) -> String {
+            if self.gateway_bin.is_empty() {
+                G0.into()
+            } else {
+                self.gateway_bin.clone()
+            }
+        }
+
+        /// `target/release` holds what the runtime holds: a runtime the workspace built.
+        fn settled(mut self) -> Self {
+            self.target = Some((self.current_gateway(), self.gateway_agent.clone()));
+            self
+        }
+
+        fn set_target(&mut self, binary: Binary, digest: &str) {
+            let (g, a) = self
+                .target
+                .clone()
+                .unwrap_or_else(|| (G0.into(), OLD.into()));
+            self.target = Some(match binary {
+                Binary::Gateway => (digest.into(), a),
+                Binary::Agent => (g, digest.into()),
+            });
+        }
+
         fn wall_now(&mut self) -> DateTime<Utc> {
             DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap()
                 + chrono::Duration::from_std(self.clock).unwrap()
@@ -853,6 +949,17 @@ mod tests {
                 ["sha256sum", _] if guest == "gateway" => {
                     Ok(format!("{}  {AGENT_BINARY}\n", self.gateway_agent))
                 }
+                ["sh", "-c", runtime::IDENTITY] => {
+                    let current = self.current_gateway();
+                    let running = self
+                        .running_gateway
+                        .clone()
+                        .unwrap_or_else(|| current.clone());
+                    Ok(format!(
+                        "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_nats-server {NATS}\nrunning_orbit-gateway {running}\nrunning_nats-server {NATS}\nagent {}\n",
+                        self.runtime_id, self.gateway_agent
+                    ))
+                }
                 ["sh", "-c", RUNNING_AGENT] => {
                     let digest = self.node_agents[guest].clone();
                     Ok(format!("{digest}  /proc/7/exe\n"))
@@ -891,17 +998,27 @@ mod tests {
             self.ran.push(argv.join(" "));
             match argv {
                 ["test", "-x", _] | ["install", "-d", ..] | ["rm", "-rf", ..] => Ok(String::new()),
+                ["rm", "-f", "--", PENDING] => {
+                    self.pending.clear();
+                    Ok(String::new())
+                }
+                ["sha256sum", "--", _, _] => self
+                    .target
+                    .as_ref()
+                    .map(|(g, a)| format!("{g}  orbit-gateway\n{a}  orbit-agent\n"))
+                    .ok_or_else(|| "sha256sum: No such file or directory".into()),
                 ["uname", "-m"] => Ok(format!("{}\n", self.arch.unwrap_or("x86_64"))),
                 ["su", "-", "agent", "-c", command] => {
                     if command.contains("cargo build") {
-                        self.built.push(
-                            command
-                                .split(" -p ")
-                                .skip(1)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        );
+                        let packages: Vec<String> =
+                            command.split(" -p ").skip(1).map(str::to_owned).collect();
+                        for p in &packages {
+                            match p.as_str() {
+                                "orbit-gateway" => self.set_target(Binary::Gateway, BUILT_GW),
+                                _ => self.set_target(Binary::Agent, BUILT_AG),
+                            }
+                        }
+                        self.built.push(packages.join(","));
                         self.clock += self.build_takes;
                         Ok(String::new())
                     } else if command.contains("git rev-parse HEAD") {
@@ -912,7 +1029,13 @@ mod tests {
                         }
                     } else if command.contains("git rev-list") {
                         Ok(self.chain.join("\n") + "\n")
-                    } else if let Some(base) = command.split("plan.py ").nth(1) {
+                    } else if let Some(rest) = command.split("python3 -I \"$d/plan.py\" ").nth(1) {
+                        let base = &rest[..40];
+                        assert!(
+                            command.contains(&format!("git show {base}:tools/ci-plan/plan.py")),
+                            "the planner is the base's own: {command}"
+                        );
+                        self.planned.push(base.to_owned());
                         let releases = self
                             .plans
                             .get(base)
@@ -941,13 +1064,31 @@ mod tests {
                 }
                 ["mv", "-f", "-T", "--", _, to] => {
                     self.installed.push((*to).to_owned());
+                    if to.ends_with("orbit-gateway") {
+                        self.set_target(Binary::Gateway, PUB_GW);
+                    } else {
+                        self.set_target(Binary::Agent, PUB_AG);
+                    }
                     Ok(String::new())
                 }
                 [RUNTIME_REFRESH] => {
-                    if !self.built.is_empty() || !self.installed.is_empty() {
-                        self.runtime_commit.clone_from(&self.head);
-                        self.runtime_id = "fedcba987654".into();
+                    let (gateway, agent) = self.target.clone().ok_or("no build to publish")?;
+                    // What the Gateway's unit ran before: a unit that does not restart keeps running it.
+                    let old = self
+                        .running_gateway
+                        .clone()
+                        .unwrap_or_else(|| self.current_gateway());
+                    // `current` and VERSION move first, then the agent folder, then the units restart.
+                    self.runtime_commit.clone_from(&self.head);
+                    self.runtime_id = "fedcba987654".into();
+                    self.gateway_bin = gateway;
+                    if self.refresh_breaks > 0 {
+                        self.refresh_breaks -= 1;
+                        self.running_gateway = Some(old);
+                        return Err("orbit-runtime-refresh exited with 1: cut off".into());
                     }
+                    self.gateway_agent = agent;
+                    self.running_gateway = self.units_stuck.then_some(old);
                     Ok(String::new())
                 }
                 ["sh", "-c", SWITCH, "sh", _, want, nodes @ ..] => {
@@ -964,9 +1105,12 @@ mod tests {
                 [FLEET_TOOL, "join"] => Ok(String::new()),
                 ["cat", MARKER] => Ok(self.marker.clone()),
                 ["cat", RECORD] => Ok(self.provenance.clone()),
+                ["cat", PENDING] => Ok(self.pending.clone()),
                 ["sh", "-c", _, "sh", path, value] => {
                     if *path == RECORD {
                         self.provenance = format!("{value}\n");
+                    } else if *path == PENDING {
+                        self.pending = format!("{value}\n");
                     } else {
                         self.marker = format!("{value}\n");
                     }
@@ -1039,6 +1183,7 @@ mod tests {
     const NEW: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const LIVE: &str = "0123456789ab";
+    const PUBLISHED: &str = "fedcba987654";
 
     fn agents(app_dev: &str, app_prod: &str) -> BTreeMap<String, String> {
         [
@@ -1075,18 +1220,24 @@ mod tests {
         }
     }
 
-    /// A fleet proved for C1 whose record names its runtime and agent, at a clean checkout of C2 on main.
-    fn recorded() -> Fleet {
-        let record = runtime::Record {
-            commit: C1.into(),
+    fn record(commit: &str) -> runtime::Record {
+        runtime::Record {
+            commit: commit.into(),
             runtime_id: LIVE.into(),
+            gateway_sha256: G0.into(),
             agent_sha256: NEW.into(),
             gateway: runtime::Built::Published {
-                commit: C1.into(),
+                commit: commit.into(),
                 sha256: "b".repeat(64),
             },
-            agent: runtime::Built::Build { commit: C1.into() },
-        };
+            agent: runtime::Built::Build {
+                commit: commit.into(),
+            },
+        }
+    }
+
+    /// A fleet proved for C1 (its record names the identity it runs), now at a clean checkout of C2.
+    fn recorded() -> Fleet {
         Fleet {
             runtime_commit: C1.into(),
             runtime_id: LIVE.into(),
@@ -1094,16 +1245,17 @@ mod tests {
             node_agents: agents(NEW, NEW),
             health: healthy(),
             marker: format!("{LIVE}:{NEW}\n"),
-            provenance: serde_json::to_string(&record).unwrap(),
+            provenance: serde_json::to_string(&record(C1)).unwrap(),
             head: C2.into(),
             chain: vec![C2.into(), C1.into()],
             ..Fleet::default()
         }
     }
 
-    fn main(builds: &mut Builds) -> Origin<'_> {
+    /// The trusted commits (main's first-parent chain) and the published builds.
+    fn trusting<'a>(main: &'a [&'a str], builds: &'a mut Builds) -> Origin<'a> {
         Origin {
-            main: true,
+            on_main: Box::new(move |c| main.contains(&c)),
             releases: Some(builds),
         }
     }
@@ -1119,6 +1271,10 @@ mod tests {
         sh.ran.iter().any(|r| r.contains(part))
     }
 
+    fn proved(sh: &Fleet) -> runtime::Record {
+        serde_json::from_str(sh.provenance.trim()).unwrap()
+    }
+
     #[test]
     fn a_new_commit_is_built_published_converged_and_proved_before_the_record() {
         let mut sh = stale();
@@ -1131,7 +1287,9 @@ mod tests {
             out["runtime"]["gateway"],
             json!({"from": "build", "commit": C2})
         );
-        assert!(at(&sh, "su - agent") < at(&sh, RUNTIME_REFRESH));
+        assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, RUNTIME_REFRESH));
+        // The publish is pending until the proof; the record then names what the Gateway's guest runs.
+        assert!(at(&sh, "sh -c mkdir") < at(&sh, RUNTIME_REFRESH));
         // Every stale node switches in one step, before the join, which then finds every agent in place.
         assert!(at(&sh, RUNTIME_REFRESH) < at(&sh, "sh -c set -eu\nA=/opt/orbit-agent"));
         assert!(
@@ -1145,12 +1303,14 @@ mod tests {
             sh.pauses, 2,
             "app-dev reported drifted twice after the converge; the switch waited for nothing"
         );
-        assert_eq!(sh.marker, format!("fedcba987654:{NEW}\n"));
-        let record: runtime::Record = serde_json::from_str(sh.provenance.trim()).unwrap();
+        assert_eq!(sh.marker, format!("{PUBLISHED}:{BUILT_AG}\n"));
+        let record = proved(&sh);
+        assert_eq!(record.commit, C2);
         assert_eq!(
-            (record.commit.as_str(), record.runtime_id.as_str()),
-            (C2, "fedcba987654")
+            (record.runtime_id.as_str(), record.gateway_sha256.as_str()),
+            (PUBLISHED, BUILT_GW)
         );
+        assert!(sh.pending.is_empty(), "the proof completes the publish");
     }
 
     #[test]
@@ -1165,6 +1325,10 @@ mod tests {
         );
         assert_eq!(sh.marker, format!("{LIVE}:{OLD}\n"));
         assert!(sh.provenance.is_empty());
+        assert!(
+            !sh.pending.is_empty(),
+            "a retry finds the unfinished publish"
+        );
     }
 
     #[test]
@@ -1202,7 +1366,8 @@ mod tests {
         assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
     }
 
-    /// A fleet whose runtime names the commit and whose marker matches is proved with no build, switch or converge.
+    /// A fleet whose runtime names the commit, holds the workspace's build and runs it, and whose marker matches, is
+    /// proved with no build, switch or converge.
     #[test]
     fn a_converged_fleet_is_proved_without_another_build_or_converge() {
         let mut sh = Fleet {
@@ -1214,7 +1379,8 @@ mod tests {
             marker: format!("{LIVE}:{NEW}\n"),
             head: C2.into(),
             ..Fleet::default()
-        };
+        }
+        .settled();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         assert_eq!(out["converged"], false);
         assert_eq!(out["runtime"]["kept"], "version");
@@ -1225,25 +1391,86 @@ mod tests {
         );
     }
 
-    /// A docs-only merge: the planner finds neither binary changed since the recorded commit, so the runtime and its
-    /// build identity stay, with no build, download, publish, restart, join or converge; the record moves to the commit.
+    /// A publish cut off after `current` and VERSION moved (the units still run the old Gateway, the agent folder did not
+    /// move) is never taken as the commit's runtime: the retry publishes the pending binaries again, with no build or
+    /// download, and the record names what then runs. A publish whose units never pick it up fails without a record.
+    #[test]
+    fn an_unfinished_publish_is_repaired_on_retry_and_never_recorded_before() {
+        let mut sh = stale();
+        sh.provenance = serde_json::to_string(&record(C1)).unwrap();
+        sh.refresh_breaks = 1;
+        let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert!(err.message().contains("cut off"), "{err}");
+        assert_eq!(sh.runtime_commit, C2, "VERSION already names the commit");
+        assert_eq!(sh.running_gateway.as_deref(), Some(G0));
+        assert_eq!(proved(&sh).commit, C1, "nothing was recorded for C2");
+        assert_eq!(sh.built.len(), 1);
+
+        let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert_eq!(sh.built.len(), 1, "the retry built nothing");
+        assert!(out["runtime"]["kept"].is_null());
+        assert!(
+            out["runtime"]["notes"]
+                .to_string()
+                .contains("unfinished publish")
+        );
+        assert_eq!(sh.running_gateway, None);
+        let record = proved(&sh);
+        assert_eq!(
+            (
+                record.commit.as_str(),
+                record.gateway_sha256.as_str(),
+                record.agent_sha256.as_str()
+            ),
+            (C2, BUILT_GW, BUILT_AG)
+        );
+
+        let mut stuck = stale();
+        stuck.units_stuck = true;
+        let err = converge(&mut stuck, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert!(
+            err.message()
+                .contains("does not hold and run the published binaries"),
+            "{err}"
+        );
+        assert!(stuck.provenance.is_empty());
+        assert!(!ran(&stuck, &format!("{FLEET_TOOL} converge")));
+        // Its retry does not keep the VERSION either: the Gateway still runs the old binary, so it publishes again.
+        let err = converge(&mut stuck, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert!(err.message().contains("does not hold and run"), "{err}");
+        assert_eq!(
+            stuck.ran.iter().filter(|r| *r == RUNTIME_REFRESH).count(),
+            2
+        );
+    }
+
+    /// A docs-only merge: main's planner finds neither binary changed since the recorded main commit, so the runtime and
+    /// its build identity stay, with no build, download, publish, restart, join or converge.
     #[test]
     fn a_docs_only_commit_keeps_the_runtime_and_its_build_identity() {
         let mut sh = recorded();
         sh.plans.insert(C1.into(), vec![]);
         let mut builds = Builds::default();
-        let out = converge(&mut sh, &fleet(), C2, &records(), main(&mut builds)).unwrap();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
         assert_eq!(out["runtime"]["kept"], "unchanged");
         assert_eq!(out["changed"], json!([]));
         assert_eq!(out["converged"], false);
         assert_eq!(builds.reads, 0, "no published build was looked up");
+        assert_eq!(sh.planned, [C1]);
         assert!(sh.built.is_empty() && sh.pushed.is_empty());
         assert!(
             !sh.ran
                 .iter()
                 .any(|r| r == RUNTIME_REFRESH || r.contains(FLEET_TOOL))
         );
-        let record: runtime::Record = serde_json::from_str(sh.provenance.trim()).unwrap();
+        let record = proved(&sh);
         assert_eq!(record.commit, C2);
         assert_eq!(
             (record.runtime_id.as_str(), record.agent_sha256.as_str()),
@@ -1255,35 +1482,94 @@ mod tests {
         assert_eq!(sh.marker, format!("{LIVE}:{NEW}\n"));
     }
 
-    /// A new copy of a seed whose runtime was kept for its commit: the record names the commit, so it stays without a
-    /// planner, a build or a converge, whatever the copy's branch.
+    /// The normal fresh copy: a task or feature copy of a seed whose runtime was kept for the seed's commit. Its branch
+    /// is not main and nothing is trusted, yet the record names the commit and the identity it runs: no planner, build,
+    /// download, publish, agent switch or converge.
     #[test]
-    fn a_copy_keeps_the_runtime_its_seed_recorded_for_the_commit() {
+    fn a_fresh_task_copy_at_the_seed_commit_keeps_the_recorded_runtime() {
         let mut sh = recorded();
         // The seed's runtime was built for C3 and kept for C1 by a docs-only deploy.
         sh.runtime_commit = C3.into();
-        let out = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap();
+        let mut builds = Builds::default();
+        let origin = Origin {
+            on_main: Box::new(|_| false),
+            releases: Some(&mut builds),
+        };
+        let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
         assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!([]));
         assert_eq!(out["converged"], false);
-        assert!(
-            !sh.ran
-                .iter()
-                .any(|r| r.starts_with("su ") || r == RUNTIME_REFRESH)
-        );
+        assert_eq!(builds.reads, 0);
+        assert!(sh.planned.is_empty() && sh.built.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
+            || r.contains(FLEET_TOOL)
+            || r.contains("A=/opt/orbit-agent")));
 
-        // A record of another runtime than the one running proves nothing: the copy builds.
-        let mut moved = recorded();
-        moved.runtime_commit = C3.into();
-        moved.runtime_id = "999999999999".into();
-        let err = converge(&mut moved, &fleet(), C1, &records(), Origin::local()).unwrap_err();
-        assert_eq!(moved.built, ["orbit-gateway,orbit-agent"]);
-        assert!(
-            err.message().contains("not c1c1"),
-            "the fake publishes its head, C2: {err}"
-        );
+        // A record of another identity proves nothing: a runtime moved after the record, or a Gateway that runs an
+        // older binary than `current`. The copy then builds.
+        for change in [
+            (|f: &mut Fleet| f.runtime_id = "999999999999".into()) as fn(&mut Fleet),
+            |f| f.running_gateway = Some(OLD.into()),
+        ] {
+            let mut moved = recorded();
+            moved.runtime_commit = C3.into();
+            change(&mut moved);
+            let err = converge(&mut moved, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+            assert_eq!(moved.built, ["orbit-gateway,orbit-agent"]);
+            assert!(
+                err.message().contains("not c1c1"),
+                "the fake publishes its head, C2: {err}"
+            );
+        }
     }
 
-    /// Mixed publication: the Gateway's pair is the commit's own; the agent's newest pair is older, and the planner finds
+    /// A feature branch's commit: main's planner (from the recorded main commit, never the branch's own) finds nothing
+    /// changed, so the runtime stays. With an untrusted recorded commit nothing is planned and both binaries build.
+    #[test]
+    fn a_feature_branch_reuses_unchanged_binaries_only_through_mains_planner() {
+        let mut sh = recorded();
+        sh.plans.insert(C1.into(), vec![]);
+        let mut builds = Builds::default();
+        // C2 is the feature commit: only C1 is on main.
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(out["runtime"]["kept"], "unchanged");
+        assert_eq!(sh.planned, [C1]);
+        assert!(sh.built.is_empty());
+
+        let mut untrusted = recorded();
+        untrusted.plans.insert(C1.into(), vec![]);
+        let mut builds = Builds {
+            pairs: vec![(Binary::Gateway, C1.into()), (Binary::Agent, C1.into())],
+            ..Builds::default()
+        };
+        let out = converge(
+            &mut untrusted,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[], &mut builds),
+        )
+        .unwrap();
+        assert!(
+            untrusted.planned.is_empty(),
+            "no planner of an untrusted commit runs"
+        );
+        assert!(
+            builds.fetched.is_empty(),
+            "no pair at an untrusted commit is used"
+        );
+        assert_eq!(untrusted.built, ["orbit-gateway,orbit-agent"]);
+        assert!(out["runtime"]["notes"].to_string().contains("not on main"));
+    }
+
+    /// Mixed publication: the Gateway's pair is the commit's own; the agent's newest pair is older, and its planner finds
     /// the agent unchanged since. Both are published binaries; nothing builds.
     #[test]
     fn published_builds_replace_the_local_build_binary_by_binary() {
@@ -1293,7 +1579,14 @@ mod tests {
             pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
-        let out = converge(&mut sh, &fleet(), C2, &records(), main(&mut builds)).unwrap();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
         assert!(sh.built.is_empty(), "{:?}", sh.built);
         assert_eq!(out["runtime"]["gateway"]["from"], "published");
         assert_eq!(out["runtime"]["gateway"]["commit"], C2);
@@ -1307,8 +1600,33 @@ mod tests {
             ]
         );
         assert!(at(&sh, "mv -f -T") < at(&sh, RUNTIME_REFRESH));
-        assert_eq!(out["changed"], json!(["runtime"]));
+        // The published agent is new to the nodes: they switch to it.
+        assert_eq!(out["changed"], json!(["runtime", "agents"]));
         assert_eq!(out["converged"], true);
+        assert_eq!(proved(&sh).gateway_sha256, PUB_GW);
+
+        // The recorded agent is still in target/release and unchanged since: it stays; only the Gateway is fetched.
+        let mut sh = recorded();
+        sh.plans.insert(C1.into(), vec!["orbit-gateway"]);
+        sh.target = Some((G0.into(), NEW.into()));
+        let mut builds = Builds {
+            pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+            ..Builds::default()
+        };
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(builds.fetched, [Binary::Gateway.asset(C2)]);
+        assert_eq!(
+            out["runtime"]["agent"],
+            json!({"from": "build", "commit": C1})
+        );
+        assert!(sh.built.is_empty());
 
         // The agent changed since its newest pair: only the agent builds.
         let mut sh = recorded();
@@ -1318,16 +1636,22 @@ mod tests {
             pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
             ..Builds::default()
         };
-        let out = converge(&mut sh, &fleet(), C2, &records(), main(&mut builds)).unwrap();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
         assert_eq!(sh.built, ["orbit-agent"]);
         assert_eq!(
             out["runtime"]["agent"],
             json!({"from": "build", "commit": C2})
         );
         assert!(
-            out["runtime"]["notes"][1]
-                .as_str()
-                .unwrap()
+            out["runtime"]["notes"]
+                .to_string()
                 .contains("changed since")
         );
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, "mv -f -T"));
@@ -1345,7 +1669,14 @@ mod tests {
             corrupt: vec![Binary::Agent],
             ..Builds::default()
         };
-        let out = converge(&mut sh, &fleet(), C2, &records(), main(&mut builds)).unwrap();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
         assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
         assert!(sh.installed.is_empty());
         let notes = out["runtime"]["notes"].to_string();
@@ -1355,7 +1686,7 @@ mod tests {
         );
     }
 
-    /// Off main, a dirty work tree or another platform: no published build is looked up, both binaries build.
+    /// A dirty work tree or another platform: no planner and no published build, both binaries build.
     #[test]
     fn an_ineligible_checkout_builds_locally() {
         for change in [(|f: &mut Fleet| f.dirty = true) as fn(&mut Fleet), |f| {
@@ -1367,11 +1698,18 @@ mod tests {
                 pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C2.into())],
                 ..Builds::default()
             };
-            let out = converge(&mut sh, &fleet(), C2, &records(), main(&mut builds)).unwrap();
+            let out = converge(
+                &mut sh,
+                &fleet(),
+                C2,
+                &records(),
+                trusting(&[C1, C2], &mut builds),
+            )
+            .unwrap();
             assert_eq!(builds.reads, 0);
             assert_eq!(sh.built, ["orbit-gateway,orbit-agent"]);
             assert!(out["runtime"]["kept"].is_null());
-            assert!(!ran(&sh, "plan.py"));
+            assert!(sh.planned.is_empty());
         }
     }
 
@@ -1387,7 +1725,8 @@ mod tests {
             marker: format!("{LIVE}:{NEW}\n"),
             head: C2.into(),
             ..Fleet::default()
-        };
+        }
+        .settled();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         assert_eq!(out["changed"], json!(["agents"]));
         let switches: Vec<_> = sh
@@ -1409,7 +1748,8 @@ mod tests {
             head: C2.into(),
             silent: vec!["app-dev".into()],
             ..Fleet::default()
-        };
+        }
+        .settled();
         let err = converge(&mut silent, &fleet(), C2, &records(), Origin::local()).unwrap_err();
         assert!(
             err.message()
@@ -1417,6 +1757,30 @@ mod tests {
             "{err}"
         );
         assert!(silent.marker.is_empty());
+    }
+
+    #[test]
+    fn the_identity_counts_only_when_both_units_run_currents_binaries() {
+        let text = format!(
+            "runtime_id {LIVE}\ncurrent_orbit-gateway {G0}\ncurrent_nats-server {NATS}\nrunning_orbit-gateway {G0}\nrunning_nats-server {NATS}\nagent {NEW}\n"
+        );
+        let id = runtime::Identity::parse(&text);
+        assert!(id.consistent());
+        assert!(
+            !runtime::Identity::parse(&text.replace(
+                &format!("running_orbit-gateway {G0}"),
+                &format!("running_orbit-gateway {OLD}")
+            ))
+            .consistent()
+        );
+        assert!(
+            !runtime::Identity::parse(&text.replace(&format!("running_nats-server {NATS}\n"), ""))
+                .consistent()
+        );
+        assert!(
+            !runtime::Identity::parse(&text.replace(&format!("agent {NEW}"), "agent "))
+                .consistent()
+        );
     }
 
     /// A destroy of a partly provisioned Instance: a guest the inner Incus does not hold and a stopped one are skipped,

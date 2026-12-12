@@ -1790,22 +1790,15 @@ fi
         if self.nested.is_none() {
             return Err("not a nested-fleet Instance".into());
         }
-        // Published main builds serve only a commit on main's first-parent chain in the node's mirror.
-        let branch = match self.branch.clone() {
-            Some(b) => Some(b),
-            None => self.workspace()?.branch,
-        };
-        let main = branch.as_deref() == Some(BRANCH)
-            && mirror_has_first_parent(&self.mirror, BRANCH, commit).unwrap_or(false);
-        // The agent reads them itself with the order's read token, which never enters the container.
-        let mut github = if main {
-            fleet::github_repository(&self.url)
-                .and_then(|repository| GitHub::new(&repository, self.token.as_deref()).ok())
-        } else {
-            None
-        };
+        // Trust is main's: a commit counts as trusted only on main's first-parent chain in the node's mirror, and only
+        // a trusted commit's planner and published builds are used, whatever branch the Instance is on.
+        let mirror = self.mirror.clone();
+        let on_main = move |c: &str| mirror_has_first_parent(&mirror, BRANCH, c).unwrap_or(false);
+        // The agent reads the published builds itself with the order's read token, which never enters the container.
+        let mut github = fleet::github_repository(&self.url)
+            .and_then(|repository| GitHub::new(&repository, self.token.as_deref()).ok());
         let origin = Origin {
-            main,
+            on_main: Box::new(on_main),
             releases: github.as_mut().map(|g| g as &mut dyn Releases),
         };
         fleet::converge(
