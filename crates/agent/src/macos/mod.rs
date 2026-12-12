@@ -353,6 +353,8 @@ async fn serve(
                         f.store(true, Ordering::Relaxed);
                         orbit_agent::conn_relay::set_connected(&c, true);
                         s.notify_ui();
+                        // The model bridge may have come up while NATS was away.
+                        ai_forwarder::wake();
                         let _ = r.send(RefreshRequest::PolicyAndObserve(
                             host::ScanMode::WithOutdated,
                         ));
@@ -462,6 +464,8 @@ async fn serve(
                     _ = tick.tick() => {}
                     _ = changed.notified() => {}
                 }
+                // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
+                ai_forwarder::wake();
                 let ctx_run = Arc::clone(&ctx);
                 let Ok(report) =
                     tokio::task::spawn_blocking(move || ctx_run.build_node_state()).await

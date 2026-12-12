@@ -86,6 +86,15 @@ pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
     lifecycle::clone_instances(&SystemHost::new(run_as))
 }
 
+/// Puts the clone's model environment in its running guest. See [`lifecycle::deliver_model_env`].
+pub(crate) fn deliver_model_env(
+    run_as: Option<u32>,
+    instance_id: u64,
+    contents: &str,
+) -> Result<(), String> {
+    lifecycle::deliver_model_env(&SystemHost::new(run_as), instance_id, contents)
+}
+
 /// Runs a macOS `instance.destroy` order and drops the clone's port reservation with it.
 pub(crate) fn destroy(
     run_as: Option<u32>,

@@ -18,8 +18,6 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
-use orbit_agent::conn_relay::Relay;
 use super::ai_forwarder;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
@@ -29,6 +27,8 @@ use crate::journal::Journal;
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
+use orbit_agent::conn_guest::{Guest as _, GuestInstances, IssueParams};
+use orbit_agent::conn_relay::Relay;
 
 const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
 
@@ -577,10 +577,15 @@ fn vmpal_result(
     run: fn(Option<u32>, &Path, &Value) -> Result<Value, ActionError>,
 ) -> ActionResult {
     let state_dir = Path::new(&ctx.state_dir);
-    let outcome =
-        vmpal_run_as(ctx.primary_user.as_deref()).and_then(|uid| run(uid, state_dir, params));
+    let uid = vmpal_run_as(ctx.primary_user.as_deref());
+    let outcome = uid.clone().and_then(|uid| run(uid, state_dir, params));
     let nkey = config::nats_key_path(&ctx.state_dir);
-    match ai_forwarder::settle_order(&nkey, kind, params, outcome) {
+    // The model environment goes straight into the running clone; the order's result never carries it.
+    let deliver = |instance_id, env: &str| match uid {
+        Ok(uid) => vmpal::deliver_model_env(uid, instance_id, env),
+        Err(err) => Err(err.message().to_owned()),
+    };
+    match ai_forwarder::settle_order(&nkey, kind, params, outcome, deliver) {
         Ok(output) => ActionResult::success(run_id, output),
         Err(err) => ActionResult::failure(run_id, err),
     }
