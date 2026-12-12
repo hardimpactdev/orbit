@@ -181,8 +181,8 @@ impl GuardResponder {
             let _ = worker.stop.send(());
             let _ = worker.done.await;
         }
-        // Subscribe first on enable and unsubscribe first on disable. Only app-dev agents
-        // query or receive activation replies; non-app-dev nodes ignore this notification.
+        // Subscribe first on enable and unsubscribe first on disable. Only app-dev and macOS
+        // agents query or receive activation replies; other nodes ignore this notification.
         nats.publish(
             orbit_ai_forwarder::activation_changed(host.subject_prefix()),
             Bytes::new(),
@@ -300,7 +300,7 @@ async fn answer(
     if !host
         .node(&request.node)
         .await?
-        .is_some_and(|node| node.roles.iter().any(|role| role == "app-dev"))
+        .is_some_and(|node| receives_guards(&node))
     {
         return Ok(());
     }
@@ -322,10 +322,44 @@ async fn answer(
     .map_err(|_| guard_unavailable())
 }
 
+/// App-dev nodes and macOS task runners run `orbit-ai-forwarder` for their task Instances.
+/// A macOS node cannot hold the Linux-only `app-dev` role, so its platform admits it.
+fn receives_guards(node: &orbit_extension::NodeFacts) -> bool {
+    node.platform == "macos" || node.roles.iter().any(|role| role == "app-dev")
+}
+
 fn guard_unavailable() -> Refusal {
     Refusal::new(
         503,
         "ai_router.guards_unavailable",
         "AI Router guard snapshots are unavailable.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(platform: &str, roles: &[&str]) -> orbit_extension::NodeFacts {
+        orbit_extension::NodeFacts {
+            name: "node".into(),
+            platform: platform.into(),
+            online: true,
+            private_address: None,
+            wireguard_peer: true,
+            wireguard_address: None,
+            serves_routes: false,
+            roles: roles.iter().map(|role| (*role).into()).collect(),
+            max_concurrent_vms: 2,
+        }
+    }
+
+    #[test]
+    fn app_dev_and_macos_nodes_receive_model_guard_snapshots() {
+        assert!(receives_guards(&node("linux", &["app-dev"])));
+        assert!(receives_guards(&node("macos", &[])));
+        assert!(!receives_guards(&node("linux", &[])));
+        assert!(!receives_guards(&node("linux", &["database"])));
+        assert!(!receives_guards(&node("ipados", &[])));
+    }
 }

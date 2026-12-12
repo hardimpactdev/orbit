@@ -72,3 +72,22 @@ cases:
           expect: {status: [403, 404], request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: agent-asset-unknown-platform-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets]
+    summary: >-
+      GET /api/v1/gateway/agent-assets/{commit} and its download refuse a platform other than
+      linux-x86_64 or darwin-arm64 with 422 without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?platform=windows
+          expect: {status: 422, request: none}
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?platform=windows
+          expect: {status: 422, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

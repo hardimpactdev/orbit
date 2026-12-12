@@ -43,7 +43,23 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Gateway requires ORBIT_GATEWAY_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order.",
+        "description": "Returns the release pin for a published orbit-agent build. Pass data to tool:update for the node's agent Tool. The Gateway requires ORBIT_GATEWAY_RELEASE_URL to name its WireGuard HTTPS origin and signs the URL when it sends a Tool order. A darwin-arm64 pin keeps platform=darwin-arm64 in its URL, so each signed URL serves the macOS build.",
+        "parameters": [
+          {
+            "name": "platform",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "linux-x86_64",
+                "darwin-arm64"
+              ],
+              "default": "linux-x86_64"
+            },
+            "description": "Agent build: linux-x86_64 for Linux nodes (default) or darwin-arm64 for macOS nodes."
+          }
+        ],
         "responses": {
           "200": {
             "description": "The desired agent version and durable release pin.",
@@ -82,6 +98,9 @@
           "404": {
             "description": "No agent build exists for the commit."
           },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
           "502": {
             "description": "The Gateway could not retrieve the build checksum from GitHub."
           },
@@ -112,6 +131,20 @@
         ],
         "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS.",
         "parameters": [
+          {
+            "name": "platform",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "linux-x86_64",
+                "darwin-arm64"
+              ],
+              "default": "linux-x86_64"
+            },
+            "description": "Agent build the grant was signed for. Linux URLs omit it; darwin-arm64 URLs carry it."
+          },
           {
             "name": "expires",
             "in": "query",
@@ -158,6 +191,9 @@
           },
           "404": {
             "description": "No agent build exists for the commit."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
             "description": "The Gateway could not retrieve or verify the tarball."

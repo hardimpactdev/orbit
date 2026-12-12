@@ -13,29 +13,7 @@ use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
 
-/// A build target for a published Orbit binary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Platform {
-    LinuxX86_64,
-    DarwinArm64,
-}
-
-impl Platform {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LinuxX86_64 => "linux-x86_64",
-            Self::DarwinArm64 => "darwin-arm64",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "linux-x86_64" => Some(Self::LinuxX86_64),
-            "darwin-arm64" => Some(Self::DarwinArm64),
-            _ => None,
-        }
-    }
-}
+pub use orbit_gateway_core::release_assets::Platform;
 
 /// A published build. Only Linux publishes a Gateway, so a Gateway has no platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

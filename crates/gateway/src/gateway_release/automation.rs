@@ -451,8 +451,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 )
                 .await
             },
-            async |commit| {
-                agent_assets::rollout_pin(&release.source, &gateway.github_api, &commit).await
+            async |commit, platform| {
+                agent_assets::rollout_pin(&release.source, &gateway.github_api, &commit, platform)
+                    .await
             },
         )
         .await;
@@ -512,7 +513,7 @@ async fn tick<I, A, P>(
     current: impl Fn() -> Option<String> + Send + Sync,
     inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
     newer_agent: impl FnOnce(Option<String>) -> A + Send,
-    resolve_pin: impl FnOnce(String) -> P + Send,
+    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
 ) -> Result<Work>
 where
     I: Future<Output = github::Result<Inspection>> + Send,
@@ -551,7 +552,7 @@ where
         && db::list_nodes(None, i64::MAX as usize)
             .await?
             .iter()
-            .any(|node| fleet::eligible(gateway, node));
+            .any(|node| fleet::eligible(gateway, node) && fleet::converges(node));
     if !handover {
         let inspection = inspect(sha.clone(), records::failed_commits().await?).await;
         let work = db::transaction(async |_| {
@@ -653,7 +654,7 @@ where
         current,
         inspect,
         async |_| panic!("unexpected agent lookup"),
-        async |_| panic!("unexpected pin lookup"),
+        async |_, _| panic!("unexpected pin lookup"),
     )
     .await?
     {

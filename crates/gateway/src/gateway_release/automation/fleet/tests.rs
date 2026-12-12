@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::http::{Method, StatusCode};
 use laravel::Application;
@@ -98,7 +101,7 @@ async fn check(
             })
         },
         async |_| Ok(agent_candidate.map(str::to_owned)),
-        async |sha| Ok(pin(&sha, DIGEST)),
+        async |sha, _| Ok(pin(&sha, DIGEST)),
     )
     .await
     .unwrap()
@@ -314,7 +317,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
             })
         },
         async |_| Ok(Some(AGENT.into())),
-        async |sha| Ok(pin(&sha, BAD_DIGEST)),
+        async |sha, _| Ok(pin(&sha, BAD_DIGEST)),
     )
     .await
     .unwrap() else {
@@ -374,9 +377,14 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
             })
         },
         async |_| Ok(Some(AGENT.into())),
-        async |sha| {
-            gateway_release::agent_assets::rollout_pin(&release.source, &gateway.github_api, &sha)
-                .await
+        async |sha, platform| {
+            gateway_release::agent_assets::rollout_pin(
+                &release.source,
+                &gateway.github_api,
+                &sha,
+                platform,
+            )
+            .await
         },
     )
     .await
@@ -391,4 +399,175 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
     assert!(attempt.operation_id.is_none());
     assert!(db::running_operations().await.unwrap().is_empty());
     assert!(tool("prod1").await.release.is_none());
+}
+
+fn platform_pin(sha: &str, platform: Platform) -> Release {
+    Release {
+        url: format!("https://assets.example/{sha}-{}.tar.gz", platform.as_str()),
+        ..pin(sha, DIGEST)
+    }
+}
+
+async fn mac(gateway: &TestState, name: &str, online: bool) {
+    node(gateway, name, &[], online).await;
+    db::node_settings::set_platform(name, "macos")
+        .await
+        .unwrap();
+}
+
+/// Runs one agent-only automation pass and records each platform it resolved.
+async fn agent_pass(
+    gateway: &TestState,
+    darwin_built: bool,
+    resolved: &Mutex<Vec<Platform>>,
+) -> Work {
+    tick(
+        gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |sha, platform| {
+            resolved.lock().unwrap().push(platform);
+            if platform == Platform::DarwinArm64 && !darwin_built {
+                return Err(crate::api::ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "gateway.agent_asset_missing",
+                    "No agent build exists for this commit.",
+                ));
+            }
+            Ok(platform_pin(&sha, platform))
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn macos_updates() -> Vec<(String, Value)> {
+    let mut updates: Vec<_> = db::running_operations()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|op| op.kind == operations::tools::UPDATE)
+        .map(|op| (op.node, op.input))
+        .collect();
+    updates.sort_by(|a, b| a.0.cmp(&b.0));
+    updates
+}
+
+#[laravel::test(app = testing)]
+async fn online_macos_agents_update_outside_the_linux_converge(app: Application) {
+    let gateway = gateway_state(&app).await;
+    node(&gateway, "prod1", &[], true).await;
+    mac(&gateway, "mac1", true).await;
+    mac(&gateway, "mac-asleep", false).await;
+    node(&gateway, "ipad", &[], true).await;
+    db::node_settings::set_platform("ipad", "ipados")
+        .await
+        .unwrap();
+    let batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    assert_eq!(batch.nodes, ["prod1"]);
+    let names = |tools: &[Tool]| tools.iter().map(|t| t.node.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&batch.repin), ["prod1"]);
+    assert_eq!(names(&batch.macos), ["mac1"]);
+}
+
+#[laravel::test(app = testing)]
+async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    node(&gateway, "prod2", &[], true).await;
+    mac(&gateway, "mac1", true).await;
+    mac(&gateway, "mac2", true).await;
+    let agent = gateway.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_UPDATE);
+    let resolved = Mutex::new(Vec::new());
+    let Work::Fleet(rollout) = agent_pass(&gateway, true, &resolved).await else {
+        panic!("a new agent build needs a fleet rollout");
+    };
+    let mut resolved = resolved.into_inner().unwrap();
+    resolved.sort_by_key(|platform| platform.as_str());
+    assert_eq!(resolved, [Platform::DarwinArm64, Platform::LinuxX86_64]);
+    assert_eq!(rollout.operation.input["nodes"], json!(["prod1", "prod2"]));
+    for (name, platform) in [
+        ("prod1", Platform::LinuxX86_64),
+        ("prod2", Platform::LinuxX86_64),
+        ("mac1", Platform::DarwinArm64),
+        ("mac2", Platform::DarwinArm64),
+    ] {
+        let tool = tool(name).await;
+        assert_eq!(tool.desired_version.as_deref(), Some(AGENT), "{name}");
+        assert_eq!(tool.release, Some(platform_pin(AGENT, platform)), "{name}");
+    }
+    let updates = macos_updates().await;
+    assert_eq!(
+        updates
+            .iter()
+            .map(|(node, _)| node.as_str())
+            .collect::<Vec<_>>(),
+        ["mac1", "mac2"]
+    );
+    assert!(
+        updates
+            .iter()
+            .all(|(_, input)| input["desired_version"] == AGENT)
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn a_commit_without_a_macos_build_rolls_out_to_linux_and_skips_macos(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    mac(&gateway, "mac1", true).await;
+    let Work::Fleet(rollout) = agent_pass(&gateway, false, &Mutex::new(Vec::new())).await else {
+        panic!("Linux nodes still roll out without a macOS build");
+    };
+    assert_eq!(
+        tool("prod1").await.release,
+        Some(platform_pin(AGENT, Platform::LinuxX86_64))
+    );
+    let skipped = tool("mac1").await;
+    assert!(skipped.desired_version.is_none());
+    assert!(skipped.release.is_none());
+    assert!(macos_updates().await.is_empty());
+    let id = rollout.operation.id;
+    rollout.start(&gateway);
+    finish(&gateway, id, db::Status::Succeeded).await;
+    let mut heartbeat = gateway.presence.online_heartbeat("prod1").unwrap();
+    heartbeat.runtime_version = Some(AGENT.into());
+    gateway.presence.test_put(heartbeat, Utc::now());
+
+    // The skipped macOS agent starts no further rollout for the same commit.
+    assert!(matches!(
+        agent_pass(&gateway, false, &Mutex::new(Vec::new())).await,
+        Work::Idle
+    ));
+    assert_eq!(
+        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
+        Some(AGENT)
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn a_macos_only_fleet_does_not_hold_a_gateway_handover(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    mac(&gateway, "mac1", true).await;
+    let Work::Gateway(release) = check(&gateway, ORIGINAL, Some(GATEWAY), None).await else {
+        panic!("first Gateway release");
+    };
+    verify(release).await;
+    assert!(matches!(
+        check(&gateway, GATEWAY, Some(NEXT), None).await,
+        Work::Gateway(_)
+    ));
 }
