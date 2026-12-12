@@ -9,7 +9,8 @@
 //!    Instance's commit. When it does not, the commit's release build (`cargo build --locked --release -p
 //!    orbit-gateway -p orbit-agent` as `agent` in the workspace) is published with the fan-out tooling the fleet
 //!    carries ([`RUNTIME_REFRESH`]), and the runtime must then name the commit.
-//! 3. The inner Gateway answers `/health`.
+//! 3. The inner Gateway answers `/api/v1/gateway/status` with its database and NATS up. After a runtime switch, the
+//!    inner nodes are joined again ([`FLEET_TOOL`] `join`, which changes nothing for a joined fleet).
 //! 4. **Agents:** every node runs the Gateway's agent (the same SHA-256 as `/opt/orbit-agent/current/bin/orbit-agent`
 //!    in the Gateway's guest). When one does not, the fan-out tooling puts it on ([`FLEET_TOOL`] `agents`).
 //! 5. **Converge:** after any change in 2 or 4, or when the fleet was never converged with this runtime and agent, one
@@ -19,14 +20,21 @@
 //!    every item it reported, its runtimes included, as wanted) and it runs the Gateway's agent. Only then is the
 //!    converged runtime and agent recorded ([`marker`]), so the seed and its copies carry the record.
 //!
+//! Every step is bounded ([`orbit_proto::nested_fleet::budget`]) and the phase as a whole is bounded by
+//! [`orbit_proto::nested_fleet::PHASE_SECONDS`], which the Gateway's wait for the order covers with a margin.
+//!
 //! The fleet tooling's paths are fixed and the agent picks the arguments; nothing a Project or a request names runs.
+//! They are the canonical fan-out tooling's (`dev/fanout`, installed by its `tooling_push`): a source pair made by older
+//! tooling (`omega-runtime-refresh`) fails the phase for the missing tool. The host-side steps of that tooling's runtime
+//! refresh (`gateway_db_ready`, `nats_auth_ensure`) are not repeated here: the source pair is kept refreshed by it, and
+//! a runtime that would need them fails the Gateway status check instead of being taken into a seed.
 //! The inner Gateway is a separate fleet the outer agent has no NATS link to, so its health is read over its API with
 //! a bounded wait.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orbit_proto::ActionError;
-use orbit_proto::nested_fleet::NestedFleet;
+use orbit_proto::nested_fleet::{NestedFleet, PHASE_SECONDS, budget};
 use serde_json::{Value, json};
 
 use super::incus;
@@ -65,6 +73,10 @@ pub trait Inside {
     fn outer(&mut self, secs: u64, argv: &[&str]) -> Result<String, String>;
     /// Waits before reading the inner fleet again.
     fn pause(&mut self, wait: Duration);
+    /// The clock the phase's budget is read on.
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The inner Incus's socket inside the container.
@@ -254,6 +266,36 @@ fn node_problem(node: &Value, agent_matches: bool) -> Option<String> {
     (!agent_matches).then(|| "runs another agent than the Gateway's".into())
 }
 
+/// The phase's deadline: each step gets at most its own budget and never more than what is left.
+struct Budget(Instant);
+
+impl Budget {
+    fn secs(&self, sh: &mut impl Inside, cap: u64, check: &str) -> Result<u64, ActionError> {
+        let left = self.0.saturating_duration_since(sh.now()).as_secs();
+        if left < 30 {
+            return Err(unhealthy(
+                check,
+                format_args!("the fleet phase used its {PHASE_SECONDS} s"),
+            ));
+        }
+        Ok(cap.min(left))
+    }
+}
+
+/// The inner Gateway's own status: it answers, and its database and NATS are up.
+fn gateway_ready(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<(), String> {
+    let status = api_get(sh, fleet, "/gateway/status")?;
+    let data = &status["data"];
+    if data["database_ok"] == true && data["nats_connected"] == true {
+        Ok(())
+    } else {
+        Err(format!(
+            "database_ok {}, nats_connected {}",
+            data["database_ok"], data["nats_connected"]
+        ))
+    }
+}
+
 fn tool(sh: &mut impl Inside, path: &str, check: &str) -> Result<(), ActionError> {
     sh.outer(30, &["test", "-x", path])
         .map(drop)
@@ -267,6 +309,7 @@ pub fn converge(
     commit: &str,
     marker: &str,
 ) -> Result<Value, ActionError> {
+    let budget = Budget(sh.now() + Duration::from_secs(PHASE_SECONDS));
     // 1. The inner Incus and its guests.
     let mut started = Vec::new();
     for (guest, state) in states(sh, fleet)? {
@@ -281,9 +324,11 @@ pub fn converge(
     let mut changed = Vec::new();
     if runtime_commit(sh, fleet).as_deref() != Some(commit) {
         tool(sh, RUNTIME_REFRESH, "runtime")?;
-        sh.outer(3600, &["su", "-", "agent", "-c", BUILD])
+        let secs = budget.secs(sh, budget::BUILD, "build")?;
+        sh.outer(secs, &["su", "-", "agent", "-c", BUILD])
             .map_err(|e| unhealthy("build", e))?;
-        sh.outer(900, &[RUNTIME_REFRESH])
+        let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
+        sh.outer(secs, &[RUNTIME_REFRESH])
             .map_err(|e| unhealthy("runtime", e))?;
         changed.push("runtime");
     }
@@ -298,10 +343,22 @@ pub fn converge(
         ));
     }
 
-    // 3. The inner Gateway answers.
-    if api_get(sh, fleet, "/health").is_err() {
+    // 3. The inner Gateway answers with its database and NATS up; after a switch, its nodes are joined again.
+    let mut ready = gateway_ready(sh, fleet);
+    for _ in 0..6 {
+        if ready.is_ok() {
+            break;
+        }
+        budget.secs(sh, 0, "gateway")?;
         sh.pause(HEALTH_PAUSE * 2);
-        api_get(sh, fleet, "/health").map_err(|e| unhealthy("gateway", e))?;
+        ready = gateway_ready(sh, fleet);
+    }
+    ready.map_err(|e| unhealthy("gateway", e))?;
+    if changed.contains(&"runtime") {
+        tool(sh, FLEET_TOOL, "join")?;
+        let secs = budget.secs(sh, budget::JOIN, "join")?;
+        sh.outer(secs, &[FLEET_TOOL, "join"])
+            .map_err(|e| unhealthy("join", e))?;
     }
 
     // 4. Every node on the Gateway's agent.
@@ -317,7 +374,8 @@ pub fn converge(
         .any(|n| agent_digest(sh, n).as_deref() != Some(wanted.as_str()));
     if behind {
         tool(sh, FLEET_TOOL, "agent")?;
-        sh.outer(900, &[FLEET_TOOL, "agents"])
+        let secs = budget.secs(sh, budget::AGENTS, "agent")?;
+        sh.outer(secs, &[FLEET_TOOL, "agents"])
             .map_err(|e| unhealthy("agent", e))?;
         changed.push("agents");
     }
@@ -331,7 +389,8 @@ pub fn converge(
     let converged = !changed.is_empty() || recorded.trim() != record;
     if converged {
         tool(sh, FLEET_TOOL, "converge")?;
-        sh.outer(3000, &[FLEET_TOOL, "converge"])
+        let secs = budget.secs(sh, budget::CONVERGE, "converge")?;
+        sh.outer(secs, &[FLEET_TOOL, "converge"])
             .map_err(|e| unhealthy("converge", e))?;
     }
 
@@ -353,6 +412,7 @@ pub fn converge(
         if problems.is_empty() || read + 1 == HEALTH_READS {
             break;
         }
+        budget.secs(sh, 0, "nodes")?;
         sh.pause(HEALTH_PAUSE);
     }
     if !problems.is_empty() {
@@ -439,6 +499,12 @@ mod tests {
         stopped: Vec<String>,
         /// Guests whose start or stop fails.
         stuck: Vec<String>,
+        /// The inner Gateway's NATS stays down.
+        nats_down: bool,
+        /// The fake clock: how long the build takes, and the time passed.
+        build_takes: Duration,
+        clock: Duration,
+        start: Option<Instant>,
     }
 
     impl Inside for Fleet {
@@ -488,8 +554,12 @@ mod tests {
                     Ok(format!("{digest}  {AGENT_BINARY}\n"))
                 }
                 ["curl", .., url] => {
-                    if url.ends_with("/health") {
-                        return Ok("{\"status\":\"ok\"}".into());
+                    if url.ends_with("/gateway/status") {
+                        let nats = !self.nats_down;
+                        return Ok(
+                            json!({"data": {"database_ok": true, "nats_connected": nats}})
+                                .to_string(),
+                        );
                     }
                     let node = url.rsplit('/').next().unwrap().to_owned();
                     let queue = self.health.get_mut(&node).unwrap();
@@ -512,6 +582,7 @@ mod tests {
                 ["test", "-x", _] => Ok(String::new()),
                 ["su", "-", "agent", "-c", _] => {
                     self.built = true;
+                    self.clock += self.build_takes;
                     Ok(String::new())
                 }
                 [RUNTIME_REFRESH] => {
@@ -527,7 +598,7 @@ mod tests {
                     }
                     Ok(String::new())
                 }
-                [FLEET_TOOL, "converge"] => Ok(String::new()),
+                [FLEET_TOOL, "converge" | "join"] => Ok(String::new()),
                 ["cat", _] => Ok(self.marker.clone()),
                 ["sh", "-c", _, "sh", _, value] => {
                     self.marker = format!("{value}\n");
@@ -537,8 +608,13 @@ mod tests {
             }
         }
 
-        fn pause(&mut self, _wait: Duration) {
+        fn pause(&mut self, wait: Duration) {
             self.pauses += 1;
+            self.clock += wait;
+        }
+
+        fn now(&mut self) -> Instant {
+            *self.start.get_or_insert_with(Instant::now) + self.clock
         }
     }
 
@@ -589,7 +665,8 @@ mod tests {
         assert_eq!(out["started"], json!(["app-prod"]));
         let at = |cmd: &str| sh.ran.iter().position(|r| r.starts_with(cmd)).expect(cmd);
         assert!(at("su - agent") < at(RUNTIME_REFRESH));
-        assert!(at(RUNTIME_REFRESH) < at(&format!("{FLEET_TOOL} agents")));
+        assert!(at(RUNTIME_REFRESH) < at(&format!("{FLEET_TOOL} join")));
+        assert!(at(&format!("{FLEET_TOOL} join")) < at(&format!("{FLEET_TOOL} agents")));
         assert!(at(&format!("{FLEET_TOOL} agents")) < at(&format!("{FLEET_TOOL} converge")));
         assert!(at(&format!("{FLEET_TOOL} converge")) < at("sh -c"));
         assert_eq!(
@@ -618,6 +695,28 @@ mod tests {
         let err = converge(&mut sh, &fleet(), "c3", "/m").unwrap_err();
         assert!(err.message().contains("build of c2, not c3"), "{err}");
         assert!(!sh.ran.iter().any(|r| r.ends_with("converge")));
+    }
+
+    /// A Gateway whose NATS stays down after the switch fails the phase before any join, agent or converge.
+    #[test]
+    fn a_gateway_without_nats_fails_before_the_fleet_tooling() {
+        let mut sh = stale();
+        sh.nats_down = true;
+        let err = converge(&mut sh, &fleet(), "c2", "/m").unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert!(err.message().contains("nats_connected false"), "{err}");
+        assert!(!sh.ran.iter().any(|r| r.starts_with(FLEET_TOOL)));
+        assert_eq!(sh.marker, "0123456789ab:old\n");
+    }
+
+    /// A build that uses the whole phase leaves no time to publish: the phase fails inside its bound.
+    #[test]
+    fn a_build_that_uses_the_phase_budget_fails_before_the_publish() {
+        let mut sh = stale();
+        sh.build_takes = Duration::from_secs(PHASE_SECONDS);
+        let err = converge(&mut sh, &fleet(), "c2", "/m").unwrap_err();
+        assert!(err.message().contains("used its"), "{err}");
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH));
     }
 
     /// A copy of a seed taken after the converge holds the record: same runtime and agent, nothing to converge.

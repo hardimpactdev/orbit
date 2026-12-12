@@ -205,6 +205,20 @@ fn database_names(params: &Value) -> usize {
 /// systemd `process.create` keeps [`PROCESS_ACTION_TIMEOUT`]. A database create, register, test
 /// clean or destroy grows with the databases and logins it touches.
 pub fn order_timeout(kind: &str, params: &Value) -> Duration {
+    // A nested Instance's create or deploy also runs its fleet phase and stops and starts its inner guests around the
+    // paired seed: the Gateway waits for that too, so a copy's hold on the default's seed lasts as long as the agent
+    // may still be working.
+    let nested = matches!(kind, action::INSTANCE_CREATE | action::INSTANCE_DEPLOY)
+        && params.get("nested").is_some_and(|n| !n.is_null());
+    let extra = if nested {
+        Duration::from_secs(orbit_proto::nested_fleet::ORDER_EXTRA_SECONDS)
+    } else {
+        Duration::ZERO
+    };
+    plain_order_timeout(kind, params) + extra
+}
+
+fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
     match kind {
         action::INSTANCE_CREATE
             if params
@@ -937,6 +951,28 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    /// A nested create or deploy waits for the fleet phase on top of the plain budget, with a margin; plain orders and
+    /// other kinds are unchanged.
+    #[test]
+    fn a_nested_order_waits_for_the_fleet_phase() {
+        let nested = json!({"nested": {"api": "http://10.0.0.1:8080", "nodes": ["n"]}});
+        let plain = json!({"nested": null});
+        for kind in [action::INSTANCE_CREATE, action::INSTANCE_DEPLOY] {
+            assert_eq!(order_timeout(kind, &plain), STEPS_ACTION_TIMEOUT);
+            let waits = order_timeout(kind, &nested);
+            assert!(
+                waits
+                    >= STEPS_ACTION_TIMEOUT
+                        + Duration::from_secs(orbit_proto::nested_fleet::PHASE_SECONDS + 600),
+                "{kind}: {waits:?}"
+            );
+        }
+        assert_eq!(
+            order_timeout(action::INSTANCE_DESTROY, &nested),
+            STEPS_ACTION_TIMEOUT
+        );
     }
 
     /// A copy's `instance.create` holds its own Instance and its default's seed, also when it resumes from its input;

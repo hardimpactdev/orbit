@@ -21301,7 +21301,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Makes the Project's staged default (`instance:create` with `stage: \"default\"`) its default, or brings back the default the last promotion replaced. One transaction of Gateway records: the current default is renamed `default-<id>` and kept, with its seed and copies, as the previous default; the Instance is renamed `default`. No node action and no Operation.",
+        "description": "Makes the Project's staged default (`instance:create` with `stage: \"default\"`) its default, or brings back the default the last promotion replaced. One transaction of Gateway records: the current default is renamed `default-<id>` and kept, with its seed and copies, as the previous default; the Instance is renamed `default`. No node action and no Operation. Automatic deployment does not move with the name: enable it on the new default with `instance:auto-deploy:enable`; the replaced default keeps its setting but is not deployed while it is not the default.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -21330,7 +21330,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Not a staged or replaced default (`instance.promote_unsupported`), no seed yet (`instance.default_seed_in_flight`), not on the Project's default branch (`instance.promote_branch_mismatch`), or it or the current default is busy (`operation.target_busy`).",
+            "description": "Not a staged or replaced default (`instance.promote_unsupported`), no seed yet (`instance.default_seed_in_flight`), not on the Project's default branch (`instance.promote_branch_mismatch`), another Instance already has the name `default-<id>` the replaced default takes (`instance.promote_name_conflict`), or it or the current default is busy, a deploy queued behind copies included (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {

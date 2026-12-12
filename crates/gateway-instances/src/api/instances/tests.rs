@@ -2247,6 +2247,14 @@ async fn a_staged_default_is_promoted_and_the_previous_one_rolls_back(app: Appli
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(code(&body), "instance.promote_unsupported");
 
+    // The name the replaced default would take is another Instance's: refused, nothing renamed.
+    let squatter = seeded("orbit", &format!("default-{plain}"), Some(plain)).await;
+    let (status, body) = promote(&s, staged).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.promote_name_conflict");
+    assert_eq!(idb::get(plain).await.unwrap().unwrap().name, "default");
+    idb::delete(squatter).await.unwrap();
+
     let (status, body) = promote(&s, staged).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["name"], "default");
@@ -2264,6 +2272,17 @@ async fn a_staged_default_is_promoted_and_the_previous_one_rolls_back(app: Appli
         None,
         "the old default stays plain"
     );
+
+    // A retried create of `default` replays the promoted default as it is, without asking the node to be ready.
+    let (status, body) = create(
+        &s,
+        json!({"project": "orbit", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(body["data"]["input"]["instance_id"], staged);
+    assert_eq!(body["data"]["status"], "succeeded");
+    assert!(body["data"]["input"]["seed_instance_id"].is_null());
 
     // Its plain copy still starts from it: the replaced default stays until the copy goes.
     let (status, body) = call(&s, Method::DELETE, &format!("{I}/{plain}"), None).await;

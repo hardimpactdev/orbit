@@ -18,7 +18,10 @@ curl -X POST https://gateway.example/api/v1/instances/131/promote
 - One transaction of Gateway records swaps the default. The current default is renamed `default-<id>` and kept as the previous default, with its seed. The Instance is renamed `default`. No node action runs and no Operation starts.
 - New copies of the Project come from the new default's seed. Copies of a nested default are nested; the previous default's plain copies stay plain and keep running.
 - The previous default is not destroyed while its copies remain (`409 instance.default_has_copies`). To roll back, promote it again.
+- If another Instance is already named `default-<id>`, the name the replaced default would take, the promotion is refused with `409 instance.promote_name_conflict` and nothing changes.
 - Routes stay with their Instances.
+- **Automatic deployment does not move with the name.** Enable it on the new default with [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable). The replaced default keeps its setting, but it is not deployed while it is not the default.
+- Processes do not change: the staged default already ran the Project's development Processes as the default runs them, and the replaced default keeps running its own, as any copy does.
 
 ## Flow
 

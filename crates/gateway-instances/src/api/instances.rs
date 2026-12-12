@@ -889,7 +889,8 @@ async fn create_instance(
                 _ => false,
             }
         };
-        if nested {
+        // Only a create that starts work needs the node ready: a replay of a running or finished create does not.
+        if nested && existing.is_none() {
             nested_ready(state, &node)?;
         }
         if c.stage_default && existing.is_none() && node.settings.nested_fleet_source.is_none() {
@@ -938,6 +939,9 @@ async fn create_instance(
                     {
                         return Ok(CreateOutcome::Replay(existing.id, op));
                     }
+                    if nested {
+                        nested_ready(state, &node)?;
+                    }
                     let source = retry_source(&existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
                     check_development_processes(p.id).await?;
@@ -980,6 +984,9 @@ async fn create_instance(
                             "operation.target_busy",
                             format!("instance {} is busy", existing.id),
                         ));
+                    }
+                    if nested {
+                        nested_ready(state, &node)?;
                     }
                     let source = retry_source(&existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());

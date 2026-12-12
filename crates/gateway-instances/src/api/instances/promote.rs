@@ -55,6 +55,20 @@ async fn promote(Path(id): Path<String>) -> ApiResult {
                 ));
             }
         }
+        // The replaced default keeps its record as `default-<id>`; a name another Instance already has is refused,
+        // never overwritten.
+        if let Some(c) = &current {
+            let kept = format!("{DEFAULT}-{}", c.id);
+            if let Some(other) = idb::by_name(p.id, &kept).await? {
+                return Err(ApiError::conflict(
+                    "instance.promote_name_conflict",
+                    format!(
+                        "Instance {} is named {kept}, the name the replaced default takes; rename or destroy it first",
+                        other.id
+                    ),
+                ));
+            }
+        }
         db::nested_fleets::promote(p.id, i.id, current.map(|c| c.id), Utc::now()).await?;
         Ok(i.id)
     })

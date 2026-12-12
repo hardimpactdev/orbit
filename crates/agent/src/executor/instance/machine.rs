@@ -899,6 +899,7 @@ impl Machine for Container<'_> {
                     inner.copy_from_source(src, &pair)?;
                     copy_seed(
                         &self.ctx.roles,
+                        &self.project,
                         self.id,
                         &self.name,
                         &CopyFrom {
@@ -910,6 +911,13 @@ impl Machine for Container<'_> {
                     )?;
                     "adopt"
                 }
+                // A nested Instance is a staged default (adopted) or a copy; the nested project has no Instance image.
+                (None, Some(_)) => {
+                    return Err(ActionError::coded(
+                        "instance.nested_source_unpaired",
+                        "a nested Instance is adopted from its node's nested_fleet_source or copied from its default",
+                    ));
+                }
                 _ => create_from_image(&self.ctx.roles, FLAVOR, &self.name, None)?,
             },
             (Some(src), _) => {
@@ -920,6 +928,7 @@ impl Machine for Container<'_> {
                 }
                 copy_seed(
                     &self.ctx.roles,
+                    &self.project,
                     self.id,
                     &self.name,
                     &CopyFrom {

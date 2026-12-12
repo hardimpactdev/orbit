@@ -1885,10 +1885,22 @@ pub fn converge_zfs_arc(
 /// with them, each running container whose NIC reserves no address is pinned
 /// ([`pin_running_addresses`]). Answers whether anything changed and each container left unpinned, as a problem that
 /// names it.
+/// The shared project keeps its own restrictions: an `instance_project` named like the nested project would get the
+/// nested project's allowances, so the node refuses to host nested fleets with it, before it changes anything.
+fn nested_project_apart(host: &Host) -> Result<(), String> {
+    match &host.nested_project {
+        Some(nested) if *nested == host.project => Err(format!(
+            "instance_project {nested} is the nested project's name; choose another instance_project or turn nested_fleet off"
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn converge(
     host: &Host,
     dev_addresses: Option<&BTreeMap<String, String>>,
 ) -> Result<(bool, Vec<String>), String> {
+    nested_project_apart(host)?;
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = in_container();
     let mut changes = 0;
@@ -2014,10 +2026,21 @@ pub fn converge(
         changes += orbit_incus::profile_ensure(&profile(&nested_host, Some(&proxy), false))
             .map_err(incus)?;
     }
-    let (existing, problems) =
+    let (existing, mut problems) =
         converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses)?;
     if existing {
         changes += 1;
+    }
+    // Nested Instances get the same container convergence in their own project (without the shared package cache).
+    if let Some(nested) = &host.nested_project {
+        let mut nested_host = host.clone();
+        nested_host.project.clone_from(nested);
+        let (existing, more) =
+            converge_existing_instances(&nested_host, &proxy, false, dev_addresses)?;
+        if existing {
+            changes += 1;
+        }
+        problems.extend(more);
     }
     Ok((changes > 0, problems))
 }
@@ -4299,6 +4322,12 @@ exit 0
         };
         let dev = host(&s, Flavor::Development);
         assert_eq!(dev.nested_project.as_deref(), Some("orbit-nested"));
+        // A shared project configured with the nested project's name is refused, never given its allowances.
+        let mut clash = dev.clone();
+        clash.project = "orbit-nested".into();
+        let err = nested_project_apart(&clash).unwrap_err();
+        nested_project_apart(&dev).unwrap();
+        assert!(err.contains("nested project's name"), "{err}");
         assert!(!project_config(&dev).contains_key("restricted.containers.nesting"));
         let nested = nested_project_config(&dev);
         assert_eq!(nested["restricted.containers.nesting"], "allow");

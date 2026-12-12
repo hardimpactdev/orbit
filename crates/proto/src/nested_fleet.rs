@@ -36,6 +36,36 @@ pub const DEFAULT_SWAP: &str = "12GiB";
 /// The ID map size of a nested Instance: room for the inner Incus to give its guests their own maps.
 pub const IDMAP_SIZE: &str = "2000000";
 
+/// The fleet phase's bounded steps, in seconds; the agent gives each step at most its own and the phase at most
+/// [`PHASE_SECONDS`], and the Gateway waits for a nested order [`ORDER_EXTRA_SECONDS`] longer than for a plain one.
+pub mod budget {
+    /// The commit's locked release build of the Gateway and the agent.
+    pub const BUILD: u64 = 2700;
+    /// Publishing the build (`orbit-runtime-refresh`) and the inner Gateway answering again.
+    pub const REFRESH: u64 = 600;
+    /// The inner nodes joined (`fanout-fleet join`).
+    pub const JOIN: u64 = 600;
+    /// The Gateway's agent on every node (`fanout-fleet agents`).
+    pub const AGENTS: u64 = 600;
+    /// One full converge of every node (`fanout-fleet converge`).
+    pub const CONVERGE: u64 = 1800;
+    /// Starting guests, reads and the proof of every node.
+    pub const PROOF: u64 = 600;
+}
+
+/// The whole fleet phase: the sum of its steps.
+pub const PHASE_SECONDS: u64 = budget::BUILD
+    + budget::REFRESH
+    + budget::JOIN
+    + budget::AGENTS
+    + budget::CONVERGE
+    + budget::PROOF;
+
+/// What a nested `instance.create` or `instance.deploy` order adds to the Gateway's wait: the fleet phase, the inner
+/// guests' stop and start around the paired seed, and a margin, so the Gateway never gives up (and frees the default's
+/// seed for a deploy) while the agent is still inside its bounds.
+pub const ORDER_EXTRA_SECONDS: u64 = PHASE_SECONDS + 900;
+
 /// The inner volume of Instance `id`.
 #[must_use]
 pub fn volume(id: u64) -> String {

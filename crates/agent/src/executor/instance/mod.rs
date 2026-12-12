@@ -127,12 +127,19 @@ pub(crate) fn dev_projects(s: &Settings) -> Vec<String> {
 /// Updates Conn in existing development Instances while holding each Instance's action lock.
 /// Frozen Instances reconcile their files and live process on wake.
 pub(super) fn sync_model_forwarding(ctx: &Context) -> Result<(), String> {
+    // The shared project and, on a nested-fleet node, the nested one.
+    for project in dev_projects(&ctx.roles) {
+        sync_project_model_forwarding(ctx, &project)?;
+    }
+    Ok(())
+}
+
+fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Container {
         name: String,
     }
 
-    let project = project(&ctx.roles);
     let list = orbit_incus::Local::default()
         .query_optional::<Vec<Container>>(
             &format!("/1.0/instances?project={project}&recursion=1"),
@@ -148,12 +155,12 @@ pub(super) fn sync_model_forwarding(ctx: &Context) -> Result<(), String> {
             continue;
         };
         let _lock = super::instance_lock::hold(id);
-        let update = (|| match incus::instance(&project, name)?
+        let update = (|| match incus::instance(project, name)?
             .as_ref()
             .map(|instance| instance.status.as_str())
         {
-            Some("Running") => rebind::sync_running_model_env(ctx, &project, name),
-            Some("Stopped") => rebind::sync_model_env(ctx, &project, name).map(|_| ()),
+            Some("Running") => rebind::sync_running_model_env(ctx, project, name),
+            Some("Stopped") => rebind::sync_model_env(ctx, project, name).map(|_| ()),
             _ => Ok(()),
         })();
         if let Err(error) = update {
@@ -458,11 +465,17 @@ fn create_from_image(
 /// shifts its files back ([`start_container`]).
 fn copy_seed(
     s: &Settings,
+    target: &str,
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
     inner_pool: Option<&str>,
 ) -> Result<(), String> {
+    if target == from.project && name == from.instance {
+        return Err(format!(
+            "instance.default_seed_missing: {target}/{name} cannot be its own source"
+        ));
+    }
     let seed = incus::instance(from.project, from.instance)?.ok_or_else(|| {
         format!(
             "instance.default_seed_missing: {}/{} not found",
@@ -476,8 +489,14 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(s, instance_id, name, from, inner_pool))
+    orbit_incus::instance_ensure(&copy_order(s, target, instance_id, name, from, inner_pool))
         .map_err(incus::incus_error)?;
+    // The copy is where the Instance's project says, never beside its source in another one.
+    if !incus::exists(target, name)? {
+        return Err(format!(
+            "instance.container_seed_failed: the copy {target}/{name} is missing after its create"
+        ));
+    }
     Ok(())
 }
 
@@ -489,10 +508,12 @@ pub(super) struct CopyFrom<'a> {
     pub snapshot: &'a str,
 }
 
-/// The copy's create: the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own
-/// inner volume on `inner_pool` in place of its default's.
+/// The copy's create in project `target` (the node's shared Instance project, or its nested project for a nested
+/// Instance): the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own inner
+/// volume on `inner_pool` in place of its default's.
 fn copy_order(
     s: &Settings,
+    target: &str,
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
@@ -507,7 +528,7 @@ fn copy_order(
         );
     }
     InstanceRequest {
-        project: project(s),
+        project: target.into(),
         name: name.into(),
         timeout_seconds: 600,
         state: InstanceState::Stopped,
@@ -1289,7 +1310,12 @@ mod tests {
             instance: "instance-3",
             snapshot: "seed-c1",
         };
-        let order = copy_order(s, 9, "instance-9", &from, None);
+        let order = copy_order(s, &project(s), 9, "instance-9", &from, None);
+        assert_eq!(
+            order.project,
+            project(s),
+            "a plain copy stays in the shared project"
+        );
         let devices = order.devices.expect("seed devices");
         assert!(!devices.contains_key("inner-pool"));
         let nic = &devices["eth0"];
@@ -1313,14 +1339,22 @@ mod tests {
             instance: "orbit-base",
             snapshot: "base-20261212-0800-abc",
         };
-        let order = copy_order(s, 9, "instance-9", &from, Some("orbit-instances"));
+        let order = copy_order(
+            s,
+            &nested_project(s),
+            9,
+            "instance-9",
+            &from,
+            Some("orbit-instances"),
+        );
         let source = order.source.clone().expect("source");
         assert_eq!(source.project, "orbit-instances-nested");
         assert_eq!(
             order.project,
-            project(s),
-            "the copy lands in the node's own project"
+            nested_project(s),
+            "the copy lands in the node's own nested project, not the source's or the shared one"
         );
+        assert_ne!(order.project, project(s));
         let inner = &order.devices.expect("seed devices")["inner-pool"];
         assert_eq!(inner["source"], "inner-9");
         assert_eq!(inner["pool"], "orbit-instances");

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::attach::refresh_on;
-use super::{AGENT_UID, APP_GID, Context, container_name, in_workspace, project};
+use super::{AGENT_UID, APP_GID, Context, container_name, in_workspace};
 use crate::executor::roles::Settings;
 use orbit_host::{
     DotenvPair as Pair, DotenvReport as Report, DotenvWritten as Written, dotenv_check,
@@ -170,7 +170,7 @@ fn sync_container(
     settings: &Settings,
     p: Params,
 ) -> Result<Value, String> {
-    let project = project(settings);
+    let project = super::project_of(settings, p.instance_id)?;
     let name = container_name(p.instance_id);
     let status = incus
         .status(&project, &name, deadline())
@@ -364,7 +364,10 @@ mod tests {
     fn a_frozen_container_is_refused_before_any_file_access() {
         let fake = orbit_incus::fake::Fake::new();
         let s = settings("orbit-test");
-        let target = format!("/1.0/instances/instance-7?project={}", project(&s));
+        let target = format!(
+            "/1.0/instances/instance-7?project={}",
+            super::super::project(&s)
+        );
         fake.insert(&target, json!({"status": "Frozen"}));
         let socket = fake.socket();
         let error = sync_container(
@@ -387,7 +390,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = settings("orbit-test");
         settings.state = dir.path().to_str().unwrap().to_owned();
-        let target = format!("/1.0/instances/instance-7?project={}", project(&settings));
+        let target = format!(
+            "/1.0/instances/instance-7?project={}",
+            super::super::project(&settings)
+        );
         fake.insert(&target, json!({"status": "Frozen"}));
         let socket = fake.socket();
         let mut update = params();
