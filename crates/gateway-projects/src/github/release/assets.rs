@@ -13,17 +13,42 @@ use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM: u64 = 512;
 
-#[derive(Clone, Copy, Debug)]
+/// A build target for a published Orbit binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Platform {
+    LinuxX86_64,
+    DarwinArm64,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "linux-x86_64",
+            Self::DarwinArm64 => "darwin-arm64",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "linux-x86_64" => Some(Self::LinuxX86_64),
+            "darwin-arm64" => Some(Self::DarwinArm64),
+            _ => None,
+        }
+    }
+}
+
+/// A published build. Only Linux publishes a Gateway, so a Gateway has no platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
     Gateway,
-    Agent,
+    Agent(Platform),
 }
 
 impl Binary {
     fn asset(self, sha: &str) -> String {
         match self {
-            Self::Gateway => format!("orbit-gateway-{sha}-linux-x86_64"),
-            Self::Agent => format!("orbit-agent-{sha}-linux-x86_64.tar.gz"),
+            Self::Gateway => format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
+            Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
         }
     }
 }
@@ -291,6 +316,31 @@ mod tests {
             header::HeaderValue::from_static("http://storage.example/asset"),
         );
         assert!(storage_request(&client, &headers).is_none());
+    }
+
+    #[test]
+    fn asset_names_follow_the_binary_and_platform() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            Binary::Gateway.asset(&sha),
+            format!("orbit-gateway-{sha}-linux-x86_64")
+        );
+        assert_eq!(
+            Binary::Agent(Platform::LinuxX86_64).asset(&sha),
+            format!("orbit-agent-{sha}-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            Binary::Agent(Platform::DarwinArm64).asset(&sha),
+            format!("orbit-agent-{sha}-darwin-arm64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn platform_names_round_trip() {
+        for platform in [Platform::LinuxX86_64, Platform::DarwinArm64] {
+            assert_eq!(Platform::parse(platform.as_str()), Some(platform));
+        }
+        assert_eq!(Platform::parse("darwin-x86_64"), None);
     }
 
     #[test]

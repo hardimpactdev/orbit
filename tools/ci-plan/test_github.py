@@ -136,6 +136,79 @@ class GitHubTests(unittest.TestCase):
                 upload.assert_called_once_with("example/orbit", checksum, None)
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
 
+    def test_asset_names_accept_agent_darwin_and_reject_gateway_darwin(self):
+        sha = "a" * 40
+        for name, platform in [
+            (f"orbit-gateway-{sha}-linux-x86_64", "linux-x86_64"),
+            (f"orbit-gateway-{sha}-linux-x86_64.sha256", "linux-x86_64"),
+            (f"orbit-agent-{sha}-linux-x86_64.tar.gz", "linux-x86_64"),
+            (f"orbit-agent-{sha}-darwin-arm64.tar.gz", "darwin-arm64"),
+            (f"orbit-agent-{sha}-darwin-arm64.tar.gz.sha256", "darwin-arm64"),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(github.ASSET.fullmatch(name)["platform"], platform)
+        for name in [
+            f"orbit-gateway-{sha}-darwin-arm64",
+            f"orbit-gateway-{sha}-darwin-arm64.sha256",
+            f"orbit-agent-{sha}-darwin-x86_64.tar.gz",
+        ]:
+            with self.subTest(name):
+                self.assertIsNone(github.ASSET.fullmatch(name))
+
+    def test_retention_counts_each_platform_of_a_binary_separately(self):
+        def pair(platform, commit, created_at):
+            name = f"orbit-agent-{commit:040x}-{platform}.tar.gz"
+            return [{"name": file, "created_at": created_at, "state": "uploaded"}
+                    for file in (name, f"{name}.sha256")]
+
+        rows = []
+        # Linux and darwin agents share every commit, and each has a complete pair.
+        for i in range(github.KEEP_BUILDS + 1):
+            for platform in ("linux-x86_64", "darwin-arm64"):
+                rows.extend(pair(platform, i, f"2026-12-{i + 1:02}"))
+        pruned = list(github.prunable_builds(rows, f"{github.KEEP_BUILDS:040x}"))
+        self.assertCountEqual([group[0]["name"] for group in pruned],
+                              [f"orbit-agent-{0:040x}-linux-x86_64.tar.gz",
+                               f"orbit-agent-{0:040x}-darwin-arm64.tar.gz"])
+        # Missing darwin builds never cost the Linux agent its keep window.
+        linux_only = [asset for asset in rows if "darwin" not in asset["name"]]
+        self.assertEqual(len(list(github.prunable_builds(linux_only, f"{github.KEEP_BUILDS:040x}"))), 1)
+
+    def publish_directory(self, directory, sha, names):
+        for name in names:
+            (directory / name).write_bytes(b"bytes")
+            (directory / f"{name}.sha256").write_text(f"{'c' * 64}  {name}\n")
+
+    def test_publishing_the_agent_needs_linux_and_darwin_pairs(self):
+        sha = "a" * 40
+        linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.publish_directory(directory, sha, [linux])
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release") as release):
+                with self.assertRaises(ValueError):
+                    github.publish(directory, sha, ["orbit-agent"])
+                release.assert_not_called()
+
+    def test_darwin_publish_retry_pairs_checksum_with_the_published_binary(self):
+        sha, digest = "a" * 40, "b" * 64
+        linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        old = {"state": "uploaded", "digest": f"sha256:{digest}", "name": darwin}
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.publish_directory(directory, sha, [linux, darwin])
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", side_effect=[[old], []]),
+                  patch.object(github.subprocess, "run"),
+                  patch.object(github, "upload") as upload):
+                github.publish(directory, sha, ["orbit-agent"])
+            self.assertEqual((directory / f"{darwin}.sha256").read_text(), f"{digest}  {darwin}\n")
+            uploaded = {call.args[1].name for call in upload.call_args_list}
+            self.assertEqual(uploaded, {linux, f"{linux}.sha256", f"{darwin}.sha256"})
+
 
 if __name__ == "__main__":
     unittest.main()

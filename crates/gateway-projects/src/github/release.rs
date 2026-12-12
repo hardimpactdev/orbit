@@ -1,6 +1,6 @@
 mod assets;
 
-pub use assets::{Binary, Download};
+pub use assets::{Binary, Download, Platform};
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -69,7 +69,7 @@ impl Settings {
         let source = &Source::open(self, api).await?;
         let commits = source.commits().await?;
         let builds = assets::Builds::open(self, api, source.token.clone()).await?;
-        let has_agent = |sha: &str| builds.contains(Binary::Agent, sha);
+        let has_agent = |sha: &str| builds.contains(Binary::Agent(Platform::LinuxX86_64), sha);
         let passed = |sha: String| async move { source.passed(&sha).await };
         if let Some(previous) = previous {
             Ok(newest_green(

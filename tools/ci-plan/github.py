@@ -16,9 +16,11 @@ WORKFLOW = ".github/workflows/ci.yml"
 BRANCH = "main"
 # The files that compute a run's tree proof name and decide its Required checks.
 TRUSTED = (WORKFLOW, "tools/ci-plan")
+# Only Linux publishes a Gateway. The agent also publishes for Apple silicon Macs.
 ASSET = re.compile(
+    r"(?!orbit-gateway-[0-9a-f]{40}-darwin)"
     r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
-    r"-linux-x86_64(?:\.tar\.gz)?(?:\.sha256)?"
+    r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz)?(?:\.sha256)?"
 )
 KEEP_BUILDS = 20
 
@@ -108,12 +110,12 @@ def assets(release_id):
 
 
 def prunable_builds(rows, published_commit):
-    """Keep the newest complete binary and checksum pairs for each package."""
+    """Keep the newest complete binary and checksum pairs for each package and platform."""
     builds = defaultdict(dict)
     for asset in rows:
         match = ASSET.fullmatch(asset["name"])
         if match and asset["state"] == "uploaded":
-            pair = builds[match["binary"]].setdefault(match["commit"], {})
+            pair = builds[match["binary"], match["platform"]].setdefault(match["commit"], {})
             pair[asset["name"]] = asset
     for commits in builds.values():
         complete = []
@@ -161,10 +163,12 @@ def publish(directory, sha, packages):
     files = sorted(directory.rglob("orbit-*"))
     names = {file.name for file in files}
     binaries = {file.name for file in files if not file.name.endswith(".sha256")}
-    expected = {
-        f"{package}-{sha}-linux-x86_64" + (".tar.gz" if package == "orbit-agent" else "")
-        for package in packages
-    }
+    expected = set()
+    for package in packages:
+        if package == "orbit-agent":
+            expected |= {f"{package}-{sha}-{platform}.tar.gz" for platform in ("linux-x86_64", "darwin-arm64")}
+        else:
+            expected.add(f"{package}-{sha}-linux-x86_64")
     if (not binaries or binaries != expected or len(names) != len(files)
             or names != binaries | {f"{name}.sha256" for name in binaries}):
         raise ValueError("the release needs one asset and checksum for every selected binary")

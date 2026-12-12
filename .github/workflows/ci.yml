@@ -282,13 +282,54 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  release-agent-darwin:
+    name: Build orbit-agent for macOS
+    needs: [plan, rust, nats, macos-agent, docs, swamp]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.agent_changed == 'true'
+      && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
+      && (needs.nats.result == 'success' || needs.nats.result == 'skipped')
+      && (needs.macos-agent.result == 'success' || needs.macos-agent.result == 'skipped')
+      && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
+      && (needs.swamp.result == 'success' || needs.swamp.result == 'skipped')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: release-orbit-agent-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build and verify the release asset
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p orbit-agent --bin orbit-agent
+          # Apple silicon refuses an unsigned binary. The linker signs ad hoc; sign again only if it did not.
+          codesign --verify target/release/orbit-agent || codesign --force --sign - target/release/orbit-agent
+          mkdir assets
+          asset="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
+          tar -czf "assets/$asset" -C target/release orbit-agent
+          tar -tzf "assets/$asset" | grep -Fx orbit-agent
+          (cd assets && shasum -a 256 "$asset" > "$asset.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-orbit-agent-darwin-arm64
+          path: assets/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish main builds
-    needs: [plan, release-binaries]
+    needs: [plan, release-binaries, release-agent-darwin]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
       && needs.release-binaries.result == 'success'
+      && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -310,7 +351,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, docs, swamp, release-binaries, publish]
+    needs: [plan, rust, nats, macos-agent, docs, swamp, release-binaries, release-agent-darwin, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -323,17 +364,22 @@ jobs:
           DOCS: ${{ needs.docs.result }}
           SWAMP: ${{ needs.swamp.result }}
           RELEASE: ${{ needs.release-binaries.result }}
+          RELEASE_AGENT_DARWIN: ${{ needs.release-agent-darwin.result }}
+          AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           PUBLISH: ${{ needs.publish.result }}
           PUBLISH_EXPECTED: ${{ github.event_name == 'push' && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true') }}
         run: |
           set -euo pipefail
           [[ "$PLAN" == success ]]
-          for result in "$RUST" "$NATS" "$MACOS" "$DOCS" "$SWAMP" "$RELEASE" "$PUBLISH"; do
+          for result in "$RUST" "$NATS" "$MACOS" "$DOCS" "$SWAMP" "$RELEASE" "$RELEASE_AGENT_DARWIN" "$PUBLISH"; do
             [[ "$result" == success || "$result" == skipped ]]
           done
           # Pushes with binaries must publish before this check can pass.
           if [[ "$PUBLISH_EXPECTED" == true ]]; then
             [[ "$RELEASE" == success && "$PUBLISH" == success ]]
+            if [[ "$AGENT_CHANGED" == true ]]; then
+              [[ "$RELEASE_AGENT_DARWIN" == success ]]
+            fi
           fi
       - name: Record the tested trees
         if: >-

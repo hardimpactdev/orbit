@@ -28,7 +28,7 @@ use crate::{
     api::{ApiError, ApiResult, data},
     github::{
         GitHubError,
-        release::{Binary, Download},
+        release::{Binary, Download, Platform},
     },
 };
 
@@ -70,7 +70,12 @@ pub(crate) async fn ensure_bootstrap_agent(
             let Some(download) = release_or_local(
                 service
                     .source
-                    .download(&state.github_api, Binary::Agent, &commit, &dir)
+                    .download(
+                        &state.github_api,
+                        Binary::Agent(Platform::LinuxX86_64),
+                        &commit,
+                        &dir,
+                    )
                     .await,
             )?
             else {
@@ -216,7 +221,11 @@ pub(crate) async fn pin(state: Inject<AppState>, Path(commit): Path<String>) -> 
     let service = super::service().await?;
     let digest = service
         .source
-        .checksum(&state.github_api, Binary::Agent, &commit)
+        .checksum(
+            &state.github_api,
+            Binary::Agent(Platform::LinuxX86_64),
+            &commit,
+        )
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(missing)?;
@@ -244,7 +253,12 @@ pub(super) async fn rollout_pin(
 ) -> ApiResult<crate::db::tools::Release> {
     let origin = release_origin()?;
     let asset = source
-        .download(api, Binary::Agent, commit, &std::env::temp_dir())
+        .download(
+            api,
+            Binary::Agent(Platform::LinuxX86_64),
+            commit,
+            &std::env::temp_dir(),
+        )
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(missing)?;
@@ -274,7 +288,7 @@ pub(crate) async fn download(
         .source
         .download(
             &state.github_api,
-            Binary::Agent,
+            Binary::Agent(Platform::LinuxX86_64),
             &commit,
             &std::env::temp_dir(),
         )
