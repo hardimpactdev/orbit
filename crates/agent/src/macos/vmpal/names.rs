@@ -10,7 +10,7 @@ const MAX_NAME_LEN: usize = 64;
 
 /// A template name as the chart admits it: `1..=64` ASCII `[A-Za-z0-9._-]`, and neither `.` nor `..`.
 ///
-/// No path separator can pass, so a bundle path built from the name stays one component below its folder.
+/// No path separator can pass, so the name stays one plain VM name.
 pub(crate) fn validate_template_name(name: &str) -> Result<(), ActionError> {
     let valid = !name.is_empty()
         && name.len() <= MAX_NAME_LEN

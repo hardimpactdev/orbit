@@ -1,18 +1,18 @@
 //! `instance.create`, `instance.destroy` and orphan reconciliation for macOS VMPal clones.
 //!
-//! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host.
+//! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
+//! name, so the template and the clone are names here, never bundle paths.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use orbit_proto::ActionError;
 use orbit_proto::instance::{INSTANCE_VM_LIMIT_REACHED, VmTemplate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::cli::{VmpalCommand, clone_bundle, template_bundle};
+use super::cli::VmpalCommand;
 use super::names::{clone_name, validate_template_name};
-use super::parse::{is_vm_limit_error, orphans, parse_list, parse_status};
+use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 
 /// What one `vmpal` run answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,14 +22,10 @@ pub(crate) struct CmdOutput {
     pub(crate) stderr: String,
 }
 
-/// The host side of the lifecycle: the `vmpal` CLI and the clone bundles.
+/// The host side of the lifecycle: the `vmpal` CLI.
 pub(crate) trait Host {
     /// Runs one `vmpal` subcommand. `Err` means it could not run to an exit status (spawn failure, timeout).
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String>;
-    /// Whether a bundle exists at `path`.
-    fn bundle_exists(&self, path: &Path) -> bool;
-    /// Removes the clone bundle at `path`. A bundle already gone is `Ok`.
-    fn remove_bundle(&self, path: &Path) -> Result<(), String>;
 }
 
 /// The params of a macOS `instance.create` this module reads. Others are ignored.
@@ -41,8 +37,14 @@ struct CreateParams {
     /// The Linux clone source. Its presence beside `vm_template` is refused.
     #[serde(default)]
     source: Option<Value>,
-    /// The host port that forwards to the guest's Conn Server.
-    host_port: u16,
+    /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
+    /// forwards to the guest's Conn Server.
+    conn: ConnParams,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnParams {
+    port: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,21 +96,23 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
         (Some(template), None) => template,
     };
     validate_template_name(&template.name)?;
-    if params.host_port == 0 {
-        return Err(invalid("host_port must be a non-zero port"));
+    let host_port = params.conn.port;
+    if host_port == 0 {
+        return Err(invalid("conn.port must be a non-zero port"));
     }
     let name = clone_name(params.instance_id);
-    let template_path = template_bundle(&template.name);
-    let clone_path = clone_bundle(&name);
-    if !host.bundle_exists(&template_path) {
+
+    let listed = list(host).map_err(|e| failed("clone", e))?;
+    if !listed.iter().any(|vm| vm.name == template.name) {
         return Err(invalid(format!(
             "vm template {} does not exist on this node",
             template.name
         )));
     }
-
-    remove_clone(host, &name)
-        .map_err(|e| failed("cleanup", format!("cannot clear an earlier clone: {e}")))?;
+    if listed.iter().any(|vm| vm.name == name) {
+        remove_clone(host, &name)
+            .map_err(|e| failed("cleanup", format!("cannot clear an earlier clone: {e}")))?;
+    }
 
     let fail = |phase: &str, detail: String| -> ActionError {
         let error = failed(phase, detail);
@@ -122,15 +126,15 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
     };
 
     let clone = VmpalCommand::Clone {
-        template: template_path,
-        clone: clone_path,
+        template: template.name.clone(),
+        clone: name.clone(),
     };
     if let Err(e) = checked(host, &clone) {
         return Err(fail("clone", e));
     }
     let configure = VmpalCommand::Configure {
         name: name.clone(),
-        host_port: params.host_port,
+        host_port,
     };
     if let Err(e) = checked(host, &configure) {
         return Err(fail("network", e));
@@ -167,7 +171,7 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
         Err(e) => return Err(fail("start", e)),
     };
     let address = match status {
-        Ok(status) if status.running == Some(false) => {
+        Ok(status) if !status.running => {
             return Err(fail(
                 "start",
                 "the VM is not running after vmpal start".into(),
@@ -185,15 +189,14 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
         "template": template.name,
         "network": "shared",
         "address": address,
-        "host_port": params.host_port,
+        "host_port": host_port,
     }))
 }
 
-/// `instance.destroy`: stops the VM, then deletes its clone bundle. A VM already stopped, or a bundle already gone,
-/// is progress.
+/// `instance.destroy`: turns the VM off and deletes it. A VM already gone is progress.
 ///
 /// # Errors
-/// `validation.failed` for bad params, and an uncoded failure with phase `cleanup` while the VM or its bundle remains.
+/// `validation.failed` for bad params, and an uncoded failure with phase `cleanup` while the VM remains.
 pub(crate) fn destroy(host: &dyn Host, params: &Value) -> Result<Value, ActionError> {
     let params: DestroyParams = serde_json::from_value(params.clone())
         .map_err(|e| invalid(format!("invalid instance.destroy params: {e}")))?;
@@ -202,7 +205,7 @@ pub(crate) fn destroy(host: &dyn Host, params: &Value) -> Result<Value, ActionEr
     Ok(json!({"platform": "macos", "clone": name, "removed": true}))
 }
 
-/// Stops and deletes the Orbit clones missing from `inventory` (the Instance IDs the Gateway knows).
+/// Deletes the Orbit clones missing from `inventory` (the Instance IDs the Gateway knows).
 ///
 /// Returns the clones removed. One clone that cannot be removed does not stop the rest; the first failure is returned
 /// after the sweep.
@@ -213,8 +216,7 @@ pub(crate) fn reconcile_orphans(
     host: &dyn Host,
     inventory: &HashSet<u64>,
 ) -> Result<Vec<String>, String> {
-    let output = checked(host, &VmpalCommand::List)?;
-    let listed = parse_list(&output.stdout)?;
+    let listed = list(host)?;
     let mut removed = Vec::new();
     let mut first_error = None;
     for name in orphans(&listed, inventory) {
@@ -238,29 +240,28 @@ fn checked(host: &dyn Host, command: &VmpalCommand) -> Result<CmdOutput, String>
     }
 }
 
-/// Stops the VM `name`, then removes its bundle. Both already done is `Ok`.
-fn remove_clone(host: &dyn Host, name: &str) -> Result<(), String> {
-    stop_vm(host, name)?;
-    host.remove_bundle(&clone_bundle(name))
-        .map_err(|e| format!("cannot delete the clone bundle: {e}"))
+/// The VMs VMPal lists.
+fn list(host: &dyn Host) -> Result<Vec<VmEntry>, String> {
+    let output = checked(host, &VmpalCommand::List)?;
+    parse_list(&output.stdout)
 }
 
-/// `stop --force`; when it fails, the VM counts as stopped if the list shows it absent or not running.
-fn stop_vm(host: &dyn Host, name: &str) -> Result<(), String> {
-    let stop = VmpalCommand::Stop {
+/// `delete --force --permanently`; when it fails, the VM counts as gone if the list no longer shows it.
+fn remove_clone(host: &dyn Host, name: &str) -> Result<(), String> {
+    let delete = VmpalCommand::Delete {
         name: name.to_owned(),
     };
-    let reason = match host.run(&stop) {
+    let reason = match host.run(&delete) {
         Ok(output) if output.success => return Ok(()),
         Ok(output) => describe(&output),
         Err(e) => e,
     };
-    let listed = checked(host, &VmpalCommand::List)
-        .and_then(|output| parse_list(&output.stdout))
-        .map_err(|e| format!("cannot stop the VM ({reason}) or confirm it stopped ({e})"))?;
-    match listed.iter().find(|vm| vm.name == name) {
-        Some(vm) if vm.running != Some(false) => Err(format!("cannot stop the VM: {reason}")),
-        _ => Ok(()),
+    let listed = list(host)
+        .map_err(|e| format!("cannot delete the VM ({reason}) or confirm it is gone ({e})"))?;
+    if listed.iter().any(|vm| vm.name == name) {
+        Err(format!("cannot delete the VM: {reason}"))
+    } else {
+        Ok(())
     }
 }
 
@@ -268,22 +269,22 @@ fn stop_vm(host: &dyn Host, name: &str) -> Result<(), String> {
 pub(crate) mod fake {
     use std::cell::RefCell;
     use std::collections::{BTreeSet, VecDeque};
-    use std::path::PathBuf;
 
     use super::*;
 
     type Queue = VecDeque<Result<CmdOutput, String>>;
 
-    /// A scripted host: `vmpal` runs answer from per-subcommand queues, bundles live in a set.
+    /// A scripted host: `vmpal` runs answer from per-subcommand queues, else from the set of VMs it holds.
     #[derive(Default)]
     pub(crate) struct FakeHost {
         pub(crate) runs: RefCell<Vec<VmpalCommand>>,
-        pub(crate) bundles: RefCell<BTreeSet<PathBuf>>,
-        /// Answers by subcommand word; an empty queue answers success with empty output.
+        /// The VMs VMPal holds: templates and clones.
+        pub(crate) vms: RefCell<BTreeSet<String>>,
+        /// Answers by subcommand word; an empty queue falls back to the VM set.
         pub(crate) answers: RefCell<Vec<(&'static str, Queue)>>,
-        pub(crate) remove_fails: RefCell<bool>,
-        /// Bundle removal fails once a `clone` ran, so the clean-slate removal before it still works.
-        pub(crate) remove_fails_after_clone: RefCell<bool>,
+        pub(crate) delete_fails: RefCell<bool>,
+        /// `delete` fails once a `clone` ran, so the clean-slate delete before it still works.
+        pub(crate) delete_fails_after_clone: RefCell<bool>,
     }
 
     pub(crate) fn ok(stdout: &str) -> Result<CmdOutput, String> {
@@ -302,10 +303,19 @@ pub(crate) mod fake {
         })
     }
 
+    /// `list --json` as the real CLI prints it.
+    pub(crate) fn list_of(names: &[&str]) -> String {
+        let vms: Vec<Value> = names
+            .iter()
+            .map(|name| json!({"name": name, "state": "stopped"}))
+            .collect();
+        json!({ "vms": vms }).to_string()
+    }
+
     impl FakeHost {
         pub(crate) fn with_template(name: &str) -> Self {
             let host = Self::default();
-            host.bundles.borrow_mut().insert(template_bundle(name));
+            host.vms.borrow_mut().insert(name.to_owned());
             host
         }
 
@@ -325,50 +335,78 @@ pub(crate) mod fake {
                 .map(|c| c.args()[0].clone())
                 .collect()
         }
+
+        pub(crate) fn has_vm(&self, name: &str) -> bool {
+            self.vms.borrow().contains(name)
+        }
+
+        fn cloned(&self) -> bool {
+            self.runs
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, VmpalCommand::Clone { .. }))
+        }
     }
 
     impl Host for FakeHost {
         fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
+            let cloned_before = self.cloned();
             self.runs.borrow_mut().push(command.clone());
             let word = command.args()[0].clone();
-            if let VmpalCommand::Clone { clone, .. } = command {
-                self.bundles.borrow_mut().insert(clone.clone());
-            }
-            let mut answers = self.answers.borrow_mut();
-            answers
+            let queued = self
+                .answers
+                .borrow_mut()
                 .iter_mut()
                 .find(|(w, _)| *w == word)
-                .and_then(|(_, queue)| queue.pop_front())
-                .unwrap_or_else(|| ok(""))
-        }
-
-        fn bundle_exists(&self, path: &Path) -> bool {
-            self.bundles.borrow().contains(path)
-        }
-
-        fn remove_bundle(&self, path: &Path) -> Result<(), String> {
-            let cloned = self
-                .runs
-                .borrow()
-                .iter()
-                .any(|c| matches!(c, VmpalCommand::Clone { .. }));
-            if *self.remove_fails.borrow() || (cloned && *self.remove_fails_after_clone.borrow()) {
-                return Err("permission denied".into());
+                .and_then(|(_, queue)| queue.pop_front());
+            if let Some(answer) = queued {
+                if let (Ok(output), VmpalCommand::Clone { clone, .. }) = (&answer, command)
+                    && output.success
+                {
+                    self.vms.borrow_mut().insert(clone.clone());
+                }
+                return answer;
             }
-            self.bundles.borrow_mut().remove(path);
-            Ok(())
+            match command {
+                VmpalCommand::Clone { clone, .. } => {
+                    self.vms.borrow_mut().insert(clone.clone());
+                    ok("")
+                }
+                VmpalCommand::Delete { name } => {
+                    if *self.delete_fails.borrow()
+                        || (cloned_before && *self.delete_fails_after_clone.borrow())
+                    {
+                        return exit_error("permission denied");
+                    }
+                    if self.vms.borrow_mut().remove(name) {
+                        ok("")
+                    } else {
+                        exit_error(&format!("vmpal: VMPal has no VM “{name}”."))
+                    }
+                }
+                VmpalCommand::List => {
+                    let names: Vec<String> = self.vms.borrow().iter().cloned().collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    ok(&list_of(&names))
+                }
+                VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
+                VmpalCommand::Configure { .. } | VmpalCommand::Start { .. } => ok(""),
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{FakeHost, exit_error, ok};
+    use super::fake::{FakeHost, exit_error, list_of, ok};
     use super::*;
 
     fn order(extra: Value) -> Value {
-        let mut base =
-            json!({"instance_id": 7, "vm_template": {"name": "mac-base"}, "host_port": 41000});
+        let mut base = json!({
+            "instance_id": 7,
+            "vm_template": {"name": "mac-base"},
+            "conn": {"listen": "10.44.0.5", "port": 41000, "label": "x.shop", "title": "Shop"},
+        });
         base.as_object_mut()
             .expect("object")
             .extend(extra.as_object().expect("object").clone());
@@ -380,17 +418,31 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         host.answer(
             "status",
-            ok(r#"{"state":"running","ip_address":"192.168.64.9"}"#),
+            ok(r#"{"state":"running","vm":{"internetAddress":"192.168.64.9"}}"#),
         );
         let out = create(&host, &order(json!({}))).unwrap();
         assert_eq!(out["clone"], "orbit-task-7");
         assert_eq!(out["address"], "192.168.64.9");
         assert_eq!(out["network"], "shared");
         assert_eq!(out["host_port"], 41000);
-        // The first `stop` is the clean-slate removal of an earlier attempt's clone.
-        assert_eq!(host.words(), ["stop", "clone", "set", "start", "status"]);
-        assert!(host.bundle_exists(&clone_bundle("orbit-task-7")));
-        assert!(host.bundle_exists(&template_bundle("mac-base")));
+        // One list finds the template and no earlier clone, so nothing is deleted first.
+        assert_eq!(host.words(), ["list", "clone", "set", "start", "status"]);
+        assert!(host.has_vm("orbit-task-7"));
+        assert!(host.has_vm("mac-base"));
+        let forward = host.runs.borrow()[2].args();
+        assert_eq!(forward.last().map(String::as_str), Some("41000:3773"));
+    }
+
+    #[test]
+    fn an_earlier_clone_of_the_instance_is_deleted_first() {
+        let host = FakeHost::with_template("mac-base");
+        host.vms.borrow_mut().insert("orbit-task-7".into());
+        create(&host, &order(json!({}))).unwrap();
+        assert_eq!(
+            host.words(),
+            ["list", "delete", "clone", "set", "start", "status"]
+        );
+        assert!(host.has_vm("orbit-task-7"));
     }
 
     #[test]
@@ -407,7 +459,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(clone, template_bundle("nick-vm"));
+        assert_eq!(clone, "nick-vm");
     }
 
     #[test]
@@ -415,11 +467,12 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         let cases = [
             order(json!({"source": {"instance_id": 1, "snapshot": "s"}})),
-            json!({"instance_id": 7, "host_port": 41000}),
+            json!({"instance_id": 7, "conn": {"port": 41000}}),
             order(json!({"vm_template": {"name": "../etc"}})),
             order(json!({"vm_template": {"name": ".."}})),
-            order(json!({"host_port": 0})),
-            order(json!({"vm_template": {"name": "absent"}})),
+            order(json!({"conn": {"port": 0}})),
+            order(json!({"conn": {"listen": "10.44.0.5"}})),
+            json!({"instance_id": 7, "vm_template": {"name": "mac-base"}, "host_port": 41000}),
             json!({}),
         ];
         for case in cases {
@@ -430,14 +483,24 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_clone_leaves_no_bundle() {
+    fn a_missing_template_is_refused_after_one_list() {
+        let host = FakeHost::with_template("mac-base");
+        let params = order(json!({"vm_template": {"name": "absent"}}));
+        let error = create(&host, &params).unwrap_err();
+        assert_eq!(error.code(), "validation.failed");
+        assert_eq!(host.words(), ["list"]);
+    }
+
+    #[test]
+    fn a_failed_clone_leaves_no_vm() {
         let host = FakeHost::with_template("mac-base");
         host.answer("clone", exit_error("copy failed"));
         let error = create(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.phase(), Some("clone"));
         assert!(error.message().contains("copy failed"));
-        assert!(!host.bundle_exists(&clone_bundle("orbit-task-7")));
-        assert_eq!(host.words().last().map(String::as_str), Some("stop"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(host.has_vm("mac-base"));
+        assert_eq!(host.words(), ["list", "clone", "delete", "list"]);
     }
 
     #[test]
@@ -447,8 +510,8 @@ mod tests {
             host.answer(word, exit_error("boom"));
             let error = create(&host, &order(json!({}))).unwrap_err();
             assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED, "{word}");
-            assert!(!host.bundle_exists(&clone_bundle("orbit-task-7")), "{word}");
-            assert!(host.bundle_exists(&template_bundle("mac-base")));
+            assert!(!host.has_vm("orbit-task-7"), "{word}");
+            assert!(host.has_vm("mac-base"));
         }
     }
 
@@ -458,7 +521,7 @@ mod tests {
         host.answer("status", ok(r#"{"state":"stopped"}"#));
         let error = create(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.phase(), Some("start"));
-        assert!(!host.bundle_exists(&clone_bundle("orbit-task-7")));
+        assert!(!host.has_vm("orbit-task-7"));
     }
 
     #[test]
@@ -470,15 +533,15 @@ mod tests {
         );
         let error = create(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.code(), INSTANCE_VM_LIMIT_REACHED);
-        assert!(!host.bundle_exists(&clone_bundle("orbit-task-7")));
-        assert!(host.bundle_exists(&template_bundle("mac-base")));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(host.has_vm("mac-base"));
     }
 
     #[test]
     fn a_vm_limit_whose_clone_cannot_be_removed_is_not_reported_as_retryable() {
         let host = FakeHost::with_template("mac-base");
         host.answer("start", exit_error("Maximum number of virtual machines"));
-        *host.remove_fails_after_clone.borrow_mut() = true;
+        *host.delete_fails_after_clone.borrow_mut() = true;
         let error = create(&host, &order(json!({}))).unwrap_err();
         assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED);
         assert_eq!(error.phase(), Some("cleanup"));
@@ -486,59 +549,64 @@ mod tests {
     }
 
     #[test]
-    fn destroy_stops_then_deletes_and_is_repeatable() {
+    fn destroy_deletes_and_is_repeatable() {
         let host = FakeHost::default();
-        host.bundles
-            .borrow_mut()
-            .insert(clone_bundle("orbit-task-7"));
+        host.vms.borrow_mut().insert("orbit-task-7".into());
         let out = destroy(&host, &json!({"instance_id": 7, "nested": false})).unwrap();
         assert_eq!(out["removed"], true);
-        assert!(!host.bundle_exists(&clone_bundle("orbit-task-7")));
-        // Again, with the VM stopped and the bundle gone.
-        host.answer("stop", exit_error("no such VM"));
-        host.answer("list", ok("[]"));
+        assert!(!host.has_vm("orbit-task-7"));
+        // Again, with the VM gone: the delete fails, the list shows it absent, and that is progress.
         destroy(&host, &json!({"instance_id": 7})).unwrap();
+        assert_eq!(host.words(), ["delete", "delete", "list"]);
     }
 
     #[test]
-    fn destroy_fails_while_the_vm_runs_or_the_delete_fails() {
+    fn destroy_fails_while_the_vm_remains_or_the_list_is_unreadable() {
         let host = FakeHost::default();
-        host.answer("stop", exit_error("busy"));
-        host.answer("list", ok(r#"[{"name":"orbit-task-7","running":true}]"#));
+        host.vms.borrow_mut().insert("orbit-task-7".into());
+        *host.delete_fails.borrow_mut() = true;
         let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
         assert_eq!(error.phase(), Some("cleanup"));
+        assert!(error.message().contains("cannot delete the VM"));
+        assert!(host.has_vm("orbit-task-7"));
 
         let host = FakeHost::default();
-        *host.remove_fails.borrow_mut() = true;
+        host.answer("delete", exit_error("busy"));
+        host.answer("list", ok("garbage"));
         let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
-        assert!(error.message().contains("clone bundle"));
+        assert!(error.message().contains("confirm it is gone"));
         assert!(destroy(&host, &json!({})).is_err());
     }
 
     #[test]
     fn reconciliation_removes_only_orbit_clones_the_gateway_does_not_know() {
         let host = FakeHost::default();
-        for name in ["orbit-task-1", "orbit-task-2", "mac-base", "mac-vm"] {
-            host.bundles.borrow_mut().insert(clone_bundle(name));
-        }
         host.answer(
             "list",
-            ok(r#"[{"name":"mac-base"},{"name":"mac-vm"},{"name":"orbit-task-1"},{"name":"orbit-task-2"}]"#),
+            ok(&list_of(&[
+                "mac-base",
+                "mac-vm",
+                "orbit-task-1",
+                "orbit-task-2",
+            ])),
         );
+        for name in ["orbit-task-1", "orbit-task-2", "mac-base", "mac-vm"] {
+            host.vms.borrow_mut().insert(name.into());
+        }
         let removed = reconcile_orphans(&host, &HashSet::from([1])).unwrap();
         assert_eq!(removed, ["orbit-task-2"]);
-        let stopped: Vec<String> = host
+        let deleted: Vec<String> = host
             .runs
             .borrow()
             .iter()
             .filter_map(|c| match c {
-                VmpalCommand::Stop { name } => Some(name.clone()),
+                VmpalCommand::Delete { name } => Some(name.clone()),
                 _ => None,
             })
             .collect();
-        assert_eq!(stopped, ["orbit-task-2"]);
+        assert_eq!(deleted, ["orbit-task-2"]);
         for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
-            assert!(host.bundle_exists(&clone_bundle(kept)), "{kept}");
+            assert!(host.has_vm(kept), "{kept}");
         }
     }
 

@@ -1,88 +1,66 @@
 //! Reads what `vmpal` prints: the VM list, one VM's status, and Apple's VM-limit refusal.
+//!
+//! The shapes are those of the installed VMPal: `list --json` is `{"vms":[{"name","state",...}]}` and a running VM's
+//! `status --json` is `{"state":"running","vm":{"internetAddress",...},...}`. A VM that is not running has no status
+//! JSON: `status` exits 1 with a plain message.
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::names::orbit_clone_instance;
 
-/// One VM of `vmpal list --json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One VM of `vmpal list --json`. Fields this agent does not read are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct VmEntry {
     pub(crate) name: String,
-    /// Whether the VM runs, when the list says.
-    pub(crate) running: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct VmList {
+    vms: Vec<VmEntry>,
 }
 
 /// What `vmpal status <name> --json` says of one VM.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct VmStatus {
-    pub(crate) running: Option<bool>,
-    /// The guest's NAT address, when the status carries one.
+    /// Whether the VM's `state` is `running`.
+    pub(crate) running: bool,
+    /// The guest's NAT address (`vm.internetAddress`), when it has one.
     pub(crate) address: Option<String>,
 }
 
-/// The VMs of `vmpal list --json`: a top-level array, or an object holding it under `vms`, `machines` or `items`.
-/// An element is a name or an object with `name` (and optionally `running` or a `state`/`status` text).
+#[derive(Deserialize)]
+struct StatusJson {
+    state: String,
+    #[serde(default)]
+    vm: StatusVm,
+}
+
+#[derive(Default, Deserialize)]
+struct StatusVm {
+    #[serde(default, rename = "internetAddress")]
+    internet_address: Option<String>,
+}
+
+/// The VMs of `vmpal list --json`.
 pub(crate) fn parse_list(stdout: &str) -> Result<Vec<VmEntry>, String> {
-    let value: Value =
-        serde_json::from_str(stdout).map_err(|e| format!("vmpal list is not JSON: {e}"))?;
-    let items = match &value {
-        Value::Array(items) => items,
-        Value::Object(map) => ["vms", "machines", "items"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(Value::as_array))
-            .ok_or("vmpal list has no VM array")?,
-        _ => return Err("vmpal list is neither an array nor an object".into()),
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            Value::String(name) => Ok(VmEntry {
-                name: name.clone(),
-                running: None,
-            }),
-            Value::Object(map) => {
-                let name = map
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or("a VM of vmpal list has no name")?;
-                Ok(VmEntry {
-                    name: name.to_owned(),
-                    running: running_of(item),
-                })
-            }
-            _ => Err("a VM of vmpal list is neither a name nor an object".into()),
-        })
-        .collect()
+    serde_json::from_str::<VmList>(stdout)
+        .map(|list| list.vms)
+        .map_err(|e| format!("vmpal list is not the expected JSON: {e}"))
 }
 
-/// The status of one VM, tolerating fields the CLI leaves out.
+/// The status of one VM. An address that is not an IPv4 address reads as none.
 pub(crate) fn parse_status(stdout: &str) -> Result<VmStatus, String> {
-    let value: Value =
-        serde_json::from_str(stdout).map_err(|e| format!("vmpal status is not JSON: {e}"))?;
-    if !value.is_object() {
-        return Err("vmpal status is not an object".into());
-    }
-    let address = ["ip_address", "ipAddress", "ip", "address"]
-        .iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_str))
-        .filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok())
-        .map(str::to_owned);
+    let status: StatusJson = serde_json::from_str(stdout)
+        .map_err(|e| format!("vmpal status is not the expected JSON: {e}"))?;
     Ok(VmStatus {
-        running: running_of(&value),
-        address,
+        running: status.state.eq_ignore_ascii_case("running"),
+        address: status
+            .vm
+            .internet_address
+            .filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok()),
     })
-}
-
-fn running_of(value: &Value) -> Option<bool> {
-    if let Some(running) = value.get("running").and_then(Value::as_bool) {
-        return Some(running);
-    }
-    let state = ["state", "status"]
-        .iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_str))?;
-    Some(state.eq_ignore_ascii_case("running") || state.eq_ignore_ascii_case("starting"))
 }
 
 /// Whether a failed `vmpal` run hit Apple's limit of 2 running VMs per host.
@@ -109,29 +87,46 @@ pub(crate) fn orphans(listed: &[VmEntry], inventory: &HashSet<u64>) -> Vec<Strin
 mod tests {
     use super::*;
 
+    /// A list as the installed VMPal prints it, trimmed to a few of its fields.
+    const REAL_LIST: &str = r#"{"vms":[
+        {"activity":null,"agentControl":true,"cpuCount":8,"guest":"macOS","id":"997F46D9-15F2-427D-8BA7-712C45E366B9",
+         "internetAddress":"192.168.64.5","name":"nick-vm","state":"running","system":"macOS 27.2.1 (26B131)"},
+        {"activity":null,"cpuCount":6,"id":"09A14BE1-90C9-4FD7-ACB3-09D8CBB099AA","internetAddress":null,
+         "name":"mac-base","state":"stopped"}]}"#;
+
     #[test]
-    fn lists_accept_an_array_or_a_wrapped_array() {
-        let array = parse_list(
-            r#"[{"name":"mac-base","state":"stopped"},{"name":"orbit-task-1","running":true}]"#,
-        )
-        .unwrap();
-        assert_eq!(array[0].running, Some(false));
-        assert_eq!(array[1].running, Some(true));
-        let wrapped = parse_list(r#"{"vms":["a","b"]}"#).unwrap();
-        assert_eq!(wrapped.len(), 2);
+    fn lists_read_the_vms_array_of_the_real_cli() {
+        let list = parse_list(REAL_LIST).unwrap();
+        let names: Vec<_> = list.iter().map(|vm| vm.name.as_str()).collect();
+        assert_eq!(names, ["nick-vm", "mac-base"]);
+        assert_eq!(parse_list(r#"{"vms":[]}"#).unwrap(), []);
         assert!(parse_list("not json").is_err());
+        assert!(parse_list("[]").is_err());
         assert!(parse_list(r#"{"other":1}"#).is_err());
-        assert!(parse_list(r#"[{"id":1}]"#).is_err());
+        assert!(parse_list(r#"{"vms":[{"id":1}]}"#).is_err());
     }
 
     #[test]
-    fn status_reads_the_nat_address_when_present() {
-        let status = parse_status(r#"{"state":"running","ip_address":"192.168.64.5"}"#).unwrap();
-        assert_eq!(status.running, Some(true));
+    fn status_reads_the_state_and_the_nat_address_of_the_real_cli() {
+        let status = parse_status(
+            r#"{"available":true,"state":"running","vm":{"hostName":"mac-vm","internetAddress":"192.168.64.5",
+                "localAddress":"192.168.128.3","name":"nick-vm"},"tools":null}"#,
+        )
+        .unwrap();
+        assert!(status.running);
         assert_eq!(status.address.as_deref(), Some("192.168.64.5"));
-        let bare = parse_status(r#"{"ip":"not-an-ip"}"#).unwrap();
-        assert_eq!(bare, VmStatus::default());
+        let no_address =
+            parse_status(r#"{"state":"running","vm":{"internetAddress":"x"}}"#).unwrap();
+        assert_eq!(
+            no_address,
+            VmStatus {
+                running: true,
+                address: None
+            }
+        );
+        assert!(!parse_status(r#"{"state":"stopped"}"#).unwrap().running);
         assert!(parse_status("[]").is_err());
+        assert!(parse_status(r#"{"vm":{}}"#).is_err());
     }
 
     #[test]
@@ -154,10 +149,7 @@ mod tests {
 
     #[test]
     fn orphans_are_only_orbit_clones_missing_from_the_inventory() {
-        let vm = |name: &str| VmEntry {
-            name: name.into(),
-            running: None,
-        };
+        let vm = |name: &str| VmEntry { name: name.into() };
         let listed = [
             vm("mac-base"),
             vm("mac-vm"),

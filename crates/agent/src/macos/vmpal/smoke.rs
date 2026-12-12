@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use serde_json::json;
 
-use super::cli::{VmpalCommand, clone_bundle};
+use super::cli::VmpalCommand;
 use super::lifecycle::Host;
 use super::names::clone_name;
 use super::parse::parse_list;
@@ -39,8 +39,11 @@ fn clone_boot_and_destroy_a_real_template() {
             .collect()
     };
 
-    let params =
-        json!({"instance_id": instance_id, "vm_template": {"name": template}, "host_port": port});
+    let params = json!({
+        "instance_id": instance_id,
+        "vm_template": {"name": template},
+        "conn": {"port": port},
+    });
     let created = create(None, &params);
     let output = match created {
         Ok(output) => output,
@@ -49,10 +52,6 @@ fn clone_boot_and_destroy_a_real_template() {
             assert!(
                 !listed(&host).contains(&name),
                 "leaked clone after {error:?}"
-            );
-            assert!(
-                !clone_bundle(&name).exists(),
-                "leaked bundle after {error:?}"
             );
             panic!("create failed: {error:?}");
         }
@@ -70,7 +69,6 @@ fn clone_boot_and_destroy_a_real_template() {
 
     destroy(None, &json!({"instance_id": instance_id})).expect("destroy");
     assert!(!listed(&host).contains(&name));
-    assert!(!clone_bundle(&name).exists());
     // A second destroy is progress, not an error.
     destroy(None, &json!({"instance_id": instance_id})).expect("destroy again");
 }

@@ -1,8 +1,9 @@
 //! macOS VMPal clone lifecycle: `instance.create`, `instance.destroy` and orphan reconciliation.
 //!
-//! A task Instance on a Mac is an APFS copy-on-write clone of a validated `vm_template`, named
-//! `orbit-task-<instance_id>`, in VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to a host
-//! port. The guest holds no WireGuard, enrollment or GitHub credentials.
+//! A task Instance on a Mac is a VMPal clone of a validated `vm_template`, named `orbit-task-<instance_id>`, in
+//! VMPal's `shared` (NAT) network mode with the guest's Conn Server forwarded to the Gateway's `conn.port`. VMPal
+//! addresses every VM by name: `clone <template> --name <clone>` and `delete <clone> --force --permanently`. The guest
+//! holds no WireGuard, enrollment or GitHub credentials.
 //!
 //! Command building, JSON parsing, validation, VM-limit detection and the orphan diff are plain code over the
 //! [`lifecycle::Host`] trait, so they build and test on Linux too; only [`system`] touches the machine.
