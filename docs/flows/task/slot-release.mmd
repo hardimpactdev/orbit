@@ -1,0 +1,93 @@
+sequenceDiagram
+  %% command: task:slot-release
+  %% kind: tasks.slot_release
+  %% internal: `task:slot-release` and `tasks.slot_release` name an internal Gateway reaction to the triggers below; they are not a public API command, HTTP endpoint or MCP tool
+  %% not built yet: core charts the macOS runner needs before it is built: `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and the node-settings chart (`max_concurrent_vms` validation and the wake signal); correct them in stage 2 before stage 3 builds those core and agent contracts
+  autonumber
+  %% lane C icon=terminal pill=trigger tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=core tone=amber
+  %% lane H icon=workflow pill=macos tone=green
+  participant C as Trigger<br/>task:cancel · task fail · task:complete · node settings
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>slots · queue
+  participant I as Instance family<br/>instance.create · instance.destroy
+  participant H as macOS host<br/>orbit-agent · VMPal
+  Note over G: Hold one slot per task Instance<br/>per host · max_concurrent_vms · default 2
+  %%> Checks:
+  %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting (integer `1` or more, else `422 validation.failed` on the settings change); it defaults to `2`, the Apple Virtualization.framework limit on concurrent VMs
+  %%> - the slot count and the FIFO queue are Gateway records: a start takes a slot or queues in `task/start`, and both survive a Gateway restart
+  alt a task ends or is cancelled while holding a slot
+    C->>G: task:cancel · task failure · task:complete<br/>task with a macOS runner Instance
+    %%> What it does:
+    %%> - a completed task has already published through its existing `pr_when_done` flow; cancel, failure and complete all end by destroying the task's Instance
+    %%> - a cancelled task that is only queued holds no slot: its queue entry and reservation are removed and no one is woken
+    G->>I: Destroy the task's VM<br/>instance.destroy · reserved name
+    I->>H: Remove the VM<br/>VMPal delete · clone disk
+    alt VM removed
+      H-->>I: VM gone
+      I-->>G: Operation succeeded
+      G->>D: Release the slot<br/>host · task Instance
+      %%> What it does:
+      %%> - the slot returns only once the host confirms the VM is gone, so the Gateway never admits a clone while a stopped VM still counts against the host
+      %%> - the release commits first, then sends the typed wake signal for the host
+      G-)G: Wake the host's queue<br/>typed signal · tokio Notify · no timer
+      %%> What it does:
+      %%> - an in-process wake, sent after the change commits: never a `sleep` poll or a repeating tick (Hard Invariant 1)
+    else destroy fails
+      H--xI: VM not removed
+      I--xG: Operation failed
+      G->>D: Keep the slot held<br/>task needs_attention
+      %%> Errors:
+      %%> - the slot stays held until a later `instance.destroy` succeeds, then releases and wakes as above; no wake is sent from this branch, so no queued start is woken early
+    end
+  else a host's cap is raised
+    C->>G: Change max_concurrent_vms<br/>node settings · new value above the old one
+    G->>D: Save the cap
+    %%> What it does:
+    %%> - a lower cap only stops new admissions, never stops a running VM, and wakes no one
+    G-)G: Wake the host's queue<br/>typed signal · tokio Notify · no timer
+    %%> What it does:
+    %%> - sent after the change commits, with the same in-process signal and no timer
+  end
+  opt a wake signal arrived<br/>VM removed or cap raised only
+    %%> What it does:
+    %%> - the drain runs only after one of the two wakes above; the `destroy fails` branch sends none, so the slot stays held and nothing starts
+    %%> - at Gateway start the extension drains every host's queue once, so a wake a restart lost still runs
+    loop while a slot is free and a start is queued
+      G->>D: Take the oldest queued start and a slot<br/>FIFO by queued_at · one drain per host
+      %%> What it does:
+      %%> - one drain runs per host; a wake that comes while it runs makes it read the queue again once it ends
+      %%> - a start cancelled meanwhile has no reservation any more and is skipped; the slot is taken in the same transaction that removes the queue entry
+      G->>I: Create the copy<br/>new tasks.provision · same reserved name · stored policy · typed vm_template
+      I->>H: Clone the template<br/>VMPal copy-on-write clone
+      alt clone succeeds
+        H-->>I: VM running
+        I-->>G: Operation succeeded
+        G->>D: Mark the task running<br/>instance_id · slot kept · wait cleared
+      else core refuses at once
+        I--xG: 409 · 422
+        G->>D: Give the slot back, clear the request<br/>needs_attention start_failed
+        %%> Errors:
+        %%> - an immediate core refusal (`422 validation.failed`, `409 instance.host_unavailable`) is not retried; the freed slot lets the loop take the next queued start
+      else host is at its own VM limit
+        H--xI: instance.vm_limit_reached<br/>retryable · no VM created
+        I--xG: Operation failed<br/>instance.vm_limit_reached
+        G->>D: Give the slot back and requeue<br/>original queued_at · wait recorded
+        %%> What it does:
+        %%> - a clean requeue: the start returns to its own place in the queue, is not flagged `needs_attention` and is not retried
+        %%> - the drain ends for this host; the next release or cap increase wakes it again, and no timer does
+      else clone fails for another reason
+        H--xI: Clone or boot failed
+        I--xG: Operation failed
+        G->>D: Give the slot back, clear the request<br/>needs_attention start_failed
+        %%> Errors:
+        %%> - any other refusal or failure is not retried: the task needs attention with reason `start_failed`, as in `task/start`; when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`
+      end
+    end
+  end
+  %%> Accepted limits:
+  %%> - the Gateway counts only the VMs of its own task Instances; it never counts live VMPal VMs on the host, so a VM started outside Orbit can make the host answer `instance.vm_limit_reached` for a start the Gateway admitted
+  %%> - a queued start waits for the next release or cap increase; automated cross-node verification of host VM counts is not drawn here
+  %%> - when a VM Orbit does not track fills the host while Orbit holds no slot there, a requeued start has no release of its own to wait for: it waits until an operator frees that VM and a cap change or another start's release wakes the queue
