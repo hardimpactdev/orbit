@@ -860,3 +860,62 @@ async fn update_checks_development_instances(app: Application) {
         "{res}"
     );
 }
+
+/// `nested_fleet` is set, shown and cleared while the Project has no Instances, validated member by member, and
+/// refused while Instances hold the setting they were made with.
+#[laravel::test(app = crate::app::testing)]
+async fn nested_fleet_is_set_validated_and_held_by_instances(app: Application) {
+    let s = state(&app).await;
+    create(&s, laravel("orbit")).await;
+    let (status, body) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["nested_fleet"], Value::Null);
+
+    let fleet = json!({
+        "guests": ["gateway", "app-dev", "app-prod"],
+        "health_url": "http://10.232.2.11:8080/health",
+        "checks": [{"name": "converge", "command": "python3 dev/fanout/fanout-fleet.py converge", "timeout_seconds": 900}],
+        "inner_size": "64GiB",
+        "memory": "32GiB",
+    });
+    let (status, body) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["nested_fleet"]["guests"], fleet["guests"]);
+    assert_eq!(body["data"]["nested_fleet"]["memory"], "32GiB");
+    assert_eq!(
+        body["data"]["nested_fleet"]["checks"][0]["name"],
+        "converge"
+    );
+
+    for bad in [
+        json!({"guests": []}),
+        json!({"guests": ["gateway"], "image": "x"}),
+        json!({"guests": ["gateway"], "health_url": "http://example.com/"}),
+        json!({"guests": ["gateway"], "checks": [{"name": "c", "command": " ", "timeout_seconds": 5}]}),
+        json!(["gateway"]),
+    ] {
+        let (status, body) = patch(&s, "orbit", json!({"nested_fleet": bad})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+    }
+
+    held("orbit", "default", None, false, false).await;
+    // The same fleet again changes nothing and passes.
+    let (status, _) = patch(&s, "orbit", json!({"nested_fleet": fleet})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = patch(&s, "orbit", json!({"nested_fleet": null})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "project.nested_fleet_in_use");
+    assert_eq!(
+        db::nested_fleets::get(body_id(&s, "orbit").await)
+            .await
+            .unwrap()
+            .map(|f| f.guests.len()),
+        Some(3)
+    );
+}
+
+async fn body_id(s: &TestState, slug: &str) -> i64 {
+    let (_, body) = call(s, Method::GET, &format!("{P}/{slug}"), None).await;
+    body["data"]["id"].as_i64().unwrap()
+}

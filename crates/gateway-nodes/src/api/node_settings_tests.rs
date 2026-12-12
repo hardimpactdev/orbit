@@ -320,6 +320,29 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     );
 }
 
+/// `nested_fleet` turns on while app-dev is active, and is refused off until app-dev goes.
+#[laravel::test(app = crate::app::testing)]
+async fn nested_fleet_turns_on_with_app_dev_and_stays_on_while_it_is_active(app: Application) {
+    let state = state(&app).await;
+    node("beast", &["app-dev"]).await;
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"nested_fleet": "yes"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    let (status, res) = patch(&state, "beast", json!({"settings": {"nested_fleet": true}})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"]["nested_fleet"], true);
+    for off in [json!(false), Value::Null] {
+        let (status, res) =
+            patch(&state, "beast", json!({"settings": {"nested_fleet": off}})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.role_active");
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn converge_plan_detects_changed_role_settings(app: Application) {
     let _ = app;

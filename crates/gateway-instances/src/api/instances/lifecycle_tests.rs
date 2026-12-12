@@ -198,6 +198,35 @@ async fn a_default_with_copies_does_not_transfer(app: Application) {
     assert_eq!(code(&res), "instance.default_has_copies");
 }
 
+/// An export carries the container only, so a nested-fleet Instance, whose fleet lives on its inner volume, stays.
+#[laravel::test(app = crate::app::testing)]
+async fn a_nested_fleet_instance_does_not_transfer(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let d = idb::get(id).await.unwrap().unwrap();
+    let fleet = orbit_proto::nested_fleet::NestedFleet {
+        guests: vec!["gateway".into()],
+        health_url: None,
+        checks: Vec::new(),
+        inner_size: None,
+        memory: None,
+        swap: None,
+    };
+    db::nested_fleets::set(d.project_id, Some(&fleet))
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "instance.nested_fleet_transfer_unsupported");
+}
+
 fn transfer_agent_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|kind, _params| match kind {

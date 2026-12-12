@@ -32,6 +32,7 @@ pub(crate) mod github;
 pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
+mod nested;
 pub(crate) mod peer;
 mod phases;
 mod phpactor;
@@ -434,6 +435,7 @@ fn copy_seed(
     name: &str,
     source: &str,
     snapshot: &str,
+    inner_pool: Option<&str>,
 ) -> Result<&'static str, String> {
     let project = &project(s);
     let seed = incus::instance(project, source)?
@@ -444,12 +446,21 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(s, instance_id, project, name, source, snapshot))
-        .map_err(incus::incus_error)?;
+    orbit_incus::instance_ensure(&copy_order(
+        s,
+        instance_id,
+        project,
+        name,
+        source,
+        snapshot,
+        inner_pool,
+    ))
+    .map_err(incus::incus_error)?;
     Ok("seed")
 }
 
-/// The copy's create: the seed's snapshot with the copy's own NIC ([`copy_seed`]).
+/// The copy's create: the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own
+/// inner volume on `inner_pool` in place of its default's.
 fn copy_order(
     s: &Settings,
     instance_id: u64,
@@ -457,7 +468,16 @@ fn copy_order(
     name: &str,
     source: &str,
     snapshot: &str,
+    inner_pool: Option<&str>,
 ) -> InstanceRequest {
+    let mut devices =
+        std::collections::BTreeMap::from([("eth0".into(), access::instance_nic(s, instance_id))]);
+    if let Some(pool) = inner_pool {
+        devices.insert(
+            orbit_proto::nested_fleet::DEVICE.into(),
+            nested::device(pool, instance_id),
+        );
+    }
     InstanceRequest {
         project: project.into(),
         name: name.into(),
@@ -465,10 +485,7 @@ fn copy_order(
         state: InstanceState::Stopped,
         profiles: Some(vec!["default".into()]),
         config: Some(settings()),
-        devices: Some(std::collections::BTreeMap::from([(
-            "eth0".into(),
-            access::instance_nic(s, instance_id),
-        )])),
+        devices: Some(devices),
         source: Some(SnapshotSource {
             project: project.into(),
             instance: source.into(),
@@ -1018,6 +1035,9 @@ struct DestroyParams {
     /// The Project's teardown steps, run in order before the container goes. Their commands are secrets.
     #[serde(default)]
     teardown_steps: Vec<TeardownStep>,
+    /// A nested-fleet Instance: its inner volume `inner-<id>` goes with the container.
+    #[serde(default)]
+    nested: bool,
 }
 
 /// One teardown step, as the Gateway sends it.
@@ -1150,6 +1170,15 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     } else {
         json!([])
     };
+    let inner = p.nested.then(|| nested::Inner {
+        project: project.clone(),
+        pool: instances::pool(s, FLAVOR),
+        id: p.instance_id,
+    });
+    // The inner volume comes off first: Incus refuses to delete a container whose devices attach a custom volume.
+    if existed && let Some(inner) = &inner {
+        inner.detach(&name)?;
+    }
     if existed {
         orbit_incus::instance_ensure(&InstanceRequest {
             force: true,
@@ -1167,6 +1196,10 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         ..orbit_incus::AclRequest::default()
     })
     .map_err(incus::incus_error)?;
+    let inner_removed = match &inner {
+        Some(inner) => Some(inner.remove()?),
+        None => None,
+    };
     let mirror = mirror(s, p.instance_id);
     match std::fs::remove_dir_all(&mirror) {
         Ok(()) => {}
@@ -1179,7 +1212,12 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     power_forget(ctx, p.instance_id)?;
     mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
     transfer::forget_import_state(&s.state, p.instance_id);
-    Ok(json!({"container": name, "removed": existed, "teardown": torn_down}))
+    Ok(json!({
+        "container": name,
+        "removed": existed,
+        "inner_removed": inner_removed,
+        "teardown": torn_down,
+    }))
 }
 
 #[cfg(test)]
@@ -1202,8 +1240,18 @@ mod tests {
     #[test]
     fn a_seed_copy_takes_its_own_nic() {
         let s = &crate::executor::tests::ctx().roles;
-        let order = copy_order(s, 9, "orbit-dev", "instance-9", "instance-3", "seed-c1");
-        let nic = &order.devices.expect("seed devices")["eth0"];
+        let order = copy_order(
+            s,
+            9,
+            "orbit-dev",
+            "instance-9",
+            "instance-3",
+            "seed-c1",
+            None,
+        );
+        let devices = order.devices.expect("seed devices");
+        assert!(!devices.contains_key("inner-pool"));
+        let nic = &devices["eth0"];
         assert_eq!(
             nic["security.acls"],
             format!("{},{}", access::guard_acl(s), access::instance_acl(s, 9))
@@ -1213,6 +1261,25 @@ mod tests {
         // Not the default's reserved address: the copy's create reserves the one the bridge gives it.
         assert!(nic.get("ipv4.address").is_none(), "{nic:?}");
         assert_eq!(order.source.expect("seed source").instance, "instance-3");
+    }
+
+    /// A nested copy names its own inner volume, never its default's.
+    #[test]
+    fn a_nested_seed_copy_takes_its_own_inner_volume() {
+        let s = &crate::executor::tests::ctx().roles;
+        let order = copy_order(
+            s,
+            9,
+            "orbit-dev",
+            "instance-9",
+            "instance-3",
+            "seed-c1",
+            Some("orbit-instances"),
+        );
+        let inner = &order.devices.expect("seed devices")["inner-pool"];
+        assert_eq!(inner["source"], "inner-9");
+        assert_eq!(inner["pool"], "orbit-instances");
+        assert_eq!(inner["path"], "/srv/inner-pool");
     }
 
     #[test]

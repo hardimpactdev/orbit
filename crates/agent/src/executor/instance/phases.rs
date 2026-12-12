@@ -176,6 +176,27 @@ pub trait Machine {
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError>;
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError>;
     fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError>;
+
+    /// Whether the Instance runs a nested fleet: its seed is a pair (container and inner volume) and the `fleet` check
+    /// gates it.
+    fn nested(&self) -> bool {
+        false
+    }
+    /// Starts the nested fleet's guests that are not running and checks it answers; only called when [`Self::nested`].
+    fn check_fleet(&mut self) -> Result<Value, ActionError> {
+        Ok(Value::Null)
+    }
+}
+
+/// The `fleet` phase of a nested-fleet Instance; none for a plain one. It runs before any seed is taken, so a fleet that
+/// does not answer never becomes a seed and the previous pair stays.
+fn fleet(m: &mut impl Machine, phases: &mut Phases) -> Result<Option<Value>, ActionError> {
+    if !m.nested() {
+        return Ok(None);
+    }
+    phases
+        .run("fleet", || m.check_fleet().map(Outcome::Done))
+        .map(Some)
 }
 
 /// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
@@ -311,6 +332,8 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
+    // A copy boots its inner fleet as well: the create checks it, as the default's did before its seed.
+    let fleet = fleet(m, &mut phases)?;
     let seed = if plan.seed {
         let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
         Some(phases.run("seed", || {
@@ -333,6 +356,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
         "units": started["units"],
         "started": started["processes"],
         "conn": conn,
+        "fleet": fleet,
         "seed": seed,
         "phases": phases.into_value(),
     }))
@@ -449,6 +473,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
         let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
         if let Some(indexed) = php_index(m, &mut phases, plan.instance_id, plan.php_index)? {
+            fleet(m, &mut phases)?;
             phases.run("seed", || {
                 seed(m, &commit, false, plan.attachments, Some(indexed))
             })?;
@@ -479,6 +504,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
     let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
     // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
     phases.run("check", || m.check(&commit).map(Outcome::Done))?;
+    let fleet = fleet(m, &mut phases)?;
     let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
     let seed = phases.run("seed", || seed(m, &commit, true, plan.attachments, indexed))?;
     Ok(json!({
@@ -489,6 +515,7 @@ pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, Acti
         "processes": installed,
         "units": started["units"],
         "started": started["processes"],
+        "fleet": fleet,
         "seed": seed,
         "phases": phases.into_value(),
     }))
@@ -782,6 +809,8 @@ mod tests {
         snapshots_attached: Vec<bool>,
         fail_at: Option<String>,
         calls: Vec<String>,
+        /// A nested-fleet Instance: the `fleet` phase gates its seed.
+        nested: bool,
     }
 
     impl Fake {
@@ -983,6 +1012,13 @@ mod tests {
             self.call(&format!("snapshot_delete:{name}"))?;
             self.snapshots.retain(|n| n != name);
             Ok(())
+        }
+        fn nested(&self) -> bool {
+            self.nested
+        }
+        fn check_fleet(&mut self) -> Result<Value, ActionError> {
+            self.call("check_fleet")?;
+            Ok(json!({"guests": ["gateway"]}))
         }
     }
 
@@ -1360,6 +1396,44 @@ mod tests {
         assert!(err.message().contains("The old seed stays."), "{err}");
         assert_eq!(m.snapshots, ["seed-c0"]);
         assert!(m.units_active);
+    }
+
+    /// A nested default checks its fleet before every seed it takes; a fleet that fails keeps the previous pair, and a
+    /// plain Instance never runs the phase.
+    #[test]
+    fn a_nested_fleet_gates_every_seed_and_a_failing_fleet_keeps_the_previous_pair() {
+        let steps = steps();
+        let mut m = Fake {
+            nested: true,
+            ..fresh()
+        };
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        let at = |m: &Fake, call: &str| m.calls.iter().position(|c| c == call).expect(call);
+        assert!(at(&m, "start_units") < at(&m, "check_fleet"));
+        assert!(at(&m, "check_fleet") < at(&m, "snapshot_create:next-c1"));
+        assert_eq!(out["phases"]["fleet"]["state"], "done");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+
+        m.calls.clear();
+        m.origin = "c2".into();
+        m.fail_at = Some("check_fleet".into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(err.to_string().contains("check_fleet broke"), "{err}");
+        assert_eq!(m.snapshots, ["seed-c1"], "the previous pair stays");
+        assert!(
+            !m.calls.iter().any(|c| c.starts_with("snapshot_")),
+            "{:?}",
+            m.calls
+        );
+
+        let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
+        assert_eq!(m.snapshots, ["seed-c2"]);
+
+        let mut plain = fresh();
+        let out = create(&mut plain, &plan(&steps)).unwrap();
+        assert!(!plain.calls.iter().any(|c| c == "check_fleet"));
+        assert!(out["phases"].get("fleet").is_none());
     }
 
     fn deployed(m: &mut Fake, steps: &[Step]) {

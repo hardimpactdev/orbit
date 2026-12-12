@@ -16,12 +16,13 @@ sequenceDiagram
   Note over GW: Validate, lock the node
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`)
-  %%> - every value passes its check, and the body and `settings` have no unknown field (`422 validation.failed`); a new name is not registered yet; `settings` checks port ranges and distinctness, Incus names (`instance_project != default`), ZFS dataset syntax, and `zfs_arc_max >= 64 MiB`
+  %%> - every value passes its check, and the body and `settings` have no unknown field (`422 validation.failed`); a new name is not registered yet; `settings` checks port ranges and distinctness, Incus names (`instance_project != default`), ZFS dataset syntax, `zfs_arc_max >= 64 MiB`, and `nested_fleet` as a boolean
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
   %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`)
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`)
   %%> - changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`)
+  %%> - turning `nested_fleet` off while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`); turning it on is not, and the next `node:converge` lets the node's Instance project hold nested containers (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`)
   alt settings refused
     %% path: settings-refused
     GW--xC: 404 · 409 · 422

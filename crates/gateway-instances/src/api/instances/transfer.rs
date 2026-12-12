@@ -82,6 +82,12 @@ async fn start(
                 "copies of a default run on its node and use its seed; destroy them first",
             ));
         }
+        if crate::db::nested_fleets::get(i.project_id).await?.is_some() {
+            return Err(ApiError::conflict(
+                "instance.nested_fleet_transfer_unsupported",
+                "a nested-fleet Instance's inner volume does not travel with its container export",
+            ));
+        }
         // Ported from `php:NativeInstanceTransferIntent.php:50-53`: destination `.env` renders from stored values.
         if i.environment.is_empty() {
             return Err(ApiError::conflict(

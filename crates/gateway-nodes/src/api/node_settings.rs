@@ -91,6 +91,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "varnish_origin_port",
     "varnish_memory_mb",
     "varnish_ignore_cookies",
+    "nested_fleet",
 ];
 
 fn opt_u32(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u32>>> {
@@ -145,6 +146,18 @@ fn opt_u64(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u64>>
         Some(_) => Err(ApiError::validation(
             key,
             format!("The {key} field must be an integer or null."),
+        )),
+    }
+}
+
+fn opt_bool(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<bool>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Bool(b)) => Ok(Some(Some(*b))),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be a boolean or null."),
         )),
     }
 }
@@ -253,17 +266,30 @@ pub(super) fn apply_settings_patch(
     if let Some(v) = opt_string_list(map, "varnish_ignore_cookies")? {
         next.varnish_ignore_cookies = v;
     }
+    if let Some(v) = opt_bool(map, "nested_fleet")? {
+        next.nested_fleet = v;
+    }
     if let Err(err) = next.validate() {
         return Err(ApiError::validation(err.field, err.message));
     }
     let storage_changed = next.instance_project != current.settings.instance_project
         || next.instance_pool != current.settings.instance_pool
         || next.zfs_parent_dataset != current.settings.zfs_parent_dataset;
-    if storage_changed
-        && current.roles.iter().any(|r| {
-            r.role == "app-dev" && matches!(r.status.as_str(), "active" | "pending" | "removing")
-        })
-    {
+    let app_dev = current.roles.iter().any(|r| {
+        r.role == "app-dev" && matches!(r.status.as_str(), "active" | "pending" | "removing")
+    });
+    // Turning nesting off underneath nested containers would leave a project Incus refuses to restrict; turning it on
+    // only admits more.
+    if app_dev && current.settings.hosts_nested_fleet() && !next.hosts_nested_fleet() {
+        return Err(ApiError::conflict(
+            "node.role_active",
+            format!(
+                "remove app-dev on node {} before turning nested_fleet off",
+                current.name
+            ),
+        ));
+    }
+    if storage_changed && app_dev {
         return Err(ApiError::conflict(
             "node.role_active",
             format!(

@@ -530,6 +530,34 @@ impl Local {
         }
     }
 
+    /// Renames snapshot `from` of custom volume `volume` in `pool` and `project` to `to`, and waits for Incus to finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns `incus.input_invalid` for invalid resource names, `incus.api_failed` if Incus
+    /// refuses or fails the rename, or `incus.operation_timeout` past `deadline`.
+    pub fn volume_snapshot_rename(
+        &self,
+        project: &str,
+        pool: &str,
+        volume: &str,
+        from: &str,
+        to: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        resources(&[project, pool, volume, from, to])?;
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}/snapshots/{}?project={}",
+            encoded(pool),
+            encoded(volume),
+            encoded(from),
+            encoded(project),
+        );
+        self.server
+            .until(deadline)
+            .change("POST", &path, Some(&json!({ "name": to })), None)
+    }
+
     /// Copies a local custom filesystem volume or volume snapshot (`<volume>` or
     /// `<volume>/<snapshot>`) into a new custom volume `target` inside `pool` and `project`, and
     /// waits for Incus to finish.
@@ -1766,6 +1794,28 @@ mod tests {
                 )
                 .unwrap(),
             vec!["rev-bbb222".to_owned()],
+        );
+
+        local
+            .volume_snapshot_rename(
+                "orbit-prod",
+                "orbit-releases",
+                "workspace-stage-7",
+                "rev-bbb222",
+                "rev-ccc333",
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(
+            local
+                .volume_snapshot_list(
+                    "orbit-prod",
+                    "orbit-releases",
+                    "workspace-stage-7",
+                    deadline()
+                )
+                .unwrap(),
+            vec!["rev-ccc333".to_owned()],
         );
 
         // Rejects invalid resource names before making any request.

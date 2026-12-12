@@ -6,7 +6,8 @@ sequenceDiagram
   %% deviation: single whole-action instance.deploy order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
   %% not built yet: automatic every-minute deploy policy for development default Instances (automatic deploys are built for production Instances only)
-  %% not built yet: sleep/wake power helper, PHP version-link phase, and nested-fleet sync during default deploy
+  %% deviation: a nested-fleet default checks its inner fleet (`fleet`) before the seed retake and retakes the paired seed (container and inner volume)
+  %% not built yet: sleep/wake power helper and PHP version-link phase during default deploy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -51,19 +52,21 @@ sequenceDiagram
       %%> What it does:
       %%> - skips checkout, steps, check, and seed, converges Process units to the plan and starts them, and publishes the receipt
     else default is behind or seed missing
-      Note over A: Check out, steps, Processes, check<br/>bundle · clean · changed steps · units
+      Note over A: Check out, steps, Processes, check, fleet<br/>bundle · clean · changed steps · units · inner fleet
       %%> What it does:
       %%> - `checkout`: bundles missing commits, checks out `commit`, cleans untracked non-ignored files (`.env` stays), and runs a bounded repack
       %%> - `steps`: runs each dev deploy step as `agent` only when its command or any `inputs` Git object ID changed (steps without `inputs` run on every new commit); a step with `required: false` may fail and reports its exit code in `best_effort_steps`
       %%> - `processes` and `start_units`: installs updated systemd Process units, removes removed ones, starts FrankenPHP (CLI uses static PHP) and desired Processes, and waits until active
       %%> - `check`: confirms the workspace is on its branch at `commit` (`deployment.branch_changed`) and started units are active (`deployment.processes_inactive`) before replacing the seed
+      %%> - `fleet` (nested-fleet Project): waits for the inner Incus, starts every named inner guest that is not running, checks the inner health URL when one is set, then runs the Project's fleet `checks` in order (the converge of the inner nodes onto the runtime the deploy steps built, and its proof); a failure (`instance.nested_fleet_unhealthy`) fails the deploy before the seed, so the previous pair stays
       Note over A: Retake the seed<br/>next-{commit} · rename · older seeds go
       %%> What it does:
       %%> - stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, deletes any old `seed-{commit}`, renames `next-{commit}` to `seed-{commit}`, starts units again, and deletes older seeds
       %%> - a failed take deletes only `next-{commit}`, keeping the previous seed for copies
+      %%> - with `nested`: the named inner guests stop with the units; `next-{commit}` is taken on the inner volume first, then the container; the rename moves the volume first; a seed counts only when both halves hold it, so a half-taken pair is retaken on the next run and copies never start from it
       opt Not built yet (Orbit default deploy steps)
-        %% not built yet: sleep/wake power helper, PHP version-link phase, and nested-fleet sync
-        Note over A: Power helper · PHP version link · nested-fleet sync<br/>not built yet
+        %% not built yet: sleep/wake power helper and PHP version-link phase
+        Note over A: Power helper · PHP version link<br/>not built yet
       end
       A-->>N: Publish receipt<br/>deployed: true · commit · seed · phases
     end

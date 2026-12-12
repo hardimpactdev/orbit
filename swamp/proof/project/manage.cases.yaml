@@ -88,6 +88,77 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: project-nested-fleet-validate-set-and-clear
+    batch: fresh-fleet
+    covers: [nested-fleet, validation]
+    summary: PATCH /projects/{project} takes nested_fleet as null or {guests, health_url, checks, inner_size, memory, swap}, refuses anything else with 422 validation.failed, shows it on the Project, and clears it with null while the Project has no Instances, with no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-nested-proj
+            type: laravel-package
+            repository_url: https://github.com/laravel/prompts.git
+            root: "."
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.nested_fleet, equals: null}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body: {nested_fleet: {guests: []}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body: {nested_fleet: {guests: [gateway], image: orbit-instance-nested}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body: {nested_fleet: {guests: [gateway], health_url: "http://example.com/health"}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body: {nested_fleet: {guests: [gateway], checks: [{name: Converge, command: "true", timeout_seconds: 901}]}}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body:
+            nested_fleet:
+              guests: [gateway, app-dev, app-prod]
+              health_url: "http://10.232.2.11:8080/health"
+              checks:
+                - {name: converge, command: "python3 dev/fanout/fanout-fleet.py converge", timeout_seconds: 900}
+              inner_size: 64GiB
+              memory: 32GiB
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.nested_fleet.guests, equals: [gateway, app-dev, app-prod]}
+              - {path: data.nested_fleet.memory, equals: 32GiB}
+      - api:
+          method: PATCH
+          path: projects/proof-nested-proj
+          body: {nested_fleet: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.nested_fleet, equals: null}
+      - api:
+          method: DELETE
+          path: projects/proof-nested-proj
+          expect: {status: 200, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: project-crud-and-duplicate-conflict
     batch: fresh-fleet
     covers: [main, succeeded, conflict, lifecycle]

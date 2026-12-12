@@ -395,6 +395,13 @@ pub fn web(i: &Instance, p: &Project) -> Value {
     )
 }
 
+/// The Project's nested fleet, which a development Instance's create, deploy and destroy carry; none for a plain one.
+pub(super) async fn nested_fleet(
+    p: &Project,
+) -> Result<Option<orbit_proto::nested_fleet::NestedFleet>, JobError> {
+    Ok(crate::db::nested_fleets::get(p.id).await.map_err(db_err)?)
+}
+
 /// Copies an uploaded seed archive from the Gateway's bucket into `node`'s in-bucket, where only that node reads it
 /// (through the object relay). The upload stays until the create succeeded, so a retry copies it again.
 async fn seed_archive_on_node(
@@ -456,7 +463,9 @@ async fn create_phases(
             let runtime = runtime_selection(&i).await?;
             crate::operations::ensure_runtimes(state, &i.node).await?;
             let plan = jobs::plan_instance_processes(&process_target(&i, &p, true).await?).await?;
+            let nested = nested_fleet(&p).await?;
             let params = json!({
+                "nested": nested,
                 "instance_id": i.id,
                 "instance_name": i.name,
                 "repository_url": p.repository_url,
@@ -905,6 +914,7 @@ async fn deploy_default(
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),
                 "attachments": deploy_attachments(state, &i).await?,
+                "nested": nested_fleet(&p).await?,
             });
             let answer = async {
                 let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
@@ -987,7 +997,8 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     Err(e) => return Err(e),
                 }
             }
-            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown})
+            let nested = nested_fleet(&p).await?.is_some();
+            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested})
         };
         let out = if let Some(worker_node) = i.worker_node.as_deref() {
             let mut web_out = send_step(

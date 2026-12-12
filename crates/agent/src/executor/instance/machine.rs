@@ -1,6 +1,7 @@
 //! `instance.create` and `instance.deploy`: the params, their checks, and the Instance's real container as the
 //! [`Machine`] the phases run on.
 
+use orbit_proto::nested_fleet::NestedFleet;
 use orbit_proto::{ActionError, instance::AgentHomeFile};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +17,8 @@ use super::transfer::{SeedArchive, import_seed_archive, own_seed_workspace, prep
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_at, git_error,
-    in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, own_machine_id, parse, project,
-    project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
+    in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, nested, own_machine_id, parse,
+    project, project_mailer, pull_file, push_file, remote_head, snapshot, start_container,
     step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
@@ -97,6 +98,9 @@ struct CreateParams {
     /// The PHP and Bun minors the Instance runs with; none runs the default PHP minor and no Bun.
     #[serde(default)]
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Project's fleet: the Instance gets its own inner volume and nesting keys, and its seed is a pair.
+    #[serde(default)]
+    nested: Option<NestedFleet>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -153,6 +157,15 @@ struct DeployParams {
     /// The PHP and Bun minors the Instance runs with from this deploy on; none keeps what the container records.
     #[serde(default)]
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Project's fleet: the deploy checks it before the seed and retakes the seed as a pair.
+    #[serde(default)]
+    nested: Option<NestedFleet>,
+}
+
+fn check_nested(fleet: &NestedFleet) -> Result<(), ActionError> {
+    fleet
+        .validate()
+        .map_err(|e| ActionError::coded("params.nested", format_args!("{e}")))
 }
 
 fn check_url(url: &str) -> Result<(), ActionError> {
@@ -256,6 +269,15 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if let Some(a) = &p.seed_archive {
         a.check()?;
     }
+    if let Some(fleet) = &p.nested {
+        if p.seed_archive.is_some() {
+            return Err(ActionError::coded(
+                "params.nested",
+                "a seed archive carries no inner volume",
+            ));
+        }
+        check_nested(fleet)?;
+    }
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
@@ -280,6 +302,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
     m.runtime = Some(p.runtime.unwrap_or_else(instances::default_selection));
+    m.nested = p.nested;
     let source_instance_id = m.source.as_ref().map(|s| s.instance_id);
     let plan = phases::CreatePlan {
         instance_id: p.instance_id,
@@ -322,9 +345,13 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if let Some(a) = &p.attachments {
         a.check()?;
     }
+    if let Some(fleet) = &p.nested {
+        check_nested(fleet)?;
+    }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.source_token;
     m.deploy_origin = p.origin;
+    m.nested = p.nested;
     m.branch = Some(p.branch.clone());
     m.application = p.application;
     m.web = p.web;
@@ -444,6 +471,10 @@ struct Container<'a> {
     prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
     /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
     runtime: Option<instances::Selection>,
+    /// A nested-fleet Instance's fleet ([`super::nested`]).
+    nested: Option<NestedFleet>,
+    /// The inner guests the seed take stopped, which start again with the units.
+    stopped_guests: Vec<String>,
 }
 
 impl Drop for Container<'_> {
@@ -483,7 +514,35 @@ impl<'a> Container<'a> {
             step_records_pruned: false,
             prefetched: None,
             runtime: None,
+            nested: None,
+            stopped_guests: Vec::new(),
         }
+    }
+
+    /// The Instance's inner volume, for a nested-fleet Instance.
+    fn inner(&self) -> Option<nested::Inner> {
+        self.nested.as_ref().map(|_| nested::Inner {
+            project: self.project.clone(),
+            pool: instances::pool(&self.ctx.roles, FLAVOR),
+            id: self.id,
+        })
+    }
+
+    /// Before a nested container's first start (or any start while it is stopped): a default's empty inner volume, the
+    /// volume attached and the nesting keys. A copy's volume came with [`Machine::make_container`].
+    fn prepare_nested(&self) -> Result<(), ActionError> {
+        let (Some(fleet), Some(inner)) = (&self.nested, self.inner()) else {
+            return Ok(());
+        };
+        let stopped =
+            incus::instance(&self.project, &self.name)?.is_some_and(|c| c.status != "Running");
+        if !stopped {
+            return Ok(());
+        }
+        if self.source.is_none() {
+            inner.ensure_empty(fleet)?;
+        }
+        inner.configure(&self.name, fleet)
     }
 
     fn worktree_state(&self) -> Result<WorktreeState, ActionError> {
@@ -794,13 +853,21 @@ impl Machine for Container<'_> {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
             }
             (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, None)?,
-            (Some(src), _) => copy_seed(
-                &self.ctx.roles,
-                self.id,
-                &self.name,
-                &container_name(src.instance_id),
-                &src.snapshot,
-            )?,
+            (Some(src), _) => {
+                // The inner half first: the container's copy names the copy's own volume.
+                let inner = self.inner();
+                if let Some(inner) = &inner {
+                    inner.copy_from(src.instance_id, &src.snapshot)?;
+                }
+                copy_seed(
+                    &self.ctx.roles,
+                    self.id,
+                    &self.name,
+                    &container_name(src.instance_id),
+                    &src.snapshot,
+                    inner.as_ref().map(|i| i.pool.as_str()),
+                )?
+            }
         };
         // A copy carries its default's minors; every container records its own before its first start.
         if let Some(selection) = &self.runtime {
@@ -816,6 +883,7 @@ impl Machine for Container<'_> {
     }
 
     fn start_container(&mut self) -> Result<(), ActionError> {
+        self.prepare_nested()?;
         let unshift = self.source.as_ref().map(|s| container_name(s.instance_id));
         if unshift.is_some() || self.seed_archive.is_some() {
             let present = incus::instance(&self.project, &self.name)?
@@ -1452,9 +1520,13 @@ fi
     }
 
     fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
-        Ok(incus::instance(&self.project, &self.name)?
+        let container = incus::instance(&self.project, &self.name)?
             .ok_or_else(|| format!("container {} not found", self.name))?
-            .snapshots)
+            .snapshots;
+        Ok(match self.inner() {
+            Some(inner) => nested::paired(container, &inner.snapshots()?),
+            None => container,
+        })
     }
 
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
@@ -1483,10 +1555,28 @@ fi
             stop.extend(units.iter().map(String::as_str));
             exec(&self.project, &self.name, 120, &stop)?;
         }
+        // A nested seed pair is taken with the inner guests stopped, so the inner Incus's records and its volume agree.
+        if let Some(fleet) = &self.nested {
+            match nested::stop(&self.project, &self.name, fleet) {
+                Ok(guests) => self.stopped_guests = guests,
+                Err(e) => {
+                    // No take follows: the units start again before the failure is answered.
+                    return Err(match self.resume_units(&units) {
+                        Ok(()) => e,
+                        Err(r) => ActionError::coded(
+                            e.code(),
+                            format_args!("{e} Starting the units again failed too: {r}"),
+                        ),
+                    });
+                }
+            }
+        }
         Ok(units)
     }
 
     fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError> {
+        let guests = std::mem::take(&mut self.stopped_guests);
+        nested::start(&self.project, &self.name, &guests)?;
         if units.is_empty() {
             return Ok(());
         }
@@ -1519,6 +1609,11 @@ fi
     }
 
     fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
+        // A nested seed's inner half goes first; a container half an earlier run left under this name goes with it.
+        if let Some(inner) = self.inner() {
+            snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+            inner.snapshot_create(name)?;
+        }
         // A seed must never let a copy reuse its default Instance's model credential.
         let env = orbit_ai_forwarder::MODEL_ENV;
         let client = orbit_incus::Local::default();
@@ -1551,6 +1646,12 @@ fi
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
+        // Both halves of an old `to` go before either half moves, so `to` is never a pair of an old and a new half; the
+        // inner half then moves first. A run cut off in between leaves no whole pair under either name, and is retaken.
+        if let Some(inner) = self.inner() {
+            snapshot(&self.project, &self.name, to, orbit_incus::State::Absent)?;
+            inner.snapshot_rename(from, to)?;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
         Ok(orbit_incus::Local::default()
             .snapshot_rename(&self.project, &self.name, from, to, deadline)
@@ -1558,7 +1659,20 @@ fi
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
-        Ok(snapshot(&self.project, &self.name, name, orbit_incus::State::Absent).map(drop)?)
+        snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+        if let Some(inner) = self.inner() {
+            inner.snapshot_delete(name)?;
+        }
+        Ok(())
+    }
+
+    fn nested(&self) -> bool {
+        self.nested.is_some()
+    }
+
+    fn check_fleet(&mut self) -> Result<Value, ActionError> {
+        let fleet = self.nested.as_ref().ok_or("not a nested-fleet Instance")?;
+        nested::check(&self.project, &self.name, fleet)
     }
 }
 

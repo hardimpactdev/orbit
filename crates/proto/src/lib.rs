@@ -37,6 +37,7 @@ pub mod kv;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
+pub mod nested_fleet;
 pub mod object;
 pub mod pki;
 pub mod production;

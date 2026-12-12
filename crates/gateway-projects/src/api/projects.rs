@@ -28,6 +28,7 @@ use axum::{
 use chrono::Utc;
 use orbit_extension::Extension;
 use orbit_proto::DevelopmentMail;
+use orbit_proto::nested_fleet::{self, NestedFleet};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -62,6 +63,7 @@ fn view(p: &Project) -> Value {
 async fn full_view(project: Project) -> ApiResult<Value> {
     let id = project.id;
     let mut value = view(&project);
+    value["nested_fleet"] = json!(db::nested_fleets::get(id).await?);
     let enabled = db::extensions::enabled().await?;
     for extension in crate::extensions::registry().iter() {
         let names = extension.project_settings();
@@ -629,10 +631,11 @@ async fn update(
             ));
         };
         let p = find_project(&project).await?;
+        let nested = body.remove("nested_fleet").map(nested_fleet).transpose()?;
         let settings = extension_settings(&mut body, &p).await?;
         let body: UpdateBody = serde_json::from_value(Value::Object(body))
             .map_err(|err| ApiError::validation("body", err.to_string()))?;
-        if body.is_empty() && settings.is_empty() {
+        if body.is_empty() && settings.is_empty() && nested.is_none() {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "project.update_required",
@@ -644,6 +647,9 @@ async fn update(
         } else {
             update_core_fields(&p, &body).await?
         };
+        if let Some(fleet) = nested {
+            set_nested_fleet(&updated, fleet.as_ref()).await?;
+        }
         for (extension, changes) in settings {
             extension
                 .update_project_settings(updated.id, changes)
@@ -652,6 +658,55 @@ async fn update(
         Ok(data(full_view(updated).await?))
     })
     .await
+}
+
+/// `nested_fleet` in an update: `null` for a plain Project, or the fleet's members only.
+fn nested_fleet(value: Value) -> ApiResult<Option<NestedFleet>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Value::Object(members) = &value else {
+        return Err(ApiError::validation(
+            "nested_fleet",
+            "The nested_fleet field must be an object or null.",
+        ));
+    };
+    if let Some(key) = members
+        .keys()
+        .find(|k| !nested_fleet::MEMBERS.contains(&k.as_str()))
+    {
+        return Err(ApiError::validation(
+            "nested_fleet",
+            format!(
+                "unknown member {key}; members are {}",
+                nested_fleet::MEMBERS.join(", ")
+            ),
+        ));
+    }
+    let fleet: NestedFleet = serde_json::from_value(value)
+        .map_err(|e| ApiError::validation("nested_fleet", e.to_string()))?;
+    fleet
+        .validate()
+        .map_err(|e| ApiError::validation(&format!("nested_fleet.{}", e.field), e.message))?;
+    Ok(Some(fleet))
+}
+
+/// Sets or clears the Project's fleet. A change is refused while the Project has Instances: their containers and seeds
+/// were made for the fleet they have, and no action carries a change to them.
+async fn set_nested_fleet(p: &Project, fleet: Option<&NestedFleet>) -> ApiResult<()> {
+    if db::nested_fleets::get(p.id).await?.as_ref() == fleet {
+        return Ok(());
+    }
+    if idb::count_for_project(p.id).await? > 0 {
+        return Err(ApiError::conflict(
+            "project.nested_fleet_in_use",
+            format!(
+                "project {} has Instances; destroy them before changing nested_fleet",
+                p.slug
+            ),
+        ));
+    }
+    Ok(db::nested_fleets::set(p.id, fleet).await?)
 }
 
 async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project> {

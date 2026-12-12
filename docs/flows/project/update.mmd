@@ -30,6 +30,7 @@ sequenceDiagram
   %%> - at least one updatable field (`422 project.update_required`)
   %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation.failed`)
   %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
+  %%> - `nested_fleet` is `null` or an object with `guests` (1 to 16 inner Incus container names), optional `health_url` (an `http` URL on a private IPv4 address), optional `checks` (up to 8 `{name, command, timeout_seconds}` with distinct lowercase names, 1 to 4096-byte commands, and 1 to 900 seconds), optional `inner_size`, `memory`, and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`)
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
     %% not built yet: remote default-branch read on source change (type, source_access, slug, repository_url, default_branch, or root)
@@ -43,7 +44,7 @@ sequenceDiagram
     G->>D: Check conflicts and save<br/>projects · reconcile sources when changed
     %%> What it does:
     %%> - checks uniqueness of changed `slug` (`409 project.slug_conflict`), `code` (`409 project.code_conflict`), and normalized `repository_identity` (`409 project.repository_identity_conflict`)
-    %%> - saves the updated Project row in one transaction
+    %%> - saves the updated Project row in one transaction, and its `nested_fleet` setting in its own row; a change of `nested_fleet` is refused while the Project has Instances (`409 project.nested_fleet_in_use`), because their containers and seeds were made for the setting they have
     %%> Not included:
     %%> - no Git remote read, no node contact, no Operation; reconciling Instances on a source change is not built, so a change running Instances would have to follow is refused while they exist (`409 route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`)
     D-->>G: Updated Project
@@ -54,6 +55,6 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
-    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, or `project.root_in_use`
+    %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `project.nested_fleet_in_use`
     %%> - `422 project.update_required`, `project.code_update_separate`, or `validation.failed`
   end

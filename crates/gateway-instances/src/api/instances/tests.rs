@@ -2082,3 +2082,44 @@ async fn a_create_retry_reads_the_default_s_desired_state_again(app: Application
         ]
     );
 }
+
+/// A nested-fleet Project's Instance needs a node whose settings host nested fleets, and its default never comes from a
+/// seed archive, which holds no inner volume.
+#[laravel::test(app = crate::app::testing)]
+async fn a_nested_fleet_instance_needs_a_nested_fleet_node_and_no_seed_archive(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "orbit", "laravel-app").await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        "/api/v1/projects/orbit",
+        Some(json!({"nested_fleet": {"guests": ["gateway"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+
+    let req = json!({"project": "orbit", "node": "dev", "name": "default"});
+    let (status, body) = create(&s, req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.nested_fleet_unavailable");
+
+    db::node_settings::set_settings(
+        "dev",
+        &orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+    let archive = json!({"name": "seed-archive-0001", "sha256": "a".repeat(64), "bytes": 10});
+    let (status, body) = create(
+        &s,
+        json!({"project": "orbit", "node": "dev", "name": "default", "seed_archive": archive}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = create(&s, req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}

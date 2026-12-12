@@ -787,6 +787,10 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         guard_acl: access::guard_acl(s),
         allowed_bridge_ports: access::bridge_ports(s, flavor),
         isolated: flavor == Flavor::Development,
+        nesting: flavor == Flavor::Development
+            && s.role_settings
+                .as_ref()
+                .is_some_and(orbit_proto::RoleSettings::hosts_nested_fleet),
         address_problems: s.address_problems(),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
@@ -1382,6 +1386,9 @@ pub struct Host {
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
     pub isolated: bool,
+    /// Admit nested-fleet Instances: containers that run their own Incus (the node's `nested_fleet` setting, development
+    /// only). Their nesting keys go on each such container; a plain Instance never gets them.
+    pub nesting: bool,
     /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
     /// the drift check names each, and converge retries it.
     pub address_problems: String,
@@ -1413,6 +1420,15 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
         ("limits.virtual-machines", "0"),
     ]
     .into_iter()
+    .chain(
+        host.nesting
+            .then_some([
+                ("restricted.containers.nesting", "allow"),
+                ("restricted.containers.interception", "allow"),
+            ])
+            .into_iter()
+            .flatten(),
+    )
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect()
 }
@@ -4228,6 +4244,32 @@ exit 0
         );
         assert_eq!(config["features.networks"], "false");
         assert_eq!(config["restricted.backups"], "allow");
+        assert!(!config.contains_key("restricted.containers.nesting"));
+    }
+
+    /// Only a node whose settings name `nested_fleet` lets its development project hold nested containers; its
+    /// release project never does.
+    #[test]
+    fn only_a_nested_fleet_node_admits_nesting_in_its_development_project() {
+        let mut s = settings("orbit");
+        s.role_settings = Some(orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        });
+        let host = |flavor| {
+            let Some(Step::InstanceHost(host)) = install(&s, flavor)
+                .into_iter()
+                .find(|st| matches!(st, Step::InstanceHost(_)))
+            else {
+                panic!("no host step")
+            };
+            project_config(&host)
+        };
+        let dev = host(Flavor::Development);
+        assert_eq!(dev["restricted.containers.nesting"], "allow");
+        assert_eq!(dev["restricted.containers.interception"], "allow");
+        assert_eq!(dev["restricted.containers.privilege"], "isolated");
+        assert!(!host(Flavor::Production).contains_key("restricted.containers.nesting"));
     }
 
     #[test]
@@ -4251,6 +4293,7 @@ exit 0
             guard_acl: "orbit-instances".into(),
             allowed_bridge_ports: [1025, 3128].into(),
             isolated: true,
+            nesting: false,
             address_problems: s.address_problems(),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), true);
@@ -4330,6 +4373,7 @@ exit 0
         }
         let releases = Host {
             isolated: false,
+            nesting: false,
             ..host.clone()
         };
         // Production release default profile NEVER mounts the shared cache or exports its env vars,

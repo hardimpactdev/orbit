@@ -723,6 +723,23 @@ async fn create_instance(
                 "only a Project's default comes from a seed archive",
             ));
         }
+        if db::nested_fleets::get(p.id).await?.is_some() {
+            if !node.settings.hosts_nested_fleet() {
+                return Err(ApiError::conflict(
+                    "instance.nested_fleet_unavailable",
+                    format!(
+                        "node {} does not host nested-fleet Instances (its nested_fleet setting is off)",
+                        node.name
+                    ),
+                ));
+            }
+            if c.seed_archive.is_some() {
+                return Err(ApiError::validation(
+                    "seed_archive",
+                    "a seed archive carries no inner volume, so a nested-fleet default comes from the image",
+                ));
+            }
+        }
         if c.domain.is_some() && !ops::serves_web(&p) {
             return Err(ApiError::validation(
                 "domain",
