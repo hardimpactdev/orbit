@@ -13955,7 +13955,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Deploys the Metrics stack, provisions the Orbit dashboards, keeps seven days of Prometheus samples, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address. Once Grafana is ready, refreshes the Caddy metrics listener on online host exporter nodes that serve Routes. Offline nodes and nodes whose listener updates fail reconcile on their next successful convergence.",
+        "description": "Deploys the Metrics stack, provisions the Orbit dashboards, configures new Prometheus Processes to retain samples for up to 32 days or 20 GB, whichever comes first, and publishes Grafana at metrics.orbit or the configured fleet suffix. The selected node needs Docker, an active Caddy role, and a WireGuard address. Once Grafana is ready, refreshes the Caddy metrics listener on online host exporter nodes that serve Routes. Offline nodes and nodes whose listener updates fail reconcile on their next successful convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"

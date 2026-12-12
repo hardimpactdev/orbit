@@ -287,7 +287,11 @@ async fn metrics_deploys_discovers_and_tears_down_through_core_operations(app: A
     assert_eq!(runs[0].params["startup"]["host_network"], true);
     assert_eq!(
         runs[0].params["startup"]["command"][2],
-        "--storage.tsdb.retention.time=7d"
+        "--storage.tsdb.retention.time=32d"
+    );
+    assert_eq!(
+        runs[0].params["startup"]["command"][3],
+        "--storage.tsdb.retention.size=20GB"
     );
     let files = runs[1].params["startup"]["files"].as_object().unwrap();
     assert_eq!(files.len(), 5);

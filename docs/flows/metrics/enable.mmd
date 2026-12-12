@@ -1,0 +1,36 @@
+sequenceDiagram
+  %% command: metrics:enable
+  %% kind: metrics.enable
+  autonumber
+  participant C as HTTP / MCP
+  participant G as Gateway · Metrics
+  participant N as Metrics node
+  C->>G: Enable Metrics on a node
+  alt Invalid name, unknown node or busy stack
+    G-->>C: validation.failed, not_found or operation.target_busy
+  else Placement, discovery or Route unavailable
+    G-->>C: metrics.node_changed, metrics.node_unavailable, metrics.discovery_unavailable or metrics.route_taken
+  else Accepted
+    G-->>C: 202 Accepted · Operation ID
+    G->>G: Record placement and begin initialization
+    opt Route already published
+      G->>N: Refresh Routes
+    end
+    loop Prometheus then Grafana
+      alt Running and no replacement needed
+        Note over G: Keep the running Process and its settings
+      else Missing, stopped or marked for replacement
+        G->>N: Remove the previous Process if present and start with the named volume
+        Note over N: Prometheus retains up to 32 days or 20 GB, whichever comes first
+      end
+    end
+    opt Route missing
+      G->>N: Publish the private Grafana Route
+    end
+    alt Child Operation failed
+      G->>G: Stop at the failed step with metrics.child_failed
+    else Stack running
+      G->>N: Initialize Grafana and refresh exporter listeners
+      G->>G: Settle the Operation
+    end
+  end

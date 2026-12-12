@@ -13,6 +13,16 @@ curl -s -X POST "$GATEWAY/api/v1/metrics" \
   -d '{ "node": "services" }'
 ```
 
+## Sample retention
+
+Orbit starts Prometheus with a 32-day retention period. This covers the previous 30 full calendar days, the current day and daylight saving changes. If storage reaches 20 GB first, Prometheus removes older blocks sooner. The size limit includes the write-ahead log. Allow extra disk space for compaction.
+
+Enabling Metrics keeps a running Prometheus Process and its current settings. To apply the limits to an existing stack, stop only the Prometheus Process, then enable Metrics again on the same node. Orbit reuses the data volume. Scraping pauses until Prometheus starts again.
+
+## Flow
+
+<div className="flow-at" data-chart="metrics/enable"></div>
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

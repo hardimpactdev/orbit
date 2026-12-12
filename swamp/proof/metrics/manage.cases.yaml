@@ -11,7 +11,7 @@ commands:
   - metrics:discovery
   - metrics:grafana:authorize
   - metrics:task-insights
-chart: metrics/exporter-enable
+chart: metrics/enable
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]
@@ -152,6 +152,7 @@ cases:
       - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
       - "DELETE /api/v1/metrics/exporters/{node} records the disabled selection in status and discovery still omits it after node convergence"
       - "DELETE /api/v1/metrics clears the Caddy metrics listener"
+      - "Prometheus reports a 32-day retention period and a 20 GB size limit"
       - "Grafana provisions the website dashboard with the Orbit Prometheus data source"
     summary: Verify exporters, website metrics, direct scraping, and hibernation-safe discovery.
     setup:
@@ -222,6 +223,13 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            curl --noproxy '*' -fsS --retry 5 --retry-connrefused --max-time 5 http://127.0.0.1:19090/metrics |
+            python3 -c 'import sys; m = dict(line.split() for line in sys.stdin if line.startswith("prometheus_tsdb_retention_limit_"));
+            assert float(m["prometheus_tsdb_retention_limit_seconds"]) == 32 * 86400;
+            assert float(m["prometheus_tsdb_retention_limit_bytes"]) == 20 * 1024**3'
       - node_sh:
           on: app-dev
           cmd: >-
