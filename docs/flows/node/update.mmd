@@ -35,7 +35,7 @@ sequenceDiagram
     Note over GW: Save the records<br/>one transaction
     %%> What it does:
     %%> - saves the changes in one transaction
-    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings
+    %%> - a rename moves the node's records. Run `node:converge` to apply changed settings, except `max_concurrent_vms`, which takes effect in Gateway at once without `node:converge`
     %%> Skipped:
     %%> - when every value equals the stored one, nothing is written and the reply says `meta.skipped: node.unchanged`
     opt max_concurrent_vms raised

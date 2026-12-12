@@ -88,6 +88,7 @@ sequenceDiagram
       %%> What it does:
       %%> - sends no teardown steps: the VM is never entered, so the whole clone goes
       %%> - runs `vmpal stop --force` for the Instance's VM, then deletes the VM's clone bundle (the APFS copy-on-write clone of the template; the template itself is never touched), which frees its forwarded host port
+      %%> - each host command runs as a fixed argv vector (`launchctl asuser <uid> vmpal ...`), never through `sh -c` or an interpolated shell string, and the bundle path is built directly from the validated clone name
       %%> - a VM already stopped, or a bundle already gone, is a retry that goes on from where it stopped
       alt VM and clone removed
         H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
