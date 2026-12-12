@@ -1,16 +1,16 @@
 #!/bin/bash
-# omega-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
-# Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/omega-runtime-refresh). Build first:
+# orbit-runtime-refresh: publish the release build in /srv/workspace/target/release to the base's folders and switch them.
+# Runs as root in a base or clone (fanout-common.sh installs it as /usr/local/sbin/orbit-runtime-refresh). Build first:
 #   su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-gateway -p orbit-agent'
 #
-#   /srv/omega-runtime/<id>/{VERSION,bin/orbit-gateway,bin/nats-server}, current   mounted at /opt/orbit-runtime in gateway
-#   /srv/omega-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
+#   /srv/orbit-runtime/<id>/{VERSION,bin/orbit-gateway,bin/nats-server}, current   mounted at /opt/orbit-runtime in gateway
+#   /srv/orbit-agent/<id>/bin/orbit-agent, current                                  mounted at /opt/orbit-agent in gateway
 #
 # Each <id> is the first 12 hex digits of a SHA-256 of what the version holds. The Gateway's node:add copies the agent from
 # /opt/orbit-agent to each node's own agent folder; fanout-fleet.py join brings a new agent to joined nodes.
 set -euo pipefail
-RT=/srv/omega-runtime
-AG=/srv/omega-agent
+RT=/srv/orbit-runtime
+AG=/srv/orbit-agent
 NATS_VERSION=2.15.2
 SRC=/srv/workspace/target/release
 install -d -m 755 "$RT" "$RT/cache" "$AG"
@@ -57,7 +57,9 @@ printf 'commit=%s\n' "$commit" > "$stage/VERSION"
 ag=$(publish "$AG" "$stage")
 echo "runtime current -> $rt, agent current -> $ag ($commit)"
 
-# The gateway guest mounts both folders (inner-setup.sh); an older base gets the agent folder here.
+# The gateway guest mounts both folders (inner-setup.sh); keep the mounts in place.
+incus config device get gateway runtime source >/dev/null 2>&1 \
+  || incus config device add gateway runtime disk source="$RT" path=/opt/orbit-runtime readonly=true shift=false </dev/null
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
 # Restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.

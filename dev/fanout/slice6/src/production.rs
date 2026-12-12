@@ -663,3 +663,20 @@ async fn ingress_switch(fleet: &Fleet) -> Result<()> {
     fleet.succeeded(Method::DELETE, &route, json!({})).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_dials_finds_nested_dials_only() {
+        let config = json!({
+            "handle": [{"upstreams": [{"dial": "10.0.0.1:80"}, {"other": "x"}]}],
+            "dial": "10.0.0.2:80",
+            "note": {"dial": 7}
+        });
+        let mut dials = route_dials(&config);
+        dials.sort_unstable();
+        assert_eq!(dials, ["10.0.0.1:80", "10.0.0.2:80"], "string dials only");
+    }
+}

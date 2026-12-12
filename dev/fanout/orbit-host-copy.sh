@@ -1,43 +1,41 @@
 #!/usr/bin/env bash
-# Copy or refresh Beast's Omega fan-out base on Shark or Sabre as that host's `omega-base`, over the LAN. Run it from the Mac.
+# Copy or refresh Beast's Orbit fan-out base on Shark or Sabre as that host's `orbit-base`, over the LAN. Run it from the Mac.
 #
-#   dev/fanout/omega-host-copy.sh shark                    # newest Beast snapshot; a first copy or a refresh
-#   dev/fanout/omega-host-copy.sh sabre --snapshot base-20261207-1348-9b980541abd9
-#   dev/fanout/omega-host-copy.sh shark --rebind-only      # only rebind Beast's bridge address in an existing omega-base
-#   dev/fanout/omega-host-copy.sh --preflight shark        # LAN route and sizes only, no change (no sudo)
-#   dev/fanout/omega-host-copy.sh --record-only shark      # step 2 only: the ACL and the container record (no sudo)
-#   dev/fanout/omega-host-copy.sh --runtime beast:omega-beast-1 sabre:omega-sabre-1   # relay a built runtime over the LAN
+#   dev/fanout/orbit-host-copy.sh shark                    # newest Beast snapshot; a first copy or a refresh
+#   dev/fanout/orbit-host-copy.sh sabre --snapshot base-20261211-2000-41705873bbc1
+#   dev/fanout/orbit-host-copy.sh shark --rebind-only      # only rebind Beast's bridge address in an existing orbit-base
+#   dev/fanout/orbit-host-copy.sh --preflight shark        # LAN route and sizes only, no change (no sudo)
+#   dev/fanout/orbit-host-copy.sh --record-only shark      # step 2 only: the ACL and the container record (no sudo)
+#   dev/fanout/orbit-host-copy.sh --runtime beast:orbit-beast-1 sabre:orbit-sabre-1   # relay a built runtime over the LAN
 #   --keep-existing                                        # preserve destination and LAN holding snapshots
 #
-# Adapted from orbit-omega-panel-old scripts/migration-host-copy.sh (the migration weekend). Same steps:
+# Steps:
 #   1. LAN sync: Beast pushes `zfs send -c` of the base snapshot (container and inner volume) straight to the host's LAN address
-#      (Beast 192.168.6.20, Shark .40, Sabre .30; FANOUT_LAN_<HOST> overrides) into holding datasets <zpool>/mig-sync/omega-base,
-#      incrementally from the newest snapshot both hold. The route must leave Beast on the LAN, never WireGuard (Recall
-#      migration-host-sync-over-lan): a route over the orbit/wg interface is refused. It prints bytes, seconds and MB/s per stream.
-#   2. The ACL omega-base (the base's rules with the host's bridge address); on a first copy, the container record.
+#      (Beast 192.168.6.20, Shark .40, Sabre .30; FANOUT_LAN_<HOST> overrides) into holding datasets <zpool>/mig-sync/orbit-base,
+#      incrementally from the newest snapshot both hold. A route over the orbit/wg interface is refused.
+#   2. The ACL orbit-base (the base's rules with the host's bridge address); on a first copy, the container record.
 #   3. The root file system updated in place (rsync from the holding snapshot), so the base keeps the snapshots its clones use.
 #   4. The inner volume: a new Incus volume per base snapshot, a ZFS clone of the holding snapshot, pointed at by inner-pool.
-#   5. (The fence of T3 and the GitHub token timer is in the base already: omega-base.sh seed pushed it.)
-#   6. Beast's bridge address rebound to the host's in the container; in the inner fleet to the container's own fleet address
-#      10.232.2.1, which a DNAT unit forwards to the host's proxy; the inner `base` snapshots retaken; a reboot (never an nftables
-#      restart: it flushes Incus's NAT); egress checked; one full node.converge of the inner nodes (fanout-fleet converge).
-#   7. (No Club key: Omega has none.)
-#   8. Readiness (a healthy inner Gateway), then omega-base.sh snapshot on the host.
-# Dropped from the weekend: the Club key, the t3 fence at copy time, the Doctor wait, --refresh on the host (Beast builds).
+#   5. (The fence of T3 and the GitHub token timer is in the base already: orbit-base.sh seed pushed it.)
+#   6. Beast's bridge address rebound to the host's in the container (when different) and fanout-inner-proxy.service DNATs
+#      10.232.2.1:3128 to the host's proxy; the inner `base` snapshots retaken; a reboot (never an nftables restart: it flushes
+#      Incus's NAT); egress checked; one full node.converge of the inner nodes (fanout-fleet converge).
+#   7. Readiness (a healthy inner Gateway), then orbit-base.sh snapshot on the host.
 #
-# Steps 1, 3 and 4 run `sudo -n zfs`, `mount` and `rsync` as root on Beast and the host, as the weekend's did.
+# Steps 1, 3 and 4 run `sudo -n zfs`, `mount` and `rsync` as root on Beast and the host.
 
 set -euo pipefail
 PROG=$(basename "$0")
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROJECT=orbit-instances-nested
 POOL=orbit-instances
+PROXY_ACL=orbit-instances
 BEAST="${FANOUT_COPY_FROM:-beast}"
-BEAST_BRIDGE=10.253.0.1
-NAME=omega-base
-STATE=/var/lib/orbit-migration/omega
-REMOTE_DIR=omega-fanout
-# Files inside the base that Orbit wrote with the host bridge address (found in instance-4401, 2026-12-07).
+NAME=orbit-base
+STATE=/var/lib/orbit-migration/orbit
+REMOTE_DIR=orbit-fanout
+BASE_ROOT_SIZE="${FANOUT_BASE_ROOT_SIZE:-50GiB}"
+# Files inside the base that may hold the source host's bridge address.
 REBIND_FILES="/etc/systemd/system/orbit-mail-2525.service /etc/systemd/system/orbit-mail-1025.service /etc/systemd/system.conf.d/90-orbit-runtime.conf /etc/systemd/system.conf.d/99-orbit-node-services.conf /etc/apt/apt.conf.d/90orbit-egress /etc/nftables.conf /etc/profile.d/99-orbit-node-services.sh /etc/profile.d/90-orbit-runtime.sh"
 INNER_GUESTS="gateway app-dev app-prod"
 
@@ -105,11 +103,11 @@ if [ -n "$RUNTIME_FROM" ]; then
   done
   dst_lan=$(lan_of "$dst_host"); [ -n "$dst_lan" ] || die "no LAN address for $dst_host"
   [ "$src_host" = "$dst_host" ] || route_check "$src_host" "$dst_lan"
-  commit=$(runtime_on "$src_host" "incus exec --project $PROJECT $src_ct -- sed -n 's/^commit=//p' /srv/omega-runtime/current/VERSION" </dev/null)
+  commit=$(runtime_on "$src_host" "incus exec --project $PROJECT $src_ct -- sed -n 's/^commit=//p' /srv/orbit-runtime/current/VERSION" </dev/null)
   head=$(runtime_on "$dst_host" "incus exec --project $PROJECT $dst_ct -- git -C /srv/workspace -c 'safe.directory=*' rev-parse HEAD" </dev/null)
   [ "$commit" = "$head" ] || die "$src_host:$src_ct runs a runtime of ${commit:0:12}; $dst_host:$dst_ct is at ${head:0:12}. Bring them to one commit first."
   say "relaying the runtime of ${commit:0:12} from $src_host:$src_ct to $dst_host:$dst_ct ($dst_lan)"
-  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/omega-runtime/current/bin orbit-gateway -C /srv/omega-agent/current/bin orbit-agent </dev/null"
+  pack="incus exec --project $PROJECT $src_ct -- tar -cf - -C /srv/orbit-runtime/current/bin orbit-gateway -C /srv/orbit-agent/current/bin orbit-agent </dev/null"
   prepare="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- mkdir -p /srv/workspace/target/release </dev/null"
   unpack="incus exec --project $PROJECT $dst_ct -- runuser -u agent -- tar -C /srv/workspace/target/release -xf -"
   if [ "$src_host" = "$dst_host" ]; then
@@ -126,7 +124,7 @@ if [ -n "$RUNTIME_FROM" ]; then
       $unpack < /tmp/fanout-runtime-$dst_ct.tar
       rm -f /tmp/fanout-runtime-$dst_ct.tar" || die "cannot unpack the runtime in $dst_host:$dst_ct"
   fi
-  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; nats_auth_ensure $dst_ct; gateway_db_ready $dst_ct; wait_fleet $dst_ct 120; fleet_join $dst_ct'"
+  runtime_on "$dst_host" "cd ~/$REMOTE_DIR && FANOUT_HOST=$dst_host bash -c '. ./fanout-common.sh; gateway_env_ensure $dst_ct; gateway_proxy_ensure $dst_ct; tooling_push $dst_ct; cx $dst_ct \$RUNTIME_REFRESH; gateway_db_ready $dst_ct; nats_auth_ensure $dst_ct; wait_fleet $dst_ct 120; gateway_ca_trust $dst_ct; fleet_join $dst_ct'"
   say "$dst_host:$dst_ct runs the runtime of ${commit:0:12}"
   exit 0
 fi
@@ -134,12 +132,14 @@ fi
 case "$HOST" in shark | sabre) ;; *) usage >&2; die "host: shark or sabre" ;; esac
 
 t0=$SECONDS
+beast_bridge_cidr=$(on "$BEAST" incus network get orbitinst0 ipv4.address) || die "$BEAST unreachable or without orbitinst0"
+[[ "$beast_bridge_cidr" == */24 ]] || die "$BEAST orbitinst0 is $beast_bridge_cidr; a /24 is expected"
+BEAST_BRIDGE=${beast_bridge_cidr%/*}
 bridge=$(on "$HOST" incus network get orbitinst0 ipv4.address) || die "$HOST unreachable or without orbitinst0"
 bridge_ip=${bridge%/*}
 [[ "$bridge" == */24 ]] || die "$HOST orbitinst0 is $bridge; a /24 is expected"
-[ "$bridge_ip" != "$BEAST_BRIDGE" ] || die "$HOST's orbitinst0 is Beast's address range"
 address=${bridge_ip%.*}.198
-say "$HOST: bridge $bridge, base address $address"
+say "$HOST: bridge $bridge (source $BEAST $BEAST_BRIDGE), base address $address"
 
 sync_scripts() { on "$HOST" "mkdir -p ~/$REMOTE_DIR" && rsync -a -e "ssh -o BatchMode=yes" "$HERE/" "$(fanout_lan_route "$HOST"):$REMOTE_DIR/"; }
 on_fanout() { on "$HOST" "cd ~/$REMOTE_DIR && FANOUT_HOST=$HOST bash -c $(printf '%q' ". ./fanout-common.sh && $1")"; }
@@ -148,15 +148,22 @@ start_destination_base() { on_fanout "start_admitted $NAME"; }
 # The outer container's files Orbit wrote with the bridge address.
 # shellcheck disable=SC2016,SC2086 # expanded in the container; one word per file
 rebind_outer() {
-  inc_on "$HOST" exec "$NAME" -- sh -c 'set -e; old=$1; new=$2; shift 2; for f in "$@"; do [ ! -f "$f" ] || sed -i -E "s/$old([^0-9]|\$)/$new\1/g" "$f"; done
-    if grep -lsE "$old([^0-9]|\$)" "$@"; then echo "still bound to the old bridge (above)" >&2; exit 1; fi' rebind "${BEAST_BRIDGE//./\\.}" "$bridge_ip" $REBIND_FILES \
-    || die "the rebind of $BEAST_BRIDGE inside $HOST's $NAME failed"
+  if [ "$BEAST_BRIDGE" != "$bridge_ip" ]; then
+    inc_on "$HOST" exec "$NAME" -- sh -c 'set -e; old=$1; new=$2; shift 2; for f in "$@"; do [ ! -f "$f" ] || sed -i -E "s/$old([^0-9]|\$)/$new\1/g" "$f"; done
+      if grep -lsE "$old([^0-9]|\$)" "$@"; then echo "still bound to the old bridge (above)" >&2; exit 1; fi' rebind "${BEAST_BRIDGE//./\\.}" "$bridge_ip" $REBIND_FILES \
+      || die "the rebind of $BEAST_BRIDGE inside $HOST's $NAME failed"
+  fi
+  local np="localhost,127.0.0.1,::1,$bridge_ip,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+  inc_on "$HOST" exec "$NAME" -- systemctl set-environment \
+    "HTTP_PROXY=http://$bridge_ip:3128" "HTTPS_PROXY=http://$bridge_ip:3128" \
+    "http_proxy=http://$bridge_ip:3128" "https_proxy=http://$bridge_ip:3128" \
+    "NO_PROXY=$np" "no_proxy=$np" || true
   inner_proxy_dnat
 }
 
 # The inner fleet's proxy is the container's own address on the fleet network ($INNER_PROXY, the guests' gateway), never the
-# host's bridge: a nested Node's own Instance bridge can hold the same address (the weekend's Sabre collision). A oneshot unit
-# in the container DNATs $INNER_PROXY:3128 from the fleet network to the host's proxy, after nftables.service and at every boot.
+# host's bridge: a nested Node's own Instance bridge can hold the same address. A oneshot unit in the container DNATs
+# $INNER_PROXY:3128 from the fleet network to the host's proxy, after nftables.service and at every boot.
 INNER_PROXY=10.232.2.1
 inner_proxy_dnat() {
   local nft unit
@@ -169,7 +176,7 @@ table ip fanout_inner_proxy {
   }
 }"
   unit="[Unit]
-Description=Omega fan-out base copy: the inner fleet's proxy $INNER_PROXY:3128 to the host's $bridge_ip:3128
+Description=Orbit fan-out: forward inner fleet proxy $INNER_PROXY:3128 to host $bridge_ip:3128
 After=nftables.service network-online.target
 Wants=network-online.target
 
@@ -216,7 +223,7 @@ rebind_inner() {
     || die "the inner gateway in $HOST's $NAME cannot reach api.github.com through its proxy after the rebind"
   say "the inner gateway reaches https://api.github.com through $INNER_PROXY:3128 (to $bridge_ip:3128)"
   # The rebind edits files, not what the inner nodes' Incus holds (the Instance profile's proxy, the Instance image). One
-  # full node.converge renders those for this host, as omega-base.sh refresh does on Beast; the snapshot step then retakes
+  # full node.converge renders those for this host, as orbit-base.sh refresh does on Beast; the snapshot step then retakes
   # the inner base, so every clone of this copy starts converged.
   on_fanout "tooling_push $NAME && fleet_converge $NAME"
 }
@@ -228,7 +235,7 @@ if [ "$REBIND_ONLY" = 1 ]; then
   on_fanout "wait_fleet $NAME"
   rebind_outer
   rebind_inner
-  on "$HOST" "FANOUT_HOST=$HOST ~/$REMOTE_DIR/omega-base.sh $KEEP_ARGS snapshot" | grep -v '^  '
+  on "$HOST" "FANOUT_HOST=$HOST ~/$REMOTE_DIR/orbit-base.sh $KEEP_ARGS snapshot" | grep -v '^  '
   say "$HOST's $NAME rebound to $bridge_ip and snapshotted in $((SECONDS - t0))s"
   exit 0
 fi
@@ -309,9 +316,9 @@ fi
 on "$BEAST" "incus query /1.0/network-acls/$BEAST_BASE" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-text = json.dumps({"description": "Omega fan-out base (the rules of Beast " + sys.argv[3] + ")", "egress": d.get("egress") or [],
-                   "ingress": d.get("ingress") or [], "config": {"user.fanout-base": "omega-base"}})
-print(text.replace(sys.argv[1] + "/32", sys.argv[2] + "/32"))' "$BEAST_BRIDGE" "$bridge_ip" "$BEAST_BASE" >"${TMPDIR:-/tmp}/acl-$NAME-$HOST.json"
+text = json.dumps({"description": "Orbit fan-out base (the rules of Beast " + sys.argv[3] + ")", "egress": d.get("egress") or [],
+                   "ingress": d.get("ingress") or [], "config": {"user.fanout-base": sys.argv[4]}})
+print(text.replace(sys.argv[1] + "/32", sys.argv[2] + "/32"))' "$BEAST_BRIDGE" "$bridge_ip" "$BEAST_BASE" "$NAME" >"${TMPDIR:-/tmp}/acl-$NAME-$HOST.json"
 on "$HOST" "incus network acl show $NAME >/dev/null 2>&1 && incus network acl edit $NAME || incus network acl create $NAME" <"${TMPDIR:-/tmp}/acl-$NAME-$HOST.json" >/dev/null
 rm -f "${TMPDIR:-/tmp}/acl-$NAME-$HOST.json"
 
@@ -336,19 +343,27 @@ if ! inc_on "$HOST" info "$NAME" >/dev/null 2>&1; then
 fi
 inc_on "$HOST" config set "$NAME" "${cfg[@]}"
 # The devices, each added when missing (a rerun after a partial run completes them).
-if [ "$(inc_on "$HOST" config device get "$NAME" root size 2>/dev/null || true)" != 40GiB ]; then
-  inc_on "$HOST" config device override "$NAME" root size=40GiB >/dev/null 2>&1 || inc_on "$HOST" config device set "$NAME" root size=40GiB >/dev/null 2>&1 \
-    || inc_on "$HOST" config device add "$NAME" root disk pool="$POOL" path=/ size=40GiB
+if [ "$(inc_on "$HOST" config device get "$NAME" root size 2>/dev/null || true)" != "$BASE_ROOT_SIZE" ]; then
+  inc_on "$HOST" config device override "$NAME" root size="$BASE_ROOT_SIZE" >/dev/null 2>&1 || inc_on "$HOST" config device set "$NAME" root size="$BASE_ROOT_SIZE" >/dev/null 2>&1 \
+    || inc_on "$HOST" config device add "$NAME" root disk pool="$POOL" path=/ size="$BASE_ROOT_SIZE"
 fi
 if inc_on "$HOST" config device get "$NAME" eth0 network >/dev/null 2>&1; then
-  inc_on "$HOST" config device set "$NAME" eth0 ipv4.address="$address" security.acls="orbitinst0-proxy,$NAME"
+  inc_on "$HOST" config device set "$NAME" eth0 network=orbitinst0 ipv4.address="$address" security.acls="$PROXY_ACL,$NAME"
 else
   on "$HOST" "incus list --all-projects -c n4 -f csv | grep -v '^$NAME,' | grep -q '$address ' && exit 1 || exit 0" || die "$address is in use on $HOST"
-  inc_on "$HOST" config device add "$NAME" eth0 nic network=orbitinst0 name=eth0 ipv4.address="$address" security.acls="orbitinst0-proxy,$NAME" \
+  inc_on "$HOST" config device add "$NAME" eth0 nic network=orbitinst0 name=eth0 ipv4.address="$address" security.acls="$PROXY_ACL,$NAME" \
     security.acls.default.egress.action=reject security.acls.default.ingress.action=reject security.ipv4_filtering=true security.mac_filtering=true security.port_isolation=true
 fi
-inc_on "$HOST" config set "$NAME" environment.NO_PROXY="$np" environment.no_proxy="$np" user.fanout-base="$NAME" boot.autostart=false
-inc_on "$HOST" config set "$NAME" --property description="Omega fan-out base: copy of Beast $BEAST_BASE/$SNAP"
+inc_on "$HOST" config set "$NAME" \
+  environment.HTTP_PROXY="http://$bridge_ip:3128" \
+  environment.HTTPS_PROXY="http://$bridge_ip:3128" \
+  environment.http_proxy="http://$bridge_ip:3128" \
+  environment.https_proxy="http://$bridge_ip:3128" \
+  environment.NO_PROXY="$np" \
+  environment.no_proxy="$np" \
+  user.fanout-base="$NAME" \
+  boot.autostart=false
+inc_on "$HOST" config set "$NAME" --property description="Orbit fan-out base: copy of Beast $BEAST_BASE/$SNAP"
 if [ "$RECORD_ONLY" = 1 ]; then
   say "--record-only: the ACL and the $NAME record on $HOST are in place; nothing else changed"
   inc_on "$HOST" config show "$NAME" | grep -vE '^  volatile\.' | sed 's/^/  /'
@@ -391,12 +406,12 @@ start_destination_base
 for _ in $(seq 1 60); do inc_on "$HOST" exec "$NAME" -- systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break; sleep 2; done
 inc_on "$HOST" exec "$NAME" -- systemctl is-active --quiet t3.service && die "t3.service is active in $HOST's $NAME"
 rebind_outer
-inc_on "$HOST" exec "$NAME" -- runuser -u agent -- bash -lc 'git ls-remote https://github.com/hardimpactdev/orbit-omega.git HEAD >/dev/null' || die "$HOST's $NAME has no egress through $bridge_ip:3128"
+inc_on "$HOST" exec "$NAME" -- runuser -u agent -- bash -lc 'git ls-remote https://github.com/hardimpactdev/orbit.git HEAD >/dev/null' || die "$HOST's $NAME has no egress through $bridge_ip:3128"
 
 # 8. Readiness, the inner rebind (with its inner base retake and reboot), then the host's base snapshot.
 on_fanout "wait_fleet $NAME"
 rebind_inner
-on "$HOST" "FANOUT_HOST=$HOST ~/$REMOTE_DIR/omega-base.sh $KEEP_ARGS snapshot" | grep -v '^  '
+on "$HOST" "FANOUT_HOST=$HOST ~/$REMOTE_DIR/orbit-base.sh $KEEP_ARGS snapshot" | grep -v '^  '
 # Holding snapshots older than this one are dropped unless an inner volume is still cloned from them.
 if [ -z "$KEEP_ARGS" ]; then
   on "$HOST" "for d in $HOLD/base-ct $HOLD/base-inner; do for s in \$(sudo -n zfs list -H -t snapshot -o name -s createtxg \$d | head -n -1); do sudo -n zfs destroy \$s 2>/dev/null || true; done; done"

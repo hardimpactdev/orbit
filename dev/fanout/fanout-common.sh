@@ -1,15 +1,10 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # the variables are the sourcing scripts' settings and results
-# Shared by omega-base.sh and omega-clone.sh: the stopped Omega fan-out base, its clones, and the steps both run inside a
-# container that holds Omega's inner fleet (gateway, app-dev, app-prod).
-#
-# Adapted from orbit-omega-panel-old scripts/migration-common.sh (the Orbit Rust Gateway migration weekend, 2026-12-05/06).
-# Dropped: the Swamp Club key, Reverb and Doctor checks of the PHP Gateway, the nested converge and firewall repair, the
-# composer and fixture steps, Orbit's idle-sweep watchdog (the base is not an Orbit Instance). Kept: the host profile, the
-# records and locks, the shared capacity count, the clean stop and the inner `base` snapshots.
+# Shared by orbit-base.sh and orbit-clone.sh: the stopped Orbit fan-out base, its clones, and the steps both run inside a
+# container that holds Orbit's inner fleet (gateway, app-dev, app-prod).
 #
 # Run on Beast, Shark or Sabre as a user in incus-admin. Host records live in $FANOUT_STATE (default
-# /var/lib/orbit-migration/omega): base.json (the base snapshots, newest last, with the orbit-omega commit each holds) and
+# /var/lib/orbit-migration/orbit): base.json (the base snapshots, newest last, with the orbit commit each holds) and
 # clones.json (the clones: name, address, base snapshot, created). fanout-state.py reads and writes them.
 
 set -euo pipefail
@@ -95,35 +90,47 @@ NO_BUILD="${FANOUT_NO_BUILD:-$HOST_NO_BUILD}"
 PROJECT="${FANOUT_PROJECT:-orbit-instances-nested}"
 POOL="${FANOUT_POOL:-orbit-instances}"
 NETWORK="${FANOUT_NETWORK:-orbitinst0}"
-STATE="${FANOUT_STATE:-/var/lib/orbit-migration/omega}"
-# The weekend's records: their clone addresses stay taken.
+PROXY_ACL="${FANOUT_PROXY_ACL:-orbit-instances}"
+STATE="${FANOUT_STATE:-/var/lib/orbit-migration/orbit}"
+# Earlier registries: their clone addresses stay reserved so new clones never collide.
 MIG_STATE="${MIGRATION_STATE:-/var/lib/orbit-migration}"
-BASE="${FANOUT_BASE:-omega-base}"
-# The base's memory and swap limits, which every clone copies. The inner guests' sizes are in inner-setup.sh; the inner
-# app-prod takes 28 GiB so a production deploy passes Orbit's capacity check beside a running release. Limits are ceilings
-# shared with the host, not reservations: the guard's memory floor keeps the host safe.
+LEGACY_OMEGA_STATE="${FANOUT_LEGACY_OMEGA_STATE:-/var/lib/orbit-migration/omega}"
+BASE="${FANOUT_BASE:-orbit-base}"
+# The base's memory, swap, root disk and inner volume limits, which every clone copies. The inner guests' sizes are in
+# inner-setup.sh; the inner app-prod takes 28 GiB so a production deploy passes Orbit's capacity check beside a running
+# release. Limits are ceilings shared with the host, not reservations: the guard's memory floor keeps the host safe.
 BASE_MEMORY=32GiB
 BASE_SWAP=12GiB
-# The install prefix, domain suffix and no-proxy list of the inner fleet (inner-setup.sh).
+BASE_ROOT_SIZE="${FANOUT_BASE_ROOT_SIZE:-50GiB}"
+INNER_VOLUME_SIZE="${FANOUT_INNER_VOLUME_SIZE:-30GiB}"
+# The install prefix, domain suffix, inner proxy address and no-proxy list of the inner fleet (inner-setup.sh).
+# Inner guests always use the container's oe-nested gateway ($INNER_PROXY:3128), DNATed to the host bridge proxy, so
+# inner guests never collide with any host's orbitinst0 subnet (including Beast and Sabre sharing 10.253.2.1/24).
 INNER_NAME_PREFIX="${FANOUT_INNER_PREFIX:-orbit}"
 INNER_DOMAIN_SUFFIX=omega
+INNER_PROXY=10.232.2.1
 INNER_NO_PROXY=localhost,127.0.0.1,::1,10.232.2.0/24
-# The Orbit Instance the Beast base is seeded from. Read only: an export, never a snapshot, stop or config change.
-SOURCE_INSTANCE="${FANOUT_SOURCE:-instance-4401}"
-OMEGA_REPO="${FANOUT_OMEGA_REPO:-https://github.com/hardimpactdev/orbit-omega.git}"
-OMEGA_BRANCH="${FANOUT_OMEGA_BRANCH:-main}"
+# The standalone Ubuntu 26.04 container whose rootfs seeds orbit-base on Beast (read only; never a live Orbit Instance).
+SOURCE_INSTANCE="${FANOUT_SOURCE:-omega-base}"
+ORBIT_REPO="${FANOUT_ORBIT_REPO:-https://github.com/hardimpactdev/orbit.git}"
+ORBIT_BRANCH="${FANOUT_ORBIT_BRANCH:-main}"
 WORKSPACE=/srv/workspace
-RUNTIME_DIR=/srv/omega-runtime
-AGENT_DIR=/srv/omega-agent
-RUNTIME_REFRESH=/usr/local/sbin/omega-runtime-refresh
+RUNTIME_DIR=/srv/orbit-runtime
+AGENT_DIR=/srv/orbit-agent
+RUNTIME_REFRESH=/usr/local/sbin/orbit-runtime-refresh
 FLEET_TOOL=/usr/local/sbin/fanout-fleet
 INNER_GUESTS=(gateway app-dev app-prod)
 INNER_GATEWAY=gateway
 INNER_GATEWAY_ADDRESS=10.232.2.11
 INNER_WIREGUARD_CIDR=10.232.2.0/24
+INNER_REALTIME_URL="wss://$INNER_GATEWAY_ADDRESS:8443"
+INNER_NATS_WS_PEM=/etc/nats/ws.pem
 GATEWAY_URL="${FANOUT_GATEWAY_URL:-http://$INNER_GATEWAY_ADDRESS:8080}"
-# The base's own record, on its disk: a clone can say which base it came from.
-BASE_RECORD=/etc/orbit/omega-fanout-base.json
+# The base's own record and fence marker on disk: a clone can say which base it came from.
+BASE_RECORD=/etc/orbit/orbit-fanout-base.json
+FENCE_MARKER=/etc/orbit/orbit-fanout
+# Files inside an outer container that may hold an earlier host bridge IP.
+REBIND_FILES="/etc/systemd/system/orbit-mail-2525.service /etc/systemd/system/orbit-mail-1025.service /etc/systemd/system.conf.d/90-orbit-runtime.conf /etc/systemd/system.conf.d/99-orbit-node-services.conf /etc/apt/apt.conf.d/90orbit-egress /etc/nftables.conf /etc/profile.d/99-orbit-node-services.sh /etc/profile.d/90-orbit-runtime.sh"
 TAG=user.fanout-clone
 # The Rust inputs of the runtime: a runtime built from another commit is stale when these differ.
 RUNTIME_SOURCES=(crates Cargo.toml Cargo.lock rust-toolchain.toml)
@@ -195,8 +202,8 @@ with_lock() {
 
 release_lock() { [ "$DRY_RUN" = 1 ] || exec 9>&-; }
 
-# The capacity rule (Recall migration-host-capacity-rules-v4): Beast 6, Shark 4, Sabre 2 running containers, counting every
-# running base (mig-base, omega-base) and every clone of either family, in every Incus project.
+# The capacity rule: Beast 6, Shark 4, Sabre 2 running containers, counting every
+# running base (mig-base, omega-base, orbit-base) and every clone of any family, in every Incus project.
 clone_usage() {
   local cap rows running count
   case "$FANOUT_HOST" in
@@ -207,7 +214,7 @@ clone_usage() {
   cap=${FANOUT_CLONE_CAP:-$cap}
   rows=$(incus list --format csv --all-projects -c ns,user.migration-clone.base,user.fanout-clone.base) || return
   running=$(awk -F, \
-    '$2 ~ /^(RUNNING|STARTING|FREEZING|FROZEN)$/ && ($1 ~ /^mig-/ || $1 == "omega-base" || $3 != "" || $4 != "") {print $1}' <<<"$rows")
+    '$2 ~ /^(RUNNING|STARTING|FREEZING|FROZEN)$/ && ($1 ~ /^mig-/ || $1 == "omega-base" || $1 == "orbit-base" || $3 != "" || $4 != "") {print $1}' <<<"$rows")
   count=$(printf '%s' "$running" | grep -c . || true)
   printf '%s %s\n' "$count" "$cap"
   printf '%s\n' "$running"
@@ -240,7 +247,99 @@ newest_snapshot() {
   base_snapshots | sort | tail -1
 }
 
-# ---- inside a container with Omega's inner fleet ------------------------------------------------------------------
+# ---- outer container networking & local Rust toolchain ------------------------------------------------------------
+
+# Installs and activates the inner-fleet proxy DNAT unit in <ct>: forwards $INNER_PROXY:3128 from oe-nested to <bridge_ip>:3128.
+inner_proxy_dnat() { # inner_proxy_dnat <ct> <bridge_ip>
+  local ct=$1 bridge_ip=$2 nft unit
+  nft="table ip fanout_inner_proxy
+delete table ip fanout_inner_proxy
+table ip fanout_inner_proxy {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    iifname \"oe-nested\" ip daddr $INNER_PROXY tcp dport 3128 dnat to $bridge_ip:3128
+  }
+}"
+  unit="[Unit]
+Description=Orbit fan-out: forward inner fleet proxy $INNER_PROXY:3128 to host $bridge_ip:3128
+After=nftables.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/orbit/fanout-inner-proxy.nft
+
+[Install]
+WantedBy=multi-user.target"
+  # shellcheck disable=SC2016 # expanded in the container
+  cx "$ct" sh -c 'set -e; mkdir -p /etc/orbit
+    printf "%s\n" "$1" > /etc/orbit/fanout-inner-proxy.nft
+    printf "%s\n" "$2" > /etc/systemd/system/fanout-inner-proxy.service
+    systemctl daemon-reload; systemctl enable --quiet fanout-inner-proxy.service; nft -f /etc/orbit/fanout-inner-proxy.nft
+    nft list table ip fanout_inner_proxy | grep -q "dnat to $3:3128"' dnat "$nft" "$unit" "$bridge_ip" \
+    || die "cannot set the inner proxy DNAT in $ct"
+  say "$ct: inner proxy $INNER_PROXY:3128 -> $bridge_ip:3128"
+}
+
+# Rebinds <old_ip> (or the current proxy IP in 90orbit-egress) to <new_ip> in outer container files, refreshes systemd's
+# live environment proxy variables, and ensures fanout-inner-proxy.service DNATs to <new_ip>:3128.
+outer_proxy_rebind() { # outer_proxy_rebind <ct> <new_ip> [old_ip]
+  local ct=$1 new_ip=$2 old_ip=${3:-} np
+  if [ -z "$old_ip" ]; then
+    old_ip=$(cx "$ct" sed -nE 's|.*http://([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):3128.*|\1|p' /etc/apt/apt.conf.d/90orbit-egress 2>/dev/null | head -1 || true)
+  fi
+  if [ -n "$old_ip" ] && [ "$old_ip" != "$new_ip" ]; then
+    # shellcheck disable=SC2016,SC2086 # expanded in the container; one word per file
+    cx "$ct" sh -c 'set -e; old=$1; new=$2; shift 2
+      for f in "$@"; do [ ! -f "$f" ] || sed -i -E "s/$old([^0-9]|\$)/$new\1/g" "$f"; done
+      if grep -lsE "$old([^0-9]|\$)" "$@"; then echo "still bound to old bridge $old (above)" >&2; exit 1; fi' \
+      rebind "${old_ip//./\\.}" "$new_ip" $REBIND_FILES \
+      || die "cannot rebind $old_ip to $new_ip in $ct"
+    say "$ct: outer proxy files rebound $old_ip -> $new_ip"
+  fi
+  np="localhost,127.0.0.1,::1,$new_ip,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+  cx "$ct" systemctl set-environment \
+    "HTTP_PROXY=http://$new_ip:3128" "HTTPS_PROXY=http://$new_ip:3128" \
+    "http_proxy=http://$new_ip:3128" "https_proxy=http://$new_ip:3128" \
+    "NO_PROXY=$np" "no_proxy=$np" || true
+  inner_proxy_dnat "$ct" "$new_ip"
+}
+
+# Ensures the pinned Rust toolchain from /srv/workspace/rust-toolchain.toml is installed locally for `agent`
+# (independent of the host's /opt/orbit-runtime mount, which ships web runtimes only).
+# shellcheck disable=SC2016 # expanded in the container
+RUST_ENSURE_SH='set -euo pipefail
+channel=$(sed -nE '\''s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p'\'' /srv/workspace/rust-toolchain.toml | head -1)
+[ -n "$channel" ] || { echo "cannot read channel from /srv/workspace/rust-toolchain.toml" >&2; exit 1; }
+cat > /etc/profile.d/95-orbit-rust.sh <<'\''PROF'\''
+# Managed by Orbit fan-out: container-local Rust toolchain for agent.
+export PATH="/home/agent/.cargo/bin:$PATH"
+PROF
+chmod 0644 /etc/profile.d/95-orbit-rust.sh
+runuser -u agent -- bash -lc '\''
+  set -euo pipefail
+  channel=$1
+  if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+    curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs \
+      | sh -s -- -y --profile minimal --default-toolchain "$channel" --component rustfmt,clippy
+  fi
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if ! rustup toolchain list | grep -q "^${channel}-"; then
+    rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+  fi
+  rustup default "$channel" >/dev/null
+  rustc --version
+  cargo --version
+'\'' rust-ensure "$channel"'
+rust_toolchain_ensure() { # rust_toolchain_ensure <ct>
+  local ct=$1
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would ensure Rust toolchain in $ct"; return 0; fi
+  cx "$ct" bash -c "$RUST_ENSURE_SH" | sed "s/^/[$PROG] $ct rust: /" \
+    || die "cannot ensure the Rust toolchain in $ct"
+}
+
+# ---- inside a container with Orbit's inner fleet ------------------------------------------------------------------
 
 # Probe from the serving guest. A base refresh first checks that the current runtime boots, then checks API readiness
 # after it installs the updated runtime.
@@ -254,28 +353,41 @@ printf "%s" "$s" | python3 -c "import json,sys; d=json.load(sys.stdin)[\"data\"]
 gateway_health() { ig "$1" "$INNER_GATEWAY" bash -c "$GATEWAY_HEALTH_SH" health "$GATEWAY_URL" "${2:-ready}"; }
 
 # The inner orbit-gateway unit restarts every 2 s, but systemd's default start limit (5 starts in 10 s) gives up when NATS
-# needs longer on a cold boot (seen on the seed's first boot, 2026-12-07). A drop-in lifts the limit; a failed unit is
-# restarted once.
+# needs longer on a cold boot. It also runs under ProtectSystem=strict and writes temporary known_hosts files under /tmp
+# during SSH bootstrap (node:add). Keep both settings in one idempotent drop-in.
 # shellcheck disable=SC2016 # expanded in the inner guest
 GATEWAY_UNIT_FIX='set -e; d=/etc/systemd/system/orbit-gateway.service.d; f=$d/zz-fanout-start-limit.conf
-if [ ! -f "$f" ]; then mkdir -p "$d"; printf "[Unit]\nStartLimitIntervalSec=0\n" > "$f"; systemctl daemon-reload; echo "drop-in added"; fi
+want=$(printf "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nReadWritePaths=/tmp\n")
+mkdir -p "$d"
+if [ ! -f "$f" ] || [ "$(cat "$f")" != "$want" ]; then
+  printf "%s\n" "$want" > "$f"
+  systemctl daemon-reload
+  systemctl try-restart orbit-gateway
+  echo "drop-in updated"
+fi
 if systemctl is-failed --quiet orbit-gateway; then systemctl reset-failed orbit-gateway; systemctl start orbit-gateway; echo "restarted"; fi'
 gateway_unit_fix() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_UNIT_FIX" | sed "s/^/[$PROG] $1 inner gateway: /"; }
 
 # Waits for the container's systemd, the inner guests and a healthy inner Gateway.
-wait_fleet() {
-  local ct=$1 bound=${2:-240} phase=${3:-ready} i out="" started=$SECONDS fixed=0
-  say "waiting for systemd and the inner fleet in $ct"
+wait_outer_systemd() {
+  local ct=$1 i
   for ((i = 0; i < 60; i++)); do
-    cx "$ct" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && break
+    cx "$ct" systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded' && return 0
     sleep 2
   done
+  die "systemd in $ct did not reach running/degraded within 120s"
+}
+
+wait_fleet() {
+  local ct=$1 bound=${2:-240} phase=${3:-ready} out="" started=$SECONDS fixed=0
+  say "waiting for systemd and the inner fleet in $ct"
+  wait_outer_systemd "$ct"
   while ((SECONDS - started < bound)); do
     out=$(gateway_health "$ct" "$phase" 2>&1) && break
     if [ "$fixed" = 0 ] && ((SECONDS - started > 30)); then
       gateway_env_ensure "$ct" || true
-      nats_auth_ensure "$ct" || true
       gateway_db_ready "$ct" || true
+      nats_auth_ensure "$ct" || true
       gateway_unit_fix "$ct" || true
       fixed=1
     fi
@@ -285,14 +397,14 @@ wait_fleet() {
   say "inner fleet ready in $((SECONDS - started))s: $out"
 }
 
-# Brings the container's orbit-omega checkout to <ref> from origin (default: main at origin/main). Refuses local changes to
-# tracked files unless DISCARD_LOCAL=1 (the seed: a copy of someone's checkout). Sets WS_OLD and WS_NEW.
+# Brings the container's orbit checkout to <ref> from origin (default: main at origin/main). Refuses local changes to
+# tracked files unless DISCARD_LOCAL=1 (the seed: a copy of another checkout). Sets WS_OLD and WS_NEW.
 sync_workspace() { # sync_workspace <ct> [ref]
-  local ct=$1 ref=${2:-$OMEGA_BRANCH} dirty
+  local ct=$1 ref=${2:-$ORBIT_BRANCH} dirty
   as_agent "$ct" "$WORKSPACE" git remote get-url origin >/dev/null 2>&1 \
-    || run as_agent "$ct" "$WORKSPACE" git remote add origin "$OMEGA_REPO"
-  [ "$(as_agent "$ct" "$WORKSPACE" git remote get-url origin)" = "$OMEGA_REPO" ] \
-    || run as_agent "$ct" "$WORKSPACE" git remote set-url origin "$OMEGA_REPO"
+    || run as_agent "$ct" "$WORKSPACE" git remote add origin "$ORBIT_REPO"
+  [ "$(as_agent "$ct" "$WORKSPACE" git remote get-url origin)" = "$ORBIT_REPO" ] \
+    || run as_agent "$ct" "$WORKSPACE" git remote set-url origin "$ORBIT_REPO"
   WS_OLD=$(as_agent "$ct" "$WORKSPACE" git rev-parse HEAD) || die "cannot read $WORKSPACE HEAD in $ct"
   dirty=$(as_agent "$ct" "$WORKSPACE" git status --porcelain --untracked-files=no)
   if [ -n "$dirty" ]; then
@@ -329,7 +441,7 @@ runtime_stale_reason() { # runtime_stale_reason <ct>
 }
 
 # The release build of HEAD (gateway and agent) as agent in the container, under the host's cargo slots and guard, then the
-# runtime folder switched and the inner services restarted (omega-runtime-refresh). Skipped when the runtime fits HEAD.
+# runtime folder switched and the inner services restarted (orbit-runtime-refresh). Skipped when the runtime fits HEAD.
 runtime_install() { # runtime_install <ct> [force]
   local ct=$1 force=${2:-0} reason jobs
   reason=$(runtime_stale_reason "$ct")
@@ -337,31 +449,33 @@ runtime_install() { # runtime_install <ct> [force]
     say "$ct: runtime $(runtime_id "$ct") fits HEAD; no build"
     return 0
   fi
-  [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/omega-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
+  [ "$NO_BUILD" = 1 ] && die "$FANOUT_HOST never builds ($reason): relay a runtime: dev/fanout/orbit-host-copy.sh --runtime <host>:<clone> $FANOUT_HOST:$ct (from the Mac)"
   say "$ct: building the runtime (${reason:-forced})"
   [ "$DRY_RUN" = 1 ] && { show as_agent "$ct" "$WORKSPACE" dev/cargo.sh build --release -p orbit-gateway -p orbit-agent; printf '\n'; return 0; }
+  rust_toolchain_ensure "$ct"
+  # shellcheck disable=SC2016
   # shellcheck source=dev/fanout/fanout-slots.sh
   . "$FANOUT_HERE/fanout-slots.sh"
   jobs=$(( $(nproc) / 2 > 0 ? $(nproc) / 2 : 1 ))
   mig_slot_acquire_guarded "$FANOUT_HOST" "$ct: cargo build --release (runtime)"
-  as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 nice -n 10 \
+  as_agent "$ct" "$WORKSPACE" env CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 MIG_CARGO_MIN_DISK_GB=5 nice -n 10 \
     dev/cargo.sh build --locked --release -p orbit-gateway -p orbit-agent || { mig_slot_release; die "the runtime build failed in $ct"; }
   mig_slot_release
   gateway_env_ensure "$ct"
   gateway_proxy_ensure "$ct"
   tooling_push "$ct"
-  cx "$ct" "$RUNTIME_REFRESH" || die "omega-runtime-refresh failed in $ct"
-  nats_auth_ensure "$ct"
+  cx "$ct" "$RUNTIME_REFRESH" || die "orbit-runtime-refresh failed in $ct"
   gateway_db_ready "$ct"
+  nats_auth_ensure "$ct"
   RUNTIME_CHANGED=1
 }
 
 # The inner Gateway's environment: APP_KEY, which the laravel-rust Gateway needs to start (AES-256-CBC, Laravel's "base64:"
 # form; crates/gateway/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
-# key, as they share its database); the private Route suffix; and the serving node identity for the inner network.
-# A running Gateway restarts when the file changed.
+# key, as they share its database); the private Route suffix; the serving node identity for the inner network; and the
+# NATS WebSocket listener settings when provided. A running Gateway restarts when the file changed.
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; changed=0
+GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; node=$3; address=$4; cidr=$5; realtime_url=${6:-}; nats_ws_pem=${7:-}; changed=0
 if ! grep -q "^APP_KEY=" "$f"; then
   (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
 fi
@@ -374,15 +488,17 @@ set_value ORBIT_DOMAIN_SUFFIX "$suffix"
 set_value ORBIT_SERVING_NODE "$node"
 set_value ORBIT_SERVING_ADDRESS "$address"
 set_value ORBIT_WIREGUARD_CIDR "$cidr"
+[ -z "$realtime_url" ] || set_value ORBIT_REALTIME_URL "$realtime_url"
+[ -z "$nats_ws_pem" ] || set_value ORBIT_NATS_WS_PEM "$nats_ws_pem"
 # Callers are known by their WireGuard address; the Gateway reads no bearer token.
 if grep -q "^ORBIT_TOKEN=" "$f"; then sed -i "/^ORBIT_TOKEN=/d" "$f"; echo "ORBIT_TOKEN removed from $f"; changed=1; fi
 [ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
 gateway_env_ensure() {
-  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" | sed "s/^/[$PROG] $1 inner gateway: /"
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" "$INNER_GATEWAY" "$INNER_GATEWAY_ADDRESS" "$INNER_WIREGUARD_CIDR" "$INNER_REALTIME_URL" "$INNER_NATS_WS_PEM" | sed "s/^/[$PROG] $1 inner gateway: /"
 }
 
 # Reads the inner fleet's egress proxy from the inner guests' container environment (the same place inner-setup.sh sets it,
-# omega-host-copy.sh rebinds it, and fanout-fleet.py reads it for node:add's instance_proxy).
+# orbit-host-copy.sh rebinds it, and fanout-fleet.py reads it for node:add's instance_proxy).
 # shellcheck disable=SC2016 # expanded in the container
 INNER_PROXY_LOOKUP_SH='set -e
 for g in "$@"; do
@@ -474,27 +590,62 @@ gateway_github_check() {
   ig "$ct" "$INNER_GATEWAY" sh -c "$GATEWAY_GITHUB_CHECK_SH" github "$unit" "10.232.2.0/24"
 }
 
-# Set up NATS authentication in the inner gateway guest when the runtime has `orbit-gateway nats-config`.
+# Set up NATS authentication (and WebSocket TLS when ORBIT_REALTIME_URL + ORBIT_NATS_WS_PEM are set) in the inner
+# gateway guest when the runtime has `orbit-gateway nats-config`.
 # Store ORBIT_NATS_SEED (base64: and 32 random bytes, never printed) in gateway.env and render the authorization
-# (public keys only) in /etc/nats/nats-auth.conf, included by
-# nats.conf, the old JetStream store (account $G) moved aside, NATS and the Gateway restarted. Idempotent: the seed is made
-# once, the authorization re-rendered on every call, the store moved only when the include is added.
+# (public keys only) in /etc/nats/nats-auth.conf, included by nats.conf. Idempotent: the seed is made once, the
+# authorization (and WSS leaf cert) re-rendered on every call, the pre-auth JetStream store moved only once.
 # shellcheck disable=SC2016 # expanded in the inner guest
 NATS_AUTH_SH='set -e; env=/etc/orbit/gateway.env; bin=/opt/orbit-runtime/current/bin/orbit-gateway; conf=/etc/nats/nats.conf
 grep -q nats-config "$bin" || exit 0
 if ! grep -q "^ORBIT_NATS_SEED=" "$env"; then
   (umask 077; printf "ORBIT_NATS_SEED=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$env"); echo "ORBIT_NATS_SEED added to $env"
 fi
+install -d -m 0750 -o orbit-gateway -g orbit-gateway /var/lib/orbit
+install -d -m 0750 -o root -g nats /etc/nats
 (set -a; . "$env"; set +a; umask 077; "$bin" nats-config > /etc/nats/nats-auth.conf.next)
-chown nats:nats /etc/nats/nats-auth.conf.next; mv -f /etc/nats/nats-auth.conf.next /etc/nats/nats-auth.conf
+for f in /var/lib/orbit/gateway.db /var/lib/orbit/gateway.db-wal /var/lib/orbit/gateway.db-shm; do
+  [ ! -e "$f" ] || chown orbit-gateway:orbit-gateway "$f"
+done
+ws_pem=$(sed -n "s/^ORBIT_NATS_WS_PEM=//p" "$env" | tail -n 1 || true)
+if [ -n "$ws_pem" ] && [ -f "$ws_pem" ]; then
+  chown root:nats "$ws_pem"
+  chmod 0640 "$ws_pem"
+fi
+chown root:nats /etc/nats/nats-auth.conf.next
+chmod 0640 /etc/nats/nats-auth.conf.next
+mv -f /etc/nats/nats-auth.conf.next /etc/nats/nats-auth.conf
 if ! grep -q "^include nats-auth.conf" "$conf"; then
   printf "include nats-auth.conf\n" >> "$conf"
-  systemctl stop orbit-gateway nats-server
-  aside=/var/lib/nats-pre-auth-$(date -u +%Y%m%dT%H%M%SZ); mv /var/lib/nats "$aside"; install -d -m 0700 -o nats -g nats /var/lib/nats
-  echo "NATS authentication on; old store moved to $aside"
+  systemctl stop orbit-gateway nats-server 2>/dev/null || true
+  if [ -d /var/lib/nats ]; then
+    aside=/var/lib/nats-pre-auth-$(date -u +%Y%m%dT%H%M%SZ); mv /var/lib/nats "$aside"
+    echo "NATS authentication on; old store moved to $aside"
+  else
+    echo "NATS authentication on"
+  fi
+  install -d -m 0700 -o nats -g nats /var/lib/nats
 fi
 systemctl restart nats-server; systemctl reset-failed orbit-gateway 2>/dev/null || true; systemctl restart orbit-gateway'
 nats_auth_ensure() { ig "$1" "$INNER_GATEWAY" bash -c "$NATS_AUTH_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+
+# Trust the inner Fleet Root CA in the gateway guest's system trust store so TLS clients inside gateway (such as
+# realtime:auth's WebSocket check against wss://10.232.2.11:8443) verify the Fleet Root CA leaf cleanly.
+# shellcheck disable=SC2016 # expanded in the inner guest
+GATEWAY_CA_TRUST_SH='set -e; url=$1; dst=/usr/local/share/ca-certificates/orbit-fleet-root.crt
+tmp=$(mktemp)
+trap '\''rm -f "$tmp"'\'' EXIT
+curl -fsS --noproxy "*" -m 10 "$url/api/v1/ca/root" > "$tmp"
+grep -q "BEGIN CERTIFICATE" "$tmp"
+mkdir -p "$(dirname "$dst")"
+if [ -f "$dst" ] && cmp -s "$dst" "$tmp"; then exit 0; fi
+install -m 0644 -o root -g root "$tmp" "$dst"
+update-ca-certificates >/dev/null
+echo "Fleet Root CA trusted in $dst"'
+gateway_ca_trust() {
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would trust Fleet Root CA in $1 inner gateway"; return 0; fi
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_CA_TRUST_SH" ca "$GATEWAY_URL" | sed "s/^/[$PROG] $1 inner gateway: /"
+}
 
 # A gateway.db the current Gateway cannot start on, replaced by a fresh one. The schema migration
 # (crates/gateway/database/migrations/2026_12_07_000000_schema.rs) adopts a database only when it records that migration
@@ -527,7 +678,7 @@ gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/
 
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
 tooling_push() { # tooling_push <ct>
-  run inc file push "$FANOUT_HERE/omega-runtime-refresh" "$1$RUNTIME_REFRESH" --mode 0755 --uid 0 --gid 0
+  run inc file push "$FANOUT_HERE/orbit-runtime-refresh" "$1$RUNTIME_REFRESH" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/fanout-fleet.py" "$1$FLEET_TOOL" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/inner-setup.sh" "$1/root/inner-setup.sh" --mode 0755 --uid 0 --gid 0
 }
@@ -647,13 +798,13 @@ inner_start() { # inner_start <ct>
 # Restores the inner guests to their `base` snapshots and starts them: a clean inner fleet for a proof.
 inner_reset() { # inner_reset <ct>
   local ct=$1 guest vol vols
-  cx "$ct" incus snapshot show gateway base >/dev/null 2>&1 || die "$ct has no inner base snapshots (omega-base.sh refresh takes them)"
+  cx "$ct" incus snapshot show gateway base >/dev/null 2>&1 || die "$ct has no inner base snapshots (orbit-base.sh refresh takes them)"
   vols=$(inner_pool_volumes "$ct") || die "cannot list the inner pool volumes in $ct"
   inner_stop_guests "$ct"
   for guest in "${INNER_GUESTS[@]}"; do cx "$ct" incus snapshot restore "$guest" base || die "cannot restore $guest/base in $ct"; done
   for vol in $vols; do
     cx "$ct" incus storage volume snapshot restore inner "$vol" base \
-      || die "cannot restore $vol/base in $ct (omega-clone.sh create takes it on a clone of an older base)"
+      || die "cannot restore $vol/base in $ct (orbit-clone.sh create takes it on a clone of an older base)"
   done
   inner_start "$ct"
   say "inner fleet in $ct reset to its base snapshots"
@@ -714,7 +865,7 @@ start_admitted() { # start_admitted <ct>
     guard_rc=0 reason=""
     # The base holds its own slot: it only stops briefly to retake its snapshots, and clones depend on it. A clone that
     # took the freed slot meanwhile must not keep the base down.
-    if ((count >= cap)) && [ "$ct" != omega-base ]; then
+    if ((count >= cap)) && [ "$ct" != "$BASE" ]; then
       reason="$FANOUT_HOST has $count of $cap running bases and clones"
     elif [ "${FANOUT_GUARD_SKIP:-0}" != 1 ]; then
       reason=$("$FANOUT_HERE/fanout-guard.sh" "$FANOUT_HOST") || guard_rc=$?
@@ -736,8 +887,8 @@ start_admitted() { # start_admitted <ct>
   done
 }
 
-# The fence: a marker and drop-ins that keep T3 (the Conn server) and the GitHub token timer off. Both carry the source
-# Instance's Orbit identity (/etc/orbit still names it). Pushed into a stopped or running container.
+# The fence: a marker and drop-ins that keep T3 (the Conn server) and the GitHub token timer off. Pushed into a
+# stopped or running container.
 fence_text() { printf '# %s\nFANOUT_CONTAINER=%s\nFANOUT_BASE=%s\nFANOUT_FROM=%s\nFANOUT_HOST=%s\n' "$1" "$2" "$BASE" "$3" "$FANOUT_HOST"; }
 FENCE_UNITS=(t3.service orbit-github-token.service orbit-github-token.timer)
 push_fence() { # push_fence <ct> <marker-file> <comment> <from>
@@ -747,11 +898,11 @@ push_fence() { # push_fence <ct> <marker-file> <comment> <from>
   printf '[Unit]\nConditionPathExists=!%s\n' "$marker" >"$tmp/dropin"
   run inc file push "$tmp/marker" "$ct$marker" --mode 0644 --uid 0 --gid 0
   for u in "${FENCE_UNITS[@]}"; do
-    run inc file push "$tmp/dropin" "$ct/etc/systemd/system/$u.d/zz-omega-fanout.conf" --create-dirs --mode 0644 --uid 0 --gid 0
+    run inc file push "$tmp/dropin" "$ct/etc/systemd/system/$u.d/zz-orbit-fanout.conf" --create-dirs --mode 0644 --uid 0 --gid 0
   done
   rm -rf "$tmp"
 }
 
 # The files of the fan-out tooling, for the idle check.
-TOOLING_FILES=(omega-base.sh omega-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py omega-runtime-refresh inner-setup.sh)
+TOOLING_FILES=(orbit-base.sh orbit-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py orbit-runtime-refresh inner-setup.sh)
 tooling_digest() { (cd "$FANOUT_HERE" && cat "${TOOLING_FILES[@]}" | sha256sum | cut -c1-64); }

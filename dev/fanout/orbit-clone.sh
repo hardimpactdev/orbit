@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# ZFS clones of the stopped Omega fan-out base, one per workstream or proof.
+# ZFS clones of the stopped Orbit fan-out base, one per workstream or proof.
 #
-# Adapted from orbit-omega-panel-old scripts/migration-clone.sh (the migration weekend). Same bookkeeping: Orbit has no record
-# of a clone; the Incus keys user.fanout-clone.* and this host's registry ($FANOUT_STATE/clones.json) are the only records.
-# Dropped: the Club key, the large ID map, the dispatcher owner, the PHP fixture check. Kept: the cap and guard under the host
-# lock, the address from the top of the bridge's /24, the ACL copy, the inner volume copy, the T3 fence, --ref, --replace.
+# Orbit has no record of a clone; the Incus keys user.fanout-clone.* and this host's registry ($FANOUT_STATE/clones.json)
+# are the only records.
 #
 # Commands:
 #   create <name>     copy the newest base snapshot (container + inner volume) to <name>: its own address, ACL and inner
@@ -22,7 +20,7 @@
 #   list              the clones: registry and Incus state.
 #   capacity          running bases and clones against this host's cap.
 #
-# A clone is not an Orbit Instance. Orbit does not know its address; /etc/orbit in it still names the source Instance.
+# A clone is not an Orbit Instance. Orbit does not know its address.
 
 set -euo pipefail
 PROG=$(basename "$0")
@@ -55,13 +53,13 @@ Options:
   --base <container>     the base container (default $BASE)
   --snapshot <name>      create: the base snapshot to copy (default: the newest in $STATE/base.json)
   --address <ipv4>       create: the clone's address on $NETWORK (default: the highest free one, never below .$MIN_HOST)
-  --ref <branch|sha>     create, refresh: check out this orbit-omega branch (or full commit) from origin, then install its runtime
+  --ref <branch|sha>     create, refresh: check out this orbit branch (or full commit) from origin, then install its runtime
   --no-start             create: leave the clone stopped
   --replace              create: destroy the clone of that name first (only one this script made) and reuse its address
   -h, --help
 
-Hosts: FANOUT_HOST=beast|shark|sabre (default: this host's name). Caps: Beast 6, Shark 4, Sabre 2 running bases and clones,
-the weekend's migration clones included. Sabre never builds: relay a runtime with omega-host-copy.sh --runtime.
+Hosts: FANOUT_HOST=beast|shark|sabre (default: this host's name). Caps: Beast 6, Shark 4, Sabre 2 running bases and clones.
+Sabre never builds: relay a runtime with orbit-host-copy.sh --runtime.
 Reach a clone: incus exec --project $PROJECT <name> -- su - agent  (or fanout-x.sh <name> -- <command> from the Mac).
 EOF
 }
@@ -116,6 +114,7 @@ for inst in json.load(sys.stdin):
   fi
   mstate registry-addresses 2>/dev/null || true
   [ -f "$MIG_STATE/clones.json" ] && python3 -c 'import json,sys; [print(r.get("address","")) for r in json.load(open(sys.argv[1])).get("clones",{}).values()]' "$MIG_STATE/clones.json" 2>/dev/null || true
+  [ -f "$LEGACY_OMEGA_STATE/clones.json" ] && python3 -c 'import json,sys; [print(r.get("address","")) for r in json.load(open(sys.argv[1])).get("clones",{}).values()]' "$LEGACY_OMEGA_STATE/clones.json" 2>/dev/null || true
 }
 
 pick_address() {
@@ -156,12 +155,12 @@ guard_or_refuse() {
 }
 
 warn_behind() {
-  local snap=$1 rec omega head
+  local snap=$1 rec orbit head
   rec=$(mstate manifest-get "$snap" 2>/dev/null || true)
-  omega=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("omega_sha") or "")' "$rec")
-  head=$(remote_head "$OMEGA_REPO" "$OMEGA_BRANCH")
-  if [ -n "$omega" ] && [ -n "$head" ] && [ "$omega" != "$head" ]; then
-    warn "base $snap is at ${omega:0:12}, $OMEGA_BRANCH is at ${head:0:12}: refresh the clone ($PROG refresh <name>) or the base (omega-base.sh refresh)"
+  orbit=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1] or "{}").get("orbit_sha") or "")' "$rec")
+  head=$(remote_head "$ORBIT_REPO" "$ORBIT_BRANCH")
+  if [ -n "$orbit" ] && [ -n "$head" ] && [ "$orbit" != "$head" ]; then
+    warn "base $snap is at ${orbit:0:12}, $ORBIT_BRANCH is at ${head:0:12}: refresh the clone ($PROG refresh <name>) or the base (orbit-base.sh refresh)"
   fi
   return 0
 }
@@ -200,12 +199,12 @@ cmd_create() {
   guard_or_refuse
   with_lock
   snap=${SNAPSHOT:-$(newest_snapshot)}
-  [ -n "$snap" ] || die "$BASE has no base-* snapshot; run omega-base.sh refresh (Beast) or omega-host-copy.sh first"
+  [ -n "$snap" ] || die "$BASE has no base-* snapshot; run orbit-base.sh refresh (Beast) or orbit-host-copy.sh first"
   snap_json=$(incus query "/1.0/instances/$BASE/snapshots/$snap?project=$PROJECT" 2>/dev/null) || die "$BASE has no snapshot $snap"
   volume=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["devices"].get("inner-pool",{}).get("source",""))' <<<"$snap_json")
   [ -n "$volume" ] || die "$BASE/$snap has no inner-pool device"
   inc storage volume snapshot show "$POOL" "$volume" "$snap" >/dev/null 2>&1 \
-    || die "inner volume $volume has no snapshot $snap; omega-base.sh takes both"
+    || die "inner volume $volume has no snapshot $snap; orbit-base.sh takes both"
   acl=$(inc config device get "$BASE" eth0 security.acls)
   [[ "$acl" == *"$BASE"* ]] || die "$BASE eth0 has no ACL named $BASE ($acl)"
   if [ "$DRY_RUN" = 0 ]; then
@@ -224,7 +223,7 @@ cmd_create() {
   run_in "$(incus query "/1.0/network-acls/$BASE" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy of " + sys.argv[2] + ")",
+print(json.dumps({"description": "Orbit fan-out clone " + sys.argv[1] + " (copy of " + sys.argv[2] + ")",
                   "egress": d.get("egress") or [], "ingress": d.get("ingress") or [],
                   "config": {"user.fanout-clone": sys.argv[1]}}, indent=2))' "$name" "$BASE")" incus network acl create "$name"
   # The clone keys go on with the copy, so a create that fails later still leaves a container marked as this script's.
@@ -238,9 +237,9 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
   unset_if_set "$name" user.fanout-base
   unset_if_set "$name" user.fanout-base.source
   run inc config set "$name" "$TAG.base=$BASE" "$TAG.snapshot=$snap" "$TAG.address=$address" boot.autostart=false
-  run inc config set "$name" --property description="Omega fan-out clone of $BASE/$snap"
+  run inc config set "$name" --property description="Orbit fan-out clone of $BASE/$snap"
   # The base carries the fence (marker and drop-ins); the marker gets the clone's name.
-  push_fence "$name" /etc/orbit/omega-fanout "Omega fan-out clone, not an Orbit Instance. /etc/orbit still names the source Instance." "$BASE/$snap"
+  push_fence "$name" "$FENCE_MARKER" "Orbit fan-out clone, not an Orbit Instance." "$BASE/$snap"
 
   if [ "$START" = 0 ]; then
     release_lock
@@ -265,7 +264,11 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
     sync_workspace "$name" "$REF"
     runtime_install "$name"
     wait_fleet "$name" 120
+    gateway_ca_trust "$name"
     fleet_agents "$name"
+    inner_retake_base "$name"
+    inner_start "$name"
+    wait_fleet "$name" 120
   else
     warn_behind "$snap"
   fi
@@ -286,9 +289,10 @@ cmd_refresh() {
   local name=$1 t0=$SECONDS
   running_clone "$name"
   guard_or_refuse
-  sync_workspace "$name" "${REF:-$OMEGA_BRANCH}"
+  sync_workspace "$name" "${REF:-$ORBIT_BRANCH}"
   runtime_install "$name"
   wait_fleet "$name" 120
+  gateway_ca_trust "$name"
   fleet_agents "$name"
   say "refreshed $name in $((SECONDS - t0))s: ${WS_NEW:0:12}, runtime $(runtime_id "$name")"
 }
@@ -299,6 +303,7 @@ cmd_runtime() {
   guard_or_refuse
   runtime_install "$name"
   wait_fleet "$name" 120
+  gateway_ca_trust "$name"
   fleet_agents "$name"
 }
 
@@ -320,10 +325,18 @@ o=$(a "id -un; hostname") && ok shell "$(echo $o | tr "\n" " ")" || bad shell "$
 o=$(a "rustc --version && cargo --version") && ok rust "$(echo $o | tr "\n" " ")" || bad rust "$o"
 head=$(a "git rev-parse HEAD") ; br=$(a "git rev-parse --abbrev-ref HEAD"); url=$(a "git remote get-url origin")
 remote=$(a "git ls-remote origin refs/heads/main" | cut -f1)
-if [ -n "$remote" ] && a "git fetch -q origin main" >/dev/null && a "git merge-base --is-ancestor HEAD origin/main" >/dev/null; then
-  behind=$(a "git rev-list --count HEAD..origin/main")
-  ok checkout "$br ${head%"${head#????????????}"} on origin/main ($behind behind; refresh brings it to the head), remote $url reachable (main ${remote%"${remote#????????????}"})"
-else bad checkout "$br $head is not on origin/main $(a "git rev-parse origin/main"), remote $url: ${remote:-unreachable}"; fi
+if [ -n "$remote" ] && a "git fetch -q origin main" >/dev/null; then
+  if [ "$br" = main ]; then
+    if a "git merge-base --is-ancestor HEAD origin/main" >/dev/null; then
+      behind=$(a "git rev-list --count HEAD..origin/main")
+      ok checkout "$br ${head%"${head#????????????}"} on origin/main ($behind behind; refresh brings it to the head), remote $url reachable (main ${remote%"${remote#????????????}"})"
+    else
+      bad checkout "$br $head is not on origin/main $(a "git rev-parse origin/main"), remote $url: ${remote:-unreachable}"
+    fi
+  else
+    ok checkout "$br ${head%"${head#????????????}"}, remote $url reachable (main ${remote%"${remote#????????????}"})"
+  fi
+else bad checkout "$br $head, remote $url: ${remote:-unreachable}"; fi
 if o=$(incus launch images:alpine/3.22 fanout-nest-probe -s inner --no-profiles -q 2>&1) && incus exec fanout-nest-probe -- sh -c "id -u; touch /probe" >/dev/null 2>&1; then
   ok nested-incus "launched and ran alpine/3.22 on pool inner ($(incus version | tail -1 | tr -d " "))"
 else bad nested-incus "$o"; fi
@@ -417,7 +430,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
-command -v incus >/dev/null || die "incus not found (run it on the host: ssh <LAN address> ~/omega-fanout/$PROG ...)"
+command -v incus >/dev/null || die "incus not found (run it on the host: ssh <LAN address> ~/orbit-fanout/$PROG ...)"
 command -v python3 >/dev/null || die "python3 not found"
 [ "$DRY_RUN" = 1 ] && say "dry run: no changes"
 if [ -n "$REF" ]; then
