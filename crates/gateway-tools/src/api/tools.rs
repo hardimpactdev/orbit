@@ -141,12 +141,13 @@ fn check_node_eligible(node: &db::Node) -> ApiResult<()> {
 }
 
 /// Checks node eligibility (`tool.node_unmanaged`) and whether `manager` supports `node`'s platform
-/// (`tool.manager_unsupported`). `apt`, `release`, and `agent` run on Linux; `brew`, `brew-cask`,
-/// `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS.
+/// (`tool.manager_unsupported`). `apt` and `release` run on Linux; `agent` runs on Linux and macOS;
+/// `brew`, `brew-cask`, `mas`, `composer`, `bun`, `vp`, `uv`, `cargo`, `pnpm`, and `npm` run on macOS.
 fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
     check_node_eligible(node)?;
     let supported = match manager {
-        "apt" | "release" | tdb::AGENT_MANAGER => node.platform == "linux",
+        "apt" | "release" => node.platform == "linux",
+        tdb::AGENT_MANAGER => matches!(node.platform.as_str(), "linux" | "macos"),
         "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo" | "pnpm"
         | "npm" => node.platform == "macos",
         _ => false,
@@ -155,7 +156,7 @@ fn check_manager(node: &db::Node, manager: &str) -> ApiResult<()> {
         return Err(invalid(
             "tool.manager_unsupported",
             format!(
-                "Orbit writes no {manager} packages on node {} ({}); apt, release and agent run on Linux; brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm run on macOS",
+                "Orbit writes no {manager} packages on node {} ({}); apt and release run on Linux; agent runs on Linux and macOS; brew, brew-cask, mas, composer, bun, vp, uv, cargo, pnpm and npm run on macOS",
                 node.name, node.platform
             ),
         ));
@@ -803,24 +804,16 @@ async fn update(
         Some(name) => Some(usable_repository(&tool.node, &tool.manager, name).await?),
         None => None,
     };
-    let previous = tool.rollback_intent();
     let id = tool.id;
     let op = super::transaction(async || {
-        tdb::set_intent(
-            id,
-            desired.as_deref(),
-            repository.as_ref().map(|r| r.id),
-            release.as_ref(),
-            "updating",
-            Utc::now(),
-        )
-        .await?;
         if let Some(pinned) = b.pinned {
             tdb::set_pinned(id, pinned).await?;
         }
-        let input = json!({"tool_id": id, "manager": tool.manager, "package": tool.package,
-            "desired_version": desired, "repository": repository_name, "previous": previous});
-        Ok(operations::record(&tool.node, jobs::UPDATE, input).await?)
+        let repository = repository
+            .as_ref()
+            .zip(repository_name.as_deref())
+            .map(|(r, name)| (r.id, name));
+        Ok(jobs::record_update(&tool, desired.as_deref(), repository, release.as_ref()).await?)
     })
     .await?;
     let held = claim.keys().to_vec();

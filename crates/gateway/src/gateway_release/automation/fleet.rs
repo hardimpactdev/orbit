@@ -11,7 +11,9 @@ use crate::{
         self, Result,
         tools::{self, Release, Tool},
     },
+    github::release::Platform,
     locks::{Key, ResourceKind},
+    operations,
 };
 
 use super::{Gate, Work, decode, json_error};
@@ -170,8 +172,16 @@ pub(super) async fn wait_until_available(gateway: &AppState, names: &[String]) -
     }
 }
 
+/// Online Linux and macOS nodes with a managed agent take part in a rollout.
 pub(super) fn eligible(gateway: &AppState, node: &db::Node) -> bool {
-    node.agent && node.platform == "linux" && gateway.presence.is_online(&node.name)
+    node.agent
+        && Platform::for_node(&node.platform).is_some()
+        && gateway.presence.is_online(&node.name)
+}
+
+/// Only Linux nodes run `node.converge`. A macOS node takes a new agent through `tool.update`.
+pub(super) fn converges(node: &db::Node) -> bool {
+    Platform::for_node(&node.platform) == Some(Platform::LinuxX86_64)
 }
 
 fn risk(node: &db::Node) -> u8 {
@@ -189,8 +199,12 @@ fn risk(node: &db::Node) -> u8 {
 }
 
 struct Batch {
+    /// Linux nodes for the fleet converge.
     nodes: Vec<String>,
+    /// Linux agent Tools the converge pins to the new commit.
     repin: Vec<Tool>,
+    /// macOS agent Tools that each take the new commit through their own `tool.update`.
+    macos: Vec<Tool>,
     behind: bool,
 }
 
@@ -202,25 +216,36 @@ impl Batch {
         let mut batch = Self {
             nodes: Vec::with_capacity(nodes.len()),
             repin: Vec::new(),
+            macos: Vec::new(),
             behind: false,
         };
         for node in nodes {
+            let linux = converges(&node);
             if let Some(sha) = agent_sha
                 && let Some(tool) =
                     tools::find(&node.name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
             {
-                if tool.desired_version.as_deref() != Some(sha) || tool.release.is_none() {
-                    batch.repin.push(tool);
-                } else {
+                if !outdated(&tool, sha) {
+                    // A macOS update reports its own outcome on the Tool and never retriggers the fleet.
+                    if !linux {
+                        continue;
+                    }
                     let heartbeat = gateway.presence.online_heartbeat(&node.name);
                     let running = heartbeat
                         .as_ref()
                         .and_then(|hb| hb.runtime_version.as_deref())
                         .or(tool.installed_version.as_deref());
                     batch.behind |= running != Some(sha);
+                } else if linux {
+                    batch.repin.push(tool);
+                } else {
+                    batch.macos.push(tool);
+                    continue;
                 }
             }
-            batch.nodes.push(node.name);
+            if linux {
+                batch.nodes.push(node.name);
+            }
         }
         Ok(batch)
     }
@@ -230,6 +255,70 @@ impl Batch {
     }
 }
 
+fn outdated(tool: &Tool, sha: &str) -> bool {
+    tool.desired_version.as_deref() != Some(sha) || tool.release.is_none()
+}
+
+/// Starts a `tool.update` for each outdated macOS agent. A busy node waits for the next pass.
+/// Without a macOS build for the commit, or with any other pin failure, macOS agents keep their pin
+/// and the Linux rollout goes on.
+async fn update_macos(
+    gateway: &AppState,
+    gate: &Gate<'_>,
+    sha: &str,
+    agents: &[Tool],
+    pin: ApiResult<Release>,
+) -> Result<()> {
+    let pin = match pin {
+        Ok(pin) => pin,
+        Err(error) if error.code == "gateway.agent_asset_missing" => {
+            tracing::info!(%sha, "no macOS agent build for this commit; macOS agents keep their pin");
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(%sha, code = error.code, "macOS agent pin unavailable");
+            return Ok(());
+        }
+    };
+    for agent in agents {
+        let Ok(claim) = gateway
+            .locks
+            .try_claim_all(ResourceKind::Node, std::slice::from_ref(&agent.node))
+        else {
+            continue;
+        };
+        let admitted = api::transaction(async || {
+            if !gate.open().await? || db::has_running_node_operation(&agent.node).await? {
+                return Ok(None);
+            }
+            let Some(tool) = tools::get(agent.id)
+                .await?
+                .filter(|tool| outdated(tool, sha))
+            else {
+                return Ok(None);
+            };
+            let repository = tool.apt_repository_id.zip(tool.repository.as_deref());
+            let op =
+                operations::tools::record_update(&tool, Some(sha), repository, Some(&pin)).await?;
+            Ok(Some((tool.id, op)))
+        })
+        .await;
+        match admitted {
+            Ok(Some((id, op))) => {
+                let held = claim.keys().to_vec();
+                operations::run_held(gateway, op, claim, move |s| {
+                    operations::tools::write(s, id, "update", held)
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(node = %agent.node, code = error.code, "macOS agent update not admitted");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve any asset before acquiring node locks. Recheck the batch under the admission transaction.
 pub(super) async fn roll_out<P>(
     gateway: &AppState,
@@ -237,7 +326,7 @@ pub(super) async fn roll_out<P>(
     gateway_sha: &str,
     agent_sha: Option<&str>,
     gate: &Gate<'_>,
-    resolve_pin: impl FnOnce(String) -> P + Send,
+    mut resolve_pin: impl FnMut(String, Platform) -> P + Send,
 ) -> Result<Work>
 where
     P: Future<Output = ApiResult<Release>> + Send,
@@ -245,12 +334,18 @@ where
     let full = fleet.gateway_changed(gateway_sha);
     let agent_changed = fleet.last_rolled_out_agent_sha.as_deref() != agent_sha;
     let batch = Batch::select(gateway, agent_sha).await?;
+    if let Some(sha) = agent_sha
+        && !batch.macos.is_empty()
+    {
+        let pin = resolve_pin(sha.to_owned(), Platform::DarwinArm64).await;
+        update_macos(gateway, gate, sha, &batch.macos, pin).await?;
+    }
     if !batch.needs_rollout(full, agent_changed) {
         return Ok(Work::Idle);
     }
     let mut rollout = Rollout::new(gateway_sha, agent_sha, batch.nodes);
     let pin = if let Some(sha) = agent_sha.filter(|_| !batch.repin.is_empty()) {
-        Some(resolve_pin(sha.to_owned()).await)
+        Some(resolve_pin(sha.to_owned(), Platform::LinuxX86_64).await)
     } else {
         None
     };

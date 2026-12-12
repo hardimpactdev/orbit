@@ -19,6 +19,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)
   %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`)
   %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
+  %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)
   %%> Result:
   %%> - stores the new intent, marks the Tool `updating`, publishes `tool.updated`, and starts a `tool.update` Operation
   %%> Reserved packages:
@@ -34,9 +35,11 @@ sequenceDiagram
       A->>N: Install the new version<br/>same steps as tool:install
       A-->>GW: Publish receipt<br/>orbit.agent.{node}.receipts
     else agent Tool
-      A->>N: Build next version folder<br/>/opt/{prefix}-runtime/{version}
+      A->>N: Build next version folder<br/>/opt/orbit-agent/{version}
+      %%> What it does:
+      %%> - Linux runs the agent under systemd; macOS runs it under launchd from the same runtime folder
       A-->>GW: Publish receipt<br/>status: swapping · install_id
-      Note over N: Swap in transient unit<br/>flip current · cycle agent
+      Note over N: Swap the agent<br/>flip current · cycle agent
       %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on failure the swap flips `current` back.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:

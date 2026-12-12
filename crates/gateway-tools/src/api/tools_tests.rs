@@ -1247,7 +1247,7 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
 
-    // macOS passes node eligibility, but apt, release and agent only run on Linux (`tool.manager_unsupported`, 422).
+    // macOS passes node eligibility, but apt and release only run on Linux (`tool.manager_unsupported`, 422).
     for body in [
         json!({"node": "mac", "manager": "apt", "package": "jq"}),
         json!({"node": "mac", "manager": "release", "package": "conn-server", "desired_version": "1.0", "release": release()}),
@@ -1260,6 +1260,7 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
         );
         assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
     }
+    // The agent runs on macOS too, so its Tool takes a new pin there.
     let mac_agent = agent_tool("mac").await;
     let (status, answer) = post(
         &state,
@@ -1267,8 +1268,11 @@ async fn node_and_manager_eligibility_refuses_unmanaged_and_unsupported_platform
         json!({"desired_version": "v2", "release": release()}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
-    assert_eq!(answer["error"]["code"], "tool.manager_unsupported");
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(
+        agent_tool("mac").await.desired_version.as_deref(),
+        Some("v2")
+    );
 
     let (status, answer) = post(
         &state,

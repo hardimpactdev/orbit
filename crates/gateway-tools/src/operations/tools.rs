@@ -134,6 +134,29 @@ async fn load(id: i64) -> Result<Tool, String> {
         .ok_or_else(|| format!("tool {id} was removed"))
 }
 
+/// Records `tool`'s new intent as `updating` and the `tool.update` Operation that writes it.
+/// The caller owns the transaction and holds the node; start [`write`] once it commits.
+pub async fn record_update(
+    tool: &Tool,
+    desired: Option<&str>,
+    repository: Option<(i64, &str)>,
+    release: Option<&tdb::Release>,
+) -> crate::db::Result<crate::db::Operation> {
+    tdb::set_intent(
+        tool.id,
+        desired,
+        repository.map(|(id, _)| id),
+        release,
+        "updating",
+        Utc::now(),
+    )
+    .await?;
+    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
+        "desired_version": desired, "repository": repository.map(|(_, name)| name),
+        "previous": tool.rollback_intent()});
+    crate::operations::record(&tool.node, UPDATE, input).await
+}
+
 /// tool.install and tool.update: sends the Tool and records the answer. `held` are the keys of the claim the
 /// Operation holds ([`crate::operations::run_held`]); they include the node.
 /// When a Process check rolls the Tool back, restore its confirmed intent.
