@@ -517,7 +517,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
         // A copy from another project names it; its snapshot is stored under that project's query.
         let source_query = body["source"]["project"]
             .as_str()
-            .map_or_else(|| query.to_owned(), |project| format!("?project={project}"));
+            .map_or_else(|| query.clone(), |project| format!("?project={project}"));
         let query = source_query.as_str();
         let source_key = if let Some((vol, snap)) = source_name.split_once('/') {
             format!(

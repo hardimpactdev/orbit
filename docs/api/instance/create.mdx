@@ -34,6 +34,8 @@ description: "Create and start a development Instance in an Incus container on a
 
 - **Private GitHub repositories**: For a Project with `github_app` source access on github.com, the Gateway mints a short-lived GitHub App token each time the Operation's job runs and sends it only inside the sealed order. It never appears in an argument, a remote URL, a journal or a log. Without an installed App, or for a repository the App cannot read, the fetch goes without a token only when GitHub confirms the repository is public. A private repository the App cannot read fails the Operation with `source.github_app_denied`, naming the App and the repository. See [Source fetches](/concepts/github-app#source-fetches).
 
+- **`stage: "default"`**: stages a nested default beside the Project's default, from the node's `nested_fleet_source` pair, on the Project's default branch. It keeps its own name and takes no `branch`, `domain`, `seed_archive` or `databases`. The Project needs `nested_fleet` (`409 project.nested_fleet_required`). The node must have applied `nested_fleet` (`409 instance.nested_fleet_unavailable`) and name a source (`409 instance.nested_fleet_source_missing`). A Project has one staged default at a time (`409 instance.default_candidate_exists`). Its create proves that the inner fleet runs the commit before it takes a paired seed (`instance.nested_fleet_unhealthy`). [`instance:promote`](/api/instance/promote) then makes it the default. A copy of a nested default is nested too, and a copy of a plain default stays plain.
+
 ## Flow
 
 ### Development Instance

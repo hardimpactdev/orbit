@@ -3576,6 +3576,17 @@
                     "minLength": 1,
                     "maxLength": 32768,
                     "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` clears them."
+                  },
+                  "nested_fleet": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/NestedFleet"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Sets the Project's nested fleet, or clears it with null (`409 project.nested_fleet_in_use` while a nested Instance needs it)."
                   }
                 }
               }
@@ -4270,6 +4281,17 @@
                         }
                       ]
                     }
+                  },
+                  "stage": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "default",
+                      null
+                    ],
+                    "description": "`default` stages a nested default beside the Project's default: from the node's `nested_fleet_source` pair, on the Project's default branch, with its own name and no `branch`, `domain`, `seed_archive` or `databases`. Its create proves the inner fleet runs the commit and takes a paired seed; `instance:promote` makes it the default."
                   }
                 }
               }
@@ -4294,7 +4316,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.placement_conflict`, `instance.removal_conflict`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`). A staged or nested create also answers `project.nested_fleet_required`, `instance.nested_fleet_unavailable` (the node's settings do not name `nested_fleet` or it has not applied them), `instance.nested_fleet_source_missing` and `instance.default_candidate_exists`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21271,6 +21293,54 @@
           }
         }
       }
+    },
+    "/api/v1/instances/{instance}/promote": {
+      "post": {
+        "operationId": "instance-promote",
+        "summary": "Make a staged nested default the Project's default, or roll back",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Makes the Project's staged default (`instance:create` with `stage: \"default\"`) its default, or brings back the default the last promotion replaced. One transaction of Gateway records: the current default is renamed `default-<id>` and kept, with its seed and copies, as the previous default; the Instance is renamed `default`. No node action and no Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The promoted Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Instance"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Not a staged or replaced default (`instance.promote_unsupported`), no seed yet (`instance.default_seed_in_flight`), not on the Project's default branch (`instance.promote_branch_mismatch`), or it or the current default is busy (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -23070,6 +23140,17 @@
               "null"
             ],
             "description": "Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end, or null when the Project has none."
+          },
+          "nested_fleet": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NestedFleet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Project's nested fleet, or null."
           }
         }
       },
@@ -24078,6 +24159,18 @@
               }
             ],
             "description": "Conn Server environment details for a development Instance, or null."
+          },
+          "nested": {
+            "type": "boolean",
+            "description": "Whether the Instance runs a nested fleet (shown by `instance:show`)."
+          },
+          "staged_default": {
+            "type": "boolean",
+            "description": "Whether the Instance is the Project's staged default, which `instance:promote` makes the default."
+          },
+          "previous_default": {
+            "type": "boolean",
+            "description": "Whether the Instance is the default the Project's last promotion replaced, which `instance:promote` brings back."
           }
         }
       },
@@ -27392,6 +27485,21 @@
               "__cf_bm"
             ],
             "description": "Non-auth cookie names or trailing-`*` prefixes Varnish ignores before deciding whether a request is cookieless (`hash`) or carries app cookies (`pass`, leaving `Cookie` untouched). Pass `[]` to bypass on every cookie, or `null` to restore Orbit's conservative defaults."
+          },
+          "nested_fleet": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the node hosts nested-fleet Instances. The next `node:converge` makes its separate nested project `<prefix>-nested`. Turning it off while `app-dev` is active is refused (`409 node.role_active`)."
+          },
+          "nested_fleet_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9-]+/[A-Za-z][A-Za-z0-9-]*$",
+            "description": "The matched pair a nested default is staged from, `<project>/<instance>` in the node's Incus (not the `default` project), such as `orbit-instances-nested/orbit-base`. Only read."
           }
         }
       },
@@ -28177,6 +28285,58 @@
             "additionalProperties": false
           }
         ]
+      },
+      "NestedFleet": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "api",
+          "nodes"
+        ],
+        "description": "A Project's inner Orbit fleet. Only a staged default and the copies of a nested default run it; the Project's plain Instances stay plain. It names no command.",
+        "properties": {
+          "api": {
+            "type": "string",
+            "pattern": "^http://[0-9.]+:[1-9][0-9]*$",
+            "description": "The inner Gateway's base URL, `http://<private IPv4>:<port>`, as its own guest reaches it.",
+            "example": "http://10.232.2.11:8080"
+          },
+          "gateway": {
+            "type": "string",
+            "default": "gateway",
+            "description": "The inner Gateway's guest."
+          },
+          "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 15,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "The inner app nodes, each a guest the inner Gateway manages as a node of that name.",
+            "example": [
+              "app-dev",
+              "app-prod"
+            ]
+          },
+          "inner_size": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "30GiB",
+            "description": "The inner volume's size where the pool needs one (ZFS)."
+          },
+          "memory": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "12GiB"
+          },
+          "swap": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
+            "default": "12GiB"
+          }
+        }
       }
     }
   }

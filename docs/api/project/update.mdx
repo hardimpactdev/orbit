@@ -28,6 +28,8 @@ description: "Update one or more fields on a Project."
   - A `slug` change is refused (`project.slug_projection_failed`).
   - A `root` change is refused while an Instance inherits the Project's root (`project.root_in_use`). Instances with their own root do not block it.
 
+- **`nested_fleet`**: `null`, or `{api, nodes, gateway?, inner_size?, memory?, swap?}`. `api` is the inner Gateway's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
+
 ## Flow
 
 <div className="flow-at" data-chart="project/update"></div>

@@ -34,7 +34,7 @@ pub const DEFAULT_MEMORY: &str = "12GiB";
 pub const DEFAULT_SWAP: &str = "12GiB";
 
 /// The ID map size of a nested Instance: room for the inner Incus to give its guests their own maps.
-pub const IDMAP_SIZE: &str = "101000000";
+pub const IDMAP_SIZE: &str = "2000000";
 
 /// The inner volume of Instance `id`.
 #[must_use]

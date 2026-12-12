@@ -27,7 +27,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
   %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
-  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), not of a nested-fleet Project, whose inner volume an export does not carry (`409 instance.nested_fleet_transfer_unsupported`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
+  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default or a default a promotion replaced (`409 instance.default_has_copies`), not nested, whose inner volume an export does not carry (`409 instance.nested_fleet_transfer_unsupported`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted

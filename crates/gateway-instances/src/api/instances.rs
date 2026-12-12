@@ -1085,8 +1085,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let mut items = Vec::with_capacity(rows.len());
     for i in rows {
         let p = project_of(&i).await?;
-        let conn = cdb::get(i.id).await?;
-        items.push(view(i, &p, conn));
+        items.push(full_view(i, &p).await?);
     }
     Ok(page(items, next))
 }
@@ -1098,11 +1097,16 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 async fn record(id: &str) -> ApiResult<Value> {
     let i = find(id).await?;
     let p = project_of(&i).await?;
+    full_view(i, &p).await
+}
+
+/// [`view`] with the Instance's Conn environment and its nested-fleet standing: whether it runs a nested fleet, is the
+/// Project's staged default, or is the default the Project's last promotion replaced.
+async fn full_view(i: Instance, p: &Project) -> ApiResult<Value> {
     let conn = cdb::get(i.id).await?;
     let nested = db::nested_fleets::instance(i.id).await?;
     let previous = db::nested_fleets::previous_default(p.id).await? == Some(i.id);
-    let mut out = view(i, &p, conn);
-    // Whether it runs a nested fleet, is a staged default, or is the default a promotion replaced.
+    let mut out = view(i, p, conn);
     out["nested"] = json!(nested.is_some());
     out["staged_default"] = json!(nested == Some(true));
     out["previous_default"] = json!(previous);

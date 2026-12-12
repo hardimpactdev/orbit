@@ -443,7 +443,7 @@ mod nesting_tests {
             assert!(!admitted(key, "false"), "{key}");
             assert!(!crate::instance::admitted(key, "true"), "{key}");
         }
-        assert!(admitted("security.idmap.size", "101000000"));
+        assert!(admitted("security.idmap.size", "2000000"));
         assert!(!admitted("security.idmap.size", "0"));
         assert!(!admitted("security.privileged", "true"));
     }

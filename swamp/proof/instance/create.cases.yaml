@@ -290,22 +290,32 @@ cases:
           path: database-connections/proof-attach-db
           expect: {status: 409, code: database.connection_attached, request: none}
 
-  - id: nested-fleet-project-on-plain-node-refused
+  - id: nested-fleet-stage-refused-before-any-record
     batch: service-fleet
-    covers: [nested-fleet, refused, conflict]
-    summary: A nested-fleet Project's Instance on a node whose settings do not name nested_fleet returns 409 instance.nested_fleet_unavailable before any record or Operation.
+    covers: [nested-fleet, refused, conflict, validation]
+    summary: A staged default without the Project's nested_fleet returns 409 project.nested_fleet_required; with stage and a branch it returns 422; on a node whose settings do not name nested_fleet it returns 409 instance.nested_fleet_unavailable; a plain copy of the plain default stays creatable; no record or Operation is left by a refusal.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
     act:
       - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          expect: {status: 409, code: project.nested_fleet_required, request: none}
+      - api:
           method: PATCH
           path: "projects/${proj.slug}"
-          body: {nested_fleet: {guests: [gateway, app-dev, app-prod]}}
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
           expect: {status: 200, request: none}
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: default}
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default, branch: main}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
           expect: {status: 409, code: instance.nested_fleet_unavailable, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
@@ -319,51 +329,77 @@ cases:
             json:
               - {path: data, len: 0}
 
-  - id: nested-fleet-default-paired-seed-and-isolated-copy
+  - id: nested-default-staged-promoted-two-copies-retry-and-teardown
     batch: service-fleet
     exclusive: true
-    pending: "needs an app-dev node with settings.nested_fleet whose containers may nest (a host-level node such as Beast); the fan-out clone's inner app-dev is itself nested, so an Incus inside an Instance there would be a third level"
-    covers: [nested-fleet, main, succeeded, clone-from-seed]
-    timeout: 3600
-    summary: A nested-fleet default gets inner-{id} at /srv/inner-pool, runs its setup steps (the inner fleet's bootstrap and runtime build), passes the fleet check (guests, health URL, then the converge of the inner nodes onto that runtime) and takes seed-{commit} on the container and its inner volume; a copy gets its own inner-{id} copied from that pair, boots its inner guests and passes the same check; destroying the copy removes its inner volume.
+    pending: "needs a host-level app-dev node with settings.nested_fleet applied, nested_fleet_source naming orbit-base's matched pair, 2,000,000-id host ranges and shifted mounts; the fan-out clone's inner app-dev has 1,000,000 ids in all"
+    covers: [nested-fleet, main, succeeded, clone-from-seed, retry, teardown]
+    timeout: 7200
+    summary: A staged default adopts orbit-base's newest matched pair into <prefix>-nested, proves its fleet runs the commit (runtime, agents, converge, healthy nodes) and takes a paired seed; instance:promote makes it the default and keeps the plain default as default-<id>; two copies each get their own inner volume and identity and pass the fleet check independently; a create whose fleet fails is retried after the cause is fixed; destroying both copies removes their inner volumes; promoting default-<id> rolls back.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
     act:
       - api:
           method: PATCH
           path: "projects/${proj.slug}"
-          body:
-            nested_fleet:
-              guests: [gateway, app-dev, app-prod]
-              health_url: "http://10.232.2.11:8080/health"
-              checks:
-                - {name: converge, command: "python3 dev/fanout/fanout-fleet.py converge", timeout_seconds: 900}
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
           expect: {status: 200, request: none}
       - api:
           method: POST
           path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: default}
-          operation_seconds: 3000
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-base, stage: default}
+          operation_seconds: 6000
+          save: {data.input.instance_id: staged}
           expect:
             status: 202
-            operation:
-              - {path: status, equals: succeeded}
+            operation: [{path: status, equals: succeeded}]
       - api:
           method: POST
-          path: instances
-          body: {project: "${proj.slug}", node: app-dev, name: feat-nested}
-          operation_seconds: 900
-          expect:
-            status: 202
-            operation:
-              - {path: status, equals: succeeded}
-    expect:
-      - api:
-          method: GET
-          path: instances
-          query: {project: "${proj.slug}"}
+          path: "instances/${staged}/promote"
           expect:
             status: 200
             request: none
             json:
-              - {path: data, len: 2}
+              - {path: data.name, equals: default}
+              - {path: data.nested, equals: true}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-one}
+          operation_seconds: 3600
+          save: {data.input.instance_id: one}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: task-two}
+          operation_seconds: 3600
+          save: {data.input.instance_id: two}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: "instances/${one}"
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: DELETE
+          path: "instances/${two}"
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    expect:
+      - api:
+          method: GET
+          path: "instances/${staged}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.default, equals: true}

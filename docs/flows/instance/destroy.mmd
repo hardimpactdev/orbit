@@ -27,7 +27,7 @@ sequenceDiagram
     %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
     %%> - Instance is not the candidate of a running `instance.clone` (`409 instance.clone_in_progress`)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes)
-    %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
+    %%> - a `default` Instance, or a default a promotion replaced, cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
     opt Not built yet (Orbit destroy admission and cleanup)
       %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
       %% not built yet: owned database drops and CI runner holds on destroy
@@ -54,7 +54,7 @@ sequenceDiagram
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
-    %%> - sends teardown steps for a development Instance (with `nested: true` for a nested-fleet Project), or `flavor: "production"` for a production Instance
+    %%> - sends teardown steps for a development Instance (with `nested: true` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed), or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
     alt development Instance
       Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
@@ -62,7 +62,7 @@ sequenceDiagram
       %%> - runs Project teardown steps as `agent` in `/srv/workspace` when a workspace was checked out (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
       %%> - with `nested`: detaches the `inner-pool` device first, so the container's delete is not refused for an attached volume
       %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears its sleep state and wake socket swap
-      %%> - with `nested`: then deletes the inner volume `inner-{id}` with its snapshots (a volume already gone counts as removed); a default's volume is in use by no copy, because a default with copies is refused above
+      %%> - with `nested`: then deletes the inner volume `inner-{id}` with its snapshots (a volume already gone counts as removed); an Instance's volume is in use by no copy, because an Instance with copies is refused above
     else production Instance
       Note over A: Remove release containers, volume, and files<br/>prepare · live · old · shared volume · release dir
       %%> What it does:

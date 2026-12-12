@@ -16,7 +16,7 @@ sequenceDiagram
   Note over GW: Validate, lock the node
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`)
-  %%> - every value passes its check, and the body and `settings` have no unknown field (`422 validation.failed`); a new name is not registered yet; `settings` checks port ranges and distinctness, Incus names (`instance_project != default`), ZFS dataset syntax, `zfs_arc_max >= 64 MiB`, and `nested_fleet` as a boolean
+  %%> - every value passes its check, and the body and `settings` have no unknown field (`422 validation.failed`); a new name is not registered yet; `settings` checks port ranges and distinctness, Incus names (`instance_project != default`), ZFS dataset syntax, `zfs_arc_max >= 64 MiB`, `nested_fleet` as a boolean, and `nested_fleet_source` as `<project>/<instance>` outside the `default` project
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
   %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`)
