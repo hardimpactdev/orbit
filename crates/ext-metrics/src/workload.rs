@@ -67,7 +67,9 @@ impl Workload {
                 Some(vec![
                     format!("--config.file={PROMETHEUS_CONFIG}"),
                     "--storage.tsdb.path=/prometheus".into(),
-                    "--storage.tsdb.retention.time=7d".into(),
+                    // Leave room for today and DST around the last 30 complete calendar days.
+                    "--storage.tsdb.retention.time=32d".into(),
+                    "--storage.tsdb.retention.size=20GB".into(),
                     format!("--web.listen-address={}", self.address()),
                 ]),
                 BTreeMap::from([(
@@ -188,12 +190,9 @@ mod tests {
             assert_eq!(spec.restart_policy, Some(DockerRestart::UnlessStopped));
         }
         let startup = prometheus.startup.expect("Prometheus config");
-        assert!(
-            startup
-                .command
-                .expect("Prometheus flags")
-                .contains(&"--storage.tsdb.retention.time=7d".into())
-        );
+        let flags = startup.command.expect("Prometheus flags");
+        assert!(flags.contains(&"--storage.tsdb.retention.time=32d".into()));
+        assert!(flags.contains(&"--storage.tsdb.retention.size=20GB".into()));
         assert!(
             startup.files[PROMETHEUS_CONFIG]
                 .contains("http://10.44.0.7:8080/api/v1/metrics/discovery")
