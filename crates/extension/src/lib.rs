@@ -246,6 +246,12 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Waits until the background work the extension started so far has drained. Tests use it to know that work
+    /// ended; the Gateway never calls it.
+    fn background_settled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })

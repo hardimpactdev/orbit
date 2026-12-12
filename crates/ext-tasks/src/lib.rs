@@ -207,6 +207,11 @@ impl Extension for Tasks {
         })
     }
 
+    /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
+    fn background_settled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(queue::settled())
+    }
+
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             if store::open_tasks(project).await? > 0 {
@@ -222,11 +227,6 @@ impl Extension for Tasks {
             Ok(())
         })
     }
-}
-
-/// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
-pub async fn vm_queues_settled() {
-    queue::settled().await;
 }
 
 /// Adds the tasks extension to the Gateway's registry.

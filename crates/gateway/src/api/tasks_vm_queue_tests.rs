@@ -103,7 +103,7 @@ async fn cancel(app: &Application, s: &TestState, task: &Value) {
         orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
     );
-    orbit_ext_tasks::vm_queues_settled().await;
+    crate::extensions::settle_background().await;
 }
 
 /// The queue is waiting: the task is `todo`, shows the VM-limit wait at `position` and holds no VM.
@@ -194,7 +194,7 @@ async fn tasks_queue_fifo_per_host_and_each_release_wakes_the_oldest(app: Applic
     created(&s, 2).await;
     assert_eq!(Some(ordered(&s, 1)), reserved(&t4["id"]).await);
     cancel(&app, &s, &t5).await;
-    orbit_ext_tasks::vm_queues_settled().await;
+    crate::extensions::settle_background().await;
     assert_eq!(creates(&s).len(), 2);
     assert_eq!(reserved(&t5["id"]).await, None);
     assert_eq!(show(&s, &t5["id"]).await["status"], "cancelled");
@@ -226,7 +226,7 @@ async fn tasks_a_failed_clone_frees_its_slot_and_wakes_the_oldest_waiter(app: Ap
     s.bus.release_held();
     let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
     assert_eq!(done.status, orbit_extension::OperationStatus::Failed);
-    orbit_ext_tasks::vm_queues_settled().await;
+    crate::extensions::settle_background().await;
     created(&s, 2).await;
     assert_eq!(Some(ordered(&s, 1)), reserved(&waiting["id"]).await);
     let failed = show(&s, &failing["id"]).await;
@@ -267,13 +267,13 @@ async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Ap
     let record = begin(&app, &s, &later).await;
     assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
     queued_at(&s, &later, 2).await;
-    orbit_ext_tasks::vm_queues_settled().await;
+    crate::extensions::settle_background().await;
     assert_eq!(creates(&s).len(), 1);
 
     // A lower cap sends no wake; a raised one does. The queue drains oldest first: the limited start asks again and
     // goes back to its place, and the next start runs in the free slot.
     assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
-    orbit_ext_tasks::vm_queues_settled().await;
+    crate::extensions::settle_background().await;
     assert_eq!(creates(&s).len(), 1);
     assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
     created(&s, 3).await;
