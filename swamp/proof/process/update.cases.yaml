@@ -114,7 +114,7 @@ cases:
     batch: service-fleet
     exclusive: true
     timeout: 600
-    covers: [docker-egress, isolation, published-replies, explicit-private-grant, rollback, persistence, revocation]
+    covers: [docker-egress, isolation, published-replies, explicit-private-grant, rollback, persistence, revocation, log-follow]
     summary: Stock runc enforces default denial, scoped private DNS and HTTPS, public TCP/443 and published replies across Docker restart, rollback and revocation. A sibling and unmanaged control share docker0.
     setup:
       - api:
@@ -158,6 +158,7 @@ cases:
       - node_sh:
           on: app-dev
           cmd: docker restart orbit-process-${actor}-proof-egress-actor
+      - confined_process_log_follow: {on: app-dev, actor: "${actor}"}
       - docker_egress_check: {on: app-dev, actor: "${actor}", sibling: "${sibling}", granted: true}
       - api:
           method: PATCH

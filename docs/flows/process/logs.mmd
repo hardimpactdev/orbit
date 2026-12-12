@@ -60,6 +60,10 @@ sequenceDiagram
   else follow=true (live stream)
     %% deviation: direct HTTP NDJSON stream through Gateway replaces Orbit's Reverb viewer lease (open, subscribe, activate, log-streams.changed, 20 s renew, close)
     GW->>A: Open live log stream<br/>Process target · lines
+    opt Docker source on open or reconnect
+      A->>N: Inspect managed Process labels and Process ID
+      %%> Both snapshot and live reads accept the process and process-confined container kinds. A container with foreign or missing ownership labels ends the live stream as source_unavailable before reading its logs.
+    end
     loop new lines until client closes
       A->>N: Follow journal or Docker logs<br/>Incus exec for Instance journals
       N-->>A: New entries

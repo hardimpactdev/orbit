@@ -221,7 +221,7 @@ fn labels(process_id: u64, kind: &str) -> BTreeMap<String, String> {
     ])
 }
 
-fn process_owner(meta: &orbit_docker::ContainerMeta) -> Option<&str> {
+pub(in crate::executor) fn process_owner(meta: &orbit_docker::ContainerMeta) -> Option<&str> {
     if meta.labels.get(MANAGED)?.as_str() == "true"
         && matches!(meta.labels.get(KIND)?.as_str(), "process" | CONFINED_KIND)
     {

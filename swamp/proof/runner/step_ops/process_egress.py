@@ -1,6 +1,7 @@
 """Routed, local-only Docker connectivity controls for a disposable app-dev guest."""
 from pathlib import Path
 import shlex
+import subprocess
 
 import fleet
 import registry
@@ -87,3 +88,47 @@ def docker_egress_check(run, args):
                       "nsenter -t \"$pid\" -n curl --noproxy '*' -fsS --max-time 3 http://10.232.2.11:8080/health -o /dev/null")
     result = run.fleet.sh(args['on'], ' && '.join(checks), timeout=40)
     return [] if result.returncode == 0 else [f'{mode} packet check failed: {result.stderr[-500:]}']
+
+# Read as the Gateway guest. Signal the writer only after the snapshot is complete,
+# then close the HTTP response as soon as the new access-log entry arrives.
+FOLLOW_LOG = """
+import json, sys, urllib.request
+url, marker = sys.argv[1:]
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=15) as stream:
+    if stream.headers.get_content_type() != 'application/x-ndjson':
+        sys.exit('expected an NDJSON log stream')
+    ready = False
+    for raw in stream:
+        frame = json.loads(raw)
+        if frame['event'] == 'log.ended':
+            sys.exit('log stream ended: ' + frame['data']['reason'])
+        if frame['event'] == 'log.lines':
+            data = frame['data']
+            if ready and any(marker in line for line in data['lines']):
+                break
+            if data.get('first_done'):
+                print('ready', flush=True)
+                ready = True
+    else:
+        sys.exit('log stream closed before the access-log entry')
+"""
+
+
+@registry.step('confined_process_log_follow', ('act',), {'on', 'actor'}, names_node=True)
+def confined_process_log_follow(run, args):
+    actor = int(args['actor'])
+    path = f'/?orbit-follow-{actor}'
+    url = f'{run.fleet.gateway_url}/api/v1/processes/{actor}/logs?follow=true&lines=1'
+    guest = run.fleet.nodes['gateway']['instance']
+    reader = run.fleet._incus_cmd('exec', guest, '--', 'timeout', '25', 'python3', '-c',
+                                 FOLLOW_LOG, url, f'GET {path} HTTP/')
+    with subprocess.Popen(reader, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as follow:
+        if follow.stdout.readline().strip() != 'ready':
+            return ['confined Process log follow did not deliver the initial batch']
+        hit = run.fleet.sh(args['on'], f"curl --noproxy '*' -fsS --max-time 4 -o /dev/null "
+                                      f"{shlex.quote('http://127.0.0.1:19864' + path)}")
+        if hit.returncode:
+            return ['could not write the nginx access-log entry']
+        if follow.wait():
+            return ['confined Process log follow did not deliver the new access-log entry']
+    return []
