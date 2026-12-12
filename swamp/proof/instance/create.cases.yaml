@@ -414,7 +414,7 @@ cases:
     pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), and GitHub read access to hardimpactdev/orbit for the Project"
     covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback]
     timeout: 28800
-    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
+    summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume, and the promoted default and a copy each run the runtime folder's Claude Code and Codex from their Conn Server's environment; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back."
     setup:
       - project_fixture:
           as: proj
@@ -483,6 +483,23 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
+      # The nested project's containers mount the runtime folder too: Conn finds both agents on its PATH.
+      - node_sh:
+          on: app-dev
+          timeout: 120
+          cmd: |
+            for c in "instance-${staged}" "instance-${one}"; do
+              incus exec --project orbit-nested "$c" -- sh -c '
+                pid=$(systemctl show --property=MainPID --value conn-server.service)
+                cd /home/agent
+                xargs -0 -a "/proc/$pid/environ" sh -c "exec env -i \"\$@\" setpriv --reuid=agent --regid=agent --init-groups sh -c \"command -v claude codex; codex --version\"" sh
+              '
+            done
+          contains:
+            - /opt/orbit-runtime/
+            - bin/claude
+            - bin/codex
+            - codex-cli 0.177.1
       - api:
           method: PATCH
           path: "projects/${proj.slug}"

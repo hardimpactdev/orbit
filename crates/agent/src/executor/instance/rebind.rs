@@ -33,6 +33,9 @@ pub(super) fn remove_legacy_model_env(
     }
 }
 
+/// Writes or removes the model routing files. Answers whether the Conn Server's own environment changed (its
+/// environment file, drop-in or the legacy file), which only a restart applies. Codex reads its configuration each
+/// time it starts, so a change to that file alone leaves the running Conn Server, and the turns it runs, alone.
 fn sync_model_files(
     client: &orbit_incus::Local,
     project: &str,
@@ -41,7 +44,7 @@ fn sync_model_files(
 ) -> Result<bool, String> {
     let mut changed = false;
     for (path, contents) in orbit_ai_forwarder::model_files(config) {
-        changed |= if let Some(contents) = contents {
+        let file_changed = if let Some(contents) = contents {
             let mode = if path == orbit_ai_forwarder::MODEL_ENV {
                 "0600"
             } else {
@@ -64,6 +67,7 @@ fn sync_model_files(
                 .delete_file(path, Instant::now() + Duration::from_secs(30))
                 .map_err(incus::incus_error)?
         };
+        changed |= file_changed && path != orbit_ai_forwarder::CODEX_CONFIG;
     }
     changed |= remove_legacy_model_env(
         client,
@@ -368,90 +372,146 @@ mod tests {
         assert!(stale_runtime_files("orbit").is_empty());
     }
 
-    #[test]
-    fn sync_model_files_writes_conn_and_codex_files_and_removes_legacy_env() {
+    const DIR: &[u8] = b"HTTP/1.0 200 OK\r\nX-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n";
+    const OK: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const MISSING: &[u8] = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    const CONN_PARENTS: &[&str] = &[
+        "%2Fetc",
+        "%2Fetc%2Fsystemd",
+        "%2Fetc%2Fsystemd%2Fsystem",
+        "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d",
+    ];
+    const CODEX_PARENTS: &[&str] = &["%2Fetc", "%2Fetc%2Fcodex"];
+    const ENV_PATH: &str = "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2Fmodel.env";
+    const DROP_IN_PATH: &str =
+        "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2F90-orbit-model.conf";
+    const CODEX_PATH: &str = "%2Fetc%2Fcodex%2Fconfig.toml";
+    const LEGACY_PATH: &str = "%2Fhome%2Fagent%2F.orbit-model.env";
+
+    fn file_resp(mode: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: {mode}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn exchange(
+        fake: &orbit_incus::fake::Fake,
+        method: &str,
+        path: &str,
+        headers: &[&str],
+        body: &[u8],
+        reply: &[u8],
+    ) {
+        fake.file_exchange(
+            &format!("{method} /1.0/instances/demo/files?project=orbit-dev&path={path} HTTP/1.0"),
+            headers,
+            body,
+            reply,
+        );
+    }
+
+    /// The exchanges that ensure `target` holds `body` in the stopped container `demo`: a write when `held` is false,
+    /// only the stat and read-back when it already holds it.
+    fn expect_model_file(
+        fake: &orbit_incus::fake::Fake,
+        (target, parents, mode, body): (&str, &[&str], &str, &[u8]),
+        held: bool,
+    ) {
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange(fake, method, path, headers, body, reply);
+        };
+        // ensure_parents
+        for p in parents {
+            ex("HEAD", p, &[], b"", DIR);
+        }
+        if held {
+            ex("HEAD", target, &[], b"", &file_resp(mode, b""));
+            ex("GET", target, &[], b"", &file_resp(mode, body));
+            return;
+        }
+        // ensure_file: missing leaf + parent dir check
+        ex("HEAD", target, &[], b"", MISSING);
+        ex("HEAD", parents[parents.len() - 1], &[], b"", DIR);
+        // publish_file (stopped): leaf stat + put + readback
+        ex("HEAD", target, &[], b"", MISSING);
+        ex(
+            "POST",
+            target,
+            &[
+                "X-Incus-type: file",
+                "X-Incus-uid: 0",
+                "X-Incus-gid: 0",
+                &format!("X-Incus-mode: {mode}"),
+            ],
+            body,
+            OK,
+        );
+        ex("HEAD", target, &[], b"", &file_resp(mode, b""));
+        // ensure_file readback
+        ex("GET", target, &[], b"", &file_resp(mode, body));
+    }
+
+    /// A stopped container `demo` in `orbit-dev` and the model files for a fixture forwarder.
+    fn model_files_fixture() -> (
+        orbit_incus::fake::Fake,
+        (Ipv4Addr, &'static str),
+        [Vec<u8>; 3],
+    ) {
         let fake = orbit_incus::fake::Fake::new();
-        let local = orbit_incus::Local::at(&fake.socket());
         fake.insert(
             "/1.0/instances/demo?project=orbit-dev",
             serde_json::json!({"status": "Stopped"}),
         );
-        let dir = b"HTTP/1.0 200 OK\r\nX-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n";
-        let ok = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
-        let missing = b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        let file_resp = |mode: &str, body: &[u8]| {
-            let mut out = format!(
-                "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: {mode}\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            out.extend_from_slice(body);
-            out
-        };
-        let ex = |method: &str, path: &str, headers: &[&str], body: &[u8], reply: &[u8]| {
-            fake.file_exchange(
-                &format!(
-                    "{method} /1.0/instances/demo/files?project=orbit-dev&path={path} HTTP/1.0"
-                ),
-                headers,
-                body,
-                reply,
-            );
-        };
         let config = (Ipv4Addr::new(10, 253, 7, 1), "fixture");
-        let files = orbit_ai_forwarder::model_files(Some(config));
-        let env_body = files[0].1.as_ref().unwrap().as_bytes();
-        let drop_in_body = files[1].1.as_ref().unwrap().as_bytes();
-        let codex_body = files[2].1.as_ref().unwrap().as_bytes();
+        let bodies = orbit_ai_forwarder::model_files(Some(config)).map(|(_, body)| {
+            body.expect("enabled forwarding writes every file")
+                .into_bytes()
+        });
+        (fake, config, bodies)
+    }
 
-        let conn_parents: &[&str] = &[
-            "%2Fetc",
-            "%2Fetc%2Fsystemd",
-            "%2Fetc%2Fsystemd%2Fsystem",
-            "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d",
-        ];
-        let codex_parents: &[&str] = &["%2Fetc", "%2Fetc%2Fcodex"];
-        let env_path = "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2Fmodel.env";
-        let drop_in_path =
-            "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2F90-orbit-model.conf";
-        let codex_path = "%2Fetc%2Fcodex%2Fconfig.toml";
-        let legacy_path = "%2Fhome%2Fagent%2F.orbit-model.env";
-
-        for (target, parents, mode, body) in [
-            (env_path, conn_parents, "0600", env_body),
-            (drop_in_path, conn_parents, "0644", drop_in_body),
-            (codex_path, codex_parents, "0644", codex_body),
+    #[test]
+    fn sync_model_files_writes_conn_and_codex_files_and_removes_legacy_env() {
+        let (fake, config, [env, drop_in, codex]) = model_files_fixture();
+        let local = orbit_incus::Local::at(&fake.socket());
+        for file in [
+            (ENV_PATH, CONN_PARENTS, "0600", env.as_slice()),
+            (DROP_IN_PATH, CONN_PARENTS, "0644", drop_in.as_slice()),
+            (CODEX_PATH, CODEX_PARENTS, "0644", codex.as_slice()),
         ] {
-            // ensure_parents
-            for p in parents {
-                ex("HEAD", p, &[], b"", dir);
-            }
-            // ensure_file: missing leaf + parent dir check
-            ex("HEAD", target, &[], b"", missing);
-            ex("HEAD", parents[parents.len() - 1], &[], b"", dir);
-            // publish_file (stopped): leaf stat + put + readback
-            ex("HEAD", target, &[], b"", missing);
-            ex(
-                "POST",
-                target,
-                &[
-                    "X-Incus-type: file",
-                    "X-Incus-uid: 0",
-                    "X-Incus-gid: 0",
-                    &format!("X-Incus-mode: {mode}"),
-                ],
-                body,
-                ok,
-            );
-            ex("HEAD", target, &[], b"", &file_resp(mode, b""));
-            // ensure_file readback
-            ex("GET", target, &[], b"", &file_resp(mode, body));
+            expect_model_file(&fake, file, false);
         }
         // Legacy regular file in `/home/agent` is removed.
-        ex("HEAD", legacy_path, &[], b"", &file_resp("0640", b""));
-        ex("DELETE", legacy_path, &[], b"", ok);
+        exchange(
+            &fake,
+            "HEAD",
+            LEGACY_PATH,
+            &[],
+            b"",
+            &file_resp("0640", b""),
+        );
+        exchange(&fake, "DELETE", LEGACY_PATH, &[], b"", OK);
 
         assert!(sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    /// An Instance whose Conn Server already has its model environment gains Codex's configuration without the restart
+    /// that would end the turns its Conn Server runs.
+    #[test]
+    fn sync_model_files_adds_codex_config_without_a_conn_restart() {
+        let (fake, config, [env, drop_in, codex]) = model_files_fixture();
+        let local = orbit_incus::Local::at(&fake.socket());
+        expect_model_file(&fake, (ENV_PATH, CONN_PARENTS, "0600", &env), true);
+        expect_model_file(&fake, (DROP_IN_PATH, CONN_PARENTS, "0644", &drop_in), true);
+        expect_model_file(&fake, (CODEX_PATH, CODEX_PARENTS, "0644", &codex), false);
+        exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
+
+        assert!(!sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
         fake.assert_file_exchanges_finished();
     }
 
