@@ -110,13 +110,19 @@ pub struct Identity {
     pub running_nats: String,
     /// The SHA-256 of the Gateway's agent (`/opt/orbit-agent/current/bin/orbit-agent`).
     pub agent: String,
+    /// `systemctl is-system-running` in the guest, and each unit's `ActiveState`: whether it may still be starting.
+    pub system: String,
+    pub state_gateway: String,
+    pub state_nats: String,
 }
 
 /// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it.
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
+echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
 for f in orbit-gateway nats-server; do echo "current_$f $(sha256sum "$rt/bin/$f" 2>/dev/null | cut -d' ' -f1)"; done
 for u in orbit-gateway nats-server; do
+  echo "state_$u $(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)"
   pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
   [ "${pid:-0}" -gt 0 ] && echo "running_$u $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
 done
@@ -141,10 +147,29 @@ impl Identity {
                 "running_orbit-gateway" => id.running_gateway = value,
                 "running_nats-server" => id.running_nats = value,
                 "agent" => id.agent = value,
+                "system" => id.system = value,
+                "state_orbit-gateway" => id.state_gateway = value,
+                "state_nats-server" => id.state_nats = value,
                 _ => {}
             }
         }
         id
+    }
+
+    /// Whether the guest may still be bringing its units up, so a read now would find no running binary that a moment
+    /// later runs: a unit runs no process yet while systemd is still booting (or not answering yet), or while a unit is
+    /// activating, or active without a main process.
+    /// A unit that failed or stays inactive on a booted guest is not starting: the wait ends and the identity is judged.
+    #[must_use]
+    pub fn starting(&self) -> bool {
+        // Units that run are judged as they are, however the rest of the guest's boot goes.
+        if !self.running_gateway.is_empty() && !self.running_nats.is_empty() {
+            return false;
+        }
+        let unit = |state: &str| matches!(state, "activating" | "reloading" | "active");
+        matches!(self.system.as_str(), "" | "initializing" | "starting")
+            || unit(&self.state_gateway)
+            || unit(&self.state_nats)
     }
 
     /// Both units run `current`'s binaries, and the Gateway has an agent.
@@ -251,6 +276,21 @@ pub(super) fn ensure(
         ));
     }
     let target = release_digests(sh);
+    // A publish of this commit that completed but was never proved (a later check failed): the guest holds and runs
+    // exactly the pending binaries, so it stays, under the sources the publish used.
+    if consistent
+        && found.version == Some(commit)
+        && let Some(p) = found.pending.as_ref().filter(|p| {
+            p.commit == commit && p.gateway_sha256 == id.gateway && p.agent_sha256 == id.agent
+        })
+    {
+        return Ok(Runtime::kept(
+            "pending",
+            p.gateway.clone(),
+            p.agent.clone(),
+            notes,
+        ));
+    }
     if consistent && found.version == Some(commit) {
         if target.as_ref() == Some(&(id.gateway.clone(), id.agent.clone())) {
             let v = Built::Version {

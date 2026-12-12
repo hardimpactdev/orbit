@@ -60,8 +60,13 @@ pub const FLEET_TOOL: &str = "/usr/local/sbin/fanout-fleet";
 const RUNTIME_VERSION: &str = "/opt/orbit-runtime/current/VERSION";
 const RUNTIME_CURRENT: &str = "/opt/orbit-runtime/current";
 const AGENT_BINARY: &str = "/opt/orbit-agent/current/bin/orbit-agent";
-/// The SHA-256 of the executable a node's agent unit runs.
-const RUNNING_AGENT: &str = r#"pid=$(systemctl show --value -p MainPID orbit-agent.service) && [ "$pid" -gt 0 ] && sha256sum "/proc/$pid/exe""#;
+/// A node's boot state, its agent unit's `ActiveState`, and the SHA-256 of the executable the unit's main process runs.
+const RUNNING_AGENT: &str = r#"echo "system $(systemctl is-system-running 2>/dev/null)"
+echo "state $(systemctl show --value -p ActiveState orbit-agent.service 2>/dev/null)"
+pid=$(systemctl show --value -p MainPID orbit-agent.service 2>/dev/null)
+[ "${pid:-0}" -gt 0 ] && echo "running $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
+true
+"#;
 
 const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 
@@ -71,6 +76,9 @@ const HEALTH_READS: u32 = 36;
 /// How often, and how many times, a node is read again after its agent switched (it reports every 5 s).
 const SWITCH_PAUSE: Duration = Duration::from_secs(1);
 const SWITCH_READS: u32 = 90;
+/// How often, and how many times, a guest that is still starting its units is read again before it is judged.
+const READY_PAUSE: Duration = Duration::from_secs(1);
+const READY_READS: u32 = 90;
 
 /// Where the container records the runtime and agent its fleet last converged with.
 pub fn marker(prefix: &str) -> String {
@@ -277,11 +285,65 @@ fn agent_digest(sh: &mut impl Inside, guest: &str) -> Option<String> {
         .and_then(|out| first_word(&out))
 }
 
+/// A node's agent as [`RUNNING_AGENT`] reads it.
+#[derive(Debug, Default)]
+struct NodeAgent {
+    system: String,
+    state: String,
+    /// The SHA-256 of the executable the unit runs; none when it runs none.
+    running: Option<String>,
+}
+
+impl NodeAgent {
+    /// As [`runtime::Identity::starting`]: the node may still be bringing its agent up.
+    fn starting(&self) -> bool {
+        self.running.is_none()
+            && (matches!(self.system.as_str(), "" | "initializing" | "starting")
+                || matches!(self.state.as_str(), "activating" | "reloading" | "active"))
+    }
+}
+
+fn node_agent(sh: &mut impl Inside, node: &str) -> NodeAgent {
+    let Ok(out) = sh.in_guest(node, 30, &["sh", "-c", RUNNING_AGENT]) else {
+        return NodeAgent::default();
+    };
+    let mut read = NodeAgent::default();
+    for line in out.lines() {
+        match line.split_once(' ') {
+            Some(("system", v)) => read.system = v.trim().to_owned(),
+            Some(("state", v)) => read.state = v.trim().to_owned(),
+            Some(("running", v)) => read.running = first_word(v),
+            _ => {}
+        }
+    }
+    read
+}
+
 /// The SHA-256 of the agent a node actually runs: its unit's main process's executable; none when it runs none.
 fn running_agent(sh: &mut impl Inside, node: &str) -> Option<String> {
-    sh.in_guest(node, 30, &["sh", "-c", RUNNING_AGENT])
-        .ok()
-        .and_then(|out| first_word(&out))
+    node_agent(sh, node).running
+}
+
+/// Reads `read` again, a second apart, while `starting` says the guest is still bringing its units up, within
+/// [`READY_READS`] and the phase's budget; a ready guest is read once, with no pause. Answers the last read, which the
+/// caller judges as it is: a unit that never came up counts as not running.
+fn settled<S: Inside, T>(
+    sh: &mut S,
+    budget: &Budget,
+    check: &str,
+    mut read: impl FnMut(&mut S) -> T,
+    starting: impl Fn(&T) -> bool,
+) -> Result<T, ActionError> {
+    let mut last = read(sh);
+    for _ in 1..READY_READS {
+        if !starting(&last) {
+            break;
+        }
+        budget.secs(sh, 0, check)?;
+        sh.pause(READY_PAUSE);
+        last = read(sh);
+    }
+    Ok(last)
 }
 
 fn first_word(out: &str) -> Option<String> {
@@ -522,8 +584,16 @@ pub fn converge(
     }
 
     // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
+    // Read once the Gateway's guest has brought its units up: a guest just started is Running in Incus before systemd
+    // starts the Gateway and NATS, and that moment must not count as an unfinished publish.
+    let before = settled(
+        sh,
+        &budget,
+        "runtime",
+        |sh| identity(sh, fleet),
+        runtime::Identity::starting,
+    )?;
     let version = runtime_commit(sh, fleet);
-    let before = identity(sh, fleet);
     let record = sh
         .outer(30, &["cat", &records.provenance])
         .ok()
@@ -559,7 +629,13 @@ pub fn converge(
                 ),
             ));
         }
-        let after = identity(sh, fleet);
+        let after = settled(
+            sh,
+            &budget,
+            "runtime",
+            |sh| identity(sh, fleet),
+            runtime::Identity::starting,
+        )?;
         if !after.consistent() || after.gateway != *gateway || after.agent != *agent {
             return Err(unhealthy(
                 "runtime",
@@ -594,7 +670,15 @@ pub fn converge(
     })?;
     let mut behind = Vec::new();
     for node in &fleet.nodes {
-        let runs = running_agent(sh, node);
+        // As for the Gateway: a node just started runs its agent a moment after Incus reports it Running.
+        let runs = settled(
+            sh,
+            &budget,
+            "agent",
+            |sh| node_agent(sh, node),
+            NodeAgent::starting,
+        )?
+        .running;
         if runs.as_deref() != Some(wanted.as_str()) {
             behind.push((node.as_str(), runs));
         }
@@ -603,7 +687,8 @@ pub fn converge(
         switch_agents(sh, fleet, &behind, &wanted, &budget)?;
         changed.push("agents");
     }
-    if rt.published {
+    // A publish that completed before an earlier attempt failed is joined again too: its join may not have run.
+    if rt.published || rt.kept == Some("pending") {
         tool(sh, FLEET_TOOL, "join")?;
         let secs = budget.secs(sh, budget::JOIN, "join")?;
         sh.outer(secs, &[FLEET_TOOL, "join"])
@@ -865,6 +950,13 @@ mod tests {
         units_stuck: bool,
         /// The bases the planner ran from, each run with its own copy of the planner.
         planned: Vec<String>,
+        /// After a guest starts, how many reads still find systemd starting its units (no main process yet).
+        boot_reads: u32,
+        booting: BTreeMap<String, u32>,
+        /// The Gateway's units fail to start: the guest is booted, the units failed.
+        units_failed: bool,
+        /// Every read of a guest's units.
+        unit_reads: u32,
     }
 
     impl Fleet {
@@ -880,6 +972,18 @@ mod tests {
         fn settled(mut self) -> Self {
             self.target = Some((self.current_gateway(), self.gateway_agent.clone()));
             self
+        }
+
+        /// Whether `guest` is still bringing its units up: each read moves its boot on.
+        fn boots(&mut self, guest: &str) -> bool {
+            self.unit_reads += 1;
+            match self.booting.get_mut(guest) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    true
+                }
+                _ => false,
+            }
         }
 
         fn set_target(&mut self, binary: Binary, digest: &str) {
@@ -935,6 +1039,7 @@ mod tests {
             }
             if running {
                 self.stopped.retain(|s| s != guest);
+                self.booting.insert(guest.into(), self.boot_reads);
             } else {
                 self.stopped.push(guest.into());
             }
@@ -951,18 +1056,34 @@ mod tests {
                 }
                 ["sh", "-c", runtime::IDENTITY] => {
                     let current = self.current_gateway();
+                    let files = format!(
+                        "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_nats-server {NATS}\nagent {}\n",
+                        self.runtime_id, self.gateway_agent
+                    );
+                    if self.boots(guest) {
+                        return Ok(format!(
+                            "system starting\n{files}state_orbit-gateway activating\nstate_nats-server activating\n"
+                        ));
+                    }
+                    if self.units_failed {
+                        return Ok(format!(
+                            "system degraded\n{files}state_orbit-gateway failed\nstate_nats-server failed\n"
+                        ));
+                    }
                     let running = self
                         .running_gateway
                         .clone()
                         .unwrap_or_else(|| current.clone());
                     Ok(format!(
-                        "runtime_id {}\ncurrent_orbit-gateway {current}\ncurrent_nats-server {NATS}\nrunning_orbit-gateway {running}\nrunning_nats-server {NATS}\nagent {}\n",
-                        self.runtime_id, self.gateway_agent
+                        "system running\n{files}state_orbit-gateway active\nrunning_orbit-gateway {running}\nstate_nats-server active\nrunning_nats-server {NATS}\n"
                     ))
                 }
                 ["sh", "-c", RUNNING_AGENT] => {
+                    if self.boots(guest) {
+                        return Ok("system starting\nstate inactive\n".into());
+                    }
                     let digest = self.node_agents[guest].clone();
-                    Ok(format!("{digest}  /proc/7/exe\n"))
+                    Ok(format!("system running\nstate active\nrunning {digest}\n"))
                 }
                 ["curl", .., url] => {
                     if url.ends_with("/gateway/status") {
@@ -1384,6 +1505,7 @@ mod tests {
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
         assert_eq!(out["converged"], false);
         assert_eq!(out["runtime"]["kept"], "version");
+        assert_eq!(sh.pauses, 0, "a warm fleet is read once, with no wait");
         assert!(
             !sh.ran
                 .iter()
@@ -1521,6 +1643,105 @@ mod tests {
                 "the fake publishes its head, C2: {err}"
             );
         }
+    }
+
+    /// The normal fresh copy from a docs-only seed: its inner guests were stopped for the seed, so the phase starts
+    /// them, and Incus reports them Running a few reads before systemd runs the Gateway, NATS and the agents. The phase
+    /// waits for the units, not a fixed time, and the copy keeps the recorded runtime with no download, build, publish,
+    /// agent switch or converge.
+    #[test]
+    fn a_fresh_docs_seed_copy_waits_for_its_units_and_keeps_its_runtime() {
+        let mut sh = recorded();
+        // The seed's runtime was built for C3 and kept for C1 by a docs-only deploy.
+        sh.runtime_commit = C3.into();
+        sh.stopped = vec!["gateway".into(), "app-dev".into(), "app-prod".into()];
+        sh.boot_reads = 3;
+        let mut builds = Builds::default();
+        let origin = Origin {
+            on_main: Box::new(|_| false),
+            releases: Some(&mut builds),
+        };
+        let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
+        assert_eq!(out["started"], json!(["gateway", "app-dev", "app-prod"]));
+        assert_eq!(out["runtime"]["kept"], "record");
+        assert_eq!(out["changed"], json!([]));
+        assert_eq!(out["converged"], false);
+        assert_eq!(builds.reads, 0);
+        assert!(sh.built.is_empty() && sh.pushed.is_empty() && sh.pending.is_empty());
+        assert!(!sh.ran.iter().any(|r| r == RUNTIME_REFRESH
+            || r.contains(FLEET_TOOL)
+            || r.contains("A=/opt/orbit-agent")));
+        assert_eq!(
+            sh.pauses, 9,
+            "three 1 s reads for each of the three guests, no fixed wait"
+        );
+        assert_eq!(proved(&sh).commit, C1);
+    }
+
+    /// A Gateway whose units fail to start is not waited on: the guest is booted and the units failed, so the record is
+    /// not taken, the publish runs, and the phase fails on the identity with no record, within its bounds.
+    #[test]
+    fn a_gateway_whose_units_cannot_start_fails_without_waiting_or_a_record() {
+        let mut sh = recorded();
+        sh.runtime_commit = C3.into();
+        sh.stopped = vec!["gateway".into()];
+        sh.units_failed = true;
+        sh.head = C1.into();
+        let before = sh.provenance.clone();
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert!(
+            err.message()
+                .contains("does not hold and run the published binaries"),
+            "{err}"
+        );
+        assert_eq!(sh.pauses, 0, "failed units end the wait at once");
+        assert_eq!(sh.provenance, before, "no record");
+        assert!(
+            !sh.pending.is_empty(),
+            "a retry publishes the same binaries again"
+        );
+    }
+
+    /// A publish that completed, then a later check failed (a node stayed drifted): the retry finds the guest holding
+    /// and running exactly the pending binaries, keeps them under the sources the publish used (not `version`), joins
+    /// again, converges and records them, with no second build or publish.
+    #[test]
+    fn a_retry_after_a_completed_publish_keeps_its_pending_sources() {
+        let mut sh = stale();
+        sh.health.insert("app-dev".into(), vec!["drifted"]);
+        let err = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap_err();
+        assert!(err.message().contains("drifted"), "{err}");
+        assert!(sh.provenance.is_empty() && !sh.pending.is_empty());
+
+        sh.health.insert("app-dev".into(), vec!["healthy"]);
+        let joins = sh.ran.iter().filter(|r| r.ends_with(" join")).count();
+        let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert_eq!(out["runtime"]["kept"], "pending");
+        assert_eq!(
+            out["runtime"]["gateway"],
+            json!({"from": "build", "commit": C2})
+        );
+        assert_eq!(
+            out["runtime"]["agent"],
+            json!({"from": "build", "commit": C2})
+        );
+        assert_eq!(sh.built.len(), 1, "no second build");
+        assert_eq!(
+            sh.ran.iter().filter(|r| *r == RUNTIME_REFRESH).count(),
+            1,
+            "no second publish"
+        );
+        assert_eq!(
+            sh.ran.iter().filter(|r| r.ends_with(" join")).count(),
+            joins + 1
+        );
+        assert_eq!(
+            out["converged"], true,
+            "the earlier attempt recorded no converge"
+        );
+        let record = proved(&sh);
+        assert_eq!(record.gateway, runtime::Built::Build { commit: C2.into() });
+        assert!(sh.pending.is_empty());
     }
 
     /// A feature branch's commit: main's planner (from the recorded main commit, never the branch's own) finds nothing
