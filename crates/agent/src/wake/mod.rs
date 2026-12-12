@@ -118,7 +118,12 @@ impl Backend for Node {
         .boxed()
     }
 
-    fn wake(&self, instance_id: u64) -> BoxFuture<'static, Result<String, String>> {
+    fn wake(
+        &self,
+        target: Target,
+        visit: Option<server::Visit>,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        let instance_id = target.instance_id;
         if let Some(address) = self.ready.get(instance_id) {
             return futures::future::ready(Ok(address)).boxed();
         }
@@ -132,6 +137,7 @@ impl Backend for Node {
         };
         let ctx = Arc::clone(&self.ctx);
         let ready = Arc::clone(&self.ready);
+        let started = std::time::Instant::now();
         async move {
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
             let mut tx = Some(tx);
@@ -141,8 +147,10 @@ impl Backend for Node {
             tokio::spawn(async move {
                 let notify_ctx = Arc::clone(&local);
                 let finished = tokio::task::spawn_blocking(move || {
+                    let mut ready_after = None;
                     let outcome =
                         crate::executor::instance::wake_on_visit(&local, instance_id, |address| {
+                            ready_after = Some(started.elapsed());
                             let guard = ready.insert(instance_id, address.clone());
                             if let Some(sender) = tx.take() {
                                 let _ = sender.send(Ok(address));
@@ -164,18 +172,42 @@ impl Backend for Node {
                             "instance.wake_failed: wake finished without an upstream".into(),
                         ));
                     }
-                    outcome
+                    (outcome, ready_after)
                 })
                 .await;
                 drop(hold);
-                if let Ok(Ok(Some(at))) = finished {
+                if let Ok((Ok(Some(at)), ready_after)) = finished {
                     notify(&notify_ctx, instance_id, PowerState::Awake, at);
+                    if let Some((trigger, waited)) =
+                        visit_wake(target.flavor, visit.as_ref(), ready_after)
+                    {
+                        crate::site_metrics::record_wake(
+                            instance_id,
+                            &trigger.path,
+                            trigger.refresh,
+                            waited,
+                        );
+                    }
                 }
             });
             rx.await
                 .unwrap_or_else(|_| Err("instance.wake_failed: wake task stopped".into()))
         }
         .boxed()
+    }
+}
+
+/// The site metric of a wake that woke its sleeping Instance: the starting visit's path and how long until its held
+/// visits were released. Only a production visit counts; a development visit's wake and a Schedule's calendar wake
+/// (no visit) do not. The path is handed on and never logged.
+fn visit_wake(
+    flavor: Flavor,
+    visit: Option<&server::Visit>,
+    ready_after: Option<Duration>,
+) -> Option<(&server::Visit, Duration)> {
+    match (flavor, visit, ready_after) {
+        (Flavor::Prod, Some(path), Some(waited)) => Some((path, waited)),
+        _ => None,
     }
 }
 
@@ -346,6 +378,22 @@ pub async fn run(ctx: Arc<Context>, settings: idle::Settings) -> anyhow::Result<
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    #[test]
+    fn only_a_production_visit_wake_counts_as_a_site_wake() {
+        let waited = Duration::from_millis(850);
+        let visit = server::Visit {
+            path: "/pricing".into(),
+            refresh: true,
+        };
+        assert_eq!(
+            visit_wake(Flavor::Prod, Some(&visit), Some(waited)),
+            Some((&visit, waited))
+        );
+        assert_eq!(visit_wake(Flavor::Dev, Some(&visit), Some(waited)), None);
+        assert_eq!(visit_wake(Flavor::Prod, None, Some(waited)), None);
+        assert_eq!(visit_wake(Flavor::Prod, Some(&visit), None), None);
+    }
 
     #[test]
     fn ready_upstreams_serves_address_until_guard_drops() {

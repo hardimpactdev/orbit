@@ -265,6 +265,10 @@ mod tests {
                 .contains("beresp.status == 301 || beresp.status == 308 || beresp.status == 404")
         );
         assert!(default_vcl.contains(":path:"));
+        assert!(
+            default_vcl
+                .contains("unset bereq.http.X-Orbit-Cache-Refresh;\n    if (bereq.is_bgfetch)")
+        );
 
         // Custom list escapes dots and translates trailing `*` wildcards.
         s.varnish_ignore_cookies = vec!["cookie.consent".into(), "_pk_*".into()];

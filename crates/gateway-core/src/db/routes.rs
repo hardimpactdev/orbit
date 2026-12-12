@@ -232,6 +232,37 @@ pub async fn edge_cached_for_upstreams(upstreams: &[String]) -> Result<Vec<Route
     Ok(matched)
 }
 
+/// Active standard public custom proxy Routes whose HTTPS upstream names one of `domains`: the Routes public
+/// ingress serves in front of those private hosts. Managed proxies (restricted or GitHub webhook) are not fronts.
+pub async fn public_proxies_to(domains: &[String]) -> Result<Vec<Route>> {
+    let upstreams: Vec<String> = domains
+        .iter()
+        .flat_map(|d| [format!("https://{d}"), format!("https://{d}:443")])
+        .collect();
+    if upstreams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sql(select_routes!(
+        "WHERE routes.status = 'active' AND routes.publication = 'public' AND routes.instance_id IS NULL
+         AND routes.upstream IS NOT NULL AND routes.restricted_proxy IS NULL AND routes.github_webhook = 0
+         ORDER BY routes.id"
+    ))?
+    .select()
+    .await?;
+    let mut matched = Vec::new();
+    for r in &rows {
+        let route = row(r)?;
+        if route
+            .upstream
+            .as_ref()
+            .is_some_and(|u| upstreams.contains(u))
+        {
+            matched.push(route);
+        }
+    }
+    Ok(matched)
+}
+
 pub async fn get(id: i64) -> Result<Option<Route>> {
     sql(select_routes!("WHERE id = ?1"))?
         .bind(id)

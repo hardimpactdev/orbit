@@ -130,6 +130,11 @@ sub vcl_hash {
 }
 
 sub vcl_backend_fetch {
+    # Never carry a caller-supplied wake attribution to the origin.
+    unset bereq.http.X-Orbit-Cache-Refresh;
+    if (bereq.is_bgfetch) {
+        set bereq.http.X-Orbit-Cache-Refresh = "1";
+    }
     if (bereq.http.Host) {
         set bereq.http.X-Orbit-Cache-Host = regsub(std.tolower(bereq.http.Host), ":[0-9]+$", "");
     }

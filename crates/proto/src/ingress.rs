@@ -45,6 +45,9 @@ impl RestrictedProxy {
     }
 }
 
+/// Varnish overwrites this advisory marker before every origin fetch.
+pub const EDGE_REFRESH_HEADER: &str = "X-Orbit-Cache-Refresh";
+
 pub const FORWARDED_PEER_HEADER: &str = "X-Orbit-Forwarded-Peer";
 
 /// Path on a public edge-cached Route where the owning app purges its Varnish entries over HTTPS.

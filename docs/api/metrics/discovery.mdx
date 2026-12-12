@@ -11,6 +11,8 @@ Host mode publishes the native exporter on port `9100` by default and cAdvisor o
 
 External exporters appear while their WireGuard address matches, even when the agent is offline. Online nodes in Docker mode publish registered exporter Processes. Discovery omits all targets for disabled exporter selections. Prometheus reads task delivery metrics from the Gateway at `/api/v1/metrics/task-insights`.
 
+On Linux, the same host exporter also serves [website metrics](/concepts/metrics#website-efficiency) for edge-cached Routes and live production releases. This adds no scrape target and sends no request to a sleeping Instance.
+
 <div className="flow-at" data-chart="metrics/discovery"></div>
 
 ```bash

@@ -21,6 +21,7 @@ sequenceDiagram
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/wake` and optional `Idempotency-Key` header
   %%> - a visit to a sleeping Route never comes here: Caddy sends it to the agent's `wake.sock`, which runs the same wake on the node, proxies the visit, and tells the Gateway (`orbit.agent.{node}.power`)
+  %%> - visits that arrive during a wake share it; when a production visit starts a wake that wakes the Instance, the agent counts it once in its node-local site metrics, with a bounded key for the path, the Varnish background refresh marker and the time until held visits are released. Development visits, joining visits, Schedule calendar wakes and this `instance:wake` do not count. The path is never logged or sent to the Gateway
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)

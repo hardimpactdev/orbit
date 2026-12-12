@@ -296,6 +296,22 @@ fn the_merge_keeps_a_sleeping_swap_and_a_live_release() {
     let mut sleeping_live = st.clone();
     let dial = Dial::unix("/run/orbit/wake.sock");
     sleeping_live.sleeping.insert(12, dial.clone());
+    let strips_marker = |state: &State| {
+        let site = &state.sites[&2];
+        let dial = upstream(state, site).unwrap();
+        let Handler::ReverseProxy(handler) = proxy(site, &dial, state, None, None) else {
+            panic!("expected release proxy");
+        };
+        handler
+            .headers
+            .unwrap()
+            .request
+            .delete
+            .iter()
+            .any(|name| name == orbit_proto::ingress::EDGE_REFRESH_HEADER)
+    };
+    assert!(strips_marker(&st));
+    assert!(!strips_marker(&sleeping_live));
     assert_eq!(
         upstream(&sleeping_live, &sleeping_live.sites[&2]),
         Some(dial)

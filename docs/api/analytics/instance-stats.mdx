@@ -5,13 +5,15 @@ openapi: "/openapi.json GET /api/v1/instances/{instance}/analytics/stats"
 description: "Read live Plausible visitor and pageview stats for an Instance."
 ---
 
-Query the Plausible Community Edition Stats API for live visitors, visitor and pageview totals, and top pages. Add the Instance domain in the Plausible UI and store a [Stats API key](/api/analytics/credentials-set) with access to that site.
+Query the Plausible Community Edition Stats API for live visitors, visitor and pageview totals, and top pages. Add the tracked domain in the Plausible UI and store a [Stats API key](/api/analytics/credentials-set) with access to that site.
 
 ```bash
 curl -s "$GATEWAY/api/v1/instances/12/analytics/stats?period=7d"
 ```
 
 The report returns `available: false` when the Instance has no active tracking or the Plausible service Route is unavailable. It returns `readable: false` with an error code when the Stats API read fails or the key is missing.
+
+Each top page includes a `page_key`. Match it to [website metrics](/concepts/metrics#website-efficiency) for the same `site_domain` and Instance. Orbit takes the first 24 lowercase hexadecimal characters of the SHA-256 digest of the UTF-8 path before display truncation. It omits the query and fragment and preserves case, encoding and trailing slashes. Different path representations can produce different keys.
 
 ## Behavior
 

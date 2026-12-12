@@ -18330,7 +18330,7 @@
         "tags": [
           "Extensions"
         ],
-        "description": "Starts an `instance_analytics.enable` Operation that publishes `analytics.<instance domain>` with the same publication as the active Instance Route. The tracking host serves only `/js/*` and `/api/event`. Create the site for the Instance domain in the Plausible UI. The stored Stats API key is used for stats reads.",
+        "description": "Starts an `instance_analytics.enable` Operation that publishes `analytics.<tracked domain>`. Without `domain`, Orbit tracks the one active public custom proxy Route on ingress whose HTTPS upstream is the Instance's domain or another of its active Routes, and publishes the tracking host as a public Route on that ingress node. With no such Route, Orbit tracks the Instance's own Route with the same publication. With several, the request is refused until `domain` names one. An existing binding keeps its domain. The tracking host serves only `/js/*` and `/api/event`. Create the site for the tracked domain in the Plausible UI. The stored Stats API key is used for stats reads.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -18339,9 +18339,31 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "description": "The domain to track: the Instance's own Route domain, or an active public custom proxy Route in front of it. Required when several public Routes serve the Instance."
+                  }
+                },
+                "example": {
+                  "domain": "nckrtl.com"
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
-            "description": "The Operation was started. After it succeeds, operation:show returns `result.dns` with the CNAME from the tracking host to the Instance domain and `result.snippet` with the script tag.",
+            "description": "The Operation was started. After it succeeds, operation:show returns `result.dns` with the CNAME from the tracking host to the tracked domain and `result.snippet` with the script tag.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18357,7 +18379,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is disabled (`extension.disabled`), the Instance or stack is unavailable for tracking, the host is already used, or there is a conflicting Operation or Idempotency-Key.",
+            "description": "The extension is disabled (`extension.disabled`), the Instance or stack is unavailable for tracking, `domain` is not a tracking source of the Instance (`analytics.source_unavailable`), several public Routes serve the Instance and no `domain` was named (`analytics.source_ambiguous`), the binding tracks another domain (`analytics.domain_changed`), the host is already used, or there is a conflicting Operation or Idempotency-Key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18365,6 +18387,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       },
@@ -18469,7 +18494,7 @@
                         },
                         "site_domain": {
                           "type": "string",
-                          "description": "The Instance's domain registered in Plausible."
+                          "description": "The tracked domain registered in Plausible."
                         },
                         "live_visitors": {
                           "type": "integer",
@@ -18489,6 +18514,7 @@
                             "type": "object",
                             "required": [
                               "path",
+                              "page_key",
                               "visitors",
                               "pageviews"
                             ],
@@ -18496,6 +18522,11 @@
                               "path": {
                                 "type": "string",
                                 "maxLength": 500
+                              },
+                              "page_key": {
+                                "type": "string",
+                                "pattern": "^[0-9a-f]{24}$",
+                                "description": "Path digest for matching this site's page in Orbit Metrics. Excludes the query and fragment."
                               },
                               "visitors": {
                                 "type": "integer",

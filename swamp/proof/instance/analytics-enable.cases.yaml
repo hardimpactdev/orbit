@@ -1,0 +1,105 @@
+# Swamp proof cases for `instance:analytics:enable` (served by the `analytics` extension): choosing the tracked
+# source Route. A public custom proxy Route in front of a private production Instance is tracked by default; the
+# Instance's own Route stays selectable by name; several public fronts are refused until one is named.
+# The Plausible stack is not deployed here, so an accepted source stops at 409 analytics.assignment_missing.
+command: instance:analytics:enable
+chart: instance/analytics-enable
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: source-resolution-public-front-direct-and-ambiguous
+    batch: service-fleet
+    exclusive: true
+    timeout: 900
+    covers: [main, validation, source-public, source-direct, source-unavailable, source-ambiguous]
+    summary: >-
+      For a production Instance behind a public custom proxy Route, enable accepts the public front by default and
+      the Instance Route or the public front by name, refuses an unknown domain with 409 analytics.source_unavailable,
+      refuses unknown fields with 422 validation.failed, and refuses with 409 analytics.source_ambiguous once a
+      second public Route fronts the Instance.
+    setup:
+      - api:
+          method: POST
+          path: extensions/analytics/enable
+          expect: {status: 200, request: none, json: [{path: data.enabled, equals: true}]}
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: proof-analytics-front.example.com
+            publication: public
+            node: app-prod
+            upstream: "https://${cand.domain}"
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              body: {domain: proof-analytics-front.example.com, extra: 1}
+              expect: {status: 422, code: validation.failed, request: none}
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              body: {domain: proof-analytics-unknown.example.com}
+              expect: {status: 409, code: analytics.source_unavailable, request: none}
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              expect: {status: 409, code: analytics.assignment_missing, request: none}
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              body: {domain: "${cand.domain}"}
+              expect: {status: 409, code: analytics.assignment_missing, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: routes
+              body:
+                domain: www.proof-analytics-front.example.com
+                publication: public
+                node: app-prod
+                upstream: "https://${cand.domain}:443"
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              expect: {status: 409, code: analytics.source_ambiguous, request: none}
+          - api:
+              method: POST
+              path: "instances/${prod_id}/analytics"
+              body: {domain: proof-analytics-front.example.com}
+              expect: {status: 409, code: analytics.assignment_missing, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${prod_id}/analytics"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.enabled, equals: false}
+                  - {path: data.hosts, equals: []}
