@@ -499,18 +499,38 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             ),
         )
     })?;
+    let in_flight = |reason: &str, message: &str, more: Value| {
+        let mut details =
+            json!({"reason": reason, "instance_id": d.id, "seed_commit": d.seed_commit});
+        if let (Value::Object(details), Value::Object(more)) = (&mut details, more) {
+            details.extend(more);
+        }
+        ApiError::conflict("instance.default_seed_in_flight", message).with_details(details)
+    };
     if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
+        return Err(in_flight(
+            "seeding",
             "the default Instance has no seed yet; wait for its create to finish",
+            Value::Null,
         ));
     }
     // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
     if crate::operations::instances::busy(d.id, &[ops::DEPLOY]).await {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
+        return Err(in_flight(
+            "refreshing",
             "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+            Value::Null,
         ));
+    }
+    if let Some((reason, more)) =
+        crate::operations::auto_deploy::seed_wait(&d, &db::deployments::for_instance(d.id).await?)
+    {
+        let message = if reason == "refresh_failed" {
+            "The default's newest seed refresh failed; copies wait until a deploy of the default succeeds. The previous seed is kept."
+        } else {
+            "The default's automatic deployment is bringing its seed up to the branch; create the clone once it has caught up."
+        };
+        return Err(in_flight(reason, message, more));
     }
     if d.node != node {
         return Err(ApiError::conflict(
@@ -519,6 +539,13 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
         ));
     }
     Ok(Some(d))
+}
+
+/// A copy's `instance.create` holds its default's seed while it runs, so no deploy swaps the seed under it.
+fn hold_seed(input: &mut Value, default: Option<&Instance>) {
+    if let Some(d) = default {
+        input["seed_instance_id"] = json!(d.id);
+    }
 }
 
 async fn check_development_processes(project_id: i64) -> ApiResult<()> {
@@ -760,7 +787,8 @@ async fn create_instance(
                     {
                         return Ok(CreateOutcome::Replay(existing.id, op));
                     }
-                    ready_default(&p, &node.name, &name).await?;
+                    let default = ready_default(&p, &node.name, &name).await?;
+                    hold_seed(&mut input, default.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -802,7 +830,8 @@ async fn create_instance(
                             format!("instance {} is busy", existing.id),
                         ));
                     }
-                    ready_default(&p, &node.name, &name).await?;
+                    let default = ready_default(&p, &node.name, &name).await?;
+                    hold_seed(&mut input, default.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -897,6 +926,7 @@ async fn create_instance(
         if let Some(files) = &files {
             input["agent_home_files"] = json!(files);
         }
+        hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
         Ok(CreateOutcome::Start(instance.id, op))
     })
@@ -1093,6 +1123,12 @@ async fn deploy(
             return Err(ApiError::conflict(
                 "operation.target_busy",
                 format!("instance {} is {} or busy", i.id, i.status),
+            ));
+        }
+        if ops::seed_held(&state, i.id) {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("copies of instance {} are being created from its seed", i.id),
             ));
         }
         let p = project_of(&i).await?;

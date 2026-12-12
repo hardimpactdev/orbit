@@ -153,6 +153,74 @@ cases:
             json:
               - {path: data, len: 2}
 
+  - id: copy-holds-the-seed-against-a-default-deploy
+    batch: service-fleet
+    exclusive: true
+    covers: [main, conflict, seed-hold]
+    timeout: 1200
+    summary: >-
+      While a copy is being created from the default's seed, a deploy of the default refuses 409
+      operation.target_busy and starts no Operation; once the copy ends, the same deploy is admitted, and while it
+      runs a further copy refuses 409 instance.default_seed_in_flight with details.reason refreshing.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 600
+          save: {data.input.instance_id: default_id}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-hold}
+          save: {data.id: copy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.seed_instance_id, equals: "${default_id}"}
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          expect: {status: 409, code: operation.target_busy, request: none}
+      - api:
+          method: GET
+          path: "operations/${copy_operation}"
+          operation_seconds: 300
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          save: {data.id: deploy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.deploy}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-wait}
+          expect:
+            status: 409
+            code: instance.default_seed_in_flight
+            request: none
+            json:
+              - {path: error.details.reason, equals: refreshing}
+    expect:
+      - api:
+          method: GET
+          path: "operations/${deploy_operation}"
+          operation_seconds: 600
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+
   - id: attach-on-create-invalid-databases-refused
     batch: service-fleet
     timeout: 900

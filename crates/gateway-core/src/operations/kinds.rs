@@ -180,6 +180,24 @@ pub mod instances {
         Key::new(ResourceKind::Instance, id.to_string())
     }
 
+    /// The key of default `id`'s seed, which a running `instance.create` of a copy holds.
+    pub fn seed_key(id: i64) -> Key {
+        Key::new(ResourceKind::Seed, id.to_string())
+    }
+
+    /// The default whose seed a running Operation of `kind` clones: a copy's `instance.create` records it as
+    /// `seed_instance_id`.
+    pub fn seed_instance(kind: &str, input: &Value) -> Option<i64> {
+        (kind == CREATE)
+            .then(|| input["seed_instance_id"].as_i64())
+            .flatten()
+    }
+
+    /// Whether a running copy create holds default `id`'s seed, so a deploy of the default must wait.
+    pub fn seed_held(state: &AppState, id: i64) -> bool {
+        state.locks.held_by(&seed_key(id), &[CREATE])
+    }
+
     /// The Instances an Operation of `kind` holds while it runs, from its input: the Instance it works on, a production
     /// Instance's candidate (an `instance.clone` holds it until it ends), and the Instance a Route moves away from
     /// (`route.target_set` rewrites its domain, `APP_URL` and units). None for a kind that holds no Instance.

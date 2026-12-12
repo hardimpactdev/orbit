@@ -858,6 +858,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .into_iter()
             .filter_map(|instance| instance.1.parse().ok())
             .collect();
+    // A copy's end frees its default's seed: a deploy that waited for it can start.
+    instances.extend(crate::operations::kinds::instances::seed_instance(
+        &op.kind, &op.input,
+    ));
     let nodes = node_operation_targets(op);
     if !nodes.is_empty() {
         let defaults = instances::auto_deploying()

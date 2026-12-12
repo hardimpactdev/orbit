@@ -5,7 +5,7 @@ sequenceDiagram
   %% deviation: HTTP/MCP replaces CLI
   %% deviation: single whole-action instance.deploy order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
-  %% not built yet: automatic every-minute deploy policy for development default Instances (automatic deploys are built for production Instances only)
+  %% deviation: a default with automatic deployment on refreshes its seed through the same policy as production (instance:auto-deploy:enable); its copies wait while it refreshes, after a failed refresh, and while it catches up
   %% not built yet: sleep/wake power helper, PHP version-link phase, and nested-fleet sync during default deploy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -26,10 +26,11 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
   %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`, after waiting up to 30 s for Process changes), and its Project holds a repository (`409 project.repository_required`)
+  %%> - for a default: no copy is being created from its seed (`409 operation.target_busy`); each running copy `instance.create` holds the seed, and an automatic deploy records `busy` and starts when the last copy ends
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
     %%> What it does:
-    %%> - records `instance.deploy` as `running`; while it runs, creating a copy of the default refuses `409 instance.default_seed_in_flight`
+    %%> - records `instance.deploy` as `running`; while it runs, creating a copy of the default refuses `409 instance.default_seed_in_flight` (`details.reason: refreshing`)
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
@@ -76,6 +77,7 @@ sequenceDiagram
       G->>D: Mark Operation failed<br/>previous seed and records stay
       %%> Result:
       %%> - keeps the previous seed so copies continue starting from the last deployed commit; deletes only `creating` reservations from this plan and keeps all other Process records unchanged; marks `instance.deploy` `failed`
+      %%> - with the default's automatic deployment on, new copies refuse `409 instance.default_seed_in_flight` (`details.reason: refresh_failed`, naming the deployment, commit and error code) until a deploy of the default succeeds or automatic deployment is enabled again or turned off; copies already running are unaffected
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
