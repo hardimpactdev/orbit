@@ -153,6 +153,43 @@ cases:
             json:
               - {path: data, len: 2}
 
+  - id: fresh-copy-runs-the-pinned-claude-code
+    batch: service-fleet
+    exclusive: true
+    covers:
+      - "The app-dev runtime folder gives every container the pinned Claude Code at /opt/orbit-runtime/current/bin/claude, a root-owned read-only release under claude/<version>"
+      - "A fresh feature copy's Conn Server environment finds claude on PATH and runs it, with nothing installed in the container"
+    timeout: 900
+    summary: >-
+      Create a default and a feature copy from its seed, then run claude as the copy's Conn Server would: it resolves to
+      the runtime folder and reports the version Core YAML pins.
+    setup:
+      - project_fixture: {as: proj, slug: proof-claude}
+      - instance_fixture: {as: base, project: "${proj.slug}", node: app-dev, name: default}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: claude-copy}
+    act:
+      - node_sh:
+          on: app-dev
+          timeout: 120
+          cmd: |
+            incus exec --project orbit-instances "${inst.container}" -- sh -c '
+              pid=$(systemctl show --property=MainPID --value conn-server.service)
+              cd /home/agent
+              xargs -0 -a "/proc/$pid/environ" sh -c "exec env -i \"\$@\" setpriv --reuid=agent --regid=agent --init-groups sh -c \"command -v claude; claude --version; test ! -e /usr/local/bin/claude && echo no-local-claude\"" sh
+            '
+          contains:
+            - /opt/orbit-runtime/current/bin/claude
+            - 2.1.337 (Claude Code)
+            - no-local-claude
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.337/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
+          contains:
+            - root 755 /opt/orbit-runtime/claude/2.1.337/claude
+            - "2.1.337"
+            - ../claude/current/claude
+
   - id: attach-on-create-invalid-databases-refused
     batch: service-fleet
     timeout: 900
