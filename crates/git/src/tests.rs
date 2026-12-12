@@ -16,8 +16,19 @@ struct Scratch {
     system: NodeSystem,
 }
 
+/// A scratch folder whose path holds no symbolic link, short enough for a 1 KiB path bound. macOS keeps its temporary
+/// folders under `/var`, a link to `/private/var`, and Orbit's directory opens refuse a link on any component.
+pub(crate) fn canonical_tempdir() -> tempfile::TempDir {
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    let base = std::fs::canonicalize(base).expect("the temporary folder");
+    tempfile::tempdir_in(base).expect("scratch")
+}
+
 fn scratch() -> Scratch {
-    let dir = tempfile::tempdir().expect("scratch");
+    let dir = canonical_tempdir();
     let system = NodeSystem::new();
     Scratch { dir, system }
 }
@@ -1086,6 +1097,10 @@ fn a_fetch_that_makes_a_child_of_a_repository_never_reads_that_repository_config
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn a_read_returns_every_branch_by_its_full_name_and_refuses_only_an_active_split_index() {
     let s = scratch();
     let (tree, first, second) = work(&s);
@@ -3845,6 +3860,10 @@ fn sync_facts(read: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn counts_only_reads_what_the_listing_refuses_as_main_sync_counts_it() {
     type Setup = fn(&Path, &str);
     let cases: [(&str, Setup); 5] = [
@@ -4422,6 +4441,10 @@ fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn every_branch_the_read_lists_round_trips_through_the_heads_bound_selector() {
     let s = scratch();
     let (tree, first, _) = work(&s);
@@ -4476,6 +4499,10 @@ fn every_branch_the_read_lists_round_trips_through_the_heads_bound_selector() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
     for target in ["refs/heads/main", "refs/heads/missing"] {
         let s = scratch();
@@ -4523,6 +4550,10 @@ fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "APFS refuses file and ref names that are not UTF-8"
+)]
 fn without_the_options_branches_are_read_before_stashes_as_before() {
     let s = scratch();
     let (tree, first, _) = work(&s);
@@ -4857,16 +4888,14 @@ fn host_checkout_pins_the_account_and_refuses_a_held_worktree_lock() {
         uid, 0,
         "run the checkout identity tests as a non-root account"
     );
-    let passwd = Command::new(GETENT)
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .unwrap();
-    assert!(passwd.status.success());
-    let passwd = String::from_utf8(passwd.stdout).unwrap();
-    let fields = passwd.trim_end_matches('\n').split(':').collect::<Vec<_>>();
+    let user = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(user.status.success());
+    let user = String::from_utf8(user.stdout).unwrap();
+    let entry = passwd_by_name(user.trim()).expect("the running account has a passwd entry");
+    assert_eq!(entry.uid, uid);
     let mut order = json!({
         "worktree": tree, "branch": "deployment", "start": first,
-        "account": {"name": fields[0], "uid": uid, "gid": fields[3].parse::<u32>().unwrap(), "home": fields[5]},
+        "account": {"name": entry.name, "uid": uid, "gid": entry.gid, "home": entry.home},
         "lock_worktree": true,
     });
     let hold = std::fs::File::open(&tree).unwrap();

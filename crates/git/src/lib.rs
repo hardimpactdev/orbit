@@ -60,6 +60,7 @@ const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 #[cfg(target_os = "linux")]
 const FIND: &str = "/usr/bin/find";
+#[cfg(target_os = "linux")]
 const GETENT: &str = "/usr/bin/getent";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
@@ -522,25 +523,16 @@ impl NodeSystem {
             return Err(invalid("checkout account"));
         }
         path(&account.home, "checkout account home")?;
-        let argv = [TIMEOUT, "5", GETENT, "passwd", "--", account.name.as_str()]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let held = self.capped(4096).limit_stderr(1024).exec(&argv, &[], &[])?;
-        let passwd = std::str::from_utf8(&held.stdout)
-            .ok()
-            .filter(|_| held.code == Some(0));
-        let fields = passwd.map(|line| line.trim_end_matches('\n').split(':').collect::<Vec<_>>());
-        let Some(fields) = fields.filter(|fields| fields.len() == 7) else {
+        let Some(held) = self.passwd(&account.name)? else {
             return Err(Failure::new(
                 "git.account_changed",
                 "the pinned host checkout account was not found",
             ));
         };
-        if fields[0] != account.name
-            || fields[2].parse::<u32>().ok() != Some(account.uid)
-            || fields[3].parse::<u32>().ok() != Some(account.gid)
-            || fields[5] != account.home
+        if held.name != account.name
+            || held.uid != account.uid
+            || held.gid != account.gid
+            || held.home != account.home
         {
             return Err(Failure::new(
                 "git.account_changed",
@@ -548,6 +540,43 @@ impl NodeSystem {
             ));
         }
         Ok(self.as_user(account.uid, account.gid))
+    }
+
+    /// The `passwd` entry of `name`, or `None` when the Node has no such account. On Linux, `getent` answers under a 5 s
+    /// bound.
+    #[cfg(target_os = "linux")]
+    fn passwd(&self, name: &str) -> Result<Option<Passwd>, Failure> {
+        let argv = [TIMEOUT, "5", GETENT, "passwd", "--", name]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let held = self.capped(4096).limit_stderr(1024).exec(&argv, &[], &[])?;
+        let line = std::str::from_utf8(&held.stdout)
+            .ok()
+            .filter(|_| held.code == Some(0));
+        let fields = line.map(|line| line.trim_end_matches('\n').split(':').collect::<Vec<_>>());
+        Ok(fields
+            .filter(|fields| fields.len() == 7)
+            .and_then(|fields| {
+                Some(Passwd {
+                    name: fields[0].to_owned(),
+                    uid: fields[2].parse().ok()?,
+                    gid: fields[3].parse().ok()?,
+                    home: fields[5].to_owned(),
+                })
+            }))
+    }
+
+    /// The `passwd` entry of `name`, or `None` when the Node has no such account. macOS has no `getent`; the C library
+    /// answers.
+    #[cfg(not(target_os = "linux"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "one signature on every platform; Linux asks `getent` through the system and can fail"
+    )]
+    fn passwd(&self, name: &str) -> Result<Option<Passwd>, Failure> {
+        Ok(passwd_by_name(name))
     }
 
     /// [`Self::targeted`], with the budget counted from `since`: the moment the order's work began.
@@ -1183,6 +1212,64 @@ fn guest_failure(error: &orbit_incus::Failure) -> Failure {
         "git.instance_unreachable"
     };
     Failure::new(code, error.to_string())
+}
+
+/// The fields of one `passwd` entry that a pinned checkout account must match.
+#[derive(Debug)]
+struct Passwd {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
+}
+
+/// Reads the `passwd` entry of `name` through the C library, as `getent passwd` does on Linux. `None` when the account
+/// does not exist or its entry cannot be read.
+#[cfg(any(test, not(target_os = "linux")))]
+fn passwd_by_name(name: &str) -> Option<Passwd> {
+    // The most the buffer may grow to: an entry past it is no ordinary account.
+    const LARGEST: usize = 1 << 20;
+    let name = CString::new(name).ok()?;
+    // SAFETY: `sysconf` takes a constant name and reads no memory.
+    let hint = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut size = usize::try_from(hint)
+        .ok()
+        .filter(|size| *size > 0)
+        .unwrap_or(1024);
+    loop {
+        // SAFETY: `passwd` is plain data, and all-zero bytes are a valid (empty) value of it.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buffer = vec![libc::c_char::default(); size];
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for this call: `name` is NUL-terminated, `buffer` holds `size` bytes, and
+        // `entry` and `found` are owned here. The strings the entry points to live in `buffer`.
+        let status = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                &raw mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        if status == libc::ERANGE && size < LARGEST {
+            size *= 2;
+            continue;
+        }
+        if status != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwnam_r` succeeded, so these two pointers are NUL-terminated strings inside `buffer`.
+        let held = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+        // SAFETY: as above.
+        let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+        return Some(Passwd {
+            name: held.to_str().ok()?.to_owned(),
+            uid: entry.pw_uid,
+            gid: entry.pw_gid,
+            home: home.to_str().ok()?.to_owned(),
+        });
+    }
 }
 
 /// Opens `path` as a directory, refusing a symbolic link on any component.
