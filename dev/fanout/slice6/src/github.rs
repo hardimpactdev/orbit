@@ -251,3 +251,28 @@ async fn check(fleet: &Fleet, calls: &AtomicUsize) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(authorization: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            authorization.parse().expect("valid header value"),
+        );
+        headers
+    }
+
+    #[test]
+    fn jwt_needs_a_three_part_bearer_token() {
+        assert!(jwt(&headers("Bearer a.b.c")), "three-part token passes");
+        assert!(!jwt(&headers("Bearer a.b")), "two-part token is refused");
+        assert!(
+            !jwt(&headers("Basic a.b.c")),
+            "non-bearer scheme is refused"
+        );
+        assert!(!jwt(&HeaderMap::new()), "missing header is refused");
+    }
+}

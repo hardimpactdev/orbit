@@ -286,3 +286,23 @@ async fn main() -> Result<()> {
     };
     result.with_context(|| format!("FAIL {case}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_and_number_read_typed_pointers() {
+        let value = json!({"a": {"name": "x", "count": 3}});
+        assert_eq!(field(&value, "/a/name").expect("string present"), "x");
+        assert_eq!(number(&value, "/a/count").expect("integer present"), 3);
+        assert!(
+            field(&value, "/a/count").is_err(),
+            "integer is not a string"
+        );
+        assert!(
+            number(&value, "/a/missing").is_err(),
+            "missing pointer fails"
+        );
+    }
+}
