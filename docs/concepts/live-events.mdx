@@ -42,7 +42,7 @@ Call [`realtime:show`](/api/realtime/show) (`GET /api/v1/realtime`) from an auth
 
 ## Connecting and authenticating
 
-Every NATS WebSocket client—including Orbit HUD and Conn—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
+Every NATS WebSocket client—including Conn and its Orbit Panel—mints a short-lived grant before connecting or reconnecting by calling [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`). Browser WebSockets are never admitted by WireGuard IP alone.
 
 ```js
 import { connect } from "nats.ws";
@@ -133,7 +133,6 @@ Orbit's own live record events stream directly over NATS from the Gateway. Manag
 
 ## Next steps
 
-- Watch live fleet updates in [Orbit HUD](/guides/orbit-hud).
 - Inspect the discovery and grant endpoints in [`realtime:show`](/api/realtime/show) and [`realtime:auth`](/api/realtime/auth).
 - Read how the Gateway drives state changes in [Operations](/concepts/operations).
 - See how NATS connects the Gateway, agents, and live-event clients in [Architecture](/architecture).
