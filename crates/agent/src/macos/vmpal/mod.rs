@@ -81,6 +81,11 @@ pub(crate) fn create(
     reserving(&SystemHost::new(run_as), &Ports::new(state_dir), params)
 }
 
+/// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
+pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
+    lifecycle::clone_instances(&SystemHost::new(run_as))
+}
+
 /// Runs a macOS `instance.destroy` order and drops the clone's port reservation with it.
 pub(crate) fn destroy(
     run_as: Option<u32>,

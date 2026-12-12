@@ -144,6 +144,17 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
         .ok()
 }
 
+/// The Instance a request's placeholder names, when its HMAC verifies and the node still holds that Instance.
+fn admitted<'a>(
+    seed: &str,
+    live: Option<&IdentityCheck>,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    authorization(headers)
+        .and_then(|token| authenticate(seed, token))
+        .filter(|container| live.is_none_or(|live| live(container)))
+}
+
 /// The `model` of a JSON inference request body.
 ///
 /// The relay forwards the body as it came, and an upstream may match JSON keys case-insensitively (Go's
@@ -223,7 +234,11 @@ pub struct Forwarder {
     task_guards: TaskGuardClient,
     relay: Client<HttpConnector, Full<Bytes>>,
     body_read_timeout: Duration,
+    live: Option<IdentityCheck>,
 }
+
+/// Tells whether the Instance identity behind an authenticated placeholder still exists on this node.
+type IdentityCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl std::fmt::Debug for Forwarder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -255,7 +270,19 @@ impl Forwarder {
             task_guards,
             relay,
             body_read_timeout: BODY_READ_TIMEOUT,
+            live: None,
         })
+    }
+
+    /// Refuses a placeholder whose Instance `live` no longer accepts, even though its HMAC is valid. A node that
+    /// registers its Instances uses this to revoke a placeholder when the Instance is destroyed.
+    #[must_use]
+    pub fn with_identity_check(
+        mut self,
+        live: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.live = Some(Arc::new(live));
+        self
     }
 
     /// Serves the bridge listener, restricting clients to the actual Instance subnet. A refused client never takes one
@@ -288,9 +315,7 @@ impl Forwarder {
 
     async fn forward(&self, request: Request<Incoming>) -> Response<Body> {
         let (parts, body) = request.into_parts();
-        let Some(container) =
-            authorization(&parts.headers).and_then(|token| authenticate(&self.seed, token))
-        else {
+        let Some(container) = admitted(&self.seed, self.live.as_ref(), &parts.headers) else {
             return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
         };
         let Some(route) = route(&parts.method, &parts.uri) else {
@@ -489,6 +514,25 @@ mod tests {
             "{fast_response}"
         );
         assert!(fast_response.ends_with("{}"), "{fast_response}");
+    }
+
+    #[test]
+    fn a_placeholder_is_admitted_only_while_its_instance_is_live() {
+        let token = crate::placeholder("seed", "instance-7");
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let live: super::IdentityCheck = std::sync::Arc::new(|id| id == "instance-7");
+        let gone: super::IdentityCheck = std::sync::Arc::new(|_| false);
+        assert_eq!(super::admitted("seed", None, &headers), Some("instance-7"));
+        assert_eq!(
+            super::admitted("seed", Some(&live), &headers),
+            Some("instance-7")
+        );
+        assert_eq!(super::admitted("seed", Some(&gone), &headers), None);
+        assert_eq!(super::admitted("other", Some(&live), &headers), None);
     }
 
     #[test]

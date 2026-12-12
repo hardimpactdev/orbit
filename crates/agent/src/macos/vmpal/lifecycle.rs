@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cli::VmpalCommand;
-use super::names::{clone_name, validate_template_name};
+use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
 
@@ -234,6 +234,17 @@ pub(crate) fn reconcile_orphans(
         }
     }
     first_error.map_or(Ok(removed), Err)
+}
+
+/// The Instance IDs of the Orbit clones VMPal holds.
+///
+/// # Errors
+/// The list could not be read.
+pub(crate) fn clone_instances(host: &dyn Host) -> Result<Vec<u64>, String> {
+    Ok(list(host)?
+        .iter()
+        .filter_map(|vm| orbit_clone_instance(&vm.name))
+        .collect())
 }
 
 /// A run that exited 0.
@@ -617,6 +628,23 @@ mod tests {
         for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
             assert!(host.has_vm(kept), "{kept}");
         }
+    }
+
+    #[test]
+    fn clone_instances_lists_only_orbit_clones() {
+        let host = FakeHost::default();
+        host.answer(
+            "list",
+            ok(&list_of(&[
+                "mac-base",
+                "orbit-task-2",
+                "orbit-task-007",
+                "orbit-task-9",
+            ])),
+        );
+        assert_eq!(clone_instances(&host).unwrap(), [2, 9]);
+        host.answer("list", ok("garbage"));
+        assert!(clone_instances(&host).is_err());
     }
 
     #[test]

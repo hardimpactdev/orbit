@@ -38,6 +38,10 @@ mod proxy_cli;
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
+// The macOS model forwarder's registry and wiring are plain logic too.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/ai_forwarder.rs"]
+mod mac_ai_forwarder;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/vmpal/mod.rs"]
 mod vmpal;

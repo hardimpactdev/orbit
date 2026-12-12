@@ -1,6 +1,7 @@
 //! macOS `orbit-agent` runtime: LaunchDaemon lifecycle, WireGuard tunnel management,
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
+mod ai_forwarder;
 pub mod config;
 pub mod host;
 pub mod ipc;
@@ -519,6 +520,15 @@ async fn serve(
             }
         }
     }));
+
+    // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
+    nats::restore_ai_clones(&ctx).await;
+    let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
+        seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
+        node: node.clone(),
+        nats_url: nats_url.clone(),
+        subject_prefix: subject_prefix.clone(),
+    })));
 
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
