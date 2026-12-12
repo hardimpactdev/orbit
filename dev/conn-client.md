@@ -159,14 +159,14 @@ GET https://api.github.com/repos/acme/shop/pulls?state=open&per_page=100
    {"error":{"code":"instance.placement_conflict","message":"Instance placement is immutable."}}
    ```
 
-   Example 202 for the accepted retry. Its Operation UUID is `data.id`. Its Instance ID is `data.input.instance_id`.
+   Example 202 for the accepted retry. Its Operation UUID is `data.id`. Its Instance ID is `data.input.instance_id`. A copy's input also names its default as `data.input.seed_instance_id` (here `7`). The create holds that default's seed until it ends, so no deploy of the default replaces the seed while the copy is made.
 
    ```json
    {
      "data": {
        "id": "20151c37-5570-4bfe-b479-a138af090d41", "node": "app-dev",
        "kind": "instance.create",
-       "input": {"instance_id": 42, "project": "shop", "name": "checkout-2", "seed_archive": null},
+       "input": {"instance_id": 42, "project": "shop", "name": "checkout-2", "seed_archive": null, "seed_instance_id": 7},
        "status": "running", "result": null, "error": null,
        "created_at": "2026-12-08T12:00:00Z", "finished_at": null, "poll_after_seconds": 2
      }
@@ -180,7 +180,7 @@ GET https://api.github.com/repos/acme/shop/pulls?state=open&per_page=100
      "data": {
        "id": "20151c37-5570-4bfe-b479-a138af090d41", "node": "app-dev",
        "kind": "instance.create",
-       "input": {"instance_id": 42, "project": "shop", "name": "checkout-2", "seed_archive": null},
+       "input": {"instance_id": 42, "project": "shop", "name": "checkout-2", "seed_archive": null, "seed_instance_id": 7},
        "status": "succeeded", "error": null, "created_at": "2026-12-08T12:00:00Z",
        "finished_at": "2026-12-08T12:00:10Z", "poll_after_seconds": null,
        "progress": [{"phase": "checkout", "state": "done", "seconds": 1.5}],

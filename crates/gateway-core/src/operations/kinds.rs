@@ -193,6 +193,16 @@ pub mod instances {
             .flatten()
     }
 
+    /// The input field of a default's manual deploy that waits, `queued`, until no copy holds the seed.
+    pub const WAITS_FOR_SEED: &str = "waits_for_seed";
+
+    /// Whether `op` is a default's deploy still queued behind copies of its seed.
+    pub fn waits_for_seed(op: &crate::db::Operation) -> bool {
+        op.kind == DEPLOY
+            && op.status == crate::db::Status::Queued
+            && op.input[WAITS_FOR_SEED] == Value::Bool(true)
+    }
+
     /// Whether a running copy create holds default `id`'s seed, so a deploy of the default must wait.
     pub fn seed_held(state: &AppState, id: i64) -> bool {
         state.locks.held_by(&seed_key(id), &[CREATE])

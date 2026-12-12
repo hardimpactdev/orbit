@@ -312,20 +312,18 @@ pub fn decide(live: &str, facts: &Facts, h: &History, now: DateTime<Utc>) -> Dec
     }
 }
 
-/// Why new copies of a Project's default wait for its seed while its automatic deployment is on: the seed's
-/// newest refresh failed (the previous seed stays, and the failure is surfaced until a deploy succeeds or automatic
-/// deployment is enabled again or turned off), or the seed is behind a commit the policy is deploying or waiting to
-/// deploy. `None` lets copies start from the current seed. `rows` are the default's deployments in any order.
+/// Why new copies of a Project's default wait for its seed: its newest refresh failed (the previous seed stays, and the
+/// failure is surfaced until a deploy of the default succeeds, whether or not automatic deployment is on), or, while
+/// automatic deployment is on and not paused, the seed is behind a commit the policy is deploying or waiting to deploy.
+/// `None` lets copies start from the current seed. `rows` are the default's deployments in any order.
 pub fn seed_wait(default: &Instance, rows: &[Deployment]) -> Option<(&'static str, Value)> {
-    if !default.is_default() || !default.auto_deploy.enabled {
+    if !default.is_default() {
         return None;
     }
-    let resumed_after = default.auto_deploy.resumed_after;
     let newest = rows
         .iter()
         .filter(|d| {
-            d.id > resumed_after
-                && d.kind == kind::DEPLOY
+            d.kind == kind::DEPLOY
                 && d.status != ddb::status::RUNNING
                 && d.error_code.as_deref() != Some("deployment.paused")
         })
@@ -337,9 +335,15 @@ pub fn seed_wait(default: &Instance, rows: &[Deployment]) -> Option<(&'static st
                 "error_code": d.error_code}),
         ));
     }
+    if !default.auto_deploy.enabled {
+        return None;
+    }
     let mut ordered: Vec<Deployment> = rows.to_vec();
     ordered.sort_by_key(|d| d.id);
-    if history(&ordered, resumed_after).pause.is_some() {
+    if history(&ordered, default.auto_deploy.resumed_after)
+        .pause
+        .is_some()
+    {
         return None;
     }
     let last = default.auto_deploy.state.as_ref()?;
@@ -959,7 +963,7 @@ impl AutoDeployWake {
         std::mem::take(&mut *self.pending.lock().expect("auto-deploy wake"))
     }
 
-    #[cfg(feature = "test-fixtures")]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub async fn run_notified(&self, state: &AppState) -> bool {
         if futures::poll!(std::pin::pin!(self.notify.notified())).is_pending() {
             return false;
@@ -1103,10 +1107,52 @@ async fn wait_for_timer(fallback: Option<&mut Interval>, deadline: Option<DateTi
     }
 }
 
+/// Starts default `id`'s manual deploy queued behind copies once no copy holds its seed. The claim moves it from
+/// `queued` to `running` once, so a second wake never starts it twice.
+pub async fn start_seed_waiting_deploy(state: &AppState, id: i64) -> Result<(), String> {
+    if ops::seed_held(state, id) {
+        return Ok(());
+    }
+    let Some(mut op) = db::queued_deploy(id).await.map_err(db_err)? else {
+        return Ok(());
+    };
+    if !ops::waits_for_seed(&op) || !db::claim_operation(op.id).await.map_err(db_err)? {
+        return Ok(());
+    }
+    op.status = db::Status::Running;
+    let commit = op.input["commit"].as_str().map(str::to_owned);
+    let origin = op.input["origin"]
+        .as_str()
+        .unwrap_or(ddb::origin::MANUAL)
+        .to_owned();
+    super::run(state, op, move |s| ops::deploy(s, id, commit, origin));
+    Ok(())
+}
+
+async fn start_seed_waiting_deploys(state: &AppState, targets: &Pending) {
+    let ids = if targets.all {
+        match db::seed_waiting_deploys().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(%err, "auto-deploy: list deploys queued behind copies");
+                return;
+            }
+        }
+    } else {
+        targets.instances.keys().copied().collect()
+    };
+    for id in ids {
+        if let Err(err) = start_seed_waiting_deploy(state, id).await {
+            tracing::warn!(instance = id, %err, "auto-deploy: start a deploy queued behind copies");
+        }
+    }
+}
+
 async fn evaluate_targets(state: &AppState, targets: &Pending, webhook_configured: bool) {
     if !targets.all && targets.instances.is_empty() {
         return;
     }
+    start_seed_waiting_deploys(state, targets).await;
     match idb::auto_deploying().await {
         Ok(instances) => {
             for i in instances {
@@ -1589,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_wait_for_a_failed_or_lagging_seed_only_under_automatic_deployment() {
+    fn copies_wait_for_a_failed_seed_always_and_a_lagging_one_under_automatic_deployment() {
         let failure = failed(3, 2, Some("steps"), "deployment.step_failed");
         let ok = row(
             4,
@@ -1601,12 +1647,13 @@ mod tests {
         );
         let reason = |i: &Instance, rows: &[Deployment]| seed_wait(i, rows).map(|(r, _)| r);
 
+        // A failed refresh holds copies with automatic deployment off too.
         assert_eq!(
             reason(
                 &default_with(false, 0, None),
                 std::slice::from_ref(&failure)
             ),
-            None
+            Some("refresh_failed")
         );
         let (r, details) =
             seed_wait(&default_with(true, 0, None), std::slice::from_ref(&failure)).unwrap();
@@ -1617,10 +1664,10 @@ mod tests {
             reason(&default_with(true, 0, None), &[ok.clone(), failure.clone()]),
             None
         );
-        // Enabling again resumes after the failure.
+        // Enabling again (resuming after the failure) does not clear it.
         assert_eq!(
             reason(&default_with(true, 3, None), std::slice::from_ref(&failure)),
-            None
+            Some("refresh_failed")
         );
         // A superseded run neither fails nor clears the refresh.
         let mut superseded = failed(5, 3, None, "deployment.paused");
