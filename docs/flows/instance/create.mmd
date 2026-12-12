@@ -29,7 +29,9 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused, duplicate `databases` prefixes refused)
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`) and private IPv4 `host` (`422`), free Conn Server port (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it (a retry records its Route for `domain` again when it was destroyed; `409 route.domain_conflict` when another Route holds the domain), while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
-  %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
+  %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_elsewhere`)
+  %%> - for a copy: the default's seed is settled, else retryable `409 instance.default_seed_in_flight` with `details.reason` and an actionable message: `seeding` (the default's create has not taken its seed), `refreshing` (an `instance.deploy` of the default runs or is queued behind copies), `refresh_failed` (the newest finished deploy of the default failed, whether or not automatic deployment is on: the previous seed stays, `details` names the deployment, commit, failed step and error code; only a deploy of the default that succeeds clears it, never toggling automatic deployment), and, only while the default's automatic deployment is on and not paused, `catching_up` (the last tick `started` or is `deploying`, or is `busy` on a commit other than the seed's, so the seed is behind the newest eligible commit of the branch; a tick that is `backing_off` follows a failed deploy and answers `refresh_failed`)
+  %%> - a retry follows its record: a copy clones, and holds the seed of, the Instance it was recorded from (also after a promotion renamed it `default-{id}`), under the same seed rules; a staged default holds no seed; its stage and nesting must match (`409 instance.placement_conflict`)
   %%> - `stage: "default"` (a staged nested default): the Project has `nested_fleet` (`409 project.nested_fleet_required`), the name is not `default` and no `branch`, `domain`, `seed_archive` or `databases` is sent (`422 validation.failed`), no other staged default exists (`409 instance.default_candidate_exists`), and the node names `nested_fleet_source` (`409 instance.nested_fleet_source_missing`); it follows the Project's default branch and needs no default
   %%> - a nested Instance (a staged default, or a copy of a nested default): the node's settings name `nested_fleet` and its newest fresh state report shows them applied (its settings digest and an app-dev role that applied what they plan), else `409 instance.nested_fleet_unavailable`; a copy of a plain default is plain whatever the Project's `nested_fleet` says, and a retry with another stage or nesting is `409 instance.placement_conflict`
   %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`), and an unused Route domain (`409 route.domain_conflict`)
@@ -38,6 +40,7 @@ sequenceDiagram
     G->>D: Save Instance, optional Route, and Operation<br/>status: creating · instance.create
     %%> What it does:
     %%> - inserts the Instance (`creating`) with encrypted initial `.env` values, reserves any `pending` Route in the same transaction, and records `instance.create` as `running`
+    %%> - a copy's `instance.create` records `seed_instance_id` and holds its default's seed until it ends, so neither a manual nor an automatic deploy swaps the seed under it; any number of copies hold it at once
     D-->>G: Instance ID · Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
@@ -93,6 +96,7 @@ sequenceDiagram
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
       %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)
+      %%> - a copy's end (succeeded or failed) releases its hold on the default's seed and wakes the default's automatic deployment worker, which starts a manual deploy queued behind the copies once no copy holds the seed, and retries an automatic deploy whose last tick was `busy`
     else order, schedule, or Route fails
       G->>D: Mark Instance failed<br/>status: failed
       opt Instance has a reserved Route

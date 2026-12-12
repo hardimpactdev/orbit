@@ -50,6 +50,9 @@ pub enum ResourceKind {
     DatabaseImport,
     /// An Instance a running Operation holds (`409 operation.target_busy`, `process.operation_busy`).
     Instance,
+    /// A Project default's seed (named by the default's id), which each running `instance.create` of a copy holds so no
+    /// deploy swaps the seed under it. Copies share it; a default deploy waits for it (`409 operation.target_busy`).
+    Seed,
     /// A Schedule whose timer or service an Operation is changing.
     Schedule,
     /// A node service Process a running Operation changes or attaches.

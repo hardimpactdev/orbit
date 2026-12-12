@@ -493,7 +493,8 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
             format!("Instance [{}] is being removed.", existing.name),
         ));
     }
-    let branch_matches = match (&c.branch, existing.name == DEFAULT) {
+    // A default and a staged default follow the Project's default branch.
+    let branch_matches = match (&c.branch, existing.name == DEFAULT || c.stage_default) {
         (Some(b), _) => existing.branch.as_deref() == Some(b.as_str()),
         (None, true) => {
             p.default_branch.is_none() || existing.branch.as_deref() == p.default_branch.as_deref()
@@ -573,18 +574,63 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             ),
         )
     })?;
+    seed_ready(d, node).await.map(Some)
+}
+
+/// The Instance a retried create clones: the one its record names, whatever the Project's default is now (a promotion
+/// may have renamed it `default-<id>`), held to the same seed rules as [`ready_default`]. None for an Instance that
+/// clones nothing (a default, or a staged default).
+async fn retry_source(existing: &Instance, node: &str) -> ApiResult<Option<Instance>> {
+    let Some(src) = existing.source_instance_id else {
+        return Ok(None);
+    };
+    let d = idb::get(src).await?.ok_or_else(|| {
+        ApiError::conflict(
+            "instance.default_missing",
+            format!("the Instance {src} this copy clones is gone"),
+        )
+    })?;
+    seed_ready(d, node).await.map(Some)
+}
+
+/// `d`'s seed is there and settled, and `d` is on `node`, so a copy may clone it now (`instance.default_seed_in_flight`,
+/// `instance.default_elsewhere`).
+async fn seed_ready(d: Instance, node: &str) -> ApiResult<Instance> {
+    let in_flight = |reason: &str, message: &str, more: Value| {
+        let mut details =
+            json!({"reason": reason, "instance_id": d.id, "seed_commit": d.seed_commit});
+        if let (Value::Object(details), Value::Object(more)) = (&mut details, more) {
+            details.extend(more);
+        }
+        ApiError::conflict("instance.default_seed_in_flight", message).with_details(details)
+    };
     if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
+        return Err(in_flight(
+            "seeding",
             "the default Instance has no seed yet; wait for its create to finish",
+            Value::Null,
         ));
     }
     // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
     if crate::operations::instances::busy(d.id, &[ops::DEPLOY]).await {
-        return Err(ApiError::conflict(
-            "instance.default_seed_in_flight",
-            "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+        return Err(in_flight(
+            "refreshing",
+            "The Project's default is retaking its seed in a deployment, or one waits to start; create the clone when that deployment ends.",
+            Value::Null,
         ));
+    }
+    if let Some((reason, more)) =
+        crate::operations::auto_deploy::seed_wait(&d, &db::deployments::for_instance(d.id).await?)
+    {
+        let message = if reason == "refresh_failed" {
+            format!(
+                "The default's newest seed refresh (deployment {}) failed; the previous seed is kept. Fix the cause and deploy the default again (POST /api/v1/instances/{}/deploy); copies start once a deploy succeeds.",
+                more["deployment_id"], d.id
+            )
+        } else {
+            "The default's automatic deployment is bringing its seed up to the branch; create the clone once it has caught up.".to_owned()
+        };
+        return Err(in_flight(reason, &message, more));
     }
     if d.node != node {
         return Err(ApiError::conflict(
@@ -592,7 +638,14 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             format!("copies of the default run on its node {}", d.node),
         ));
     }
-    Ok(Some(d))
+    Ok(d)
+}
+
+/// A copy's `instance.create` holds its default's seed while it runs, so no deploy swaps the seed under it.
+fn hold_seed(input: &mut Value, default: Option<&Instance>) {
+    if let Some(d) = default {
+        input["seed_instance_id"] = json!(d.id);
+    }
 }
 
 async fn check_development_processes(project_id: i64) -> ApiResult<()> {
@@ -799,22 +852,31 @@ async fn create_instance(
             ));
         }
         // Nested-ness belongs to the Instance: a staged default, or a copy of a nested default. Plain Instances stay plain.
-        let nested = if c.stage_default {
-            if name == DEFAULT {
-                return Err(ApiError::validation(
-                    "name",
-                    "a staged default keeps its own name until it is promoted",
+        if c.stage_default && name == DEFAULT {
+            return Err(ApiError::validation(
+                "name",
+                "a staged default keeps its own name until it is promoted",
+            ));
+        }
+        let existing = idb::by_name(p.id, &name).await?;
+        // A retry follows its record: its stage and nesting were fixed when it was made, whatever the default is now.
+        let nested = if let Some(e) = &existing {
+            let mark = db::nested_fleets::instance(e.id).await?;
+            if c.stage_default != (mark == Some(true)) {
+                return Err(ApiError::conflict(
+                    "instance.placement_conflict",
+                    "the Instance was made with another stage or nesting",
                 ));
             }
+            mark.is_some()
+        } else if c.stage_default {
             if db::nested_fleets::get(p.id).await?.is_none() {
                 return Err(ApiError::conflict(
                     "project.nested_fleet_required",
                     format!("project {} has no nested_fleet to stage a default with", p.slug),
                 ));
             }
-            if let Some(other) = db::nested_fleets::candidate(p.id).await?
-                && idb::by_name(p.id, &name).await?.is_none_or(|i| i.id != other)
-            {
+            if let Some(other) = db::nested_fleets::candidate(p.id).await? {
                 return Err(ApiError::conflict(
                     "instance.default_candidate_exists",
                     format!("Instance {other} is already the Project's staged default; promote or destroy it first"),
@@ -830,7 +892,7 @@ async fn create_instance(
         if nested {
             nested_ready(state, &node)?;
         }
-        if c.stage_default && node.settings.nested_fleet_source.is_none() {
+        if c.stage_default && existing.is_none() && node.settings.nested_fleet_source.is_none() {
             return Err(ApiError::conflict(
                 "instance.nested_fleet_source_missing",
                 format!(
@@ -848,14 +910,8 @@ async fn create_instance(
                 ),
             ));
         }
-        if let Some(existing) = idb::by_name(p.id, &name).await? {
+        if let Some(existing) = existing {
             assert_retry(&existing, &p, &node.name, &c)?;
-            if db::nested_fleets::instance(existing.id).await? != nested.then_some(c.stage_default) {
-                return Err(ApiError::conflict(
-                    "instance.placement_conflict",
-                    "the Instance was made with another stage or nesting",
-                ));
-            }
             if idb::restricted_guest(existing.id).await? != files.is_some() {
                 return Err(ApiError::conflict(
                     "instance.placement_conflict",
@@ -882,7 +938,8 @@ async fn create_instance(
                     {
                         return Ok(CreateOutcome::Replay(existing.id, op));
                     }
-                    source_default(&p, &node.name, &name, c.stage_default).await?;
+                    let source = retry_source(&existing, &node.name).await?;
+                    hold_seed(&mut input, source.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -924,7 +981,8 @@ async fn create_instance(
                             format!("instance {} is busy", existing.id),
                         ));
                     }
-                    source_default(&p, &node.name, &name, c.stage_default).await?;
+                    let source = retry_source(&existing, &node.name).await?;
+                    hold_seed(&mut input, source.as_ref());
                     check_development_processes(p.id).await?;
                     check_create_databases_reachable(&node.name, &c.databases).await?;
                     let routes = rdb::for_instance(existing.id).await?;
@@ -1022,6 +1080,7 @@ async fn create_instance(
         if let Some(files) = &files {
             input["agent_home_files"] = json!(files);
         }
+        hold_seed(&mut input, default.as_ref());
         let op = operations::record(&instance.node, ops::CREATE, input).await?;
         Ok(CreateOutcome::Start(instance.id, op))
     })
@@ -1240,14 +1299,22 @@ async fn deploy(
             ));
         }
         let manual = crate::db::deployments::origin::MANUAL;
-        let op = ops::record_deploy(&i, commit.as_deref(), manual).await?;
+        // Copies are cloning the default's seed: the deploy queues and holds the default, so no later copy starts,
+        // and the default's automatic deployment worker starts it when the last copy ends.
+        let op = if i.is_default() && ops::seed_held(&state, i.id) {
+            ops::record_seed_waiting_deploy(&i, commit.as_deref(), manual).await?
+        } else {
+            ops::record_deploy(&i, commit.as_deref(), manual).await?
+        };
         Ok((i.id, op))
     })
     .await?;
-    let manual = crate::db::deployments::origin::MANUAL;
-    operations::run(&state, op.clone(), move |s| {
-        ops::deploy(s, id, commit, manual.to_owned())
-    });
+    if !ops::waits_for_seed(&op) {
+        let manual = crate::db::deployments::origin::MANUAL;
+        operations::run(&state, op.clone(), move |s| {
+            ops::deploy(s, id, commit, manual.to_owned())
+        });
+    }
     Ok(accepted(op))
 }
 

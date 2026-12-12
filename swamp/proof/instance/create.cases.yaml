@@ -153,6 +153,85 @@ cases:
             json:
               - {path: data, len: 2}
 
+  - id: manual-refresh-queues-behind-a-copy-and-holds-later-copies
+    batch: service-fleet
+    exclusive: true
+    covers: [main, conflict, seed-hold, queued-refresh]
+    timeout: 1500
+    summary: >-
+      While a copy is being created from the default's seed, a manual deploy of the default is accepted queued
+      (waits_for_seed) instead of swapping the seed; a later copy refuses 409 instance.default_seed_in_flight
+      (refreshing) and another deploy refuses 409 operation.target_busy, both without starting an Operation. Once
+      the copy succeeds, the queued deploy starts on its own and succeeds, and a copy is admitted again.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 600
+          save: {data.input.instance_id: default_id}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-hold}
+          save: {data.id: copy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.seed_instance_id, equals: "${default_id}"}
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          save: {data.id: deploy_operation}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.deploy}
+              - {path: data.status, equals: queued}
+              - {path: data.input.waits_for_seed, equals: true}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-wait}
+          expect:
+            status: 409
+            code: instance.default_seed_in_flight
+            request: none
+            json:
+              - {path: error.details.reason, equals: refreshing}
+      - api:
+          method: POST
+          path: "instances/${default_id}/deploy"
+          expect: {status: 409, code: operation.target_busy, request: none}
+      - api:
+          method: GET
+          path: "operations/${copy_operation}"
+          operation_seconds: 300
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: "operations/${deploy_operation}"
+          operation_seconds: 600
+          expect:
+            status: 200
+            operation: [{path: status, equals: succeeded}]
+    expect:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: seed-after}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+
   - id: fresh-copy-runs-the-pinned-claude-code
     batch: service-fleet
     exclusive: true

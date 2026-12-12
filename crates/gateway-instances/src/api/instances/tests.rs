@@ -2182,6 +2182,11 @@ async fn a_staged_default_needs_a_fleet_and_a_node_that_applied_nesting(app: App
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
     assert_eq!(db::nested_fleets::instance(id).await.unwrap(), Some(true));
+    // Staging clones no default, so it holds no seed.
+    assert!(
+        body["data"]["input"]["seed_instance_id"].is_null(),
+        "{body}"
+    );
     assert_eq!(
         idb::get(id).await.unwrap().unwrap().branch.as_deref(),
         Some("main")
@@ -2283,4 +2288,487 @@ async fn a_staged_default_is_promoted_and_the_previous_one_rolls_back(app: Appli
 
 async fn promote(s: &TestState, id: i64) -> (StatusCode, Value) {
     call(s, Method::POST, &format!("{I}/{id}/promote"), None).await
+}
+
+// ---- the default's seed and its copies ----
+
+const SEED_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SEED_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A running copy create of default `id`, as the copy's admission records it.
+async fn running_copy(id: i64, copy: i64) -> db::Operation {
+    crate::operations::record(
+        "dev",
+        crate::operations::instances::CREATE,
+        json!({"instance_id": copy, "seed_instance_id": id}),
+    )
+    .await
+    .unwrap()
+}
+
+async fn finish(op: &db::Operation) {
+    let mut done = op.clone();
+    done.status = db::Status::Failed;
+    db::finish_operation(&done).await.unwrap();
+}
+
+/// A finished deploy row of the default, as `instance.deploy` records it.
+async fn deployed(id: i64, commit: &str, succeeded: bool) -> i64 {
+    use crate::db::deployments as ddb;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let row = ddb::open(
+        &ddb::Start {
+            instance_id: id,
+            operation: &operation,
+            kind: ddb::kind::DEPLOY,
+            origin: ddb::origin::AUTOMATIC,
+            branch: Some("main"),
+            commit: Some(commit),
+            from_commit: Some(SEED_A),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let finish = ddb::Finish {
+        succeeded,
+        failed_step: (!succeeded).then(|| "steps".into()),
+        error_code: (!succeeded).then(|| "deployment.step_failed".into()),
+        ..ddb::Finish::default()
+    };
+    ddb::finish(&operation, &finish, Utc::now()).await.unwrap();
+    row
+}
+
+async fn op_status(id: uuid::Uuid) -> db::Status {
+    db::get_operation(id).await.unwrap().unwrap().status
+}
+
+fn op_id(body: &Value) -> uuid::Uuid {
+    body["data"]["id"].as_str().unwrap().parse().unwrap()
+}
+
+/// A default with seed `SEED_A` on node `dev`.
+async fn seeded_default() -> i64 {
+    nodes().await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(id, &format!("seed-{SEED_A}"), SEED_A, Utc::now())
+        .await
+        .unwrap();
+    id
+}
+
+/// Copies share the default's seed: each running copy create holds it, any number at once. An automatic deploy is
+/// busy until the last copy ends; in the other direction a running deploy refuses copies.
+#[laravel::test(app = crate::app::testing)]
+async fn copies_hold_the_seed_in_parallel_and_an_automatic_deploy_waits_for_the_last(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+
+    // A copy's admission names the seed it holds.
+    let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": "one"})).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["seed_instance_id"], id);
+    settle(&s, &body["data"]).await;
+
+    let first = running_copy(id, 901).await;
+    let second = running_copy(id, 902).await;
+    // A further copy is admitted beside them.
+    let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": "two"})).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+
+    let auto = crate::operations::auto_deploy::admit(&s, id, SEED_B).await;
+    assert_eq!(auto.unwrap_err().0, "operation.target_busy");
+    finish(&first).await;
+    let auto = crate::operations::auto_deploy::admit(&s, id, SEED_B).await;
+    assert_eq!(
+        auto.unwrap_err().0,
+        "operation.target_busy",
+        "one copy still holds the seed"
+    );
+
+    finish(&second).await;
+    let op = crate::operations::auto_deploy::admit(&s, id, SEED_B)
+        .await
+        .expect("the last copy freed the seed");
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "three"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_seed_in_flight");
+    assert_eq!(body["error"]["details"]["reason"], "refreshing");
+    settle(&s, &serde_json::to_value(&op).unwrap()).await;
+}
+
+/// A manual deploy that only copies block is accepted `queued`: it holds the default, so later copies wait and other
+/// deploys stay refused, and the worker's wake on each copy's end claims it once the last copy ends, exactly once.
+#[laravel::test(app = crate::app::testing)]
+async fn a_manual_deploy_queues_behind_copies_and_starts_when_the_last_ends(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let first = running_copy(id, 901).await;
+    let second = running_copy(id, 902).await;
+
+    let url = format!("{I}/{id}/deploy");
+    let (st, body) = call(&s, Method::POST, &url, Some(json!({"commit": SEED_B}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["status"], "queued");
+    assert_eq!(body["data"]["input"]["waits_for_seed"], true);
+    let queued = op_id(&body);
+
+    // Later copies wait for it; another deploy and the policy are refused as before.
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "later"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["details"]["reason"], "refreshing");
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+    let auto = crate::operations::auto_deploy::admit(&s, id, SEED_B).await;
+    assert_eq!(auto.unwrap_err().0, "operation.target_busy");
+
+    let wake = crate::operations::auto_deploy::AutoDeployWake::default();
+    let copy_ended = |wake: &crate::operations::auto_deploy::AutoDeployWake| {
+        wake.instance(
+            id,
+            orbit_gateway_core::state::AutoDeployWakeReason::OperationFinished,
+        );
+    };
+    finish(&first).await;
+    copy_ended(&wake);
+    assert!(wake.run_notified(&s).await);
+    assert_eq!(
+        op_status(queued).await,
+        db::Status::Queued,
+        "a copy still holds the seed"
+    );
+
+    finish(&second).await;
+    copy_ended(&wake);
+    copy_ended(&wake);
+    assert!(wake.run_notified(&s).await);
+    // Claimed once: it runs (and fails at the absent node), never twice.
+    settle(&s, &json!({"id": queued.to_string()})).await;
+    assert_eq!(op_status(queued).await, db::Status::Failed);
+    let rows = crate::db::deployments::for_instance(id).await.unwrap();
+    assert_eq!(rows.len(), 1, "one deploy ran");
+    assert_eq!(rows[0].origin, crate::db::deployments::origin::MANUAL);
+    // Its failure now holds copies, with or without automatic deployment.
+    idb::set_auto_deploy(id, false, 0, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "after"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["details"]["reason"], "refresh_failed");
+}
+
+/// Production deploys never queue behind copies; a default's deploy with another holder is still refused.
+#[laravel::test(app = crate::app::testing)]
+async fn only_a_default_deploy_blocked_by_copies_alone_queues(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let _copy = running_copy(id, 901).await;
+    let other = crate::operations::record(
+        "dev",
+        orbit_gateway_core::operations::kinds::INSTANCE_SLEEP,
+        json!({"instance_id": id}),
+    )
+    .await
+    .unwrap();
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    assert!(db::queued_deploy(id).await.unwrap().is_none());
+    finish(&other).await;
+}
+
+/// After a Gateway restart a deploy queued behind copies stays queued while the resumed copies hold the seed again,
+/// and the worker's startup pass claims it once they end.
+#[laravel::test(app = crate::app::testing)]
+async fn a_queued_deploy_survives_a_restart_behind_resumed_copies(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let copy = running_copy(id, 901).await;
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let queued = op_id(&body);
+
+    // A new process: the lock map is empty until resume.
+    s.locks.release(copy.id);
+    s.locks.release(queued);
+    assert!(!crate::operations::instances::seed_held(&s, id));
+    fn copies_wait(_: &crate::AppState, op: &db::Operation) -> Option<crate::operations::Resumed> {
+        (op.kind == crate::operations::instances::CREATE).then(|| {
+            let job: crate::operations::Job = Box::pin(std::future::pending());
+            job.into()
+        })
+    }
+    crate::operations::resume(&s, copies_wait).await.unwrap();
+    assert_eq!(op_status(queued).await, db::Status::Queued);
+    assert!(crate::operations::instances::seed_held(&s, id));
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "later"}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "the queued deploy holds the default again: {body}"
+    );
+
+    let wake = crate::operations::auto_deploy::AutoDeployWake::default();
+    wake.all();
+    assert!(wake.run_notified(&s).await);
+    assert_eq!(op_status(queued).await, db::Status::Queued);
+    finish(&copy).await;
+    wake.all();
+    assert!(wake.run_notified(&s).await);
+    settle(&s, &json!({"id": queued.to_string()})).await;
+    assert_ne!(op_status(queued).await, db::Status::Queued);
+}
+
+/// Copies wait after a failed refresh until a deploy of the default succeeds, whether or not automatic deployment is
+/// on and however it is toggled; while the policy is still bringing the seed up to the branch, they wait too.
+#[laravel::test(app = crate::app::testing)]
+async fn copies_wait_after_a_failed_refresh_and_while_catching_up(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let failed = deployed(id, SEED_B, false).await;
+    let copy = |name: &'static str| {
+        let s = &s;
+        async move { create(s, json!({"project": "shop", "node": "dev", "name": name})).await }
+    };
+    let refused = |body: &Value| {
+        assert_eq!(code(body), "instance.default_seed_in_flight", "{body}");
+        let details = &body["error"]["details"];
+        assert_eq!(details["reason"], "refresh_failed");
+        assert_eq!(details["deployment_id"], failed);
+        assert_eq!(details["commit"], SEED_B);
+        assert_eq!(details["error_code"], "deployment.step_failed");
+        assert_eq!(details["seed_commit"], SEED_A, "the previous seed stays");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("/api/v1/instances/{id}/deploy")),
+            "{message}"
+        );
+    };
+    let (st, body) = copy("off").await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    refused(&body);
+    // Toggling automatic deployment does not clear the failure.
+    let last = crate::db::deployments::last_id(id).await.unwrap();
+    idb::set_auto_deploy(id, true, last, Utc::now())
+        .await
+        .unwrap();
+    refused(&copy("enabled").await.1);
+    idb::set_auto_deploy(id, false, last, Utc::now())
+        .await
+        .unwrap();
+    refused(&copy("disabled").await.1);
+
+    // A succeeded deploy recovers; the tick's state decides whether the seed is still behind.
+    deployed(id, SEED_B, true).await;
+    idb::set_seed(id, &format!("seed-{SEED_B}"), SEED_B, Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(id, true, last, Utc::now())
+        .await
+        .unwrap();
+    for (last, waits) in [
+        (json!({"result": "deploying", "commit": SEED_B}), true),
+        (json!({"result": "started", "commit": SEED_A}), true),
+        (json!({"result": "busy", "commit": SEED_A}), true),
+        (json!({"result": "busy", "commit": SEED_B}), false),
+        (json!({"result": "busy", "commit": null}), false),
+        (json!({"result": "gate_pending", "commit": SEED_A}), false),
+        (json!({"result": "up_to_date", "commit": SEED_B}), false),
+        (json!({"result": "failed", "commit": null}), false),
+    ] {
+        idb::set_auto_deploy_state(id, &last, false).await.unwrap();
+        let (st, body) = copy("catch-up").await;
+        if waits {
+            assert_eq!(st, StatusCode::CONFLICT, "{last}: {body}");
+            assert_eq!(body["error"]["details"]["reason"], "catching_up", "{last}");
+        } else {
+            assert_eq!(st, StatusCode::ACCEPTED, "{last}: {body}");
+            settle(&s, &body["data"]).await;
+        }
+    }
+    // Catching up is the policy's alone: with it off, the same state admits copies.
+    idb::set_auto_deploy_state(id, &json!({"result": "deploying", "commit": SEED_B}), false)
+        .await
+        .unwrap();
+    idb::set_auto_deploy(id, false, 0, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = copy("catch-up").await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+}
+
+fn github_app() -> Application {
+    crate::app::testing_with(|s| s.github_api = "https://api.github.test".into())
+}
+
+/// Back-to-back merges under automatic deployment: a tick that finds a newer head while copies hold the seed records
+/// `busy`, so new copies wait (`catching_up`); the tick that finds the seed at the head clears the wait without another
+/// deploy.
+#[laravel::test(app = github_app)]
+async fn automatic_catch_up_holds_copies_until_a_tick_finds_the_seed_current(app: Application) {
+    use crate::operations::auto_deploy::tick_one_at;
+    use laravel::http::client;
+
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
+        .await;
+    let _http = client::fake()
+        .with(
+            "api.github.test/repos/a/shop/installation",
+            json!({"id": 8}),
+        )
+        .with(
+            "api.github.test/app/installations/8/access_tokens",
+            json!({"token": "ghs_contents", "expires_at": (Utc::now() + chrono::Duration::minutes(59)).to_rfc3339(),
+                "permissions": {"contents": "read", "metadata": "read"}}),
+        )
+        .with(
+            "api.github.test/repos/a/shop/git/ref/heads/main",
+            client::sequence()
+                .push(json!({"object": {"sha": SEED_B, "type": "commit"}}))
+                .push(json!({"object": {"sha": SEED_A, "type": "commit"}})),
+        )
+        .prevent_stray_requests();
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+    let copy = running_copy(id, 901).await;
+
+    let tick = async || {
+        let i = idb::get(id).await.unwrap().unwrap();
+        tick_one_at(&s, &i, Utc::now()).await.unwrap();
+        idb::get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_deploy
+            .state
+            .unwrap()
+    };
+    let last = tick().await;
+    assert_eq!(last["result"], "busy", "{last}");
+    assert_eq!(last["commit"], SEED_B);
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "later"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["details"]["reason"], "catching_up");
+
+    // The merge was reverted: the head is the seed's commit again, and nothing deploys.
+    finish(&copy).await;
+    let last = tick().await;
+    assert_eq!(last["result"], "up_to_date", "{last}");
+    assert!(
+        crate::db::deployments::for_instance(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "later"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+}
+
+static WOKEN: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+fn wake_recording_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.hooks.wake_auto_deploy = Some(|id, _| {
+            WOKEN.lock().unwrap().push(id);
+            Box::pin(async {})
+        });
+    })
+}
+
+/// A copy's end wakes its default's automatic deployment, so a deploy refused as busy starts without waiting for a
+/// timer.
+#[laravel::test(app = wake_recording_app)]
+async fn a_finished_copy_wakes_its_defaults_automatic_deployment(_app: Application) {
+    let op = running_copy(41, 902).await;
+    finish(&op).await;
+    let woken = WOKEN.lock().unwrap().clone();
+    assert!(woken.contains(&41) && woken.contains(&902), "{woken:?}");
+}
+
+/// A promotion never moves a copy's seed hold or bypasses the default's protection: while copies hold the default's seed
+/// and a manual deploy waits behind them, neither the default nor the staged default is promoted past it; once
+/// promoted, a retried create of a copy recorded before still clones and holds the replaced default (now
+/// `default-<id>`), stays plain, and leaves the new default's seed free.
+#[laravel::test(app = crate::app::testing)]
+async fn a_promotion_keeps_each_copys_recorded_source_and_hold(app: Application) {
+    let s = state(&app).await;
+    let id = seeded_default().await;
+    let p = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let staged = seeded("shop", "shop-base", None).await;
+    assert_eq!(p.default_branch.as_deref(), Some("main"));
+    db::nested_fleets::mark(staged, true).await.unwrap();
+    let copy = seeded("shop", "feature", Some(id)).await;
+    idb::set_status(copy, status::FAILED, Utc::now())
+        .await
+        .unwrap();
+
+    let holding = running_copy(id, 901).await;
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["waits_for_seed"], true);
+    let queued = op_id(&body);
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().name, "default");
+
+    finish(&holding).await;
+    crate::operations::auto_deploy::start_seed_waiting_deploy(&s, id)
+        .await
+        .unwrap();
+    settle(&s, &json!({"id": queued.to_string()})).await;
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature", "branch": "main"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["seed_instance_id"], id);
+    assert_eq!(
+        idb::get(copy).await.unwrap().unwrap().source_instance_id,
+        Some(id)
+    );
+    assert_eq!(db::nested_fleets::instance(copy).await.unwrap(), None);
+    assert!(crate::operations::instances::seed_held(&s, id));
+    assert!(!crate::operations::instances::seed_held(&s, staged));
 }

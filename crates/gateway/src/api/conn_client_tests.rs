@@ -398,6 +398,7 @@ fn conn_client_flow() {
             "instance.create",
             json!({
                 "instance_id": id, "project": "conn-client-fixture", "name": "checkout-2", "seed_archive": null,
+                "seed_instance_id": default_id,
             }),
         );
         let result = complete(&s, &agent, &op, &started).await;
