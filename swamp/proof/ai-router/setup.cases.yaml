@@ -201,7 +201,7 @@ cases:
     timeout: 900
     covers:
       - "With a client key, AI Router forwarding writes /etc/codex/config.toml into a development Instance: the bridge forwarder as Codex's provider, authenticated by an auth.command that prints ROUTER_TOKEN (no env_key, no token in the file)"
-      - "The app-dev runtime folder gives every container the pinned Codex CLI: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.177.1/codex"
+      - "The app-dev runtime folder gives every container the pinned Codex package: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.177.1/bin/codex, with the Code Mode host codex-code-mode-host beside it"
       - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Gateway relay, and lists the router's catalogue entries (models[].slug)"
     summary: >-
       Configure AI Router against a stub that serves Codex's catalogue, create a development Instance, and run the
@@ -243,6 +243,7 @@ cases:
             cd /home/agent
             env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c '
               p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing
+              [ -x "$(dirname "$(readlink -f "$p")")/codex-code-mode-host" ] && echo code-mode-host=present
               echo "codex-version=$(codex --version)"
             '
             # The catalogue call needs ROUTER_TOKEN: systemd reads the Conn Server's own environment file into a
@@ -253,7 +254,8 @@ cases:
               codex debug models 2>/dev/null) || echo codex-models-failed
             printf '%s\n' "$models" | grep -o '"slug":"proof-codex-model"' | head -n 1
           contains:
-            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/codex
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/bin/codex
+            - code-mode-host=present
             - codex-version=codex-cli 0.177.1
             - '"slug":"proof-codex-model"'
           lacks:

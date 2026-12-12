@@ -6,7 +6,7 @@
 //! - `bun/<patch>/bin/{bun,bunx}` and `bun/<minor> -> <patch>`, for each Bun minor the node serves
 //! - `node/<patch>/...`, `node/<minor> -> <patch>` and `node/current -> <minor>`
 //! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`,
-//!   `claude/<version>/claude`, `codex/<version>/codex`, each with `current`
+//!   `claude/<version>/claude`, `codex/<version>/bin/codex` (the Codex package), each with `current`
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{claude,codex,composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
@@ -302,7 +302,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     }
     steps.push(link(bin("vp"), "../vite-plus-home/bin/vp"));
     steps.push(link(bin("claude"), "../claude/current/claude"));
-    steps.push(link(bin("codex"), "../codex/current/codex"));
+    steps.push(link(bin("codex"), "../codex/current/bin/codex"));
     let default_bun = runtimes.bun.contains(pins::BUN_DEFAULT);
     for name in ["bun", "bunx"] {
         steps.push(if default_bun {

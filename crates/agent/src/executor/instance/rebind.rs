@@ -33,9 +33,79 @@ pub(super) fn remove_legacy_model_env(
     }
 }
 
-/// Writes or removes the model routing files. Answers whether the Conn Server's own environment changed (its
-/// environment file, drop-in or the legacy file), which only a restart applies. Codex reads its configuration each
-/// time it starts, so a change to that file alone leaves the running Conn Server, and the turns it runs, alone.
+/// The largest Codex user configuration [`remove_obsolete_codex_provider`] reads.
+const CODEX_USER_CONFIG_MAX: usize = 1024 * 1024;
+
+/// Removes the obsolete Orbit provider that earlier Instance images left in Codex's user configuration
+/// ([`orbit_ai_forwarder::without_obsolete_codex_provider`]), keeping the file's other settings, owner and mode. Only a
+/// regular file in a real `~/.codex` folder is read; a link or anything else stays untouched. Answers whether it
+/// changed the file.
+pub(super) fn remove_obsolete_codex_provider(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let folder = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::CODEX_USER_DIR)
+        .map_err(incus::incus_error)?;
+    let file = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::CODEX_USER_CONFIG)
+        .map_err(incus::incus_error)?;
+    let is = |path, kind| {
+        client
+            .stat_file(path, deadline)
+            .map(|info| info.is_some_and(|info| info.kind == kind))
+            .map_err(incus::incus_error)
+    };
+    if !is(folder, orbit_incus::FileKind::Directory)? || !is(file, orbit_incus::FileKind::File)? {
+        return Ok(false);
+    }
+    let mut held = Capped::default();
+    let Some(owner) = client
+        .get_file(file, &mut held, deadline)
+        .map_err(incus::incus_error)?
+    else {
+        return Ok(false);
+    };
+    let Some(migrated) = (!held.over)
+        .then_some(held.bytes.as_slice())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(orbit_ai_forwarder::without_obsolete_codex_provider)
+    else {
+        return Ok(false);
+    };
+    client
+        .publish_file(file, owner, migrated.as_bytes(), deadline)
+        .map_err(incus::incus_error)?;
+    Ok(true)
+}
+
+/// A buffer that keeps at most [`CODEX_USER_CONFIG_MAX`] bytes and notes whether there were more, so a larger file is
+/// left alone.
+#[derive(Default)]
+struct Capped {
+    bytes: Vec<u8>,
+    over: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() + buf.len() > CODEX_USER_CONFIG_MAX {
+            self.over = true;
+        } else {
+            self.bytes.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes or removes the model routing files and removes the obsolete Codex provider from the user layer. Answers
+/// whether the Conn Server's own environment changed (its environment file, drop-in or the legacy file), which only a
+/// restart applies. Codex reads its configuration each time it starts, so a change to its configuration alone leaves
+/// the running Conn Server, and the turns it runs, alone.
 fn sync_model_files(
     client: &orbit_incus::Local,
     project: &str,
@@ -69,6 +139,12 @@ fn sync_model_files(
         };
         changed |= file_changed && path != orbit_ai_forwarder::CODEX_CONFIG;
     }
+    remove_obsolete_codex_provider(
+        client,
+        project,
+        name,
+        Instant::now() + Duration::from_secs(30),
+    )?;
     changed |= remove_legacy_model_env(
         client,
         project,
@@ -387,6 +463,8 @@ mod tests {
         "%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service.d%2F90-orbit-model.conf";
     const CODEX_PATH: &str = "%2Fetc%2Fcodex%2Fconfig.toml";
     const LEGACY_PATH: &str = "%2Fhome%2Fagent%2F.orbit-model.env";
+    const CODEX_USER_DIR_PATH: &str = "%2Fhome%2Fagent%2F.codex";
+    const CODEX_USER_PATH: &str = "%2Fhome%2Fagent%2F.codex%2Fconfig.toml";
 
     fn file_resp(mode: &str, body: &[u8]) -> Vec<u8> {
         let mut out = format!(
@@ -485,6 +563,7 @@ mod tests {
         ] {
             expect_model_file(&fake, file, false);
         }
+        exchange(&fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         // Legacy regular file in `/home/agent` is removed.
         exchange(
             &fake,
@@ -509,10 +588,97 @@ mod tests {
         expect_model_file(&fake, (ENV_PATH, CONN_PARENTS, "0600", &env), true);
         expect_model_file(&fake, (DROP_IN_PATH, CONN_PARENTS, "0644", &drop_in), true);
         expect_model_file(&fake, (CODEX_PATH, CODEX_PARENTS, "0644", &codex), false);
+        exchange(&fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
 
         assert!(!sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
         fake.assert_file_exchanges_finished();
+    }
+
+    /// `agent`'s file of `kind` holding `body`.
+    fn agent_resp(kind: &str, mode: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 2750\r\nX-Incus-gid: 2750\r\nX-Incus-mode: {mode}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The user layer every Instance cloned from the earlier image holds: the obsolete provider and project trust.
+    const IMAGE_USER_CONFIG: &str = "check_for_update_on_startup = false\nmodel_provider = \"orbit\"\n\n[model_providers.orbit]\nname = \"Orbit\"\nbase_url = \"http://10.253.0.1:8319/v1\"\nenv_key = \"ORBIT_MODEL_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n\n[projects.\"/srv/workspace\"]\ntrust_level = \"trusted\"\n";
+
+    /// An Instance cloned from the earlier image loses the obsolete provider from Codex's user layer, keeping its other
+    /// settings, owner and mode, and its Conn Server keeps running.
+    #[test]
+    fn sync_model_files_removes_the_obsolete_codex_provider_without_a_conn_restart() {
+        let (fake, config, [env, drop_in, codex]) = model_files_fixture();
+        let local = orbit_incus::Local::at(&fake.socket());
+        expect_model_file(&fake, (ENV_PATH, CONN_PARENTS, "0600", &env), true);
+        expect_model_file(&fake, (DROP_IN_PATH, CONN_PARENTS, "0644", &drop_in), true);
+        expect_model_file(&fake, (CODEX_PATH, CODEX_PARENTS, "0644", &codex), true);
+        let migrated = b"check_for_update_on_startup = false\n\n[projects.\"/srv/workspace\"]\ntrust_level = \"trusted\"\n";
+        let user = |method, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange(&fake, method, CODEX_USER_PATH, headers, body, reply);
+        };
+        exchange(
+            &fake,
+            "HEAD",
+            CODEX_USER_DIR_PATH,
+            &[],
+            b"",
+            &agent_resp("directory", "0700", b""),
+        );
+        user("HEAD", &[], b"", &agent_resp("file", "0600", b""));
+        user(
+            "GET",
+            &[],
+            b"",
+            &agent_resp("file", "0600", IMAGE_USER_CONFIG.as_bytes()),
+        );
+        // publish_file in the stopped container: replace the file as agent's, then read it back.
+        user("HEAD", &[], b"", &agent_resp("file", "0600", b""));
+        user("DELETE", &[], b"", OK);
+        user(
+            "POST",
+            &[
+                "X-Incus-type: file",
+                "X-Incus-uid: 2750",
+                "X-Incus-gid: 2750",
+                "X-Incus-mode: 0600",
+            ],
+            migrated,
+            OK,
+        );
+        user("HEAD", &[], b"", &agent_resp("file", "0600", b""));
+        exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
+
+        assert!(!sync_model_files(&local, "orbit-dev", "demo", Some(config)).expect("sync"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    /// A linked `config.toml` or `~/.codex` is never read or written.
+    #[test]
+    fn remove_obsolete_codex_provider_ignores_links() {
+        let link = agent_resp("symlink", "0777", b"");
+        for (dir, file) in [(DIR, Some(link.as_slice())), (link.as_slice(), None)] {
+            let fake = orbit_incus::fake::Fake::new();
+            let local = orbit_incus::Local::at(&fake.socket());
+            exchange(&fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", dir);
+            if let Some(file) = file {
+                exchange(&fake, "HEAD", CODEX_USER_PATH, &[], b"", file);
+            }
+            let changed = remove_obsolete_codex_provider(
+                &local,
+                "orbit-dev",
+                "demo",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("link ignored");
+            assert!(!changed);
+            fake.assert_file_exchanges_finished();
+        }
     }
 
     #[test]
