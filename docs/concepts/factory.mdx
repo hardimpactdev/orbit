@@ -7,6 +7,10 @@ description: "Gateway extension for webhook-driven auto-merge, trusted feedback,
 
 Factory works on the part of the [task lifecycle](/concepts/tasks#task-lifecycle) after a task's pull request opens. The task stays `waiting_for_review` with its Instance alive until the pull request merges or closes, so Factory's merge queue and trusted feedback act on a task that can still take fixup rounds. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
 
+<Note>
+Factory is being folded into [Tasks](/concepts/tasks). One tasks extension will own every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings.
+</Note>
+
 ## Project settings: `auto_merge` and `maintenance`
 
 Configure autonomy per Project via extension-owned Project settings on [`project:update`](/api/project/update):

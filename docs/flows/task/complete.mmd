@@ -4,29 +4,40 @@ sequenceDiagram
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
   %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
   %% not built yet: a task completed by its merged pull request (see `task/publish-and-merge`) needs no `task:complete`; this command only retries a cleanup that did not finish, or confirms a completion
-  %% not built yet: open question: when the merged webhook never arrived (the Gateway was down, or the delivery failed), should `task:complete` read the pull request from GitHub and record `merged_at` itself, instead of refusing `tasks.not_merged`?
+  %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   %% lane I icon=server pill=core tone=amber
+  %% lane GH icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Instance family<br/>instance.destroy
+  participant GH as GitHub<br/>pull request
   C->>G: task:complete<br/>POST /api/v1/tasks/{task}/complete
   %%> Request:
   %%> - `POST /api/v1/tasks/{task}/complete` with no body
   %%> - MCP: `tools/call` `task-complete` with `{ "task": <id> }`
-  Note over G: Authenticate and check the task<br/>switch · top-level · task lock · merged
+  Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - no other start, cancel, complete, publication or merge step holds the task (`409 extension.busy`)
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
   %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`)
-  %%> - a `waiting_for_review` task has a recorded merge of its pull request, `merged_at` (`409 tasks.not_merged`): an open pull request still needs its Instance for CI, review and conflict fixups, and a pull request closed without merging cancels the task
+  %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`)
+  opt waiting_for_review with no recorded merge
+    G->>GH: Read the task's pull request<br/>Gateway's GitHub App
+    GH-->>G: state · merged · merged_at
+    %%> Checks:
+    %%> - the merged webhook may never have arrived (the Gateway was down, or the delivery failed), so `task:complete` asks GitHub before it refuses
+    %%> - still open, or closed without merging (`409 tasks.not_merged`): an open pull request still needs its Instance for CI, review and conflict fixups, and a pull request closed without merging cancels the task through its own webhook (see `task/publish-and-merge`) or with `task:cancel`
+    %%> - GitHub refuses or is unreachable (`503 github.unavailable`): nothing changes; repeat `task:complete` once GitHub answers
+    G->>D: Record merged_at<br/>only when GitHub reports the merge
+  end
   alt refused
-    G--xC: Error reply<br/>403 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
     G-->>C: 202 Accepted<br/>tasks.complete Operation
     alt task already completed
@@ -47,13 +58,13 @@ sequenceDiagram
         I--xG: Operation failed
         G--xC: Operation failed<br/>tasks.instance_operation_failed
         %%> Errors:
-        %%> - the task keeps `waiting_for_review`, `merged_at` and its macOS slot; repeat `task:complete` to retry
+        %%> - the task keeps `waiting_for_review`, `merged_at`, `needs_attention` `cleanup_failed` and its macOS slot; repeat `task:complete` to retry
       else Instance gone, or none was left
         G->>D: Mark completed and release the task<br/>ended_at · attention cleared · reservation and slot
         %%> What it does:
         %%> - one transaction: the status becomes `completed`, any subtask still open is cancelled, the reservation, start wait, queue entry and VM slot go, the workflow stops and its agents show `stopped`
         G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
-        G-)C: task.updated live event<br/>task group finished for Factory
+        G-)C: task.updated live event<br/>task group finished for the merge queue
         G-->>C: Operation succeeded
         %%> Result:
         %%> - the task's subtasks, receipts, agents and usage stay readable with `task:show` and `task:agent:list`
