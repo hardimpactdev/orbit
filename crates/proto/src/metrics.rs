@@ -37,3 +37,26 @@ pub struct CaddyMetricsTargets {
     pub listener: CaddyMetricsListener,
     pub instances: Vec<u64>,
 }
+
+/// Shared join key for a page reported by Plausible, an edge request and a visit wake.
+/// Keep path case and trailing slashes. Never put the URL or query in a time series.
+#[must_use]
+pub fn page_key(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let digest = Sha256::digest(path.as_bytes());
+    format!("{digest:x}")[..24].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_keys_match_across_query_variants_without_merging_distinct_pages() {
+        assert_eq!(page_key("/"), "8a5edab282632443219e051e");
+        assert_eq!(page_key("/news?a=1"), page_key("/news#section"));
+        assert_ne!(page_key("/news"), page_key("/News"));
+        assert_ne!(page_key("/news"), page_key("/news/"));
+    }
+}

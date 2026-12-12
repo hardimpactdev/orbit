@@ -16,7 +16,7 @@ pub use orbit_proto::ingress::{FORWARDED_PEER_HEADER, RestrictedProxy};
 pub use orbit_proto::instance::AgentHomeFile;
 pub use orbit_proto::metrics::{
     CADDY_METRICS_PORT, CaddyMetricsListener, CaddyMetricsTargets, ExporterConverge,
-    ExporterConverged, NODE_EXPORTER_PORT,
+    ExporterConverged, NODE_EXPORTER_PORT, page_key,
 };
 pub mod live;
 mod rotation;

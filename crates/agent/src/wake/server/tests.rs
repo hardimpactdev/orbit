@@ -23,6 +23,11 @@ async fn app() -> String {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
+                assert!(
+                    !String::from_utf8_lossy(&buf)
+                        .to_ascii_lowercase()
+                        .contains("x-orbit-cache-refresh:")
+                );
                 let path = String::from_utf8_lossy(&buf)
                     .split(' ')
                     .nth(1)
@@ -41,11 +46,13 @@ async fn app() -> String {
 }
 
 /// A node with one sleeping Instance 7 at `shop.orbit` (development) and one, 8, at `live.orbit` (production). Its
-/// wake takes `delay`, counts the unfreezes, swaps the sites back and tells the Gateway.
+/// wake takes `delay`, counts the unfreezes and the visit each was started by, swaps the sites back and tells the
+/// Gateway.
 struct Fake {
     app: String,
     delay: Option<Duration>,
     unfreezes: AtomicUsize,
+    started_by: Mutex<Vec<Option<Visit>>>,
     swapped_back: Arc<Mutex<Vec<u64>>>,
     notices: tokio::sync::mpsc::UnboundedSender<u64>,
     fail: bool,
@@ -67,8 +74,14 @@ impl Backend for Fake {
         async move { target }.boxed()
     }
 
-    fn wake(&self, instance_id: u64) -> BoxFuture<'static, Result<String, String>> {
+    fn wake(
+        &self,
+        target: Target,
+        visit: Option<Visit>,
+    ) -> BoxFuture<'static, Result<String, String>> {
+        let instance_id = target.instance_id;
         self.unfreezes.fetch_add(1, Ordering::SeqCst);
+        self.started_by.lock().unwrap().push(visit);
         let (app, delay, fail, notices, swapped) = (
             self.app.clone(),
             self.delay,
@@ -109,6 +122,7 @@ async fn node_with_allowed(delay: Option<Duration>, fail: bool, allowed: Allowed
         app: app().await,
         delay,
         unfreezes: AtomicUsize::new(0),
+        started_by: Mutex::default(),
         swapped_back: Arc::default(),
         notices: tx,
         fail,
@@ -157,12 +171,77 @@ async fn twenty_concurrent_visits_share_one_wake_and_all_reach_the_app() {
         assert_eq!((status, body), (200, format!("app /page/{n}")));
     }
     assert_eq!(node.fake.unfreezes.load(Ordering::SeqCst), 1);
+    {
+        let started_by = node.fake.started_by.lock().unwrap();
+        assert!(
+            matches!(started_by.as_slice(), [Some(trigger)] if trigger.path.starts_with("/page/")),
+            "one wake, started by one visit: {started_by:?}"
+        );
+    }
     assert_eq!(*node.fake.swapped_back.lock().unwrap(), [8]);
     assert_eq!(node.notices.recv().await, Some(8));
     assert!(node.notices.try_recv().is_err(), "one notice for one wake");
     // The wake ended: the next visit starts the next wake (which finds the Instance awake).
     assert_eq!(visit(&node.socket, "live.orbit", "/").await.0, 200);
     assert_eq!(node.fake.unfreezes.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_visit_that_starts_a_wake_names_it_and_joiners_add_no_wake() {
+    let node = node(Some(Duration::from_secs(1)), false).await;
+    let waker = Waker::new(Arc::clone(&node.fake));
+    let target = Target {
+        instance_id: 8,
+        flavor: Flavor::Prod,
+    };
+    let first = waker.wake(
+        target,
+        Some(Visit {
+            path: "/pricing".into(),
+            refresh: false,
+        }),
+    );
+    let joined = waker.wake(
+        target,
+        Some(Visit {
+            path: "/about".into(),
+            refresh: false,
+        }),
+    );
+    let scheduled = waker.wake(target, None);
+    assert!(first.await.is_ok() && joined.await.is_ok() && scheduled.await.is_ok());
+    assert_eq!(
+        *node.fake.started_by.lock().unwrap(),
+        [Some(Visit {
+            path: "/pricing".into(),
+            refresh: false
+        })]
+    );
+    // A calendar wake that starts the next wake names no visit.
+    waker.wake(target, None).await.unwrap();
+    assert_eq!(node.fake.started_by.lock().unwrap()[1], None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visit_hands_its_path_to_the_wake_without_the_query() {
+    let node = node(Some(Duration::ZERO), false).await;
+    let (status, _, body) = visit(
+        &node.socket,
+        "live.orbit\r\nX-Orbit-Cache-Refresh: 1",
+        "/pricing?ref=ad&email=a%40b",
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "app /pricing?ref=ad&email=a%40b")
+    );
+    assert_eq!(
+        *node.fake.started_by.lock().unwrap(),
+        [Some(Visit {
+            path: "/pricing".into(),
+            refresh: true
+        })]
+    );
 }
 
 #[tokio::test(start_paused = true)]

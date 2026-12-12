@@ -5,13 +5,22 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/analytics"
 description: "Enable Plausible tracking for a production Instance."
 ---
 
-Publish `analytics.<instance domain>` for a production Instance with an active Route. The tracking Route matches the Instance Route's publication, preserves visitor IP forwarding, and serves `/js/*` and `/api/event`.
+Publish `analytics.<tracked domain>` for a production Instance with an active Route. The tracking Route serves only `/js/*` and `/api/event`, forwards the visitor IP, and proxies to Plausible over the fleet's private HTTPS listener.
+
+Orbit picks the tracked domain:
+
+- **Public Route in front of the Instance**: When one active public custom proxy Route on ingress has the Instance's domain (or another of its active Routes) as its HTTPS upstream, Orbit tracks that public domain. The tracking host is a public Route on the same ingress node. For example, `nckrtl.com` proxies to `https://nckrtl.prod`, so Orbit publishes `analytics.nckrtl.com` on ingress.
+- **The Instance's own Route**: With no such public Route, Orbit tracks the Instance's domain with the same publication as its Route.
+- **Several public Routes**: Orbit refuses with `409 analytics.source_ambiguous`. Name one with `domain`.
+- **Existing binding**: An Instance that already tracks a domain keeps it. To track another domain, run [`instance:analytics:disable`](/api/analytics/instance-disable) first. Plausible keeps the old site's history.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics"
+curl -s -X POST "$GATEWAY/api/v1/instances/12/analytics" \
+  -H 'Content-Type: application/json' -d '{"domain": "nckrtl.prod"}'
 ```
 
-Create the site for the Instance domain in the Plausible UI. For a public Route, point the tracking hostname to the Instance domain with a CNAME in public DNS. When the Operation succeeds, read its result for the `dns` record and add the `snippet` script tag to the Instance's website.
+Create the site for the tracked domain in the Plausible UI. For a public Route, point the tracking hostname to the tracked domain with a CNAME in public DNS. When the Operation succeeds, read its result for the `dns` record and add the `snippet` script tag to the website.
 
 ## Behavior
 
@@ -19,6 +28,10 @@ Create the site for the Instance domain in the Plausible UI. For a public Route,
 - **Extension switch**: Requires the `analytics` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-analytics-enable` when `analytics` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/analytics-enable"></div>
 
 ## Error codes
 
@@ -28,4 +41,6 @@ Create the site for the Instance domain in the Plausible UI. For a public Route,
 | `404` | `not_found` | Instance not found. |
 | `409` | `extension.disabled`, `extension.busy` | The extension is off or another Operation holds an analytics lock. |
 | `409` | `analytics.production_required`, `analytics.domain_required`, `analytics.domain_invalid`, `analytics.domain_changed`, `analytics.host_taken` | The Instance or its domain is ineligible, the domain changed while tracking was enabled, or the tracking hostname is already in use. |
+| `409` | `analytics.source_unavailable`, `analytics.source_ambiguous` | `domain` is neither the Instance's Route nor an active public Route in front of it, or several public Routes serve the Instance and no `domain` was named. |
 | `409` | `analytics.assignment_missing`, `analytics.runtime_unavailable`, `analytics.route_taken`, `route.private_tls_unavailable` | The Plausible stack has no usable private Route. |
+| `422` | `validation.failed` | The body is not empty or a JSON object with only an optional `domain`. |

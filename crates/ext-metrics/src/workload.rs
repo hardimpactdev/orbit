@@ -149,6 +149,10 @@ fn grafana_files() -> BTreeMap<String, String> {
             include_str!("../dashboards/orbit-metrics.json").into(),
         ),
         (
+            format!("{DASHBOARDS}/orbit-sites.json"),
+            include_str!("../dashboards/orbit-sites.json").into(),
+        ),
+        (
             format!("{DASHBOARDS}/orbit-prometheus.json"),
             include_str!("../dashboards/orbit-prometheus.json").into(),
         ),
@@ -206,7 +210,11 @@ mod tests {
             "https://metrics.orbit"
         );
         let files = grafana.startup.expect("Grafana files").files;
-        for name in ["orbit-metrics.json", "orbit-prometheus.json"] {
+        for name in [
+            "orbit-metrics.json",
+            "orbit-prometheus.json",
+            "orbit-sites.json",
+        ] {
             let dashboard: serde_json::Value =
                 serde_json::from_str(&files[&format!("{DASHBOARDS}/{name}")])
                     .expect("dashboard JSON");

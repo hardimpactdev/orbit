@@ -16,6 +16,18 @@ sequenceDiagram
     A-->>G: Current Caddy paths
   end
   G-->>P: Target groups with job, node and metrics path labels
+  opt Linux host exporter and configured Caddy metrics listener
+    opt Active edge cache Routes
+      A->>A: Count Varnish outcomes by site and bounded page key, omit purges
+      Note over A: Varnish replaces the refresh marker on backend requests<br/>Only the wake socket consumes it on the production node
+    end
+    opt Live production releases
+      A->>A: Sample sleep state and count successful visit wakes once per trigger
+    end
+    Note over A: Link site to release by upstream host<br/>Plausible top pages use the same path digest
+    A->>N: Publish aggregate textfile atomically, withdraw when disabled
+  end
+  Note over P: Grafana queries site outcomes and linked Instance counters
   P->>N: GET /metrics over WireGuard
   opt Registered cAdvisor Process
     P->>D: GET /metrics over WireGuard

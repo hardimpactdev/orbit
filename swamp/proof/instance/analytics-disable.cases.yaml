@@ -2,7 +2,6 @@
 command: instance:analytics:disable
 commands:
   - instance:analytics:show
-  - instance:analytics:enable
   - instance:analytics:stats
 chart: instance/analytics-disable
 target: app-dev
