@@ -115,9 +115,12 @@ impl Inside for Container<'_> {
                 if i == 0 {
                     query.ready = orbit_incus::Readiness::Wait;
                 }
+                // `None` only where the inner Incus answered that it holds no such guest.
                 match orbit_incus::instance_read(&query).map_err(incus::incus_error)? {
                     orbit_incus::InstanceRead::Present { status, .. } => Ok(Some(status)),
-                    _ => Ok(None),
+                    orbit_incus::InstanceRead::Absent => Ok(None),
+                    // Any later answer is not an inventory: fail rather than count the guest absent.
+                    _ => Err(format!("the inner Incus gave no state for {guest}")),
                 }
             })
             .collect()
@@ -467,6 +470,53 @@ pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, Ac
     Ok(stopped)
 }
 
+/// Stops the inner guests before the container goes (a destroy, or a failed create's cleanup); unlike [`stop`] it
+/// accepts a partly provisioned fleet. On an inventory the inner Incus answered, a configured guest it holds no such
+/// guest for and a stopped one are skipped, and every present running one is stopped, nodes before the Gateway. It
+/// fails when the inventory cannot be read, a present guest is in any other state, or a stop fails (the guests it
+/// stopped are started again), so the caller detaches nothing. Answers the guests it stopped.
+pub fn stop_for_teardown(
+    sh: &mut impl Inside,
+    fleet: &NestedFleet,
+) -> Result<Vec<String>, ActionError> {
+    let names: Vec<&str> = fleet.guests().collect();
+    let read = sh
+        .guests(&names)
+        .map_err(|e| unhealthy("incus", format_args!("the inner inventory is unknown: {e}")))?;
+    let mut running = Vec::new();
+    for (guest, state) in names.iter().zip(read) {
+        match state.as_deref() {
+            None | Some("Stopped") => {}
+            Some("Running") => running.push(*guest),
+            Some(other) => {
+                return Err(unhealthy(
+                    "guests",
+                    format_args!("{guest} is {other}, neither running nor stopped"),
+                ));
+            }
+        }
+    }
+    let mut stopped = Vec::new();
+    for guest in running.iter().rev() {
+        if let Err(e) = sh.set_running(guest, false) {
+            stopped.reverse();
+            let restored = start(sh, &stopped);
+            return Err(unhealthy(
+                "guests",
+                match restored {
+                    Ok(()) => format!("stop {guest}: {e}"),
+                    Err(r) => {
+                        format!("stop {guest}: {e}. Starting the others again failed too: {r}")
+                    }
+                },
+            ));
+        }
+        stopped.push((*guest).to_owned());
+    }
+    stopped.reverse();
+    Ok(stopped)
+}
+
 /// Starts the guests [`stop`] stopped, the Gateway first. Every guest is tried; the failures are answered together.
 pub fn start(sh: &mut impl Inside, guests: &[String]) -> Result<(), ActionError> {
     let failed: Vec<String> = guests
@@ -501,6 +551,10 @@ mod tests {
         stuck: Vec<String>,
         /// The inner Gateway's NATS stays down.
         nats_down: bool,
+        /// Guests the inner Incus holds no such guest for, guests in another state, and an inventory it cannot answer.
+        absent: Vec<String>,
+        odd: Vec<(String, &'static str)>,
+        inventory_unreadable: bool,
         /// The fake clock: how long the build takes, and the time passed.
         build_takes: Duration,
         clock: Duration,
@@ -509,17 +563,26 @@ mod tests {
 
     impl Inside for Fleet {
         fn guests(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, String> {
+            if self.inventory_unreadable {
+                return Err("the inner Incus did not answer".into());
+            }
             Ok(names
                 .iter()
                 .map(|g| {
-                    Some(
-                        if self.stopped.iter().any(|s| s == g) {
-                            "Stopped"
-                        } else {
-                            "Running"
-                        }
-                        .into(),
-                    )
+                    if self.absent.iter().any(|a| a == g) {
+                        None
+                    } else if let Some((_, s)) = self.odd.iter().find(|(o, _)| o == g) {
+                        Some((*s).into())
+                    } else {
+                        Some(
+                            if self.stopped.iter().any(|s| s == g) {
+                                "Stopped"
+                            } else {
+                                "Running"
+                            }
+                            .into(),
+                        )
+                    }
                 })
                 .collect())
         }
@@ -744,6 +807,75 @@ mod tests {
             !sh.ran
                 .iter()
                 .any(|r| r.starts_with("su ") || r.contains(FLEET_TOOL))
+        );
+    }
+
+    /// A destroy of a partly provisioned Instance: a guest the inner Incus does not hold and a stopped one are skipped,
+    /// the running ones stop, nodes before the Gateway. The strict paths still refuse the missing guest.
+    #[test]
+    fn a_teardown_stops_the_present_guests_and_skips_missing_and_stopped_ones() {
+        let mut sh = Fleet {
+            absent: vec!["app-prod".into()],
+            ..Fleet::default()
+        };
+        let stopped = stop_for_teardown(&mut sh, &fleet()).unwrap();
+        assert_eq!(stopped, ["gateway", "app-dev"]);
+        assert_eq!(sh.ran, ["stop app-dev", "stop gateway"]);
+
+        let mut stopped_already = Fleet {
+            absent: vec!["app-prod".into()],
+            stopped: vec!["app-dev".into(), "gateway".into()],
+            ..Fleet::default()
+        };
+        assert!(
+            stop_for_teardown(&mut stopped_already, &fleet())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(stopped_already.ran.is_empty());
+
+        // Strict: the seed's stop and the fleet phase refuse the same missing guest.
+        let mut strict = Fleet {
+            absent: vec!["app-prod".into()],
+            ..Fleet::default()
+        };
+        let err = stop(&mut strict, &fleet()).unwrap_err();
+        assert!(err.message().contains("has no app-prod"), "{err}");
+        assert!(strict.ran.is_empty(), "nothing stopped");
+        let err = converge(&mut strict, &fleet(), "c1", "/m").unwrap_err();
+        assert!(err.message().contains("has no app-prod"), "{err}");
+    }
+
+    /// A teardown still refuses an inventory it cannot read, a guest in another state, and a stop that fails (starting
+    /// the guests it stopped again).
+    #[test]
+    fn a_teardown_refuses_an_unknown_inventory_an_odd_state_or_a_failed_stop() {
+        let mut unreadable = Fleet {
+            inventory_unreadable: true,
+            ..Fleet::default()
+        };
+        let err = stop_for_teardown(&mut unreadable, &fleet()).unwrap_err();
+        assert!(err.message().contains("inventory is unknown"), "{err}");
+        assert!(unreadable.ran.is_empty());
+
+        let mut frozen = Fleet {
+            odd: vec![("app-dev".into(), "Frozen")],
+            ..Fleet::default()
+        };
+        let err = stop_for_teardown(&mut frozen, &fleet()).unwrap_err();
+        assert!(err.message().contains("app-dev is Frozen"), "{err}");
+        assert!(frozen.ran.is_empty(), "nothing stopped before the refusal");
+
+        let mut stuck = Fleet {
+            absent: vec!["app-dev".into()],
+            stuck: vec!["gateway".into()],
+            ..Fleet::default()
+        };
+        let err = stop_for_teardown(&mut stuck, &fleet()).unwrap_err();
+        assert!(err.message().contains("stop gateway"), "{err}");
+        assert_eq!(
+            stuck.ran,
+            ["stop app-prod", "stop gateway", "start app-prod"]
         );
     }
 

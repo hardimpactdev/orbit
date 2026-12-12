@@ -530,7 +530,8 @@ impl Outer for Running<'_> {
             project: self.project,
             name: self.name,
         };
-        super::fleet::stop(&mut inside, fleet).map(drop)
+        // A destroy or a failed create's cleanup: a partly provisioned fleet still stops safely.
+        super::fleet::stop_for_teardown(&mut inside, fleet).map(drop)
     }
 
     fn stop(&mut self) -> Result<(), String> {
