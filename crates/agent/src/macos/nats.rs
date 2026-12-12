@@ -438,6 +438,7 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
 
 /// Dispatches one opened JetStream order on macOS. `instance.task_export` needs the node's out-bucket and is refused
 /// here; the order consumer runs it through [`dispatch_order_with`].
+#[cfg(test)]
 pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionResult {
     dispatch_order_with(ctx, kind, params, None)
 }

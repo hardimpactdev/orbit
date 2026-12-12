@@ -16,8 +16,6 @@ use super::lifecycle::{CmdOutput, Host};
 
 /// What the launcher prints once the guest is verified, before the Project command runs.
 const VERIFIED: char = '\u{1}';
-/// The output the answer keeps, from the end.
-const OUTPUT_BYTES: usize = 16 * 1024;
 
 /// `$1` is the candidate commit, `$2` the application folder and `$3` the Project command. The command writes to a
 /// private file whose tail is printed after the verification byte, so a command that closes or floods its output cannot
@@ -28,7 +26,7 @@ const LAUNCH_BODY: &str = r#"
 candidate=$(orbit_git rev-parse --verify "$1^{commit}")
 head=$(orbit_git rev-parse --verify HEAD)
 status=$(orbit_git -c core.excludesFile=/dev/null status --porcelain --untracked-files=normal --ignore-submodules=none)
-[[ "$candidate" == "$1" && "$head" == "$1" && -z "$status" ]]
+[[ "$candidate" == "$1" && "$head" == "$1" && -z "$status" ]] || exit 1
 cd -- "$2"
 log=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-check.XXXXXX")
 trap '/bin/rm -f -- "$log"' EXIT
@@ -130,6 +128,9 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
 mod tests {
     use super::super::guest::local::LocalGuest;
     use super::*;
+
+    /// The output the answer keeps, from the end (the launcher's `tail -c 16384`).
+    const OUTPUT_BYTES: usize = 16 * 1024;
 
     fn order(commit: &str, command: Option<&str>) -> Value {
         json!({
