@@ -25,7 +25,7 @@ sequenceDiagram
   %%> - a named repository exists on the node (`422 tool.repository_missing`) and is `ready` (`409 tool.repository_not_ready`)
   %%> - no other Operation holds the node (`409 node.busy`)
   %%> Result:
-  %%> - records the Tool as `installing` (or `updating` when it is already installed) and starts a `tool.install` Operation
+  %%> - records the Tool as `installing` (or `updating` when it is already installed), publishes `tool.created` or `tool.updated`, and starts a `tool.install` Operation
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Failure:
@@ -47,19 +47,19 @@ sequenceDiagram
     end
     alt install succeeds
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
-      Note over GW: Record result<br/>Tool: installed · owned
+      Note over GW: Record result & publish events<br/>Tool: installed · owned · tool.updated
       %%> Result:
-      %%> - records `installed_version`, marks the package owned, and clears any earlier failure
+      %%> - records `installed_version`, marks the package owned, clears any earlier failure, publishes `tool.updated`, and notifies `orbit.agent.{node}.managed.changed`
     else Process check rolled back
       A--xGW: Publish receipt (tool.upgrade_rolled_back)<br/>orbit.agent.{node}.receipts
-      Note over GW: Restore previous intent<br/>Tool: installed · error_code
+      Note over GW: Restore previous intent<br/>Tool: installed · error_code · tool.updated
       %%> Result:
-      %%> - when installing over an installed owned Tool, puts back the previous version and pin with `error_code: tool.upgrade_rolled_back`
+      %%> - when installing over an installed owned Tool, puts back the previous version and pin with `error_code: tool.upgrade_rolled_back` and publishes `tool.updated`
     else node offline, agent error, or timeout
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
-      Note over GW: Record failure<br/>Tool: failed · install
+      Note over GW: Record failure<br/>Tool: failed · install · tool.updated
       %%> Result:
-      %%> - sets `failed_operation: install` and the `error_code`; run `tool:install` again to retry
+      %%> - sets `failed_operation: install`, records `error_code`, and publishes `tool.updated`; run `tool:install` again to retry
     end
     loop until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

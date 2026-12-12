@@ -52,8 +52,7 @@ struct OrbitMacApp: App {
                 }
             }
             .task {
-                state.startPolling()
-                await state.refresh()
+                state.startSync()
             }
         } label: {
             Image(nsImage: OrbitMenuBarImage.render(badge: state.menuBarBadge))

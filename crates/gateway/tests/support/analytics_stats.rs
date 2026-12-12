@@ -181,7 +181,7 @@ async fn instance_analytics_stats_share_live_reports_and_safe_errors_over_http_a
             "live_visitors": 3,
             "visitors": {"past_24h": 10, "past_7d": 40, "past_30d": 80},
             "pageviews": {"past_24h": 20, "past_7d": 80, "past_30d": 160},
-            "pages": [{"path": "/products", "visitors": 80, "pageviews": 160}],
+            "pages": [{"path": "/products", "page_key": "d66ca189b1e76ae5fba6960e", "visitors": 80, "pageviews": 160}],
         }
     }));
     assert_eq!(api.lock().unwrap().requests, 5);
@@ -191,7 +191,7 @@ async fn instance_analytics_stats_share_live_reports_and_safe_errors_over_http_a
     assert_eq!(filtered["data"]["live_visitors"], 3);
     assert_eq!(
         filtered["data"]["pages"],
-        json!([{"path": "/products", "visitors": 40, "pageviews": 80}])
+        json!([{"path": "/products", "page_key": "d66ca189b1e76ae5fba6960e", "visitors": 40, "pageviews": 80}])
     );
     assert_eq!(api.lock().unwrap().requests, 8);
 

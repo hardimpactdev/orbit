@@ -34,7 +34,6 @@ node/whoami.cases.yaml
 operation/cancel.cases.yaml
 task/lifecycle.cases.yaml
 task/model-price.cases.yaml
-tool/pin.cases.yaml
 vault/manage.cases.yaml
 vpn/manage.cases.yaml
 websocket/sync.cases.yaml

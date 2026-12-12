@@ -6,6 +6,7 @@ pub mod host;
 pub mod ipc;
 mod metrics;
 pub mod nats;
+pub mod sync;
 pub mod wireguard;
 
 use std::path::PathBuf;
@@ -15,13 +16,22 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
 use orbit_proto::state::STATE_INTERVAL_SECS;
-use orbit_proto::{DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, rpc, subject};
+use orbit_proto::{
+    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, managed, rpc, subject,
+};
 use tokio::net::UnixListener;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
+
+#[derive(Debug, Clone, Copy)]
+enum RefreshRequest {
+    Observe(host::ScanMode),
+    PolicyAndObserve(host::ScanMode),
+}
 
 pub fn default_state_dir() -> String {
     if host::is_root() {
@@ -191,6 +201,7 @@ async fn serve(
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());
+    let sync = Arc::new(sync::MacSync::new(&state_dir));
     let initial =
         (saved.node.is_some() && config::nats_key_path(&state_dir).exists()).then(|| saved.clone());
     let (enroll_tx, mut enroll_rx) = watch::channel(initial);
@@ -202,6 +213,7 @@ async fn serve(
         nats_connected: nats_connected.clone(),
         nats_handle: nats_handle.clone(),
         changed: changed.clone(),
+        sync: Arc::clone(&sync),
         activity: Mutex::new(Vec::new()),
         wireguard: wg,
         enroll_tx,
@@ -211,6 +223,72 @@ async fn serve(
         async move {
             if let Err(err) = ipc::serve_listener(listener, s).await {
                 tracing::error!(%err, "local IPC stopped");
+            }
+        }
+    }));
+
+    // Start the local observer/policy refresher before connecting to NATS so Orbit.app stays
+    // populated from managed-cache.json even when the Mac boots offline.
+    let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel::<RefreshRequest>();
+    let _ = refresh_tx.send(RefreshRequest::Observe(host::ScanMode::WithOutdated));
+    let _refresh_task = AbortOnDrop(tokio::spawn({
+        let sync = Arc::clone(&sync);
+        let ipc_state = Arc::clone(&ipc_state);
+        let nats_handle = Arc::clone(&nats_handle);
+        let changed = Arc::clone(&changed);
+        async move {
+            let mut periodic = tokio::time::interval(sync::OUTDATED_CHECK_INTERVAL);
+            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            periodic.tick().await;
+            loop {
+                let first = tokio::select! {
+                    Some(req) = refresh_rx.recv() => req,
+                    _ = periodic.tick() => RefreshRequest::Observe(host::ScanMode::WithOutdated),
+                };
+                // Coalesce burst notices into one policy sync + one scan.
+                let mut need_policy = matches!(first, RefreshRequest::PolicyAndObserve(_));
+                let mut mode = match first {
+                    RefreshRequest::Observe(m) | RefreshRequest::PolicyAndObserve(m) => m,
+                };
+                while let Ok(more) = refresh_rx.try_recv() {
+                    match more {
+                        RefreshRequest::PolicyAndObserve(m) => {
+                            need_policy = true;
+                            if m == host::ScanMode::WithOutdated {
+                                mode = host::ScanMode::WithOutdated;
+                            }
+                        }
+                        RefreshRequest::Observe(m) => {
+                            if m == host::ScanMode::WithOutdated {
+                                mode = host::ScanMode::WithOutdated;
+                            }
+                        }
+                    }
+                }
+                if need_policy
+                    && let Some(handle) = nats_handle.read().ok().and_then(|g| g.clone())
+                    && let Err(err) = sync.sync_policy_from_gateway(&handle).await
+                {
+                    tracing::debug!(%err, "policy sync failed; keeping local policy cache");
+                }
+                let primary_user = ipc_state
+                    .saved
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.primary_user.clone());
+                if host::is_root() && primary_user.is_none() {
+                    continue;
+                }
+                let sync_run = Arc::clone(&sync);
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    sync_run.refresh_observed_blocking(primary_user.as_deref(), mode)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("panic: {e}")))
+                {
+                    tracing::warn!(%err, "macOS observed snapshot refresh failed");
+                }
+                changed.notify_one();
             }
         }
     }));
@@ -253,6 +331,8 @@ async fn serve(
     let seal_public = seal.public();
 
     let flag = nats_connected.clone();
+    let sync_ev = Arc::clone(&sync);
+    let refresh_ev = refresh_tx.clone();
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let connect = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&node))
@@ -260,11 +340,20 @@ async fn serve(
         .retry_on_initial_connect()
         .event_callback(move |ev| {
             let f = flag.clone();
+            let s = Arc::clone(&sync_ev);
+            let r = refresh_ev.clone();
             async move {
                 match ev {
-                    async_nats::Event::Connected => f.store(true, Ordering::Relaxed),
+                    async_nats::Event::Connected => {
+                        f.store(true, Ordering::Relaxed);
+                        s.notify_ui();
+                        let _ = r.send(RefreshRequest::PolicyAndObserve(
+                            host::ScanMode::WithOutdated,
+                        ));
+                    }
                     async_nats::Event::Disconnected | async_nats::Event::Closed => {
                         f.store(false, Ordering::Relaxed);
+                        s.notify_ui();
                     }
                     _ => {}
                 }
@@ -289,7 +378,33 @@ async fn serve(
             node: node.clone(),
         });
     }
+    sync.notify_ui();
+    let _ = refresh_tx.send(RefreshRequest::PolicyAndObserve(
+        host::ScanMode::WithOutdated,
+    ));
     tracing::info!(node = %node, nats = %nats_url, subjects = %subject_prefix, "macOS orbit-agent connected");
+
+    let _managed_watch = AbortOnDrop(tokio::spawn({
+        let client = client.clone();
+        let subj = managed::changed_subject(&subject_prefix, &node);
+        let refresh_tx = refresh_tx.clone();
+        async move {
+            loop {
+                match client.subscribe(subj.clone()).await {
+                    Ok(mut sub) => {
+                        while sub.next().await.is_some() {
+                            let _ = refresh_tx
+                                .send(RefreshRequest::PolicyAndObserve(host::ScanMode::LocalOnly));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, subject = %subj, "managed.changed subscription failed; retrying");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }));
 
     let js = async_nats::jetstream::new(client.clone());
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
@@ -300,6 +415,7 @@ async fn serve(
         state_dir: state_dir.clone(),
         primary_user,
         started_at,
+        sync: Arc::clone(&sync),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -504,6 +620,7 @@ mod tests {
             state_dir: "/tmp/orbit-mac-unused".into(),
             primary_user: None,
             started_at: Utc::now(),
+            sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
@@ -624,12 +741,14 @@ mod tests {
                 manager: "brew-cask".into(),
                 package: "ghostty".into(),
                 display_name: None,
+                pinned: false,
             },
             managed::Tool {
                 id: 2,
                 manager: "mas".into(),
                 package: "1091189122".into(),
                 display_name: Some("Bear".into()),
+                pinned: false,
             },
         ];
 

@@ -43,13 +43,25 @@ pub struct Target {
     pub flavor: Flavor,
 }
 
+/// The first request that started a wake. This marker is only a metric, never an access check.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub path: String,
+    pub refresh: bool,
+}
+
 /// The node side of a wake.
 pub trait Backend: Send + Sync + 'static {
     /// The Instance whose site serves request host `host` (without its port).
     fn resolve(&self, host: &str) -> BoxFuture<'_, Option<Target>>;
-    /// Wakes Instance `instance_id` and swaps its sites back. Answers the container's `host:port` the held visits go
-    /// to.
-    fn wake(&self, instance_id: u64) -> BoxFuture<'static, Result<String, String>>;
+    /// Wakes Instance `target.instance_id` and swaps its sites back. Answers the container's `host:port` the held visits
+    /// go to. `visit` is the path, without its query, of the visit that started this wake; a Schedule's calendar wake
+    /// has none.
+    fn wake(
+        &self,
+        target: Target,
+        visit: Option<Visit>,
+    ) -> BoxFuture<'static, Result<String, String>>;
 }
 
 type Wake = Shared<BoxFuture<'static, Result<String, String>>>;
@@ -73,14 +85,13 @@ impl<B: Backend> Waker<B> {
         }
     }
 
-    /// Joins the current wake or starts one. A failed production wake waits 30 seconds before another attempt.
-    pub(super) fn wake(
-        &self,
-        Target {
+    /// Joins the current wake or starts one. A failed production wake waits 30 seconds before another attempt. Only
+    /// the wake's starter passes its `visit` path to the backend; visits that join a running wake add none.
+    pub(super) fn wake(&self, target: Target, visit: Option<Visit>) -> Wake {
+        let Target {
             instance_id,
             flavor,
-        }: Target,
-    ) -> Wake {
+        } = target;
         let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         attempts.retain(|_, attempt| match attempt {
@@ -95,7 +106,7 @@ impl<B: Backend> Waker<B> {
                 }
             };
         }
-        let task = tokio::spawn(self.backend.wake(instance_id));
+        let task = tokio::spawn(self.backend.wake(target, visit));
         let state = Arc::clone(&self.attempts);
         let task = tokio::spawn(async move {
             let result = task
@@ -173,7 +184,7 @@ fn host(request: &Request<Incoming>) -> Option<String> {
 /// Answers one visit: hold it while its Instance wakes, then proxy it there.
 pub async fn handle<B: Backend>(
     waker: Arc<Waker<B>>,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
 ) -> Response<Body> {
     let deadline = Instant::now() + PROD_HOLD;
     let Some(host) = host(&request) else {
@@ -184,7 +195,18 @@ pub async fn handle<B: Backend>(
         Ok(None) => return text(StatusCode::BAD_GATEWAY, "No Instance serves this host."),
         Err(_) => return retry_later("The Instance is unavailable. Try again shortly."),
     };
-    let wake = waker.wake(target);
+    // The path only: the query never leaves the request.
+    let refresh = request
+        .headers_mut()
+        .remove(orbit_proto::ingress::EDGE_REFRESH_HEADER)
+        .is_some_and(|value| value == "1");
+    let wake = waker.wake(
+        target,
+        Some(Visit {
+            path: request.uri().path().to_owned(),
+            refresh,
+        }),
+    );
     let woken = match target.flavor {
         Flavor::Dev => wake.await,
         Flavor::Prod => match tokio::time::timeout_at(deadline, wake).await {

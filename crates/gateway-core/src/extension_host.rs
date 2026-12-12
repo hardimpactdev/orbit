@@ -62,6 +62,19 @@ pub fn db_error(error: laravel::Error) -> Refusal {
     api::ApiError::from(error).into()
 }
 
+fn route_facts(r: routes::Route) -> RouteFacts {
+    RouteFacts {
+        id: r.id,
+        domain: r.domain,
+        node: r.node,
+        upstream: r.upstream,
+        publication: r.publication,
+        instance_id: r.instance_id,
+        restricted_proxy: r.restricted_proxy,
+        status: r.status,
+    }
+}
+
 fn credential(row: &Row, kind: DatabaseCredentialKind) -> HostResult<Option<DatabaseCredential>> {
     let password: Encrypted<String> = row.try_get(7).map_err(db_error)?;
     let password = password.into_inner();
@@ -873,16 +886,29 @@ impl<S: Resources> Host for GatewayHost<S> {
             Ok(routes::by_domain(domain)
                 .await
                 .map_err(db_error)?
-                .map(|r| RouteFacts {
-                    id: r.id,
-                    domain: r.domain,
-                    node: r.node,
-                    upstream: r.upstream,
-                    publication: r.publication,
-                    instance_id: r.instance_id,
-                    restricted_proxy: r.restricted_proxy,
-                    status: r.status,
-                }))
+                .map(route_facts))
+        })
+    }
+
+    fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>> {
+        Box::pin(async move {
+            let mut domains: Vec<String> = instances::get(instance)
+                .await
+                .map_err(db_error)?
+                .and_then(|i| i.domain)
+                .into_iter()
+                .collect();
+            for route in routes::for_instance(instance).await.map_err(db_error)? {
+                if route.status == "active" && !domains.contains(&route.domain) {
+                    domains.push(route.domain);
+                }
+            }
+            Ok(routes::public_proxies_to(&domains)
+                .await
+                .map_err(db_error)?
+                .into_iter()
+                .map(route_facts)
+                .collect())
         })
     }
 

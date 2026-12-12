@@ -20,6 +20,7 @@ const STACK: &str = "/api/v1/analytics";
 const CREDENTIALS: &str = "/api/v1/analytics/credentials";
 const UPDATE: &str = "/api/v1/analytics/update";
 const NODE: &str = "services";
+const INGRESS: &str = "edge";
 const API_KEY: &str = "plausible-fixture-api-key";
 const NEW_DIGEST: &str = "sha256:23d0ed514a52a026855a20e5a48786ea827d2ca81429161ac29e1b5b203ef456";
 
@@ -70,19 +71,22 @@ async fn wait_for(app: &Application, operation: &Value, kind: &str) {
 }
 
 async fn seed_stack_node(app: &Application) {
+    seed_node(app, NODE, "app-prod", Ipv4Addr::new(10, 44, 0, 9)).await;
+}
+
+async fn seed_node(app: &Application, name: &str, role: &str, ip: Ipv4Addr) {
     let now = Utc::now();
-    db::insert_node(NODE, "10.1.2.3", &["app-prod".into()], now)
+    db::insert_node(name, &ip.to_string(), &[role.into()], now)
         .await
         .unwrap();
-    db::set_role(NODE, "app-prod", "active", now).await.unwrap();
-    let ip = Ipv4Addr::new(10, 44, 0, 9);
-    db::access::set_address(NODE, Some(&ip.to_string()))
+    db::set_role(name, role, "active", now).await.unwrap();
+    db::access::set_address(name, Some(&ip.to_string()))
         .await
         .unwrap();
     let state = state(app).await;
-    let seal_key = state.bus.agent().unwrap().seal_key(NODE);
-    db::record_seal_key(NODE, &seal_key).await.unwrap();
-    crate::presence::test_heartbeat(NODE, now).await.unwrap();
+    let seal_key = state.bus.agent().unwrap().seal_key(name);
+    db::record_seal_key(name, &seal_key).await.unwrap();
+    crate::presence::test_heartbeat(name, now).await.unwrap();
 }
 
 #[laravel::test(app = testing)]
@@ -390,6 +394,26 @@ async fn seed_production_instance(domain: &str) -> (i64, i64) {
     (dev, production)
 }
 
+async fn seed_public_proxy(domain: &str, upstream: &str) -> i64 {
+    let now = Utc::now();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: domain.into(),
+            publication: "public".into(),
+            node: INGRESS.into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some(upstream.into()),
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    route
+}
+
 #[laravel::test(app = testing)]
 async fn instance_analytics_publish_tracking_without_a_plausible_api(app: Application) {
     const DOMAIN: &str = "shop.orbit";
@@ -531,4 +555,150 @@ async fn instance_analytics_publish_tracking_without_a_plausible_api(app: Applic
             .unwrap()
             .is_none()
     );
+}
+
+#[laravel::test(app = testing)]
+async fn instance_analytics_track_the_public_ingress_route_in_front_of_a_private_instance(
+    app: Application,
+) {
+    const PRIVATE: &str = "site.orbit";
+    const PUBLIC: &str = "site.example.com";
+    const TRACKER: &str = "analytics.site.example.com";
+    record_serving().await;
+    seed_stack_node(&app).await;
+    seed_node(&app, INGRESS, "ingress", Ipv4Addr::new(10, 44, 0, 3)).await;
+    let (_, production) = seed_production_instance(PRIVATE).await;
+    let front = seed_public_proxy(PUBLIC, "https://site.orbit").await;
+    // A private proxy and a managed restricted proxy to the same upstream are not fronts.
+    let private_proxy = db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "site.example.com.orbit".into(),
+            publication: "private".into(),
+            node: INGRESS.into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("https://site.orbit:443".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(private_proxy, "active", Utc::now())
+        .await
+        .unwrap();
+    app.post("/api/v1/extensions/analytics/enable")
+        .await
+        .assert_ok();
+    let started = app.post(STACK).json(json!({"node": NODE})).await;
+    wait_for(&app, &started.json()["data"], "analytics.enable").await;
+    seed_plausible_tls().await;
+    let url = format!("/api/v1/instances/{production}/analytics");
+
+    app.post(&url)
+        .json(json!({"domain": "other.example.com"}))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "analytics.source_unavailable");
+    app.post(&url)
+        .json(json!({"domain": PUBLIC, "extra": true}))
+        .await
+        .assert_status(422)
+        .assert_json_path("error.code", "validation.failed");
+
+    let started = tool(
+        &app,
+        "instance-analytics-enable",
+        json!({"instance": production}),
+    )
+    .await;
+    wait_for(&app, &started["operation"], "instance_analytics.enable").await;
+    let tracker = db::routes::by_domain(TRACKER).await.unwrap().unwrap();
+    assert_eq!(tracker.node, INGRESS);
+    assert_eq!(tracker.publication, "public");
+    assert!(
+        tracker
+            .upstream
+            .as_deref()
+            .is_some_and(|upstream| upstream.starts_with("https://10.44.0.9:")),
+        "{tracker:?}"
+    );
+    assert_eq!(
+        tracker.restricted_proxy,
+        Some(orbit_proto::ingress::RestrictedProxy::new(
+            vec!["/js/*".into(), "/api/event".into()],
+            "analytics.orbit".into()
+        ))
+    );
+    assert!(
+        db::routes::by_domain("analytics.site.orbit")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let shown = app.get(&url).await.json()["data"].clone();
+    assert_eq!(shown["enabled"], true);
+    assert_eq!(shown["domain"], PUBLIC);
+    assert_eq!(
+        shown["dashboard_url"],
+        "https://analytics.orbit/site.example.com"
+    );
+    assert_eq!(shown["hosts"][0]["node"], INGRESS);
+    assert_eq!(shown["hosts"][0]["publication"], "public");
+    assert_eq!(
+        shown["hosts"][0]["dns"],
+        json!({"type": "CNAME", "name": TRACKER, "value": PUBLIC})
+    );
+    assert_eq!(
+        shown["snippet"],
+        "<script defer data-domain=\"site.example.com\" data-api=\"https://analytics.site.example.com/api/event\" src=\"https://analytics.site.example.com/js/script.js\"></script>"
+    );
+
+    // The binding keeps its domain, even once a second public Route makes the default ambiguous.
+    seed_public_proxy("www.site.example.com", "https://site.orbit:443").await;
+    let again = app.post(&url).await;
+    again.assert_status(202);
+    wait_for(&app, &again.json()["data"], "instance_analytics.enable").await;
+    app.post(&url)
+        .json(json!({"domain": PRIVATE}))
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "analytics.domain_changed");
+    assert_eq!(
+        db::sql("SELECT domain, host FROM analytics_tracking WHERE instance_id = ?1")
+            .unwrap()
+            .bind(production)
+            .select_one()
+            .await
+            .unwrap()
+            .map(|row| (
+                row.try_get::<String>(0).unwrap(),
+                row.try_get::<String>(1).unwrap()
+            )),
+        Some((PUBLIC.to_owned(), TRACKER.to_owned()))
+    );
+
+    let disabled = app.request(Method::DELETE, &url).await;
+    wait_for(&app, &disabled.json()["data"], "instance_analytics.disable").await;
+    assert!(db::routes::by_domain(TRACKER).await.unwrap().is_none());
+    assert!(db::routes::get(front).await.unwrap().is_some());
+    app.post(&url)
+        .await
+        .assert_status(409)
+        .assert_json_path("error.code", "analytics.source_ambiguous");
+
+    // Naming the Instance's own Route keeps the direct private tracking host.
+    let direct = app.post(&url).json(json!({"domain": PRIVATE})).await;
+    direct.assert_status(202);
+    wait_for(&app, &direct.json()["data"], "instance_analytics.enable").await;
+    let tracker = db::routes::by_domain("analytics.site.orbit")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracker.node, NODE);
+    assert_eq!(tracker.publication, "private");
+    app.get(&url)
+        .await
+        .assert_json_path("data.domain", PRIVATE)
+        .assert_json_path("data.enabled", true);
 }

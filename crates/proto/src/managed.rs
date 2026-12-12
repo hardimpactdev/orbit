@@ -7,6 +7,11 @@ pub fn subject(prefix: &str, node: &str) -> String {
     format!("{prefix}.agent.{node}.managed")
 }
 
+/// Subject on which the Gateway notifies node `node` that its managed policy changed.
+pub fn changed_subject(prefix: &str, node: &str) -> String {
+    format!("{prefix}.agent.{node}.managed.changed")
+}
+
 /// The Tools and Processes Orbit explicitly manages (adopted or installed) on a node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
@@ -24,6 +29,8 @@ pub struct Tool {
     pub package: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// One Process managed by Orbit on the node.
@@ -41,12 +48,17 @@ mod tests {
     #[test]
     fn managed_subject_and_inventory_round_trip() {
         assert_eq!(subject("orbit", "nick"), "orbit.agent.nick.managed");
+        assert_eq!(
+            changed_subject("orbit", "nick"),
+            "orbit.agent.nick.managed.changed"
+        );
         let inv = Inventory {
             tools: vec![Tool {
                 id: 7,
                 manager: "mas".into(),
                 package: "1663047912".into(),
                 display_name: Some("Screens 5".into()),
+                pinned: true,
             }],
             processes: vec![Process {
                 id: 3,

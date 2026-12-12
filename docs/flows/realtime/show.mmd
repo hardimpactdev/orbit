@@ -21,7 +21,7 @@ sequenceDiagram
     %% deviation: reads ORBIT_REALTIME_URL, prefix and event types from Gateway config instead of Database Reverb/broadcast records — live events run over NATS instead of Reverb
     Note over G: Read realtime settings<br/>ORBIT_REALTIME_URL · prefix · event types
     %%> What it does:
-    %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 15 event types
+    %%> - builds `url` from `ORBIT_REALTIME_URL` (`null` if unset), `subject` as `<prefix>.events.>` (default `orbit.events.>`), and the list of 24 event types (including `tool.created`, `tool.updated`, and `tool.deleted`)
     %%> - holds no secrets
     %%> Not included:
     %%> - no database write, no node contact, no Operation, no NATS order

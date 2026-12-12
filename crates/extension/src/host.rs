@@ -724,6 +724,9 @@ pub trait Host: Transactions {
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;
+    /// Active public custom proxy Routes on ingress whose HTTPS upstream is the Instance's domain or
+    /// another of its active Routes, by Route ID.
+    fn instance_public_proxies(&self, instance: i64) -> BoxFuture<'_, HostResult<Vec<RouteFacts>>>;
     /// Creates a Route using the core Route family and returns its ID and Operation.
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
     /// Destroys a Route using the core Route family.

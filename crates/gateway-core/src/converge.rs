@@ -658,6 +658,8 @@ mod tests {
             node: "n1".into(),
             observed_at: Utc::now(),
             tool_names: BTreeMap::new(),
+            tool_updates: BTreeMap::new(),
+            tool_updates_checked_at: None,
             roles: BTreeMap::from([
                 ("websocket".into(), role(true)),
                 ("database".into(), role(false)),

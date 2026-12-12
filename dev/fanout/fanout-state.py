@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
-"""The host-side records of the Omega fan-out base and its clones (dev/fanout/omega-base.sh, dev/fanout/omega-clone.sh).
+"""The host-side records of the Orbit fan-out base and its clones (dev/fanout/orbit-base.sh, dev/fanout/orbit-clone.sh).
 
-Copied from orbit-omega-panel-old scripts/migration-state.py (the migration weekend). Changed: a snapshot row records the
-orbit-omega commit and the runtime (no Orbit branch), and the idle check asks for what an Omega base holds.
-
-Two JSON files in the state folder (default /var/lib/orbit-migration/omega on each host):
+Two JSON files in the state folder (default /var/lib/orbit-migration/orbit on each host):
 
   base.json    the base snapshots, newest last:
-               {"base": "omega-base", "newest": "<snapshot>", "snapshots": [{"name", "omega_sha", "omega_branch", "created",
+               {"base": "orbit-base", "newest": "<snapshot>", "snapshots": [{"name", "orbit_sha", "orbit_branch", "created",
                 "runtime_id", "runtime_commit", "tooling", "inner_base", "health", "source"}, ...]}
-  clones.json  the clones that omega-clone.sh made: {"clones": {"<name>": {"address", "base", "snapshot", "created"}}}
+  clones.json  the clones that orbit-clone.sh made: {"clones": {"<name>": {"address", "base", "snapshot", "created"}}}
 
 The shell scripts hold the host lock for base changes and clone admission. Registry updates also take <state>/clones.lock.
 Each write goes to a temp file first and is renamed into place, so a reader never sees half a file.
 
 Commands (all print to stdout; errors go to stderr with exit 1):
-  manifest-add <state> <base> <name> <omega_sha> <omega_branch> <created> [<extras-json>]
+  manifest-add <state> <base> <name> <orbit_sha> <orbit_branch> <created> [<extras-json>]
   manifest-adopt <state> <base> <snapshot>...    add existing snapshots the manifest does not know
   manifest-newest <state>                        the newest snapshot's name, or nothing
   manifest-get <state> <name>                    the snapshot's record as JSON, or nothing
   manifest-drop <state> <name>...                remove pruned snapshots from the manifest
-  idle-check <state> <name> <omega_head> <tooling>
+  idle-check <state> <name> <orbit_head> <tooling>
                                                  exit 0 with no output when snapshot <name> needs no refresh; else exit 1
                                                  with why
   prune <state> <keep> <existing-csv> <in-use-csv>
@@ -88,11 +85,11 @@ def write_manifest(state, data):
 EXTRAS = ("runtime_id", "runtime_commit", "tooling", "inner_base", "health", "source")
 
 
-def cmd_manifest_add(state, base, name, omega_sha, omega_branch, created, extras=None):
+def cmd_manifest_add(state, base, name, orbit_sha, orbit_branch, created, extras=None):
     data = manifest(state)
     data["base"] = base
     data["snapshots"] = [s for s in data["snapshots"] if s["name"] != name]
-    row = {"name": name, "omega_sha": omega_sha, "omega_branch": omega_branch, "created": created}
+    row = {"name": name, "orbit_sha": orbit_sha, "orbit_branch": orbit_branch, "created": created}
     if extras:
         try:
             more = json.loads(extras)
@@ -110,7 +107,7 @@ def cmd_manifest_adopt(state, base, *names):
     for entry in names:
         name, _, created = entry.partition("@")
         if name.startswith("base-") and name not in known:
-            data["snapshots"].append({"name": name, "omega_sha": None, "omega_branch": None, "created": created or None})
+            data["snapshots"].append({"name": name, "orbit_sha": None, "orbit_branch": None, "created": created or None})
     write_manifest(state, data)
 
 
@@ -132,13 +129,13 @@ def cmd_manifest_drop(state, *names):
     write_manifest(state, data)
 
 
-def idle_problems(row, omega_head, tooling):
+def idle_problems(row, orbit_head, tooling):
     """Why snapshot `row` is not current, as a list (empty when it is). Pure."""
     if row is None:
         return ["the newest snapshot is not in the manifest"]
     problems = []
-    if row.get("omega_sha") != omega_head:
-        problems.append(f"omega {str(row.get('omega_sha'))[:12]} != head {omega_head[:12]}")
+    if row.get("orbit_sha") != orbit_head:
+        problems.append(f"orbit {str(row.get('orbit_sha'))[:12]} != head {orbit_head[:12]}")
     if not row.get("tooling"):
         problems.append("no tooling digest recorded")
     elif row.get("tooling") != tooling:
@@ -152,9 +149,9 @@ def idle_problems(row, omega_head, tooling):
     return problems
 
 
-def cmd_idle_check(state, name, omega_head, tooling):
+def cmd_idle_check(state, name, orbit_head, tooling):
     row = next((s for s in manifest(state)["snapshots"] if s["name"] == name), None)
-    problems = idle_problems(row, omega_head, tooling)
+    problems = idle_problems(row, orbit_head, tooling)
     if problems:
         print("; ".join(problems))
         sys.exit(1)

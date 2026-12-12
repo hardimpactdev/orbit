@@ -82,7 +82,67 @@ public struct AgentClient: Sendable {
     }
 
     public func scanTools(manual: Bool = false) throws -> ScanResult {
-        try callRaw(method: "tools.scan", params: manual ? ["manual": true] : [:])
+        try callRaw(method: manual ? "tools.check_updates" : "tools.scan", params: manual ? ["manual": true] : [:])
+    }
+
+    /// Opens a persistent Unix-socket subscription to `orbit-agent` and yields live snapshots
+    /// whenever tools, processes, activity, connectivity, or host metrics update.
+    public func subscribeSnapshots() -> AsyncThrowingStream<AgentSnapshot, Error> {
+        let client = self
+        return AsyncThrowingStream { continuation in
+            let fdBox = LockedFD()
+            continuation.onTermination = { _ in
+                fdBox.closeIfOpen()
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let fd = try client.openSocket(receiveTimeoutSecs: nil)
+                    fdBox.set(fd)
+                    defer { fdBox.closeIfOpen() }
+
+                    let req = Data("{\"method\":\"subscribe\",\"params\":{}}\n".utf8)
+                    try client.writeAll(fd: fd, data: req)
+
+                    var buffer = Data()
+                    var chunk = [UInt8](repeating: 0, count: 4096)
+                    let decoder = JSONDecoder()
+
+                    while true {
+                        let n = Darwin.read(fd, &chunk, chunk.count)
+                        if n == 0 {
+                            continuation.finish()
+                            return
+                        }
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            if fdBox.isClosed {
+                                continuation.finish()
+                                return
+                            }
+                            throw AgentClientError.ioFailed("IPC stream read failed (errno \(errno))")
+                        }
+                        buffer.append(contentsOf: chunk[0 ..< n])
+                        while let newline = buffer.firstIndex(of: 0x0A) {
+                            let line = Data(buffer[..<newline])
+                            buffer.removeSubrange(...newline)
+                            if line.isEmpty { continue }
+                            let env = try decoder.decode(IpcEventEnvelope<AgentSnapshot>.self, from: line)
+                            if env.ok, let snapshot = env.data {
+                                continuation.yield(snapshot)
+                            } else {
+                                throw AgentClientError.daemonError(env.error ?? "subscription error")
+                            }
+                        }
+                    }
+                } catch {
+                    if !fdBox.isClosed {
+                        continuation.finish(throwing: error)
+                    } else {
+                        continuation.finish()
+                    }
+                }
+            }
+        }
     }
 
     public func selfEnroll() async throws -> SelfEnrollEnvelope {
@@ -155,18 +215,18 @@ public struct AgentClient: Sendable {
         uid == 0 || (path != daemonSocket && uid == currentUID)
     }
 
-    private func callRaw<T: Codable & Sendable>(method: String, params: [String: Any]) throws -> T {
+    private func openSocket(receiveTimeoutSecs: Int?) throws -> Int32 {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw AgentClientError.ioFailed("socket() failed")
         }
-        defer { Darwin.close(fd) }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
         let bytes = socketPath.utf8CString
         guard bytes.count <= maxLen else {
+            Darwin.close(fd)
             throw AgentClientError.socketUnavailable(socketPath)
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
@@ -181,43 +241,65 @@ public struct AgentClient: Sendable {
             }
         }
         guard connectRes == 0 else {
+            Darwin.close(fd)
             throw AgentClientError.socketUnavailable(socketPath)
         }
 
         var peerUid = uid_t.max
         var peerGid = gid_t.max
         guard Darwin.getpeereid(fd, &peerUid, &peerGid) == 0 else {
+            Darwin.close(fd)
             throw AgentClientError.untrustedPeer("cannot read peer credentials at \(socketPath)")
         }
         guard Self.trustsPeer(uid: peerUid, at: socketPath, currentUID: Darwin.geteuid()) else {
+            Darwin.close(fd)
             throw AgentClientError.untrustedPeer("unexpected uid \(peerUid) at \(socketPath)")
         }
 
         var enabled: Int32 = 1
         var sendTimeout = timeval(tv_sec: 10, tv_usec: 0)
-        // Package scans and upgrades may take several minutes. Readiness probes should fail promptly.
-        var receiveTimeout = timeval(tv_sec: method.hasPrefix("tools.") ? 900 : (method == "status" ? 5 : 60), tv_usec: 0)
         guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
-            throw AgentClientError.ioFailed("configure socket: \(String(cString: strerror(errno)))")
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            let err = String(cString: strerror(errno))
+            Darwin.close(fd)
+            throw AgentClientError.ioFailed("configure socket: \(err)")
         }
+        if let receiveTimeoutSecs {
+            var receiveTimeout = timeval(tv_sec: receiveTimeoutSecs, tv_usec: 0)
+            guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+                let err = String(cString: strerror(errno))
+                Darwin.close(fd)
+                throw AgentClientError.ioFailed("configure socket: \(err)")
+            }
+        }
+        return fd
+    }
+
+    private func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var offset = 0
+            while offset < buf.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), buf.count - offset)
+                if written < 0 && errno == EINTR { continue }
+                guard written > 0 else {
+                    throw AgentClientError.ioFailed("write: \(String(cString: strerror(errno)))")
+                }
+                offset += written
+            }
+        }
+    }
+
+    private func callRaw<T: Codable & Sendable>(method: String, params: [String: Any]) throws -> T {
+        // Package scans and upgrades may take several minutes. Readiness probes should fail promptly.
+        let receiveTimeoutSecs = method.hasPrefix("tools.") ? 900 : (method == "status" ? 5 : 60)
+        let fd = try openSocket(receiveTimeoutSecs: receiveTimeoutSecs)
+        defer { Darwin.close(fd) }
 
         let reqObj: [String: Any] = ["method": method, "params": params]
         var reqData = try JSONSerialization.data(withJSONObject: reqObj)
         reqData.append(0x0A)
-        try reqData.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress else { return }
-            var offset = 0
-            while offset < buf.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), buf.count - offset)
-                if n < 0 && errno == EINTR { continue }
-                guard n > 0 else {
-                    throw AgentClientError.ioFailed("write: \(String(cString: strerror(errno)))")
-                }
-                offset += n
-            }
-        }
+        try writeAll(fd: fd, data: reqData)
 
         var response = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -239,6 +321,40 @@ public struct AgentClient: Sendable {
             return value
         }
         throw AgentClientError.daemonError(env.error ?? "unknown daemon error")
+    }
+}
+
+private final class LockedFD: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32 = -1
+    private var closed = false
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    func set(_ fd: Int32) {
+        lock.lock()
+        defer { lock.unlock() }
+        if closed {
+            Darwin.close(fd)
+        } else {
+            self.fd = fd
+        }
+    }
+
+    func closeIfOpen() {
+        lock.lock()
+        let toClose = fd
+        fd = -1
+        closed = true
+        lock.unlock()
+        if toClose >= 0 {
+            _ = Darwin.shutdown(toClose, SHUT_RDWR)
+            Darwin.close(toClose)
+        }
     }
 }
 

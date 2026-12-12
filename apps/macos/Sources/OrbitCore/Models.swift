@@ -120,6 +120,24 @@ public struct ProcessItem: Codable, Sendable, Equatable, Identifiable {
 public struct ScanResult: Codable, Sendable, Equatable {
     public let tools: [ToolItem]
     public let processes: [ProcessItem]
+    public let updatesCheckedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tools, processes
+        case updatesCheckedAt = "updates_checked_at"
+    }
+}
+
+public struct AgentSnapshot: Codable, Sendable, Equatable {
+    public let status: AgentStatus
+    public let tools: [ToolItem]
+    public let processes: [ProcessItem]
+    public let updatesCheckedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status, tools, processes
+        case updatesCheckedAt = "updates_checked_at"
+    }
 }
 
 public struct WhoAmIData: Codable, Sendable, Equatable {
@@ -154,6 +172,13 @@ public struct ApiEnvelope<T: Codable & Sendable>: Codable, Sendable {
 
 public struct IpcEnvelope<T: Codable & Sendable>: Codable, Sendable {
     public let ok: Bool
+    public let data: T?
+    public let error: String?
+}
+
+public struct IpcEventEnvelope<T: Codable & Sendable>: Codable, Sendable {
+    public let ok: Bool
+    public let event: String?
     public let data: T?
     public let error: String?
 }

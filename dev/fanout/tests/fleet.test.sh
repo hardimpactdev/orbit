@@ -419,6 +419,38 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertEqual([r["path"] for r in gw.requests if r["method"] == "POST"], ["/api/v1/nodes/app-prod/roles"])
 
 
+    def test_agent_current_guards_restart_when_service_not_installed(self):
+        payload = b"fake-orbit-agent-binary"
+        digest = fleet.sha256(payload)
+        guest_cmds = []
+
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["incus", "file", "pull"]:
+                return subprocess.CompletedProcess(argv, 0, payload, b"")
+            if argv[:3] == ["incus", "file", "push"]:
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            raise AssertionError(f"unexpected subprocess.run: {argv}")
+
+        def fake_guest(name, *argv, check=True, input_text=None):
+            guest_cmds.append((name, argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        saved = (fleet.agent_of, fleet.subprocess.run, fleet.guest)
+        fleet.agent_of = lambda n: ("abc123456789", digest) if n == fleet.GATEWAY else (None, None)
+        fleet.subprocess.run = fake_run
+        fleet.guest = fake_guest
+        try:
+            changed = fleet.agent_current("app-dev")
+        finally:
+            fleet.agent_of, fleet.subprocess.run, fleet.guest = saved
+
+        self.assertTrue(changed)
+        self.assertEqual(len(guest_cmds), 1)
+        cmd = guest_cmds[0][1][-1]
+        self.assertIn("systemctl is-enabled -q orbit-agent.service", cmd)
+        self.assertIn("systemctl restart orbit-agent.service", cmd)
+
+
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(FleetRemoveTest)
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)

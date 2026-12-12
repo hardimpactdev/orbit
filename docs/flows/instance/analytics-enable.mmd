@@ -1,0 +1,75 @@
+sequenceDiagram
+  %% command: instance:analytics:enable
+  %% kind: instance_analytics.enable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway · analytics
+  participant A as Node agent<br/>orbit-agent
+  participant N as Source node<br/>ingress or Instance node · web proxy
+  C->>GW: instance:analytics:enable<br/>POST /api/v1/instances/{instance}/analytics
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/analytics` with no body, or a JSON object with an optional `domain`
+  %%> - MCP: `tools/call instance-analytics-enable`
+  Note over GW: Check switch, locks, Instance and binding<br/>analytics stack lock · Instance lock
+  %%> Requirements:
+  %%> - WireGuard peer identity and node access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - the `analytics` extension is on (`409 extension.disabled`) and no other Operation holds the analytics stack or this Instance (`409 extension.busy`)
+  %%> - the body is empty or has only `domain` (`422 validation.failed`); the Instance exists (`404 not_found`) and serves production (`409 analytics.production_required`)
+  %%> - a stored binding tracks the named `domain` when both are given (`409 analytics.domain_changed`)
+  Note over GW: Resolve the tracked source Route<br/>named domain · binding · public front · Instance Route
+  %%> What it does:
+  %%> - collects the Instance's own active Route and every active public custom proxy Route (not restricted, not a GitHub webhook Route) whose upstream is `https://` plus the Instance's domain or another of its active Routes, with or without `:443`
+  %%> - the named `domain`, else the binding's domain, must be one of them (`409 analytics.source_unavailable`)
+  %%> - with neither, one public Route wins; with none, the Instance's own Route; with several, Orbit refuses (`409 analytics.source_ambiguous`) and lists their domains
+  %%> - the Instance is `active` with an active Route of its own when no public Route fronts it (`409 analytics.domain_required`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else source found
+    Note over GW: Check tracking host and Plausible stack<br/>analytics.&lt;tracked domain&gt;
+    %%> Requirements:
+    %%> - `analytics.<tracked domain>` is a valid hostname (`409 analytics.domain_invalid`) with no Route, or the restricted proxy of this binding (`409 analytics.host_taken`)
+    %%> - the stack is placed (`409 analytics.assignment_missing`), its Plausible Route is active (`409 analytics.runtime_unavailable`) and still its own (`409 analytics.route_taken`), and its node has a trusted private HTTPS listener (`409 route.private_tls_unavailable`)
+    alt refused
+      GW--xC: Error reply<br/>409 · 500
+    else admitted
+      Note over GW: Start Operation<br/>instance_analytics.enable · status: running
+      GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+      %%> What you get:
+      %%> - the Operation ID and poll hint at once
+      Note over GW: Record the binding once<br/>analytics_tracking · tracked domain · tracking host
+      %%> What it does:
+      %%> - keeps an existing binding as it is; another Instance with the same domain or host fails the Operation (`analytics.host_taken`)
+      opt tracking Route missing or not active
+        GW->>A: route:create through the core Route family<br/>restricted proxy · source node · source publication
+        %%> What it does:
+        %%> - creates `analytics.<tracked domain>` on the source Route's node: the ingress node and `public` for a public front, or the Instance's node and its publication for the Instance's own Route
+        %%> - the upstream is the Plausible node's private HTTPS listener; TLS server name and `Host` are the Plausible Route domain, verified against the Fleet Root CA
+        %%> - only `/js/*` and `/api/event` pass; every other path answers `404`; the visitor IP travels in `X-Plausible-IP`
+        A->>N: POST /load<br/>whole configuration on admin.sock
+        alt Route activates
+          N-->>A: Configuration applied
+          A-->>GW: Receipt · route.create succeeded
+        else Route fails
+          N--xA: Converge failed
+          A--xGW: Failure receipt or timeout
+          Note over GW: Keep the binding<br/>instance_analytics.enable failed · analytics.child_failed
+          %%> Retry:
+          %%> - run `instance:analytics:enable` again; the binding keeps the same domain
+        end
+      end
+      Note over GW: Finish with installation details<br/>result.dns CNAME · result.snippet · succeeded
+      %%> Result:
+      %%> - `dns` is a CNAME from `analytics.<tracked domain>` to the tracked domain; `snippet` loads `/js/script.js` and posts `/api/event` on the tracking host with `data-domain` set to the tracked domain
+      %%> - stats and `dashboard_url` read the Plausible site named after the tracked domain
+      loop poll after poll_after_seconds until terminal
+        C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+        GW-->>C: status + result
+      end
+    end
+  end

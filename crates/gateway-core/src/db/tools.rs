@@ -3,10 +3,13 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_proto::state::ToolUpdateState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Encrypted, Result, encrypt, json, sql, time, ts};
+use crate::realtime::{self, Record};
+
+use super::{Encrypted, Result, encrypt, json, opt_time, sql, time, ts};
 
 /// The manager of the agent Tool every node has (`orbit-agent`).
 pub const AGENT_MANAGER: &str = "agent";
@@ -43,6 +46,12 @@ pub struct Tool {
     /// `installing`, `installed`, `updating`, `removing` or `failed`.
     pub status: String,
     pub installed_version: Option<String>,
+    /// Newer upstream version reported by the node's Tool Manager when outdated, or `None`.
+    pub available_version: Option<String>,
+    /// Whether updating this Tool requires quitting a running macOS desktop app.
+    pub needs_quit: bool,
+    /// UTC timestamp when the node last checked upstream update availability for this Tool.
+    pub updates_checked_at: Option<DateTime<Utc>>,
     /// `install`, `update` or `remove`: what failed last.
     pub failed_operation: Option<String>,
     pub error_code: Option<String>,
@@ -128,7 +137,8 @@ macro_rules! tool_select {
         concat!(
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
-                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name
+                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
+                t.available_version, t.needs_quit, t.updates_checked_at
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -155,6 +165,9 @@ fn tool_row(r: &Row) -> Result<Tool> {
             .map_err(|e| laravel::Error::msg(format!("stored release: {e}")))?,
         status: r.try_get(8)?,
         installed_version: r.try_get(9)?,
+        available_version: r.try_get(19)?,
+        needs_quit: r.try_get::<i64>(20)? != 0,
+        updates_checked_at: opt_time(r, 21)?,
         failed_operation: r.try_get(10)?,
         error_code: r.try_get(11)?,
         owned: r.try_get::<i64>(12)? != 0,
@@ -254,6 +267,7 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+    realtime::created(Record::Tool(id)).await?;
     Ok(get(id).await?.expect("inserted tool"))
 }
 
@@ -264,6 +278,7 @@ pub async fn set_pinned(id: i64, pinned: bool) -> Result<()> {
         .bind(i64::from(pinned))
         .statement()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -274,6 +289,28 @@ pub async fn set_display_name(id: i64, display_name: Option<&str>) -> Result<()>
         .bind(display_name)
         .statement()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
+    Ok(())
+}
+
+/// Sets a Tool's observed upstream update availability fields (used when adopting from fresh state).
+pub async fn set_update_availability(
+    id: i64,
+    available_version: Option<&str>,
+    needs_quit: bool,
+    updates_checked_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    sql(
+        "UPDATE tools SET available_version = ?2, needs_quit = ?3, updates_checked_at = ?4
+         WHERE id = ?1",
+    )?
+    .bind(id)
+    .bind(available_version)
+    .bind(i64::from(needs_quit))
+    .bind(updates_checked_at.map(ts))
+    .statement()
+    .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -291,15 +328,22 @@ pub const MACOS_MANAGERS: &[&str] = &[
     "npm",
 ];
 
-/// Refreshes `installed_version` and `display_name` on already-adopted macOS Tools from a node's
-/// latest observed state.
+/// Refreshes observed fields (`installed_version`, `display_name`, `available_version`,
+/// `needs_quit`, `updates_checked_at`) on already-adopted macOS Tools from a node's latest state.
 ///
 /// Unadopted packages are never inserted and existing rows are never deleted; adoption and removal
-/// remain explicit operations. Returns `true` when any adopted row changed.
+/// remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
+/// node) only when a visible field or the first-ever `updates_checked_at` changes. Returns `true`
+/// when any visible field changed.
 pub async fn refresh_macos_observed(
     node: &str,
     observed_tools: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     observed_names: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    observed_updates: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, ToolUpdateState>,
+    >,
+    updates_checked_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<bool> {
     if !MACOS_MANAGERS
@@ -326,12 +370,91 @@ pub async fn refresh_macos_observed(
                 .get(&t.manager)
                 .and_then(|m| m.get(&t.package))
                 .map(String::as_str);
-            if t.installed_version.as_deref() != Some(version.as_str()) {
-                set_installed(t.id, Some(version), None, now).await?;
-                changed = true;
+            let (available_version, needs_quit, next_checked_at) =
+                if let Some(mgr_updates) = observed_updates.get(&t.manager) {
+                    let pending = mgr_updates.get(&t.package).filter(|u| {
+                        u.available_version
+                            .as_deref()
+                            .is_some_and(|avail| avail != version.as_str())
+                    });
+                    (
+                        pending.and_then(|u| u.available_version.as_deref()),
+                        pending.is_some_and(|u| u.needs_quit),
+                        updates_checked_at.or(t.updates_checked_at),
+                    )
+                } else if t.available_version.as_deref() == Some(version.as_str()) {
+                    (None, false, t.updates_checked_at)
+                } else {
+                    (
+                        t.available_version.as_deref(),
+                        t.needs_quit,
+                        t.updates_checked_at,
+                    )
+                };
+
+            let version_changed = t.installed_version.as_deref() != Some(version.as_str());
+            let name_changed = t.display_name.as_deref() != display_name;
+            let available_changed = t.available_version.as_deref() != available_version;
+            let needs_quit_changed = t.needs_quit != needs_quit;
+            let first_check = t.updates_checked_at.is_none() && next_checked_at.is_some();
+            let checked_at_changed = t.updates_checked_at != next_checked_at;
+            let visible_changed = version_changed
+                || name_changed
+                || available_changed
+                || needs_quit_changed
+                || first_check;
+
+            if !visible_changed && !checked_at_changed {
+                continue;
             }
-            if t.display_name.as_deref() != display_name {
-                set_display_name(t.id, display_name).await?;
+
+            if version_changed {
+                let confirmed = Intent {
+                    desired_version: t.desired_version.clone(),
+                    version_constraint: t.version_constraint.clone(),
+                    apt_repository_id: t.apt_repository_id,
+                    release: t.release.clone(),
+                    installed_version: Some(version.clone()),
+                    binary_sha256: None,
+                };
+                sql("UPDATE tools
+                     SET installed_version = ?2, display_name = ?3, available_version = ?4,
+                         needs_quit = ?5, updates_checked_at = ?6, confirmed_intent = ?7,
+                         updated_at = ?8
+                     WHERE id = ?1")?
+                .bind(t.id)
+                .bind(version)
+                .bind(display_name)
+                .bind(available_version)
+                .bind(i64::from(needs_quit))
+                .bind(next_checked_at.map(ts))
+                .bind(intent_text(Some(&confirmed)))
+                .bind(ts(now))
+                .update()
+                .await?;
+            } else if visible_changed {
+                sql("UPDATE tools
+                     SET display_name = ?2, available_version = ?3, needs_quit = ?4,
+                         updates_checked_at = ?5, updated_at = ?6
+                     WHERE id = ?1")?
+                .bind(t.id)
+                .bind(display_name)
+                .bind(available_version)
+                .bind(i64::from(needs_quit))
+                .bind(next_checked_at.map(ts))
+                .bind(ts(now))
+                .update()
+                .await?;
+            } else {
+                sql("UPDATE tools SET updates_checked_at = ?2 WHERE id = ?1")?
+                    .bind(t.id)
+                    .bind(next_checked_at.map(ts))
+                    .update()
+                    .await?;
+            }
+
+            if visible_changed {
+                realtime::updated_observed(Record::Tool(t.id)).await?;
                 changed = true;
             }
         }
@@ -378,6 +501,7 @@ pub async fn set_intent(
     .bind(ts(now))
     .update()
     .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -388,6 +512,7 @@ pub async fn set_constraint(id: i64, version_constraint: Option<&str>) -> Result
         .bind(version_constraint)
         .update()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -397,6 +522,7 @@ pub async fn relinquish(id: i64) -> Result<()> {
         .bind(id)
         .update()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -415,6 +541,7 @@ pub async fn set_status(id: i64, status: &str, now: DateTime<Utc>) -> Result<()>
         .bind(AGENT_MANAGER)
         .update()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -435,6 +562,12 @@ pub async fn set_installed(
         binary_sha256: binary_sha256.map(str::to_owned),
     });
     sql("UPDATE tools SET status = 'installed', installed_version = coalesce(?2, installed_version), owned = 1,
+             available_version = CASE
+                 WHEN ?2 IS NOT NULL AND (available_version = ?2 OR installed_version IS NOT ?2) THEN NULL
+                 ELSE available_version END,
+             needs_quit = CASE
+                 WHEN ?2 IS NOT NULL AND (available_version = ?2 OR installed_version IS NOT ?2) THEN 0
+                 ELSE needs_quit END,
              failed_operation = NULL, error_code = NULL, confirmed_intent = ?3, updated_at = ?4 WHERE id = ?1")?
     .bind(id)
     .bind(version)
@@ -442,6 +575,7 @@ pub async fn set_installed(
     .bind(ts(now))
     .update()
     .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -452,15 +586,21 @@ pub(super) async fn record_agent_version(
     now: DateTime<Utc>,
 ) -> Result<bool> {
     let updated = sql("UPDATE tools SET installed_version = ?4, updated_at = ?5
-         WHERE node = ?1 AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4")?
+         WHERE node = ?1 AND manager = ?2 AND package = ?3 AND installed_version IS NOT ?4
+         RETURNING id")?
     .bind(node)
     .bind(AGENT_MANAGER)
     .bind(AGENT_PACKAGE)
     .bind(version)
     .bind(ts(now))
-    .update()
+    .scalar::<i64>()
     .await?;
-    Ok(updated > 0)
+    if let Some(id) = updated {
+        realtime::updated_observed(Record::Tool(id)).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Puts back the intent `before` of Tool `id` after the agent rolled the Tool back to it: installed, with `code` kept as
@@ -488,6 +628,7 @@ pub async fn restore(id: i64, before: &Intent, code: &str, now: DateTime<Utc>) -
     .bind(&restored.version_constraint)
     .update()
     .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -500,6 +641,7 @@ pub async fn set_failed(id: i64, operation: &str, code: &str, now: DateTime<Utc>
         .bind(ts(now))
         .update()
         .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
@@ -529,15 +671,20 @@ pub async fn adopt(
     .bind(ts(now))
     .update()
     .await?;
+    realtime::updated(Record::Tool(id)).await?;
     Ok(())
 }
 
 pub async fn delete(id: i64) -> Result<()> {
-    sql("DELETE FROM tools WHERE id = ?1")?
-        .bind(id)
-        .delete()
-        .await?;
-    Ok(())
+    super::transaction(async |_| {
+        realtime::deleted(Record::Tool(id)).await?;
+        sql("DELETE FROM tools WHERE id = ?1")?
+            .bind(id)
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Whether a `tool.remove` Operation for `tool_id` is still running.

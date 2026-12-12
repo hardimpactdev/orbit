@@ -152,7 +152,8 @@ cases:
       - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
       - "DELETE /api/v1/metrics/exporters/{node} records the disabled selection in status and discovery still omits it after node convergence"
       - "DELETE /api/v1/metrics clears the Caddy metrics listener"
-    summary: Verify native and external exporters, direct scraping, and hibernation-safe discovery.
+      - "Grafana provisions the website dashboard with the Orbit Prometheus data source"
+    summary: Verify exporters, website metrics, direct scraping, and hibernation-safe discovery.
     setup:
       - api: {method: POST, path: extensions/metrics/enable, expect: {status: 200}}
       - api:
@@ -165,8 +166,42 @@ cases:
           path: nodes/app-prod
           save: {data.wireguard_ip: prod_ip}
           expect: {status: 200}
-      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: "."}
+      # The inner fleet uses eth0 for its private addresses. Admit only the Gateway's exporter probes.
+      - api:
+          method: GET
+          path: nodes/gateway
+          save: {data.wireguard_ip: gateway_ip}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: nodes/app-dev/firewall-rules
+          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/firewall-rules
+          body: {action: allow, protocol: tcp, port: "9100", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: nodes/app-prod/firewall-rules
+          body: {action: allow, protocol: tcp, port: "19103", source: "${gateway_ip}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-app, root: public}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: routes
+          body: {domain: "proof-metrics.${gateway.domain_suffix}", instance_id: "${inst.id}"}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
       - node_sh:
           on: app-dev
           cmd: "printf '%s' '${inst.id}'"
@@ -187,6 +222,13 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            container=$(docker ps -q --filter name=metrics-grafana-);
+            test -n "$container" &&
+            docker exec "$container" cat /etc/grafana/provisioning/dashboards/orbit-sites.json |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["uid"]=="orbit-sites" and d["panels"][0]["datasource"]["uid"]=="orbit-prometheus"'
       - api:
           method: POST
           path: nodes/app-prod/converge

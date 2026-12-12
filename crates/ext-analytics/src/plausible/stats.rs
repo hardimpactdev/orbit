@@ -67,6 +67,8 @@ struct Count {
 struct Page {
     #[serde(rename(deserialize = "page"))]
     path: String,
+    #[serde(skip_deserializing, rename = "page_key")]
+    key: String,
     visitors: u64,
     pageviews: u64,
 }
@@ -209,6 +211,7 @@ fn visible_pages(mut pages: Vec<Page>, key: &str) -> Result<Vec<Page>, ReadError
         if page.path.is_empty() {
             return Err(ReadError::INVALID_RESPONSE);
         }
+        page.key = orbit_extension::page_key(&page.path);
         if let Some((end, _)) = page.path.char_indices().nth(500) {
             page.path.truncate(end);
         }
@@ -224,6 +227,7 @@ mod tests {
     fn limits_page_count_and_truncates_long_paths_on_a_character_boundary() {
         let pages = (0..11)
             .map(|_| Page {
+                key: String::new(),
                 path: format!("/{}", "é".repeat(500)),
                 visitors: 1,
                 pageviews: 1,
@@ -231,6 +235,10 @@ mod tests {
             .collect();
         let pages = visible_pages(pages, "fixture-key").expect("valid page paths");
         assert_eq!(pages.len(), 10);
+        assert_eq!(
+            pages[0].key,
+            orbit_extension::page_key(&format!("/{}", "é".repeat(500)))
+        );
         assert_eq!(pages[0].path, format!("/{}", "é".repeat(499)));
     }
 }

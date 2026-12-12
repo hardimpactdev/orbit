@@ -78,3 +78,16 @@ import Testing
         #expect(item.kindLabel == label)
     }
 }
+
+@Test func decodesSnapshotPushEventEnvelope() throws {
+    let json = """
+    {"ok":true,"event":"snapshot","data":{"status":{"enrolled":true,"online":false,"node":"nick","ip":"10.44.0.6","version":"0.1.0","os":"macos","arch":"arm64","os_version":"15.4","metrics":{"cpu_pct":18,"mem_pct":62,"disk_pct":79},"auto_maintain":true,"networks":[],"activity":[]},"tools":[{"name":"ripgrep","kind":"formula","current":"14.1.0","latest":"14.1.1","outdated":true,"needs_quit":false}],"processes":[],"updates_checked_at":"2026-12-11T01:00:00Z"}}
+    """
+    let env = try JSONDecoder().decode(IpcEventEnvelope<AgentSnapshot>.self, from: Data(json.utf8))
+    #expect(env.ok == true)
+    #expect(env.event == "snapshot")
+    #expect(env.data?.status.online == false)
+    #expect(env.data?.tools.count == 1)
+    #expect(env.data?.tools.first?.outdated == true)
+    #expect(env.data?.updatesCheckedAt == "2026-12-11T01:00:00Z")
+}
