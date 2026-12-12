@@ -823,11 +823,20 @@ fn decoded(path: &[u8], decoding: Decoding) -> Result<String, Failure> {
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
 /// file's header and extensions in Rust, so the check runs no Git command that could touch the repository. A missing index
 /// is not split, and on the Node a leftover `sharedindex.*` file beside an ordinary index does not count.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        unused_variables,
+        clippy::needless_pass_by_value,
+        reason = "only an instance's index is read from its Git folder"
+    )
+)]
 fn split_index(
     system: &NodeSystem,
     tree: &Path,
     git_dir: Option<PathBuf>,
 ) -> Result<bool, Failure> {
+    #[cfg(target_os = "linux")]
     if system.in_guest() {
         // The guest's index is not on the Node's disk, and any Git command that reads a split index freshens the shared
         // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone. The identity

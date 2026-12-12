@@ -8,6 +8,8 @@
 //!
 //! An input may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through the Incus exec API with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
+//! Incus runs on Linux only: on every other target the instance entry points are compiled out, the crate does not depend
+//! on `orbit-incus`, and an order that names `at` is refused as `git.input_invalid`.
 //!
 //! Every path, ref, URL and credential reference comes from the caller. Git runs as `/usr/bin/git` with an argument list
 //! fixed here, never through a shell, in a cleared environment, and with `--` or `--end-of-options` before each operand
@@ -50,10 +52,13 @@ pub use source::{head_objects, is_tree_path, source_files, SourceEntry};
 
 const GIT: &str = HardenedGit::BINARY;
 const TIMEOUT: &str = "/usr/bin/timeout";
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 const INCUS: &str = "/usr/bin/incus";
+#[cfg(target_os = "linux")]
 const RUNUSER: &str = "/usr/sbin/runuser";
+#[cfg(target_os = "linux")]
 const ENV: &str = "/usr/bin/env";
+#[cfg(target_os = "linux")]
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
@@ -97,6 +102,7 @@ impl Failure {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn unresolved(mut self) -> Self {
         self.unresolved = true;
         self
@@ -165,6 +171,7 @@ pub struct NodeSystem {
     /// Content by its SHA-256, which an input names as `{"blob": {"sha256": "…"}}`.
     blobs: std::collections::HashMap<String, Vec<u8>>,
     /// The instance Git runs in, when the order names `at`.
+    #[cfg(target_os = "linux")]
     guest: Option<Guest>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
@@ -228,6 +235,7 @@ impl At {
 }
 
 /// A checked `at`.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Guest {
     project: String,
@@ -235,7 +243,7 @@ pub(crate) struct Guest {
     user: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[derive(Deserialize)]
 struct GuestStatus {
     status: String,
@@ -291,14 +299,17 @@ where
 }
 
 /// `find`'s reason for a path that is not there.
+#[cfg(target_os = "linux")]
 const MISSING: &str = "No such file or directory";
 /// `find`'s reasons for a path that does not resolve: below a regular file, or through a link loop.
+#[cfg(target_os = "linux")]
 const UNRESOLVED: [&str; 2] = ["Not a directory", "Too many levels of symbolic links"];
 
 /// The reason `find` gave for the one path it was asked about, read without parsing the path: `find` escapes a path's
 /// apostrophes, backslashes and non-ASCII bytes, but always puts the reason after it. So standard error must be exactly
 /// one line that ends with `: <reason>` for a known reason; text inside the path can never stand at the line's end in its
 /// place, and a path holding a newline makes more than one line. Any other message, or none, answers `None`.
+#[cfg(target_os = "linux")]
 fn find_reason(stderr: &str) -> Option<&'static str> {
     let line = stderr.strip_suffix('\n')?;
     if line.contains('\n') {
@@ -311,6 +322,7 @@ fn find_reason(stderr: &str) -> Option<&'static str> {
 }
 
 /// A path as a `find -path` pattern that matches only itself.
+#[cfg(target_os = "linux")]
 fn glob_escaped(path: &str) -> String {
     path.chars().fold(String::new(), |mut out, c| {
         if matches!(c, '*' | '?' | '[' | ']' | '\\') {
@@ -322,7 +334,7 @@ fn glob_escaped(path: &str) -> String {
 }
 
 /// A query value with every byte but an unreserved one percent-encoded, so a project name such as `a#b` stays one value.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn query_value(value: &str) -> String {
     value.bytes().fold(String::new(), |mut out, byte| {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -344,18 +356,24 @@ pub(crate) fn budget(value: u64) -> Result<u64, Failure> {
 }
 
 impl At {
-    pub(crate) fn checked(&self) -> Result<Guest, Failure> {
+    pub(crate) fn checked(&self) -> Result<(), Failure> {
         if !project_name(&self.instance.project) || !instance_name(&self.instance.name) {
             return Err(invalid("at names no valid Incus project and instance"));
         }
         if !user_name(&self.user) {
             return Err(invalid("at names no valid non-root user"));
         }
-        Ok(Guest {
+        Ok(())
+    }
+
+    /// The instance a checked `at` names.
+    #[cfg(target_os = "linux")]
+    fn guest(&self) -> Guest {
+        Guest {
             project: self.instance.project.clone(),
             name: self.instance.name.clone(),
             user: self.user.clone(),
-        })
+        }
     }
 }
 
@@ -405,6 +423,7 @@ impl NodeSystem {
     pub fn new() -> Self {
         Self {
             blobs: std::collections::HashMap::new(),
+            #[cfg(target_os = "linux")]
             guest: None,
             deadline: None,
             settings: Vec::new(),
@@ -459,8 +478,15 @@ impl NodeSystem {
     }
 
     /// Whether Git runs inside an instance.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux node runs an instance")
+    )]
     pub(crate) fn in_guest(&self) -> bool {
-        self.guest.is_some()
+        #[cfg(target_os = "linux")]
+        return self.guest.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// The system an order's calls take: on the Node, or inside the instance `at` names once it is checked to run, and
@@ -531,24 +557,33 @@ impl NodeSystem {
         budget_ms: Option<u64>,
         since: Instant,
     ) -> Result<Self, Failure> {
-        let guest = at.map(At::checked).transpose()?;
+        at.map(At::checked).transpose()?;
         let budget_ms = budget_ms.map(budget).transpose()?;
         let mut system = self.clone();
         if let Some(ms) = budget_ms {
             system.deadline = Some(since + Duration::from_millis(ms));
         }
-        if let Some(guest) = &guest {
-            if !system.guest_running(guest)? {
-                return Err(Failure::new(
-                    "git.instance_unavailable",
-                    format!("{} does not run", guest.name),
-                ));
+        #[cfg(target_os = "linux")]
+        {
+            let guest = at.map(At::guest);
+            if let Some(guest) = &guest {
+                if !system.guest_running(guest)? {
+                    return Err(Failure::new(
+                        "git.instance_unavailable",
+                        format!("{} does not run", guest.name),
+                    ));
+                }
             }
+            system.guest = guest;
         }
-        system.guest = guest;
+        #[cfg(not(target_os = "linux"))]
+        if at.is_some() {
+            return Err(invalid("at names an Incus instance, which only Linux runs"));
+        }
         Ok(system)
     }
 
+    #[cfg(target_os = "linux")]
     fn guest_running(&self, guest: &Guest) -> Result<bool, Failure> {
         #[cfg(test)]
         if self.script.is_some() {
@@ -574,6 +609,7 @@ impl NodeSystem {
         Ok(status.as_deref() == Some("Running"))
     }
 
+    #[cfg(target_os = "linux")]
     fn guest_deadline(&self) -> Instant {
         self.deadline
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(u64::from(REMOTE_SECONDS)))
@@ -656,7 +692,7 @@ impl NodeSystem {
         // Inside an instance, or as an account the order names, that account need not own the repository, and no system
         // or global configuration is read: the one folder the call runs in, the order's own path, is trusted on the
         // command line, never `*`.
-        let trusted = (self.guest.is_some() || self.identity.is_some())
+        let trusted = (self.in_guest() || self.identity.is_some())
             .then(|| format!("safe.directory={directory}"));
         // Every call has `GIT_ALLOW_PROTOCOL=` and `protocol.allow=never`; only a fetch allows the one transport its
         // order names, so no other call, such as a checkout that would fetch a promisor's missing objects, reaches any
@@ -686,27 +722,28 @@ impl NodeSystem {
             })
             .chain([("GIT_CEILING_DIRECTORIES", ceiling.as_str())])
             .collect();
-        let Some(guest) = &self.guest else {
-            // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
-            let mut env: Vec<(String, String)> = env
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = &self.guest {
+            // Inside the instance the environment is the fixed `env -i` list; a secret never goes there, as an argument list
+            // is readable by every user of the Node.
+            if !secret.is_empty() {
+                return Err(invalid("a credential cannot go into an instance"));
+            }
+            let mut tail: Vec<String> = env
                 .iter()
-                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .map(|(key, value)| format!("{key}={value}"))
                 .collect();
-            env.extend(secret.iter().cloned());
-            return self.expired(self.exec(&git, &env, &[])?);
-        };
-        // Inside the instance the environment is the fixed `env -i` list; a secret never goes there, as an argument list
-        // is readable by every user of the Node.
-        if !secret.is_empty() {
-            return Err(invalid("a credential cannot go into an instance"));
+            tail.extend(git);
+            let ran = self.in_instance(guest, at, tail)?;
+            return self.expired(ran);
         }
-        let mut tail: Vec<String> = env
+        // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
+        let mut env: Vec<(String, String)> = env
             .iter()
-            .map(|(key, value)| format!("{key}={value}"))
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect();
-        tail.extend(git);
-        let ran = self.in_instance(guest, at, tail)?;
-        self.expired(ran)
+        env.extend(secret.iter().cloned());
+        self.expired(self.exec(&git, &env, &[])?)
     }
 
     /// `timeout`'s bound for one call: the call's own seconds, or what is left of the order's budget to the millisecond, so
@@ -752,6 +789,7 @@ impl NodeSystem {
     }
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
+    #[cfg(target_os = "linux")]
     fn in_instance(&self, guest: &Guest, cwd: &Path, tail: Vec<String>) -> Result<Ran, Failure> {
         let cwd = cwd
             .to_str()
@@ -774,6 +812,7 @@ impl NodeSystem {
         Ok(ran)
     }
 
+    #[cfg(target_os = "linux")]
     fn guest_exec(&self, guest: &Guest, cwd: &str, argv: &[String]) -> Result<Ran, Failure> {
         #[cfg(test)]
         if self.script.is_some() {
@@ -819,16 +858,32 @@ impl NodeSystem {
     /// What is at a path, never following a final link, and whether the path resolves, following links, to anything.
     /// Inside an instance, the guest's `find` answers it as the order's user, under the order's bound. A failure that is no
     /// typed instance or budget failure fails with `code`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux node runs an instance")
+    )]
     pub(crate) fn probe(&self, code: &'static str, path: &Path) -> Result<(Entry, bool), Failure> {
-        let Some(guest) = &self.guest else {
-            return match std::fs::symlink_metadata(path) {
-                Ok(meta) => Ok((Entry::of(meta.file_type()), path.exists())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok((Entry::Missing, false))
-                }
-                Err(error) => Err(Failure::new(code, error.to_string())),
-            };
-        };
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = &self.guest {
+            return self.probe_guest(guest, code, path);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok((Entry::of(meta.file_type()), path.exists())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok((Entry::Missing, false))
+            }
+            Err(error) => Err(Failure::new(code, error.to_string())),
+        }
+    }
+
+    /// [`Self::probe`] inside an instance.
+    #[cfg(target_os = "linux")]
+    fn probe_guest(
+        &self,
+        guest: &Guest,
+        code: &'static str,
+        path: &Path,
+    ) -> Result<(Entry, bool), Failure> {
         let bound = self.bound(LOCAL_SECONDS)?;
         let ran = self.in_instance(
             guest,
@@ -875,7 +930,7 @@ impl NodeSystem {
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
     /// file, a dangling link or a link loop does not.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
-        if self.guest.is_none() {
+        if !self.in_guest() {
             return Ok(path.exists());
         }
         match self.probe(code, path) {
@@ -886,6 +941,7 @@ impl NodeSystem {
     }
 
     /// Inside an instance, whether a Git folder holds a `sharedindex.*` file, read by the guest's `find` alone.
+    #[cfg(target_os = "linux")]
     pub(crate) fn shared_index(&self, code: &'static str, folder: &Path) -> Result<bool, Failure> {
         let Some(guest) = &self.guest else {
             return Err(Failure::new(
@@ -924,14 +980,36 @@ impl NodeSystem {
 
     /// Inside an instance, every entry below a folder by its relative path and whether it is a folder, from one fixed
     /// `find` that never follows a link; at most `limit` entries. `None` on the Node, where the caller reads the disk.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only a Linux node runs an instance"
+        )
+    )]
     pub(crate) fn listing(
         &self,
         folder: &Path,
         limit: usize,
     ) -> Result<Option<std::collections::HashMap<Vec<u8>, bool>>, Failure> {
-        let Some(guest) = &self.guest else {
-            return Ok(None);
-        };
+        #[cfg(target_os = "linux")]
+        if let Some(guest) = &self.guest {
+            return self.listing_guest(guest, folder, limit).map(Some);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (folder, limit);
+        Ok(None)
+    }
+
+    /// [`Self::listing`] inside an instance.
+    #[cfg(target_os = "linux")]
+    fn listing_guest(
+        &self,
+        guest: &Guest,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<std::collections::HashMap<Vec<u8>, bool>, Failure> {
         let bound = self.bound(LOCAL_SECONDS)?;
         let top = folder.display().to_string();
         // The folder's own `.git` is pruned, never read: `-path` takes a pattern, so the folder's own `*`, `?`, `[` and `\`
@@ -979,7 +1057,7 @@ impl NodeSystem {
                 held.insert(path.to_vec(), entry.first() == Some(&b'd'));
             }
         }
-        Ok(Some(held))
+        Ok(held)
     }
 
     /// Runs one fixed argument list with a cleared environment plus `env`, through `orbit-command`: in a process group of
@@ -1097,6 +1175,7 @@ impl NodeSystem {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn guest_failure(error: &orbit_incus::Failure) -> Failure {
     let code = if error.code == "incus.operation_timeout" {
         "git.read_timeout"
