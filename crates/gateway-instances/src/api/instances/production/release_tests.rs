@@ -50,6 +50,70 @@ async fn instance_update_sets_and_clears_the_idle_sleep_override(app: Applicatio
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn instance_update_applies_metrics_to_a_sleeping_instance(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("dev", "h", &[], now).await.unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_power(id, "asleep", now).await.unwrap();
+    idb::set_never_sleep(id, Some(true), now).await.unwrap();
+    idb::set_runtime(id, Some("8.5"), None, now).await.unwrap();
+    let path = format!("/api/v1/instances/{id}");
+    let (_, before) = call(&s, Method::GET, &path, None).await;
+    assert_eq!(before["data"]["metrics"], false);
+
+    for (value, effective) in [(json!(true), true), (Value::Null, false)] {
+        let (status, response) =
+            call(&s, Method::PATCH, &path, Some(json!({"metrics": value}))).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        for key in [
+            "power",
+            "never_sleep",
+            "php_version",
+            "bun_version",
+            "deployment_branch",
+            "shared_paths",
+            "auto_deploy",
+        ] {
+            assert_eq!(response["data"][key], before["data"][key], "{key}");
+        }
+        assert_eq!(response["data"]["metrics"], effective);
+        let (status, response) = call(&s, Method::GET, "/api/v1/instances", None).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["data"][0]["metrics"], effective);
+    }
+    for body in [
+        json!({"metrics": 1}),
+        json!({"metrics": true, "unknown": true}),
+    ] {
+        let (status, response) = call(&s, Method::PATCH, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+        assert_eq!(response["error"]["code"], "validation.failed");
+    }
+    assert!(!idb::get(id).await.unwrap().unwrap().metrics);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instance_update_opts_production_out_of_metrics_and_resets_to_default(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("prod", "h", &[], now).await.unwrap();
+    let id = production(false).await;
+    idb::set_deployment(id, Some("stable"), Some(&["storage".into()]), now)
+        .await
+        .unwrap();
+    let path = format!("/api/v1/instances/{id}");
+    for (value, effective) in [(json!(false), false), (Value::Null, true)] {
+        let (status, response) =
+            call(&s, Method::PATCH, &path, Some(json!({"metrics": value}))).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["data"]["metrics"], effective);
+        assert_eq!(response["data"]["deployment_branch"], "stable");
+        assert_eq!(response["data"]["shared_paths"], json!(["storage"]));
+    }
+}
+
 /// The agent's answers, as far as the Gateway reads them. The node has 15 GiB of its pool free: one release reserves
 /// 10 GiB of it (a tenth of the pool beside the release).
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {

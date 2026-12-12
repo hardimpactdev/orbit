@@ -203,10 +203,15 @@ async fn seed_metrics_node(app: &Application) {
 
 async fn seed_node(app: &Application, node: &str, ip: Ipv4Addr) {
     let now = Utc::now();
-    db::insert_node(node, "10.1.2.3", &["app-prod".into()], now)
+    let role = if node == EXPORTER {
+        "app-dev"
+    } else {
+        "app-prod"
+    };
+    db::insert_node(node, "10.1.2.3", &[role.into()], now)
         .await
         .unwrap();
-    db::set_role(node, "app-prod", "active", now).await.unwrap();
+    db::set_role(node, role, "active", now).await.unwrap();
     db::access::set_address(node, Some(&ip.to_string()))
         .await
         .unwrap();
@@ -1168,22 +1173,31 @@ async fn metrics_switches_from_legacy_docker_to_native_exporters_and_direct_web_
         .assert_json_path("data.exporters.0.mode", "host")
         .assert_json_path("data.exporters.0.port", port)
         .assert_json_path("data.exporters.0.cadvisor", "running");
+    let exporter_groups = |groups: &Value| {
+        groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|group| group["labels"]["node"] == EXPORTER)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![
+        json!({"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}}),
+        json!({"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}}),
+        json!({"targets": ["127.0.0.1:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}}),
+    ];
+    assert_eq!(exporter_groups(&discover().await.json()), expected);
+
+    // Also opt in the sleeping and unrouted Instances to preserve the existing eligibility checks.
+    for id in [57, 58, 59] {
+        db::instances::set_metrics(id, Some(true), Utc::now())
+            .await
+            .unwrap();
+    }
+    expected.push(json!({"targets": ["127.0.0.1:19101"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": "/frankenphp/57", "orbit_instance": "57"}}));
     let groups = discover().await.json();
-    let node_groups: Vec<_> = groups
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|group| group["labels"]["node"] == EXPORTER)
-        .collect();
-    assert_eq!(
-        json!(node_groups),
-        json!([
-            {"targets": [format!("127.0.0.1:{port}")], "labels": {"job": "node_exporter", "node": EXPORTER}},
-            {"targets": ["127.0.0.1:19102"], "labels": {"job": "cadvisor", "node": EXPORTER}},
-            {"targets": ["127.0.0.1:19101"], "labels": {"job": "caddy", "node": EXPORTER, "__metrics_path__": "/metrics"}},
-            {"targets": ["127.0.0.1:19101"], "labels": {"job": "frankenphp", "node": EXPORTER, "__metrics_path__": "/frankenphp/57", "orbit_instance": "57"}}
-        ])
-    );
+    assert_eq!(exporter_groups(&groups), expected);
     let runs = agent.runs();
     let destroys: Vec<_> = runs
         .iter()

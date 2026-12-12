@@ -125,6 +125,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "auto_deploy": i.supports_deploy().then(|| auto_deploy::view(&i)),
         "power": i.power,
         "never_sleep": i.never_sleep,
+        "metrics": i.metrics,
         // The Instance's own minor overrides, and the minors it runs with: each override, else the Project's.
         "php_version": i.php_version,
         "bun_version": i.bun_version,

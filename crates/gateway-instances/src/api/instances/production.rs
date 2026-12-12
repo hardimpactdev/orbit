@@ -97,6 +97,8 @@ struct UpdateBody {
     #[serde(default, deserialize_with = "present")]
     never_sleep: Option<Value>,
     #[serde(default, deserialize_with = "present")]
+    metrics: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     php_version: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     bun_version: Option<Value>,
@@ -178,7 +180,8 @@ async fn validate_production_node(field: &str, name: &str) -> ApiResult<db::Node
 }
 
 /// `instance:update`: a production Instance's deployment branch, shared paths and optional worker node, any Instance's
-/// idle sleep exemption, and any Instance's PHP and Bun minor overrides (`null` takes the Project's). Touches no node:
+/// idle sleep exemption, `FrankenPHP` metrics setting, and PHP and Bun minor overrides (`null` takes the Project's
+/// runtime defaults). Touches no node:
 /// a production Instance and a Project's default take new minors with their next deploy, which first converges the node
 /// to serve them.
 async fn update(
@@ -191,13 +194,14 @@ async fn update(
     if b.branch.is_none()
         && b.shared_paths.is_none()
         && b.never_sleep.is_none()
+        && b.metrics.is_none()
         && b.php_version.is_none()
         && b.bun_version.is_none()
         && b.worker_node.is_none()
     {
         return Err(ApiError::validation(
             "body",
-            "provide branch, shared_paths, never_sleep, php_version, bun_version or worker_node",
+            "provide branch, shared_paths, never_sleep, metrics, php_version, bun_version or worker_node",
         ));
     }
     let mut e = super::Errors::default();
@@ -225,17 +229,14 @@ async fn update(
             Some(Some(list))
         }
     };
-    let never_sleep = match b.never_sleep {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::Bool(value)) => Some(Some(value)),
-        Some(_) => {
-            return Err(ApiError::validation(
-                "never_sleep",
-                "must be a boolean or null",
-            ));
-        }
+    let boolean_override = |field, value| match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Bool(value)) => Ok(Some(Some(value))),
+        Some(_) => Err(ApiError::validation(field, "must be a boolean or null")),
     };
+    let never_sleep = boolean_override("never_sleep", b.never_sleep)?;
+    let metrics = boolean_override("metrics", b.metrics)?;
     let worker_node = match &b.worker_node {
         None => None,
         Some(Value::Null) => Some(None),
@@ -277,6 +278,9 @@ async fn update(
         }
         if let Some(value) = never_sleep {
             idb::set_never_sleep(i.id, value, Utc::now()).await?;
+        }
+        if let Some(value) = metrics {
+            idb::set_metrics(i.id, value, Utc::now()).await?;
         }
         if php.is_some() || bun.is_some() {
             let php = php.unwrap_or_else(|| i.php_version.clone());
