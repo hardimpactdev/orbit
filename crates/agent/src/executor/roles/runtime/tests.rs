@@ -82,6 +82,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             pins::NODE.url,
             pins::VP_CLI.url,
             PHPACTOR.url,
+            pins::CLAUDE_CODE.url,
             php.artifact.url,
         ]
     );
@@ -92,7 +93,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
-    assert_eq!(scripts, ["runtime-build", "runtime-php"]);
+    assert_eq!(scripts, ["runtime-build", "runtime-claude", "runtime-php"]);
     let links = links(&steps);
     let r = "/opt/orbit-runtime";
     assert_eq!(
@@ -111,6 +112,15 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
     assert_eq!(
         links[format!("{r}/bin/node").as_str()],
         "../node/current/bin/node"
+    );
+    // Conn finds Claude Code on the PATH every container's `current/bin` and `bin` give it.
+    assert_eq!(
+        links[format!("{r}/claude/current").as_str()],
+        pins::CLAUDE_CODE_VERSION
+    );
+    assert_eq!(
+        links[format!("{r}/bin/claude").as_str()],
+        "../claude/current/claude"
     );
     // The earlier layout's paths resolve through the view `current` points at.
     let view = Layout::of(&NodeRuntimes::default()).view;
@@ -520,6 +530,7 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         composer: "2.11.4".into(),
         phpactor: "2026.11.22.0".into(),
         vp: "1.10.0".into(),
+        claude: "2.1.337".into(),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
         cache_files: BTreeSet::new(),
@@ -558,6 +569,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "phpactor/2026.1.1.0",
             "vp/1.10.0",
             "vp/1.9.0",
+            "claude/2.1.337",
+            "claude/2.1.336",
+            "claude/2.1.330",
             "vite-plus/11111111111a",
             "vite-plus/22222222222b",
             "vite-plus/33333333333c",
@@ -579,6 +593,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("node/24.24", "24.24.0"),
         ("node/current", "24.24"),
         ("composer/current", "2.11.4"),
+        ("claude/current", "2.1.337"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
     ] {
@@ -605,6 +620,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("php/8.3.1/bin/frankenphp"));
     refs.record_path(&root, &at("bun/1.3.14/bin/bun (deleted)"));
     refs.record_path(&root, &at("bbbbbbbbbbb2/php/8.5/bin/php"));
+    // A Conn Server's Claude Code still runs the release it started with.
+    refs.record_path(&root, &at("claude/2.1.336/claude"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -630,6 +647,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "composer/current",
         "phpactor/2026.11.22.0",
         "vp/1.10.0",
+        "claude/2.1.337",
+        "claude/current",
+        "claude/2.1.336",
         "vite-plus/11111111111a",
         "vite-plus/22222222222b",
         "aaaaaaaaaaa1",
@@ -653,6 +673,7 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "composer/2.10.0",
         "phpactor/2026.1.1.0",
         "vp/1.9.0",
+        "claude/2.1.330",
         "vite-plus/33333333333c",
         "ccccccccccc3",
     ] {
@@ -952,4 +973,58 @@ fn refs_from_processes_and_instances_name_minors_patches_views_and_vp_homes() {
     );
     assert_eq!(incus_refs.tool("bun"), BTreeSet::from(["1.3".to_owned()]));
     assert_eq!(incus_refs.vp_home_ids, BTreeSet::from(["vp222".to_owned()]));
+}
+
+/// Runs `runtime-claude.sh` with a stub Claude Code platform package: it unpacks once, proves the version without
+/// writing into the release, and refuses an archive that holds another version.
+#[test]
+fn runtime_claude_unpacks_claude_code_and_proves_the_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let archive = |name: &str, version: &str| {
+        let src = dir.join(format!("{name}.src"));
+        // Claude Code writes its configuration on start; the stub does too, so a release folder that gains files fails.
+        write_exec(
+            &src.join("package/claude"),
+            &format!(
+                "#!/bin/sh\nmkdir -p \"$CLAUDE_CONFIG_DIR/state\"\necho '{version} (Claude Code)'\n"
+            ),
+        );
+        fs::write(src.join("package/package.json"), "{}").unwrap();
+        let path = dir.join(name);
+        tar(&["-czf"], &path, &src, "package");
+        path
+    };
+    let good = archive("claude.tgz", "2.1.337");
+    let args = [root.to_str().unwrap(), "2.1.337", good.to_str().unwrap()];
+    let out = run_script(CLAUDE, &args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
+    let entries: Vec<_> = fs::read_dir(root.join("claude/2.1.337"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        entries,
+        ["claude"],
+        "the release folder holds the binary alone"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_script(CLAUDE, &args).stdout).trim(),
+        "unchanged"
+    );
+
+    let wrong = archive("wrong.tgz", "2.1.336");
+    let out = run_script(
+        CLAUDE,
+        &[root.to_str().unwrap(), "2.1.338", wrong.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(!root.join("claude/2.1.338").exists());
+    assert!(!root.join("claude/.2.1.338.stage").exists());
 }

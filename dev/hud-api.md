@@ -1,6 +1,6 @@
-# Orbit HUD: the live read API
+# Orbit live read API
 
-The contract Orbit HUD builds on. The Gateway identifies callers by their WireGuard peer address and node access grants
+The contract fleet panels such as the Orbit Panel in Conn build on. The Gateway identifies callers by their WireGuard peer address and node access grants
 (no bearer token). Answers are
 `{"data": ...}`; lists add `"meta": {"next_cursor": ...}` (pass it back as `cursor`; `null` on the last page).
 Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` includes per-field `details`). The full schemas are in `docs/openapi.json`.

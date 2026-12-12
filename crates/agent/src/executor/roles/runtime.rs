@@ -1,13 +1,14 @@
 //! The runtime folder `/opt/<prefix>-runtime`: static PHP (with FrankenPHP) and Bun per pinned minor, and Composer,
-//! Phpactor, Node.js and Vite+ (`vp`) shared by every Instance.
+//! Phpactor, Node.js, Vite+ (`vp`) and Claude Code shared by every Instance.
 //!
 //! Layout, each tool in folders named by version, with live links that flip atomically:
 //! - `php/<patch>/bin/{php,frankenphp}` and `php/<minor> -> <patch>`, for each PHP minor the node serves
 //! - `bun/<patch>/bin/{bun,bunx}` and `bun/<minor> -> <patch>`, for each Bun minor the node serves
 //! - `node/<patch>/...`, `node/<minor> -> <patch>` and `node/current -> <minor>`
-//! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`, each with `current`
+//! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`,
+//!   `claude/<version>/claude`, each with `current`
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
-//! - `bin/{composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
+//! - `bin/{claude,composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -40,6 +41,7 @@ use super::{Owned, Settings, Step, fetch, pins, script};
 const TOOLS: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
 const PHP: &str = include_str!("../../../../../node/scripts/runtime-php.sh");
 const BUN: &str = include_str!("../../../../../node/scripts/runtime-bun.sh");
+const CLAUDE: &str = include_str!("../../../../../node/scripts/runtime-claude.sh");
 
 /// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
 pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
@@ -77,7 +79,7 @@ pub fn bun_bin(root: &str, minor: &str) -> String {
     format!("{root}/bun/{minor}/bin")
 }
 
-/// `<root>/bin`: Composer, Node.js, npm, npx, Vite+ and the default Bun.
+/// `<root>/bin`: Claude Code, Composer, Node.js, npm, npx, Vite+ and the default Bun.
 pub fn shared_bin(root: &str) -> String {
     format!("{root}/bin")
 }
@@ -142,6 +144,8 @@ pub struct Layout {
     pub composer: String,
     pub phpactor: String,
     pub vp: String,
+    /// The Claude Code release each development Instance's Conn Server runs.
+    pub claude: String,
     pub vp_home_id: String,
     pub view: String,
     /// The SHA-256 of every download the layout builds from, kept in the parts cache.
@@ -161,6 +165,7 @@ impl Layout {
                 pins::COMPOSER.sha256,
                 pins::NODE.sha256,
                 pins::VP_CLI.sha256,
+                pins::CLAUDE_CODE.sha256,
             ])
             .map(str::to_owned)
             .collect();
@@ -177,6 +182,7 @@ impl Layout {
             composer: pins::COMPOSER_VERSION.to_owned(),
             phpactor: PHPACTOR_VERSION.to_owned(),
             vp: pins::VITE_PLUS_VERSION.to_owned(),
+            claude: pins::CLAUDE_CODE_VERSION.to_owned(),
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
@@ -199,6 +205,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
     let vp_cli = cached(s, pins::VP_CLI.sha256);
+    let claude = cached(s, pins::CLAUDE_CODE.sha256);
     let mut steps = vec![
         Step::Packages(vec![
             "ca-certificates".into(),
@@ -228,6 +235,12 @@ pub fn install(s: &Settings) -> Vec<Step> {
         fetch(
             &PHPACTOR,
             format!("{root}/phpactor/{PHPACTOR_VERSION}/phpactor.phar"),
+        ),
+        fetch(&pins::CLAUDE_CODE, claude.clone()),
+        script(
+            "runtime-claude",
+            CLAUDE,
+            vec![root.clone(), pins::CLAUDE_CODE_VERSION.into(), claude],
         ),
     ];
     // Each served minor: its patch unpacked and checked, then its live link.
@@ -262,6 +275,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
         link(format!("{root}/composer/current"), pins::COMPOSER_VERSION),
         link(format!("{root}/phpactor/current"), PHPACTOR_VERSION),
         link(format!("{root}/vp/current"), pins::VITE_PLUS_VERSION),
+        link(format!("{root}/claude/current"), pins::CLAUDE_CODE_VERSION),
         link(
             vite_plus_home(s),
             format!("vite-plus/{}", vite_plus_home_id()),
@@ -274,6 +288,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
         steps.push(link(bin(name), format!("../node/current/bin/{name}")));
     }
     steps.push(link(bin("vp"), "../vite-plus-home/bin/vp"));
+    steps.push(link(bin("claude"), "../claude/current/claude"));
     let default_bun = runtimes.bun.contains(pins::BUN_DEFAULT);
     for name in ["bun", "bunx"] {
         steps.push(if default_bun {
@@ -429,7 +444,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 6] = ["php", "bun", "node", "composer", "phpactor", "vp"];
+const TOOL_DIRS: [&str; 7] = ["php", "bun", "node", "composer", "phpactor", "vp", "claude"];
 
 /// What running processes and containers still use in the runtime folder.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -820,6 +835,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("composer", single(&keep.composer), &none),
         ("phpactor", single(&keep.phpactor), &none),
         ("vp", single(&keep.vp), &none),
+        ("claude", single(&keep.claude), &none),
     ] {
         changed |= prune_tool(&root.join(tool), &desired, &refs.tool(tool), extra);
     }

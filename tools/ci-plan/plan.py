@@ -167,7 +167,6 @@ class Plan:
     doctests: list[str]
     releases: list[str]
     docs: bool
-    hud: bool
     proof: bool
     swamp: bool = False
 
@@ -182,7 +181,6 @@ class Plan:
             "gateway_changed": "orbit-gateway" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
             "docs": self.docs,
-            "hud": self.hud,
             "proof": self.proof,
             "swamp": self.swamp,
         }
@@ -237,7 +235,7 @@ def plan(current, base, changed):
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 [p for p in BINARIES if p in release],
                 any(p.startswith("docs/") for p in changed) or ".github/workflows/ci.yml" in changed,
-                any(p.startswith("apps/hud/") for p in changed), proof, swamp)
+                proof, swamp)
 
 
 def with_base(root, base, changed):
@@ -267,7 +265,7 @@ def main():
     root = Path(run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
     if args.base == "all":
         current = metadata(root)
-        result = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True, True)
+        result = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True)
     else:
         result = with_base(root, args.base, changed_paths(root, args.base))
     for name, value in result.outputs().items():
