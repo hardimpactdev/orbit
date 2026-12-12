@@ -69,3 +69,39 @@ fn creates_a_typed_mount_and_published_port() {
         "unless-stopped"
     );
 }
+
+#[test]
+fn confined_process_requests_its_hook_and_resolver_and_drops_raw_network_access() {
+    let grants = serde_json::json!([{"destination":"10.44.0.1","protocol":"udp","port":53}]);
+    let spec = Spec {
+        process_egress: Some((
+            "orbit.dev/orbit=egress".into(),
+            serde_json::from_value(grants.clone()).unwrap(),
+        )),
+        ..Default::default()
+    };
+    let host = create_body(spec).unwrap().host_config.unwrap();
+    assert_eq!(host.dns.unwrap(), ["10.44.0.1"]);
+    assert_eq!(host.cap_drop.unwrap(), ["NET_RAW", "NET_ADMIN"]);
+    assert_eq!(
+        host.device_requests.unwrap()[0]
+            .device_ids
+            .as_ref()
+            .unwrap(),
+        &["orbit.dev/orbit=egress"]
+    );
+    let stored = host.annotations.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored[orbit_proto::docker::EGRESS_ANNOTATION])
+            .unwrap(),
+        grants
+    );
+    assert!(
+        create_body(Spec::default())
+            .unwrap()
+            .host_config
+            .unwrap()
+            .device_requests
+            .is_none()
+    );
+}

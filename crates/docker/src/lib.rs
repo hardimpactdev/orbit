@@ -148,6 +148,8 @@ pub struct Spec {
     pub host_network: bool,
     /// Read-only host filesystem and namespace access for trusted workloads.
     pub host_inspection: Option<HostInspection>,
+    /// Immutable OCI policy and the CDI device that installs it before each start.
+    pub process_egress: Option<(String, Vec<orbit_proto::docker::EgressGrant>)>,
     /// An entrypoint override.
     pub entrypoint: Option<Vec<String>>,
     /// A working-directory override.
@@ -189,6 +191,8 @@ pub struct ContainerMeta {
     pub health: Option<String>,
     /// Labels written on creation.
     pub labels: BTreeMap<String, String>,
+    /// Docker's pinned network namespace path and immutable Process policy, when confined.
+    pub process_network: Option<(String, String)>,
     /// Bind mounts and named volumes from the container configuration.
     pub mounts: Vec<Mount>,
     /// TCP port bindings from the container configuration.
@@ -340,6 +344,19 @@ impl Client {
                 .and_then(|health| health.status)
                 .map(|status| status.to_string()),
             labels: config.labels.unwrap_or_default().into_iter().collect(),
+            process_network: host
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(orbit_proto::docker::EGRESS_ANNOTATION))
+                .map(|policy| {
+                    (
+                        found
+                            .network_settings
+                            .and_then(|net| net.sandbox_key)
+                            .unwrap_or_default(),
+                        policy.clone(),
+                    )
+                }),
             mounts,
             ports,
             env_names: config
@@ -801,6 +818,40 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
         Restart::Always => RestartPolicyNameEnum::ALWAYS,
         Restart::UnlessStopped => RestartPolicyNameEnum::UNLESS_STOPPED,
     };
+    let mut confined = HostConfig::default();
+    if let Some((device, grants)) = spec.process_egress {
+        use orbit_proto::docker::{EGRESS_ANNOTATION, EgressDestination, EgressProtocol};
+        if spec.host_network
+            || spec.host_inspection.is_some()
+            || !orbit_proto::docker::valid_egress(&grants)
+        {
+            return Err(Failure::new("docker.input_invalid"));
+        }
+        let resolvers: BTreeSet<_> = grants
+            .iter()
+            .filter_map(|g| match g.destination {
+                EgressDestination::Address(ip)
+                    if g.port.get() == 53 && g.protocol == EgressProtocol::Udp =>
+                {
+                    Some(ip.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if !resolvers.is_empty() {
+            confined.dns = Some(resolvers.into_iter().collect());
+        }
+        confined.cap_drop = Some(vec!["NET_RAW".into(), "NET_ADMIN".into()]);
+        confined.annotations = Some(HashMap::from([(
+            EGRESS_ANNOTATION.into(),
+            serde_json::to_string(&grants).map_err(|_| Failure::new("docker.input_invalid"))?,
+        )]));
+        confined.device_requests = Some(vec![bollard::models::DeviceRequest {
+            driver: Some("cdi".into()),
+            device_ids: Some(vec![device]),
+            ..Default::default()
+        }]);
+    }
     Ok(ContainerCreateBody {
         image: Some(spec.image),
         cmd: spec.command,
@@ -821,7 +872,7 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
                 name: Some(restart),
                 maximum_retry_count: None,
             }),
-            ..Default::default()
+            ..confined
         }),
         ..Default::default()
     })

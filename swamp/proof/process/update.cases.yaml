@@ -109,3 +109,106 @@ cases:
             json:
               - {path: data.desired_state, equals: running}
               - {path: data.runtime_config.command, equals: [/bin/sleep, "7200"]}
+
+  - id: docker-egress-lifecycle
+    batch: service-fleet
+    exclusive: true
+    timeout: 600
+    covers: [docker-egress, isolation, published-replies, explicit-private-grant, rollback, persistence, revocation]
+    summary: Two ordinary Processes share Docker's bridge. Only the granted Process reaches the inner Gateway, including after restart and rollback. Replacing the list revokes access.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-actor
+            runtime: docker
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+            ports: ["127.0.0.1:19864:80"]
+          save: {data.input.process: actor}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: processes
+          body:
+            target_type: node
+            target_id: app-dev
+            name: proof-egress-sibling
+            runtime: docker
+            image: "docker.io/library/nginx@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+          save: {data.input.process: sibling}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - node_sh:
+          on: app-dev
+          cmd: curl --noproxy '*' --fail --max-time 5 http://127.0.0.1:19864/ -o /dev/null && curl --noproxy '*' --fail --max-time 5 http://10.232.2.11:8080/up -o /dev/null
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
+            test "$pid" -gt 1 &&
+            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {egress: [{destination: "10.232.2.11", protocol: tcp, port: 8080}]}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
+            test "$pid" -gt 1 &&
+            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${sibling}-proof-egress-sibling) &&
+            test "$pid" -gt 1 &&
+            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - api:
+          method: POST
+          path: "processes/${actor}/restart"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
+            test "$pid" -gt 1 &&
+            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {egress: [], health_check: {command: [/bin/false], timeout_seconds: 1}}
+          expect: {status: 202, operation: [{path: status, equals: failed}]}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
+            test "$pid" -gt 1 &&
+            nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+      - api:
+          method: PATCH
+          path: "processes/${actor}"
+          body: {egress: []}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            pid=$(docker inspect --format '{{.State.Pid}}' orbit-process-${actor}-proof-egress-actor) &&
+            test "$pid" -gt 1 &&
+            ! nsenter -t "$pid" -n curl --noproxy '*' --silent --fail --max-time 2 http://10.232.2.11:8080/up -o /dev/null
+    expect:
+      - api:
+          method: GET
+          path: "processes/${actor}"
+          expect: {status: 200, request: none, json: [{path: data.runtime_config.egress, equals: []}]}
+      - api:
+          method: DELETE
+          path: "processes/${actor}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: "processes/${sibling}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}

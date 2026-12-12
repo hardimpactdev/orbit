@@ -87,6 +87,12 @@ codes! {
     MetaKey {
         /// `NFT_META_IIFNAME` (16 bytes).
         IIFNAME = 6;
+        /// Packet mark.
+        MARK = 3;
+        /// Ingress device group.
+        IIFGROUP = 21;
+        /// Bridge master of the ingress port.
+        BRI_IIFNAME = 17;
         /// `NFT_META_OIFNAME` (16 bytes).
         OIFNAME = 7;
         /// `NFT_META_NFPROTO` (1 byte).
@@ -101,6 +107,8 @@ codes! {
     CtKey {
         /// `NFT_CT_STATE` (host-order u32 bitmask).
         STATE = 0;
+        /// Conntrack direction (one byte).
+        DIRECTION = 1;
         /// `NFT_CT_STATUS` (host-order u32 bitmask).
         STATUS = 2;
         /// `NFT_CT_PROTOCOL` (1 byte, shared by both directions).
@@ -161,6 +169,8 @@ pub enum Expr {
         /// The destination register.
         dreg: u32,
     },
+    /// Copy the register to the packet mark.
+    SetMark,
     /// `cmp`: compare `sreg` with `data`; a mismatch ends the rule.
     Cmp {
         /// The source register.
@@ -212,6 +222,10 @@ codes! {
     Hook {
         /// `NF_INET_LOCAL_IN`.
         INPUT = 1;
+        /// Local output.
+        OUTPUT = 3;
+        /// Before routing.
+        PREROUTING = 0;
         /// `NF_INET_FORWARD`.
         FORWARD = 2;
     }
@@ -293,7 +307,7 @@ fn data(w: &mut Writer, kind: u16, value: &[u8]) {
 fn expr(w: &mut Writer, e: &Expr) {
     w.open(LIST_ELEM);
     let name = match e {
-        Expr::Meta { .. } => "meta",
+        Expr::Meta { .. } | Expr::SetMark => "meta",
         Expr::Cmp { .. } => "cmp",
         Expr::Payload { .. } => "payload",
         Expr::Bitwise { .. } => "bitwise",
@@ -309,6 +323,10 @@ fn expr(w: &mut Writer, e: &Expr) {
         Expr::Meta { key, dreg } => {
             w.be32(1, *dreg);
             w.be32(2, key.value());
+        }
+        Expr::SetMark => {
+            w.be32(2, MetaKey::MARK.value());
+            w.be32(3, REG32);
         }
         // NFTA_CMP_SREG 1, NFTA_CMP_OP 2, NFTA_CMP_DATA 3.
         Expr::Cmp {
@@ -379,6 +397,15 @@ fn expr(w: &mut Writer, e: &Expr) {
 /// half-built table. With `ruleset: None` the batch only deletes `table` (add first, so a missing table is no error).
 #[must_use]
 pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> (Vec<u8>, u32) {
+    replace_family(FAMILY_INET, table, ruleset, first_seq)
+}
+
+pub(crate) fn replace_family(
+    family: u8,
+    table: &str,
+    ruleset: Option<&Ruleset>,
+    first_seq: u32,
+) -> (Vec<u8>, u32) {
     let mut w = Writer::new();
     let mut seq = first_seq;
     let mut next = || {
@@ -393,7 +420,7 @@ pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> 
             SUBSYS | kind,
             nl::F_REQUEST | nl::F_ACK | flags,
             seq,
-            &nfgen(FAMILY_INET, 0),
+            &nfgen(family, 0),
         );
         w.string(TABLE_NAME, table);
         if let Some(comment) = comment {
@@ -416,7 +443,7 @@ pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> 
                 SUBSYS | MSG_NEWCHAIN,
                 nl::F_REQUEST | nl::F_ACK | nl::F_CREATE,
                 next(),
-                &nfgen(FAMILY_INET, 0),
+                &nfgen(family, 0),
             );
             w.string(CHAIN_TABLE, table);
             w.string(CHAIN_NAME, &chain.name);
@@ -435,7 +462,7 @@ pub fn replace_batch(table: &str, ruleset: Option<&Ruleset>, first_seq: u32) -> 
                 SUBSYS | MSG_NEWRULE,
                 nl::F_REQUEST | nl::F_ACK | nl::F_CREATE | nl::F_APPEND,
                 next(),
-                &nfgen(FAMILY_INET, 0),
+                &nfgen(family, 0),
             );
             w.string(RULE_TABLE, table);
             w.string(RULE_CHAIN, &rule.chain);
@@ -522,7 +549,16 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
         other => other,
     };
     Ok(match name {
+        "meta" if num(2) == 3 && reg(3) == REG32 => Expr::SetMark,
         "meta" => match num(2) {
+            3 => Expr::Meta {
+                key: MetaKey::MARK,
+                dreg: reg(1),
+            },
+            21 => Expr::Meta {
+                key: MetaKey::IIFGROUP,
+                dreg: reg(1),
+            },
             6 => Expr::Meta {
                 key: MetaKey::IIFNAME,
                 dreg: reg(1),
@@ -576,6 +612,7 @@ fn decode(name: &str, data: &[(u16, &[u8])]) -> Result<Expr, &'static str> {
         "ct" => {
             let key = match num(2) {
                 0 => CtKey::STATE,
+                1 => CtKey::DIRECTION,
                 2 => CtKey::STATUS,
                 10 => CtKey::PROTOCOL,
                 12 => CtKey::PROTO_DST,

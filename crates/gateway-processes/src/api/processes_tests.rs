@@ -674,6 +674,44 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
     crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
 }
 
+#[laravel::test(app = with_online_agent)]
+async fn an_existing_docker_process_activates_and_revokes_egress_explicitly(app: Application) {
+    let state = with_node(&app).await;
+    mark_online(&state, "n1").await;
+    let id = recorded(
+        "docker",
+        json!({"image":format!("service@sha256:{}", "a".repeat(64))}),
+    )
+    .await;
+    let uri = format!("{P}/{id}");
+    let grants = json!([{"destination":"10.0.0.8","protocol":"tcp","port":443}]);
+    for (patch, expected) in [
+        (json!({"restart_policy":"never"}), None),
+        (json!({"egress":grants}), Some(grants)),
+        (json!({"egress":[]}), Some(json!([]))),
+    ] {
+        let (status, op) = call(&state, Method::PATCH, &uri, Some(patch)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            wait(&state, op["data"]["id"].as_str().unwrap()).await["status"],
+            "succeeded"
+        );
+        let p = db::processes::get_process(id).await.unwrap().unwrap();
+        let params = crate::operations::processes::docker_params(&p);
+        assert_eq!(params.get("egress"), expected.as_ref());
+        assert_eq!(
+            params["runtime"],
+            if expected.is_some() {
+                orbit_proto::docker::CONFINED_RUNTIME
+            } else {
+                "docker"
+            }
+        );
+    }
+    let (status, _) = call(&state, Method::PATCH, &uri, Some(json!({"egress":null}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 /// An agent with no container for any docker Process: `process.update` finds none, and
 /// `process.create` makes it.
 fn without_containers() -> Application {
@@ -865,7 +903,8 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
     assert_eq!(p.runtime, "docker");
     // What process.create sends the agent: its docker shape, never a command.
     let params = crate::operations::processes::docker_params(&p);
-    assert_eq!(params["runtime"], "docker");
+    assert_eq!(params["runtime"], orbit_proto::docker::CONFINED_RUNTIME);
+    assert_eq!(params["egress"], json!([]));
     assert_eq!(
         params["ports"],
         json!([{"host_ip": "127.0.0.1", "host_port": 6379, "container_port": 6379}])
@@ -886,6 +925,15 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
 
     for (change, field) in [
         (json!({"image": "redis:7"}), "image"),
+        (json!({"egress": null}), "egress"),
+        (
+            json!({"egress": [{"destination":"::/0","protocol":"tcp","port":443}]}),
+            "egress",
+        ),
+        (
+            json!({"egress": [{"destination":"public","protocol":"tcp","port":0}]}),
+            "egress",
+        ),
         (json!({"ports": ["53:53/udp"]}), "ports"),
         (
             json!({"volumes": [{"source": "../x", "target": "/d"}]}),

@@ -80,7 +80,10 @@ sequenceDiagram
         A->>N: Write root-only env file<br/>mode 0600
         %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, keeping any previous container's file intact until the new container is verified and pruning older files only after success (removing only the candidate file written on refusal or rollback).
       end
+      Note over GW: Omitted egress keeps the recorded policy<br/>an explicit list replaces it
+      %%> A first explicit list activates confinement on an existing ordinary Docker Process. Reject null, unsupported runtimes and malformed grants with 422 validation.failed.
       A->>N: Park current container and create new<br/>swap · stop if desired state is stopped
+      %%> The createRuntime hook installs the immutable output filter before workload execution. Docker then attaches its veth. For private grants the poststart hook verifies the namespace filter and classifies that endpoint. The agent verifies private access before confirming a running container. A failed verification fails activation and restores a parked container. Replies to accepted inbound traffic pass. New outbound connections require explicit IPv4 grants. A restored container starts with its own policy.
       A->>N: Check new container<br/>5 s stability · health_check
       alt check passed
         N-->>A: running or stopped

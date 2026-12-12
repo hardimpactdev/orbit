@@ -61,7 +61,10 @@ sequenceDiagram
       %%> Backs up any previous unit, swaps the candidate into `/etc/systemd/system`, runs `systemctl daemon-reload`, and starts or stops the unit; restores the previous unit or removes the new one on failure.
       A->>N: Read unit state<br/>systemctl is-active
     else docker (node only)
+      Note over GW: Store Docker egress grants with the spec<br/>default empty for ordinary Docker Processes
+      %%> Reject invalid grants with 422 validation.failed. Workloads with extension-managed startup settings retain their networking.
       A->>N: Pull pinned image<br/>repository@sha256 digest
+      %%> The createRuntime hook installs the immutable output filter before workload execution. Docker then attaches its veth. For private grants the poststart hook verifies the namespace filter and classifies that endpoint. The agent verifies private access before confirming a running container. A failed verification fails activation and restores a parked container. Replies to accepted inbound traffic pass. New outbound connections require explicit IPv4 grants. A restored container starts with its own policy.
       %%> Pulls the exact pinned image digest via Docker Engine.
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600

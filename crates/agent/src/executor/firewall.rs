@@ -162,6 +162,7 @@ pub fn host_policy_for(
     }
     HostPolicy {
         mode: PolicyMode::Enforce,
+        confined_process_ports: false,
         ssh_ports: ssh.into_iter().collect(),
         wireguard_interface,
         wireguard_ports: ports.wireguard.into_iter().map(NonZeroU16::get).collect(),
@@ -352,6 +353,8 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             ports,
         );
         if mode == PolicyMode::Enforce {
+            policy.confined_process_ports =
+                super::processes::egress::descriptor(self.roles).is_file();
             match self.lan_databases() {
                 Ok(records) => policy
                     .lan_databases
@@ -707,6 +710,12 @@ pub fn list(ctx: &Context) -> Result<Report, String> {
 
 /// Loads the persisted policy and rules before connecting to NATS.
 pub fn restore(roles: &roles::Settings) -> Result<(), String> {
+    if super::processes::egress::descriptor(roles)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        NodeNetfilter::classify_process_ports().map_err(|e| e.to_string())?;
+    }
     let changed = HostFirewall::system(roles).restore(probe_mode)?;
     tracing::info!(changed, "firewall rules restored");
     Ok(())

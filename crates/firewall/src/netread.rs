@@ -503,6 +503,91 @@ mod kernel {
             .collect())
     }
 
+    /// The host peer index of the only non-loopback veth in this network namespace.
+    ///
+    /// # Errors
+    /// The link dump fails or the namespace has no unique Docker veth.
+    pub fn process_peer(host: &std::fs::File) -> Result<u32, Failure> {
+        use std::os::fd::AsRawFd as _;
+        // RTM_GETNSID relates the pinned host namespace fd to IFLA_LINK_NETNSID in this namespace.
+        let mut request = Writer::new();
+        request.begin(90, nl::F_REQUEST | nl::F_ACK, seq(), &[0; 4]);
+        request.bytes(3, &host.as_raw_fd().to_ne_bytes()); // NETNSA_FD
+        request.end();
+        let reply = dump(NETLINK_ROUTE, &request.finish())
+            .map_err(|e| failed("network.read_failed", e))?
+            .ok_or("firewall.process_endpoint_invalid")?;
+        let nsid = reply
+            .iter()
+            .find_map(|(kind, data)| {
+                if *kind != 88 {
+                    return None;
+                } // RTM_NEWNSID
+                let attrs = nl::attrs(data.get(4..)?).ok()?;
+                nl::find(&attrs, 1)
+                    .and_then(super::ne32)
+                    .filter(|id| *id != u32::MAX)
+            })
+            .ok_or("firewall.process_endpoint_invalid")?;
+        let mut peer = None;
+        for payload in route_dump(RTM_GETLINK, &[0; 16])? {
+            let (_, name, _, _, kind) = link(&payload).map_err(Failure::from)?;
+            if name == "lo" {
+                continue;
+            }
+            if kind.as_deref() != Some("veth") || peer.is_some() {
+                return Err("firewall.process_endpoint_invalid".into());
+            }
+            let attrs = nl::attrs(&payload[16..]).map_err(Failure::from)?;
+            if nl::find(&attrs, 37).and_then(super::ne32) != Some(nsid) {
+                return Err("firewall.process_endpoint_invalid".into());
+            }
+            peer = Some(
+                nl::find(&attrs, 5)
+                    .and_then(super::ne32)
+                    .filter(|id| *id != 0)
+                    .ok_or("firewall.process_endpoint_invalid")?,
+            );
+        }
+        peer.ok_or_else(|| "firewall.process_endpoint_invalid".into())
+    }
+
+    /// Set a host link's group by kernel index while its peer namespace is pinned.
+    ///
+    /// # Errors
+    /// The endpoint disappeared or the kernel refused its group.
+    pub fn classify_peer(index: u32) -> Result<(), Failure> {
+        // A Process must have the ordinary Docker bridge as its host-side master.
+        // SAFETY: the C string is NUL terminated and lives through the call.
+        let bridge = unsafe { libc::if_nametoindex(c"docker0".as_ptr()) };
+        let mut verified = false;
+        for payload in route_dump(RTM_GETLINK, &[0; 16])? {
+            let (id, _, _, _, kind) = link(&payload).map_err(Failure::from)?;
+            if id == index && kind.as_deref() == Some("veth") {
+                let attrs = nl::attrs(&payload[16..]).map_err(Failure::from)?;
+                verified =
+                    bridge != 0 && nl::find(&attrs, 10).and_then(super::ne32) == Some(bridge);
+                break;
+            }
+        }
+        if !verified {
+            return Err("firewall.process_endpoint_invalid".into());
+        }
+        let mut header = [0; 16];
+        header[4..8].copy_from_slice(&index.to_ne_bytes());
+        let mut w = Writer::new();
+        w.begin(16, nl::F_REQUEST | nl::F_ACK, seq(), &header);
+        w.bytes(
+            27,
+            &crate::policy::process_egress::PROCESS_GROUP.to_ne_bytes(),
+        );
+        w.end();
+        dump(NETLINK_ROUTE, &w.finish())
+            .map_err(|e| failed("firewall.process_endpoint_invalid", e))?
+            .ok_or("firewall.process_endpoint_invalid")?;
+        Ok(())
+    }
+
     /// `network.link.read`: one link's kind, MTU, state, addresses and routes.
     ///
     /// # Errors
@@ -609,7 +694,7 @@ mod kernel {
 }
 
 #[cfg(target_os = "linux")]
-pub use kernel::{device_read, ipv4_address_owner, link_read};
+pub use kernel::{classify_peer, device_read, ipv4_address_owner, link_read, process_peer};
 
 #[cfg(test)]
 mod tests {

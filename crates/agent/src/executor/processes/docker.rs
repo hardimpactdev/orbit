@@ -83,12 +83,17 @@ pub struct DockerInput {
     /// container when the replacement fails and rolls back.
     #[serde(default)]
     pub previous_health_check: Option<HealthCheck>,
+    #[serde(default)]
+    pub egress: Option<Vec<orbit_proto::docker::EgressGrant>>,
     pub start: bool,
 }
 
 /// Whether `params` name a docker Process.
 pub fn is_docker(params: &Value) -> bool {
-    params.get("runtime").and_then(Value::as_str) == Some("docker")
+    matches!(
+        params.get("runtime").and_then(Value::as_str),
+        Some("docker" | orbit_proto::docker::CONFINED_RUNTIME)
+    )
 }
 
 impl DockerInput {
@@ -98,7 +103,20 @@ impl DockerInput {
     }
 
     fn validate(&self) -> Result<(String, String), ProcessError> {
-        if self.runtime != "docker" {
+        if self
+            .egress
+            .as_ref()
+            .is_some_and(|g| self.startup.is_some() || !orbit_proto::docker::valid_egress(g))
+        {
+            return Err(invalid("egress"));
+        }
+        if self.runtime
+            != if self.egress.is_some() {
+                orbit_proto::docker::CONFINED_RUNTIME
+            } else {
+                "docker"
+            }
+        {
             return Err(invalid("runtime"));
         }
         if !orbit_proto::docker::reference_ok(&self.image) {
@@ -263,7 +281,15 @@ impl Engine for Docker {
 
     fn apply(&self, order: Order) -> Result<(u32, Option<Box<dyn Parked>>), String> {
         engine::run(Duration::from_secs(CHANGE_SECONDS), async |client| {
-            engine::converge(&client, &order.name, order.spec, order.state, &order.owner).await
+            engine::converge_verified(
+                &client,
+                &order.name,
+                order.spec,
+                order.state,
+                &order.owner,
+                super::egress::verify,
+            )
+            .await
         })
         .map(|(changes, held)| (changes, held.map(|held| Box::new(held) as Box<dyn Parked>)))
         .map_err(|f| failure("apply", f))
@@ -277,14 +303,20 @@ impl Engine for Docker {
     }
 
     fn control(&self, name: &str, control: Control) -> Result<(), String> {
-        engine::run(
-            Duration::from_secs(CONTROL_SECONDS),
-            async |client| match control {
-                Control::Start => client.start(name).await.map(drop),
-                Control::Stop => client.stop(name).await.map(drop),
-                Control::Restart => client.restart(name).await,
-            },
-        )
+        engine::run(Duration::from_secs(CONTROL_SECONDS), async |client| {
+            match control {
+                Control::Start => {
+                    client.start(name).await?;
+                }
+                Control::Stop => return client.stop(name).await.map(drop),
+                Control::Restart => client.restart(name).await?,
+            }
+            let found = client
+                .inspect(name)
+                .await?
+                .ok_or(orbit_docker::Failure::new(READBACK_MISMATCH))?;
+            super::egress::verify(&found)
+        })
         .map_err(|f| failure("control", f))
     }
 
@@ -356,6 +388,9 @@ fn spec_hash(input: &DockerInput, restart: &str) -> String {
         "ports": input.ports,
         "restart": restart,
     });
+    if let Some(egress) = &input.egress {
+        canonical["egress"] = json!(egress);
+    }
     if let Some(startup) = &input.startup {
         canonical["startup"] = json!(startup);
     }
@@ -370,7 +405,12 @@ pub struct Order {
     state: engine::State,
 }
 
-fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, ProcessError> {
+fn order(
+    input: &DockerInput,
+    name: &str,
+    on_demand: bool,
+    prefix: &str,
+) -> Result<Order, ProcessError> {
     let restart = match input.restart_policy.as_deref().unwrap_or("unless-stopped") {
         "no" => Restart::No,
         "always" if !on_demand => Restart::Always,
@@ -418,6 +458,10 @@ fn order(input: &DockerInput, name: &str, on_demand: bool) -> Result<Order, Proc
                 .startup
                 .as_ref()
                 .is_some_and(|startup| startup.host_network),
+            process_egress: input
+                .egress
+                .clone()
+                .map(|g| (super::egress::device(prefix), g)),
             host_inspection: input
                 .startup
                 .as_ref()
@@ -512,7 +556,7 @@ pub fn create(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let order = order(input, &name, place.on_demand)?;
+    let order = order(input, &name, place.on_demand, place.prefix)?;
     let staged = stage_environment(input, place)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
@@ -594,7 +638,7 @@ pub fn update(
     engine
         .pull(&repository, &digest)
         .map_err(|c| docker_failed("pull", c))?;
-    let order = order(input, &name, place.on_demand)?;
+    let order = order(input, &name, place.on_demand, place.prefix)?;
     let staged = stage_environment(input, place)?;
     let (changes, parked) = match engine.apply(order) {
         Ok(applied) => applied,
@@ -1763,10 +1807,10 @@ mod tests {
         let mut cleared = input(OLD);
         cleared.environment.clear();
 
-        let o_two = order(&with_two, "orbit-process-7-redis", false).unwrap();
-        let o_one = order(&with_one, "orbit-process-7-redis", false).unwrap();
-        let o_cleared = order(&cleared, "orbit-process-7-redis", false).unwrap();
-        let o_two_again = order(&with_two, "orbit-process-7-redis", false).unwrap();
+        let o_two = order(&with_two, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_one = order(&with_one, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_cleared = order(&cleared, "orbit-process-7-redis", false, "orbit").unwrap();
+        let o_two_again = order(&with_two, "orbit-process-7-redis", false, "orbit").unwrap();
 
         let spec = |o: &Order| o.spec.labels[SPEC].clone();
         assert_eq!(spec(&o_two).len(), 64);

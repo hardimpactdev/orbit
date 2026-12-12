@@ -6,6 +6,7 @@ license.workspace = true
 description = "Typed Docker Engine operations for Orbit containers"
 
 [dependencies]
+serde_json.workspace = true
 bollard = { version = "0.22", default-features = false, features = ["pipe"] }
 bytes = "1"
 futures.workspace = true
@@ -16,7 +17,6 @@ tokio = { workspace = true, features = ["io-util"] }
 uuid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

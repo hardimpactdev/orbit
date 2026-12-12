@@ -37,6 +37,27 @@ A Process uses either `systemd` or `docker`:
 - **`ports` and `volumes` (`docker`):** Up to 100 TCP port mappings in `[host_ip:]host_port:container_port[/tcp]` form (defaulting `host_ip` to `127.0.0.1` so ports are never exposed on all interfaces by accident) and up to 100 `{source, target, read_only}` volumes (an absolute `source` is a bind mount; a name is a named Docker volume).
 - **`start`:** Defaults to `true` on create. Pass `start: false` to install a Process stopped.
 
+### Docker outbound connections
+
+New ordinary Docker Processes accept traffic through their authorized inbound routes and can reply to it. They can initiate connections only to destinations in their `egress` list. Give a Process public HTTPS access, a private resolver, and one private HTTPS endpoint by sending this body to `PATCH /api/v1/processes/{process}`.
+
+```json
+{
+  "egress": [
+    {"destination": "public", "protocol": "tcp", "port": 443},
+    {"destination": "10.44.0.1", "protocol": "udp", "port": 53},
+    {"destination": "10.44.0.1", "protocol": "tcp", "port": 53},
+    {"destination": "10.0.0.8", "protocol": "tcp", "port": 443}
+  ]
+}
+```
+
+Each grant names one IPv4 address or `public`, one TCP or UDP port, and its protocol. `public` covers globally routable IPv4 addresses. IPv6 outbound connections are closed. A UDP grant to an address on port 53 also configures that resolver for the container. Include TCP 53 for DNS responses that require TCP. The network policy controls destinations and ports. Choosing TCP 443 permits any application protocol on that endpoint.
+
+`GET /api/v1/processes/{process}` shows the recorded list in `runtime_config.egress`. An empty list allows replies and local application traffic. A PATCH replaces the complete list. Send `[]` to revoke all outbound grants. A successful update recreates the container, closes its old connections, and keeps its published ports. If the replacement fails its health check, Orbit restores the previous container with its own grants.
+
+An existing Process without an `egress` field keeps its networking through restarts and unrelated updates. To activate confinement, record every required database, resolver and integration endpoint in one PATCH. For a database, use its stable published listener address and port. Container addresses on a Docker bridge can be reassigned. Verify the Process health and each dependency before activating the next Process. Workloads with extension-managed startup settings, host-network services, and containers outside Orbit keep their networking. Docker nodes running confined Processes require a CDI-enabled Docker Engine. If the runtime cannot install the policy, startup fails.
+
 ### Stateful Docker data
 
 Updating a Docker Process replaces its container and discards the old container's writable layer, even though named volumes stay intact. Keep persistent data in a named volume or bind mount at the image's expected data path. Before changing a stateful Docker Process's mounts or image, stop writers, back up any files stored outside mounted volumes, and verify the backup before updating.

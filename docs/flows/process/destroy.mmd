@@ -43,6 +43,8 @@ sequenceDiagram
       A->>N: Stop, disable, remove unit<br/>reload · reset-failed · remove env file
       %%> Verifies the `X-Orbit-Process-ID` marker (`process.name_collision` if unmarked), disables and stops the unit, deletes the unit file and `/etc/orbit/processes/{id}/`, reloads systemd, and clears failed state. Already absent units succeed with `removed: false`.
     else docker on node
+      Note over A,N: Remove the Process and its saved launch policy
+      %%> Kernel permissions die with the network namespace and its Docker endpoint. Cleanup failure keeps the record for retry.
       A->>N: Remove labeled container<br/>remove parked · remove env file · keep volumes
       %%> Verifies `orbit.managed` and `orbit.process.id` labels, stops and removes the container and any parked rollback containers, removes `/etc/orbit/processes/{id}/`, and keeps named volumes.
     else systemd in Instance container
