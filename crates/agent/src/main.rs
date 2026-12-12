@@ -25,6 +25,7 @@ mod host_maintenance;
 mod journal;
 #[cfg(target_os = "macos")]
 mod macos;
+// The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
 #[cfg(target_os = "linux")]
 mod observer;
 #[cfg(unix)]
@@ -37,6 +38,9 @@ mod proxy_cli;
 mod schedule_reports;
 #[cfg(target_os = "linux")]
 mod site_metrics;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/vmpal/mod.rs"]
+mod vmpal;
 #[cfg(target_os = "linux")]
 mod wake;
 
