@@ -724,8 +724,17 @@ def task_fixture(run, args):
     return []
 
 
+# A cancel refuses `409 extension.busy` while the task's `tasks.provision` still holds it: a clone being created, or the
+# implementer's first turn being handed off (up to 50 s) after the task already shows `running` on its Instance.
+TASK_CANCEL_BUSY_SECONDS = 120
+TASK_CANCEL_BACKOFF = (1, 2, 4, 8)
+
+
 class TaskCleanup:
     """Cancel a case's task, whatever state the case left it in, so its Project can be removed."""
+
+    clock = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
 
     def __init__(self, run, task):
         self.run = run
@@ -735,16 +744,31 @@ class TaskCleanup:
     def finish(self, _timeout):
         if self.stopped:
             return
-        call = {'method': 'POST', 'path': f'/api/v1/tasks/{self.task}/cancel', 'follow': 'data.id', 'seconds': 180}
-        reply = self.run.fleet.api(call)
-        record_evidence(self.run, 'fixture-cleanup', call, reply)
-        status = reply['status']
-        code = ((reply.get('body') or {}).get('error') or {}).get('code')
-        # Gone already, or completed (it no longer holds its Project); a cancelled task cancels again.
-        done = status == 404 or (status == 409 and code == 'tasks.not_cancellable')
-        if not done and (status != 202 or (reply.get('operation') or {}).get('status') != 'succeeded'):
-            raise Infra(f'cancel fixture task {self.task}: HTTP {status}, see receipt')
-        self.stopped = True
+        deadline = self.clock() + TASK_CANCEL_BUSY_SECONDS
+        attempt = 0
+        while True:
+            call = {'method': 'POST', 'path': f'/api/v1/tasks/{self.task}/cancel', 'follow': 'data.id',
+                    'seconds': 180}
+            reply = self.run.fleet.api(call)
+            record_evidence(self.run, 'fixture-cleanup', call, reply)
+            status = reply['status']
+            code = ((reply.get('body') or {}).get('error') or {}).get('code')
+            if status == 409 and code == 'extension.busy':
+                # Only the provision's own hold is transient; wait for it to end, within the bound.
+                pause = TASK_CANCEL_BACKOFF[min(attempt, len(TASK_CANCEL_BACKOFF) - 1)]
+                attempt += 1
+                if self.clock() + pause > deadline:
+                    raise Infra(f'cancel fixture task {self.task}: still extension.busy after '
+                                f'{TASK_CANCEL_BUSY_SECONDS}s, see receipt')
+                self.sleep(pause)
+                continue
+            # Gone already, or completed (it no longer holds its Project); a cancelled task cancels again.
+            done = status == 404 or (status == 409 and code == 'tasks.not_cancellable')
+            if not done and (status != 202 or (reply.get('operation') or {}).get('status') != 'succeeded'):
+                detail = f' {code}' if code else ''
+                raise Infra(f'cancel fixture task {self.task}: HTTP {status}{detail}, see receipt')
+            self.stopped = True
+            return
 
 
 @registry.step('env_file', ('expect',), {'path'}, {'on', 'container', 'expect'}, lock='read', names_node=True)

@@ -273,6 +273,52 @@ class CasesValidationTest(unittest.TestCase):
         self.assertLess(calls.index(('POST', cancels[-1])), calls.index(next(c for c in calls if '/projects/' in c[1])))
         self.assertFalse(any(path.endswith('/start') for _, path in calls))
 
+    def test_task_cleanup_waits_out_a_busy_provision_within_its_bound(self):
+        def reply(status, code=None, op=None):
+            body = {'error': {'code': code}} if code else {'data': {'id': 'op'}}
+            return {'status': status, 'headers': {}, 'request_id': None, 'body': body, 'text': None,
+                    'secs': 0.01, 'operation': op, 'operation_error': None}
+
+        busy = reply(409, 'extension.busy')
+        cancelled = reply(202, op={'status': 'succeeded'})
+        now = [0.0]
+        slept = []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        original = (steps.TaskCleanup.clock, steps.TaskCleanup.sleep)
+        steps.TaskCleanup.clock = staticmethod(lambda: now[0])
+        steps.TaskCleanup.sleep = staticmethod(sleep)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Busy while the provision hands off the first turn, then the cancel goes through, once.
+                fake = FakeFleet(responses=[busy, busy, cancelled])
+                cleanup = steps.TaskCleanup(runner.Run(fake, None, tmp, target='gateway'), 11)
+                cleanup.finish(30)
+                cleanup.finish(30)
+                self.assertEqual(len(fake.api_calls), 3)
+                self.assertEqual(slept, [1, 2])
+
+                # Still busy at the bound: cleanup fails visibly instead of waiting on.
+                now[0], slept[:] = 0.0, []
+                fake = FakeFleet(responses=[busy] * 100)
+                with self.assertRaisesRegex(steps.Infra, 'still extension.busy after 120s'):
+                    steps.TaskCleanup(runner.Run(fake, None, tmp, target='gateway'), 12).finish(30)
+                self.assertLessEqual(sum(slept), steps.TASK_CANCEL_BUSY_SECONDS)
+                self.assertGreater(len(fake.api_calls), 10)
+
+                # Any other refusal is not retried.
+                now[0], slept[:] = 0.0, []
+                fake = FakeFleet(responses=[reply(409, 'operation.target_busy'), cancelled])
+                with self.assertRaisesRegex(steps.Infra, 'HTTP 409 operation.target_busy'):
+                    steps.TaskCleanup(runner.Run(fake, None, tmp, target='gateway'), 13).finish(30)
+                self.assertEqual((len(fake.api_calls), slept), (1, []))
+        finally:
+            steps.TaskCleanup.clock, steps.TaskCleanup.sleep = (staticmethod(original[0]),
+                                                                staticmethod(original[1]))
+
     def test_agent_pause_resumes_once_and_a_failed_resume_is_retried_at_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake = FakeFleet(sh_responses=[subprocess.CompletedProcess([], 0, '', '')] * 2)
