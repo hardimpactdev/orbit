@@ -8,6 +8,8 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
+use sha2::{Digest as _, Sha256};
+
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
 use super::{bridge_gateway, incus, mail};
@@ -36,103 +38,178 @@ pub(super) fn remove_legacy_model_env(
 /// The largest Codex user configuration [`remove_obsolete_codex_provider`] reads.
 const CODEX_USER_CONFIG_MAX: usize = 1024 * 1024;
 
+/// Where [`remove_obsolete_codex_provider`] keeps the original user configuration until the migrated one is in place.
+const CODEX_USER_BACKUP: &str = "/home/agent/.codex/config.toml.orbit-backup";
+
+/// The comment that ends a backup, followed by the SHA-256 of the configuration before it. A backup whose write was cut
+/// short lacks it, so only a complete backup is ever restored or taken as proof.
+const BACKUP_MARK: &str =
+    "# Orbit's copy of ~/.codex/config.toml from before it removed an obsolete provider. sha256=";
+const BACKUP_TRAILER_LEN: usize = 1 + BACKUP_MARK.len() + 64 + 1;
+
 /// Removes the obsolete Orbit provider that earlier Instance images left in Codex's user configuration
 /// ([`orbit_ai_forwarder::without_obsolete_codex_provider`]), keeping the file's other settings, owner and mode. Only a
 /// regular file in a real `~/.codex` folder is read; a link or anything else stays untouched. Answers whether it
 /// changed the file.
+///
+/// In a stopped container Incus removes and rewrites a file in place, so a failed write can leave it partial or empty.
+/// The original is therefore first kept as [`CODEX_USER_BACKUP`], read back whole, and only then is the configuration
+/// written and read back; the backup goes last. A backup found on a later sync is settled by [`settle`].
 pub(super) fn remove_obsolete_codex_provider(
     client: &orbit_incus::Local,
     project: &str,
     name: &str,
     deadline: Instant,
 ) -> Result<bool, String> {
-    let folder = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::CODEX_USER_DIR)
-        .map_err(incus::incus_error)?;
-    let file = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::CODEX_USER_CONFIG)
-        .map_err(incus::incus_error)?;
-    let is = |path, kind| {
+    let path = |path| orbit_incus::FilePath::new(project, name, path).map_err(incus::incus_error);
+    let folder = path(orbit_ai_forwarder::CODEX_USER_DIR)?;
+    let file = path(orbit_ai_forwarder::CODEX_USER_CONFIG)?;
+    let backup = path(CODEX_USER_BACKUP)?;
+    let kind = |path| {
         client
             .stat_file(path, deadline)
-            .map(|info| info.is_some_and(|info| info.kind == kind))
+            .map(|info| info.map(|info| info.kind))
             .map_err(incus::incus_error)
     };
-    let backup =
-        orbit_incus::FilePath::new(project, name, CODEX_USER_BACKUP).map_err(incus::incus_error)?;
-    if !is(folder, orbit_incus::FileKind::Directory)? {
+    if kind(folder)? != Some(orbit_incus::FileKind::Directory) {
         return Ok(false);
     }
-    if is(backup, orbit_incus::FileKind::File)?
-        && !settle_codex_user_backup(client, file, backup, deadline)?
-    {
+    match kind(backup)? {
+        None => {}
+        Some(orbit_incus::FileKind::File) => {
+            if !settle_codex_user_backup(client, file, backup, deadline)? {
+                return Ok(false);
+            }
+        }
+        Some(_) => return Ok(keep_backup("the backup is not a regular file")),
+    }
+    if kind(file)? != Some(orbit_incus::FileKind::File) {
         return Ok(false);
     }
-    if !is(file, orbit_incus::FileKind::File)? {
-        return Ok(false);
-    }
-    let mut held = Capped::default();
-    let Some(owner) = client
-        .get_file(file, &mut held, deadline)
-        .map_err(incus::incus_error)?
-    else {
+    let Some(held) = read_capped(client, file, CODEX_USER_CONFIG_MAX, deadline)? else {
         return Ok(false);
     };
-    let Some(migrated) = (!held.over)
-        .then_some(held.bytes.as_slice())
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(orbit_ai_forwarder::without_obsolete_codex_provider)
-    else {
+    let Some(migrated) = migrated(&held.bytes) else {
         return Ok(false);
     };
-    // In a stopped container publishing removes the file before it writes the new one, so the original is kept beside
-    // it first: a write that fails leaves the user's settings in the file or in the backup, never in neither, and the
-    // next sync settles the backup.
+    let kept = backup_bytes(&held.bytes);
     client
-        .publish_file(backup, owner, &held.bytes, deadline)
+        .publish_file(backup, held.owner, &kept, deadline)
         .map_err(incus::incus_error)?;
+    expect_held(client, backup, &kept, held.owner, deadline)?;
+    let note = |error: String| {
+        format!("{error}; the earlier Codex user configuration is kept at {CODEX_USER_BACKUP}")
+    };
     client
-        .publish_file(file, owner, migrated.as_bytes(), deadline)
-        .map_err(|error| {
-            format!(
-                "{}; the earlier Codex user configuration is kept at {CODEX_USER_BACKUP}",
-                incus::incus_error(error)
-            )
-        })?;
+        .publish_file(file, held.owner, migrated.as_bytes(), deadline)
+        .map_err(|error| note(incus::incus_error(error)))?;
+    expect_held(client, file, migrated.as_bytes(), held.owner, deadline).map_err(note)?;
     client
         .delete_file(backup, deadline)
         .map_err(incus::incus_error)?;
     Ok(true)
 }
 
-/// Where [`remove_obsolete_codex_provider`] keeps the original user configuration until the migrated one is written.
-const CODEX_USER_BACKUP: &str = "/home/agent/.codex/config.toml.orbit-backup";
+/// The user configuration without the obsolete provider, when it has one.
+fn migrated(config: &[u8]) -> Option<String> {
+    std::str::from_utf8(config)
+        .ok()
+        .and_then(orbit_ai_forwarder::without_obsolete_codex_provider)
+}
 
-/// Settles the backup an interrupted migration left: restores it when the configuration is gone, and otherwise drops
-/// it, since the configuration there is the original, the migrated one or one the user wrote since. Answers false when
-/// it leaves the backup alone.
+/// The backup of `original`: its bytes and the closing [`BACKUP_MARK`] line with their digest.
+fn backup_bytes(original: &[u8]) -> Vec<u8> {
+    let mut kept = original.to_vec();
+    kept.extend_from_slice(format!("\n{BACKUP_MARK}{:x}\n", Sha256::digest(original)).as_bytes());
+    kept
+}
+
+/// The configuration a complete backup holds, or `None` for a cut-short or foreign one.
+fn backup_original(kept: &[u8]) -> Option<&[u8]> {
+    let original = &kept[..kept.len().checked_sub(BACKUP_TRAILER_LEN)?];
+    (backup_bytes(original) == kept).then_some(original)
+}
+
+/// A file's bytes and owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    bytes: Vec<u8>,
+    owner: orbit_incus::FileOwner,
+}
+
+/// What a backup found beside the user configuration calls for.
+#[derive(Debug, PartialEq, Eq)]
+enum Settle {
+    /// The configuration is gone: put the complete backup's original back.
+    Restore(Vec<u8>),
+    /// The configuration is complete (the original or the migrated one, with the backup's owner and mode), or the
+    /// backup is a cut-short copy of the configuration as it is: the backup holds nothing more.
+    Drop,
+    /// Anything else (a partial or edited configuration, a cut-short backup without the configuration it copied, a
+    /// file Orbit did not write): both stay, for the user to settle.
+    Keep(&'static str),
+}
+
+fn settle(kept: &Held, installed: Option<&Held>) -> Settle {
+    match (backup_original(&kept.bytes), installed) {
+        (Some(original), None) => Settle::Restore(original.to_vec()),
+        (Some(original), Some(held)) => {
+            let complete = held.bytes == original
+                || migrated(original).is_some_and(|migrated| migrated.as_bytes() == held.bytes);
+            if complete && held.owner == kept.owner {
+                Settle::Drop
+            } else {
+                Settle::Keep("the configuration differs from the original and the migrated one")
+            }
+        }
+        (None, Some(held))
+            if held.owner == kept.owner && backup_bytes(&held.bytes).starts_with(&kept.bytes) =>
+        {
+            Settle::Drop
+        }
+        (None, _) => Settle::Keep("the backup is incomplete or not Orbit's"),
+    }
+}
+
+/// Settles a backup an interrupted migration left ([`settle`]). Answers whether the migration may go on: the backup is
+/// gone and the configuration is complete.
 fn settle_codex_user_backup(
     client: &orbit_incus::Local,
     file: orbit_incus::FilePath<'_>,
     backup: orbit_incus::FilePath<'_>,
     deadline: Instant,
 ) -> Result<bool, String> {
-    if client
+    let Some(kept) = read_capped(
+        client,
+        backup,
+        CODEX_USER_CONFIG_MAX + BACKUP_TRAILER_LEN,
+        deadline,
+    )?
+    else {
+        return Ok(keep_backup("the backup is too large"));
+    };
+    let installed = match client
         .stat_file(file, deadline)
         .map_err(incus::incus_error)?
-        .is_none()
     {
-        let mut held = Capped::default();
-        let Some(owner) = client
-            .get_file(backup, &mut held, deadline)
-            .map_err(incus::incus_error)?
-        else {
-            return Ok(false);
-        };
-        if held.over {
-            return Ok(false);
+        None => None,
+        Some(info) if info.kind == orbit_incus::FileKind::File => {
+            match read_capped(client, file, CODEX_USER_CONFIG_MAX, deadline)? {
+                Some(held) => Some(held),
+                None => return Ok(keep_backup("the configuration is too large")),
+            }
         }
-        client
-            .publish_file(file, owner, &held.bytes, deadline)
-            .map_err(incus::incus_error)?;
+        Some(_) => return Ok(keep_backup("the configuration is not a regular file")),
+    };
+    match settle(&kept, installed.as_ref()) {
+        Settle::Restore(original) => {
+            client
+                .publish_file(file, kept.owner, &original, deadline)
+                .map_err(incus::incus_error)?;
+            expect_held(client, file, &original, kept.owner, deadline)?;
+        }
+        Settle::Drop => {}
+        Settle::Keep(reason) => return Ok(keep_backup(reason)),
     }
     client
         .delete_file(backup, deadline)
@@ -140,17 +217,66 @@ fn settle_codex_user_backup(
     Ok(true)
 }
 
-/// A buffer that keeps at most [`CODEX_USER_CONFIG_MAX`] bytes and notes whether there were more, so a larger file is
-/// left alone.
-#[derive(Default)]
+/// Leaves the configuration and its backup as they are and says why. Answers false: the migration does not go on.
+fn keep_backup(reason: &str) -> bool {
+    tracing::warn!(
+        backup = CODEX_USER_BACKUP,
+        reason,
+        "Codex user configuration left beside Orbit's backup; remove the backup once the configuration is right"
+    );
+    false
+}
+
+/// `path`'s bytes and owner, or `None` when it is missing or holds more than `limit` bytes.
+fn read_capped(
+    client: &orbit_incus::Local,
+    path: orbit_incus::FilePath<'_>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<Option<Held>, String> {
+    let mut held = Capped {
+        bytes: Vec::new(),
+        limit,
+        over: false,
+    };
+    let owner = client
+        .get_file(path, &mut held, deadline)
+        .map_err(incus::incus_error)?;
+    Ok(owner.filter(|_| !held.over).map(|owner| Held {
+        bytes: held.bytes,
+        owner,
+    }))
+}
+
+/// Fails unless `path` holds exactly `bytes` with `owner`.
+fn expect_held(
+    client: &orbit_incus::Local,
+    path: orbit_incus::FilePath<'_>,
+    bytes: &[u8],
+    owner: orbit_incus::FileOwner,
+    deadline: Instant,
+) -> Result<(), String> {
+    let wanted = Held {
+        bytes: bytes.to_vec(),
+        owner,
+    };
+    if read_capped(client, path, bytes.len(), deadline)? == Some(wanted) {
+        Ok(())
+    } else {
+        Err("file.ensure_failed: Codex user configuration read-back".into())
+    }
+}
+
+/// A buffer that keeps at most `limit` bytes and notes whether there were more, so a larger file is left alone.
 struct Capped {
     bytes: Vec<u8>,
+    limit: usize,
     over: bool,
 }
 
 impl std::io::Write for Capped {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len() + buf.len() > CODEX_USER_CONFIG_MAX {
+        if self.bytes.len() + buf.len() > self.limit {
             self.over = true;
         } else {
             self.bytes.extend_from_slice(buf);
@@ -680,27 +806,8 @@ mod tests {
         expect_model_file(&fake, (ENV_PATH, CONN_PARENTS, "0600", &env), true);
         expect_model_file(&fake, (DROP_IN_PATH, CONN_PARENTS, "0644", &drop_in), true);
         expect_model_file(&fake, (CODEX_PATH, CODEX_PARENTS, "0644", &codex), true);
-        let migrated = b"check_for_update_on_startup = false\n\n[projects.\"/srv/workspace\"]\ntrust_level = \"trusted\"\n";
-        let user = |method, headers: &[&str], body: &[u8], reply: &[u8]| {
-            exchange(&fake, method, CODEX_USER_PATH, headers, body, reply);
-        };
-        exchange(
-            &fake,
-            "HEAD",
-            CODEX_USER_DIR_PATH,
-            &[],
-            b"",
-            &agent_resp("directory", "0700", b""),
-        );
-        exchange(&fake, "HEAD", CODEX_USER_BACKUP_PATH, &[], b"", MISSING);
-        user("HEAD", &[], b"", &agent_resp("file", "0600", b""));
-        user(
-            "GET",
-            &[],
-            b"",
-            &agent_resp("file", "0600", IMAGE_USER_CONFIG.as_bytes()),
-        );
-        expect_stopped_migration(&fake, migrated, OK);
+        expect_user_config(&fake);
+        expect_stopped_migration(&fake, OK, Some(&migrated()));
         exchange(&fake, "DELETE", CODEX_USER_BACKUP_PATH, &[], b"", OK);
         exchange(&fake, "HEAD", LEGACY_PATH, &[], b"", MISSING);
 
@@ -708,133 +815,269 @@ mod tests {
         fake.assert_file_exchanges_finished();
     }
 
-    /// Publishing in the stopped container `demo`: the original is kept as agent's backup, then the file is removed
-    /// and written with `migrated`, which `reply` answers.
-    fn expect_stopped_migration(fake: &orbit_incus::fake::Fake, migrated: &[u8], reply: &[u8]) {
-        let agent_file = [
-            "X-Incus-type: file",
-            "X-Incus-uid: 2750",
-            "X-Incus-gid: 2750",
-            "X-Incus-mode: 0600",
-        ];
-        let at = |path, method, headers: &[&str], body: &[u8], reply: &[u8]| {
-            exchange(fake, method, path, headers, body, reply);
-        };
-        let held = agent_resp("file", "0600", b"");
-        at(CODEX_USER_BACKUP_PATH, "HEAD", &[], b"", MISSING);
-        at(
-            CODEX_USER_BACKUP_PATH,
-            "POST",
-            &agent_file,
-            IMAGE_USER_CONFIG.as_bytes(),
-            OK,
-        );
-        at(CODEX_USER_BACKUP_PATH, "HEAD", &[], b"", &held);
-        at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
-        at(CODEX_USER_PATH, "DELETE", &[], b"", OK);
-        at(CODEX_USER_PATH, "POST", &agent_file, migrated, reply);
-        if reply == OK {
-            at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
-        }
+    const AGENT_FILE: [&str; 4] = [
+        "X-Incus-type: file",
+        "X-Incus-uid: 2750",
+        "X-Incus-gid: 2750",
+        "X-Incus-mode: 0600",
+    ];
+
+    fn migrated() -> Vec<u8> {
+        orbit_ai_forwarder::without_obsolete_codex_provider(IMAGE_USER_CONFIG)
+            .unwrap()
+            .into_bytes()
     }
 
-    /// A write that fails after a stopped container's file was removed leaves the original in the backup and says so.
-    #[test]
-    fn a_failed_codex_user_config_write_keeps_the_original_as_backup() {
+    fn stopped_fake() -> orbit_incus::fake::Fake {
         let fake = orbit_incus::fake::Fake::new();
         fake.insert(
             "/1.0/instances/demo?project=orbit-dev",
             serde_json::json!({"status": "Stopped"}),
         );
-        let local = orbit_incus::Local::at(&fake.socket());
-        exchange(
-            &fake,
-            "HEAD",
-            CODEX_USER_DIR_PATH,
-            &[],
-            b"",
-            &agent_resp("directory", "0700", b""),
-        );
-        exchange(&fake, "HEAD", CODEX_USER_BACKUP_PATH, &[], b"", MISSING);
-        exchange(
-            &fake,
-            "HEAD",
-            CODEX_USER_PATH,
-            &[],
-            b"",
-            &agent_resp("file", "0600", b""),
-        );
-        exchange(
-            &fake,
-            "GET",
-            CODEX_USER_PATH,
-            &[],
-            b"",
-            &agent_resp("file", "0600", IMAGE_USER_CONFIG.as_bytes()),
-        );
-        let migrated =
-            orbit_ai_forwarder::without_obsolete_codex_provider(IMAGE_USER_CONFIG).unwrap();
-        expect_stopped_migration(
-            &fake,
-            migrated.as_bytes(),
-            b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
-        );
+        fake
+    }
 
-        let error = remove_obsolete_codex_provider(
-            &local,
+    fn migrate(fake: &orbit_incus::fake::Fake) -> Result<bool, String> {
+        remove_obsolete_codex_provider(
+            &orbit_incus::Local::at(&fake.socket()),
             "orbit-dev",
             "demo",
             Instant::now() + Duration::from_secs(5),
         )
-        .expect_err("the write failed");
-        assert!(
-            error.contains("/home/agent/.codex/config.toml.orbit-backup"),
-            "{error}"
+    }
+
+    /// `~/.codex` is agent's folder, no backup is there, and the configuration is the image's.
+    fn expect_user_config(fake: &orbit_incus::fake::Fake) {
+        let dir = agent_resp("directory", "0700", b"");
+        exchange(fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", &dir);
+        exchange(fake, "HEAD", CODEX_USER_BACKUP_PATH, &[], b"", MISSING);
+        let held = agent_resp("file", "0600", b"");
+        exchange(fake, "HEAD", CODEX_USER_PATH, &[], b"", &held);
+        let original = agent_resp("file", "0600", IMAGE_USER_CONFIG.as_bytes());
+        exchange(fake, "GET", CODEX_USER_PATH, &[], b"", &original);
+    }
+
+    /// The stopped container `demo` keeps the image's configuration as agent's backup and reads it back, then Incus
+    /// removes the configuration and writes the migrated one, answering `reply`; `readback` is what it then holds.
+    fn expect_stopped_migration(
+        fake: &orbit_incus::fake::Fake,
+        reply: &[u8],
+        readback: Option<&[u8]>,
+    ) {
+        let at = |path, method, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange(fake, method, path, headers, body, reply);
+        };
+        let held = agent_resp("file", "0600", b"");
+        let kept = backup_bytes(IMAGE_USER_CONFIG.as_bytes());
+        at(CODEX_USER_BACKUP_PATH, "HEAD", &[], b"", MISSING);
+        at(CODEX_USER_BACKUP_PATH, "POST", &AGENT_FILE, &kept, OK);
+        at(CODEX_USER_BACKUP_PATH, "HEAD", &[], b"", &held);
+        at(
+            CODEX_USER_BACKUP_PATH,
+            "GET",
+            &[],
+            b"",
+            &agent_resp("file", "0600", &kept),
         );
+        at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
+        at(CODEX_USER_PATH, "DELETE", &[], b"", OK);
+        at(CODEX_USER_PATH, "POST", &AGENT_FILE, &migrated(), reply);
+        if let Some(readback) = readback {
+            at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
+            at(
+                CODEX_USER_PATH,
+                "GET",
+                &[],
+                b"",
+                &agent_resp("file", "0600", readback),
+            );
+        }
+    }
+
+    /// A write that fails after a stopped container's file was removed, or that leaves a partial file (here a valid
+    /// TOML prefix), fails the sync and keeps the original in the backup.
+    #[test]
+    fn a_failed_or_partial_codex_user_config_write_keeps_the_backup() {
+        let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        let partial = b"check_for_update_on_startup = false\n";
+        for (reply, readback) in [(&error_reply[..], None), (OK, Some(&partial[..]))] {
+            let fake = stopped_fake();
+            expect_user_config(&fake);
+            expect_stopped_migration(&fake, reply, readback);
+            let error = migrate(&fake).expect_err("the write failed");
+            assert!(error.contains(CODEX_USER_BACKUP), "{error}");
+            fake.assert_file_exchanges_finished();
+        }
+    }
+
+    fn owner(mode: u32) -> orbit_incus::FileOwner {
+        orbit_incus::FileOwner {
+            uid: 2750,
+            gid: 2750,
+            mode,
+        }
+    }
+
+    fn held(bytes: &[u8]) -> Held {
+        Held {
+            bytes: bytes.to_vec(),
+            owner: owner(0o600),
+        }
+    }
+
+    #[test]
+    fn a_backup_is_complete_only_with_its_own_digest() {
+        let original = IMAGE_USER_CONFIG.as_bytes();
+        let kept = backup_bytes(original);
+        assert_eq!(backup_original(&kept), Some(original));
+        assert_eq!(backup_original(&backup_bytes(b"")), Some(&b""[..]));
+        for cut in [0, 1, original.len(), kept.len() - 1] {
+            assert_eq!(backup_original(&kept[..cut]), None, "{cut}");
+        }
+        let mut longer = kept.clone();
+        longer.push(b'\n');
+        assert_eq!(backup_original(&longer), None);
+        let mut edited = kept;
+        edited[0] = b'#';
+        assert_eq!(backup_original(&edited), None);
+    }
+
+    /// A complete backup goes only when the configuration is exactly the original or the migrated one with its owner
+    /// and mode, comes back only when the configuration is gone, and stays beside anything else.
+    #[test]
+    fn a_complete_backup_is_dropped_only_beside_a_complete_configuration() {
+        let original = IMAGE_USER_CONFIG.as_bytes();
+        let migrated = migrated();
+        let kept = held(&backup_bytes(original));
+        assert_eq!(settle(&kept, None), Settle::Restore(original.to_vec()));
+        assert_eq!(settle(&kept, Some(&held(original))), Settle::Drop);
+        assert_eq!(settle(&kept, Some(&held(&migrated))), Settle::Drop);
+
+        let toml_prefix = b"check_for_update_on_startup = false\n";
+        assert!(migrated.starts_with(toml_prefix));
+        let mut user_edit = migrated.clone();
+        user_edit.extend_from_slice(b"model = \"gpt-6.2-sol\"\n");
+        let other_mode = Held {
+            owner: owner(0o644),
+            ..held(&migrated)
+        };
+        for installed in [
+            held(b""),
+            held(toml_prefix),
+            held(&original[..original.len() / 2]),
+            held(&migrated[..migrated.len() - 1]),
+            held(&user_edit),
+            other_mode,
+        ] {
+            assert!(
+                matches!(settle(&kept, Some(&installed)), Settle::Keep(_)),
+                "{installed:?}"
+            );
+        }
+    }
+
+    /// A cut-short backup goes only beside the configuration it is a copy of, with its owner; it is never restored,
+    /// and a file Orbit did not write stays.
+    #[test]
+    fn an_incomplete_backup_is_never_trusted() {
+        let original = IMAGE_USER_CONFIG.as_bytes();
+        let full = backup_bytes(original);
+        for cut in [0, 40, original.len(), full.len() - 1] {
+            let kept = held(&full[..cut]);
+            assert_eq!(settle(&kept, Some(&held(original))), Settle::Drop, "{cut}");
+            assert!(matches!(settle(&kept, None), Settle::Keep(_)), "{cut}");
+            let mut edited = original.to_vec();
+            edited.extend_from_slice(b"model = \"gpt-6.2-sol\"\n");
+            if cut > original.len() {
+                assert!(
+                    matches!(settle(&kept, Some(&held(&edited))), Settle::Keep(_)),
+                    "{cut}"
+                );
+            }
+            let theirs = Held {
+                owner: orbit_incus::FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o600,
+                },
+                ..kept
+            };
+            assert!(
+                matches!(settle(&theirs, Some(&held(original))), Settle::Keep(_)),
+                "{cut}"
+            );
+        }
+        let foreign = held(b"# my notes\n");
+        assert!(matches!(
+            settle(&foreign, Some(&held(original))),
+            Settle::Keep(_)
+        ));
+    }
+
+    /// A configuration left partial beside a complete backup is left alone with the backup on every sync: nothing is
+    /// written or removed.
+    #[test]
+    fn a_partial_configuration_keeps_both_files_on_every_sync() {
+        let fake = stopped_fake();
+        let kept = backup_bytes(IMAGE_USER_CONFIG.as_bytes());
+        let held = agent_resp("file", "0600", b"");
+        for _ in 0..2 {
+            exchange(&fake, "HEAD", CODEX_USER_DIR_PATH, &[], b"", DIR);
+            exchange(&fake, "HEAD", CODEX_USER_BACKUP_PATH, &[], b"", &held);
+            exchange(
+                &fake,
+                "GET",
+                CODEX_USER_BACKUP_PATH,
+                &[],
+                b"",
+                &agent_resp("file", "0600", &kept),
+            );
+            exchange(&fake, "HEAD", CODEX_USER_PATH, &[], b"", &held);
+            exchange(
+                &fake,
+                "GET",
+                CODEX_USER_PATH,
+                &[],
+                b"",
+                &agent_resp("file", "0600", b""),
+            );
+        }
+        assert!(!migrate(&fake).expect("kept"));
+        assert!(!migrate(&fake).expect("kept again"));
         fake.assert_file_exchanges_finished();
     }
 
-    /// A backup an interrupted migration left with the file gone is restored and the migration completes; no backup
-    /// remains.
+    /// A complete backup with the configuration gone is put back, read back and dropped, and the migration completes.
     #[test]
     fn an_interrupted_migration_is_restored_and_completed() {
-        let fake = orbit_incus::fake::Fake::new();
-        fake.insert(
-            "/1.0/instances/demo?project=orbit-dev",
-            serde_json::json!({"status": "Stopped"}),
-        );
-        let local = orbit_incus::Local::at(&fake.socket());
+        let fake = stopped_fake();
         let original = IMAGE_USER_CONFIG.as_bytes();
+        let kept = backup_bytes(original);
         let held = agent_resp("file", "0600", b"");
-        let agent_file = [
-            "X-Incus-type: file",
-            "X-Incus-uid: 2750",
-            "X-Incus-gid: 2750",
-            "X-Incus-mode: 0600",
-        ];
         let at = |path, method, headers: &[&str], body: &[u8], reply: &[u8]| {
             exchange(&fake, method, path, headers, body, reply);
         };
-        at(
-            CODEX_USER_DIR_PATH,
-            "HEAD",
-            &[],
-            b"",
-            &agent_resp("directory", "0700", b""),
-        );
+        at(CODEX_USER_DIR_PATH, "HEAD", &[], b"", DIR);
         at(CODEX_USER_BACKUP_PATH, "HEAD", &[], b"", &held);
-        // The file is gone: the backup is put back, then dropped.
-        at(CODEX_USER_PATH, "HEAD", &[], b"", MISSING);
         at(
             CODEX_USER_BACKUP_PATH,
+            "GET",
+            &[],
+            b"",
+            &agent_resp("file", "0600", &kept),
+        );
+        at(CODEX_USER_PATH, "HEAD", &[], b"", MISSING);
+        // Restored as agent's, read back whole, then the backup goes.
+        at(CODEX_USER_PATH, "HEAD", &[], b"", MISSING);
+        at(CODEX_USER_PATH, "POST", &AGENT_FILE, original, OK);
+        at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
+        at(
+            CODEX_USER_PATH,
             "GET",
             &[],
             b"",
             &agent_resp("file", "0600", original),
         );
-        at(CODEX_USER_PATH, "HEAD", &[], b"", MISSING);
-        at(CODEX_USER_PATH, "POST", &agent_file, original, OK);
-        at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
         at(CODEX_USER_BACKUP_PATH, "DELETE", &[], b"", OK);
         // Then the migration runs as usual.
         at(CODEX_USER_PATH, "HEAD", &[], b"", &held);
@@ -845,20 +1088,10 @@ mod tests {
             b"",
             &agent_resp("file", "0600", original),
         );
-        let migrated =
-            orbit_ai_forwarder::without_obsolete_codex_provider(IMAGE_USER_CONFIG).unwrap();
-        expect_stopped_migration(&fake, migrated.as_bytes(), OK);
+        expect_stopped_migration(&fake, OK, Some(&migrated()));
         at(CODEX_USER_BACKUP_PATH, "DELETE", &[], b"", OK);
 
-        assert!(
-            remove_obsolete_codex_provider(
-                &local,
-                "orbit-dev",
-                "demo",
-                Instant::now() + Duration::from_secs(5),
-            )
-            .expect("restored and migrated")
-        );
+        assert!(migrate(&fake).expect("restored and migrated"));
         fake.assert_file_exchanges_finished();
     }
 
