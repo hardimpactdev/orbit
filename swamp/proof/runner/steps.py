@@ -445,6 +445,9 @@ def api(run, args):
     until = args.get('until_seconds')
     if until is not None and (method != 'GET' or not expect.get('json') or 'operation' in expect):
         raise Infra(f'{label}: until_seconds needs a GET with json expectations and no operation')
+    # The wait covers work the Gateway does on its own, which may start Operations of its own meanwhile.
+    if until is not None and 'request' in expect:
+        raise Infra(f'{label}: until_seconds waits on background work and cannot expect request: none')
     deadline = time.monotonic() + int(until or 0)
     while True:
         try:

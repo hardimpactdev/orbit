@@ -91,11 +91,12 @@ cases:
           - api:
               method: GET
               path: "tasks/${waiting.id}"
+              # No `request: none`: the resume itself starts Operations (such as schedule.install_instance_definitions)
+              # while this read waits for it.
               until_seconds: 900
               save: {data.instance_id: task_instance}
               expect:
                 status: 200
-                request: none
                 json:
                   - {path: data.start_waiting, is_null: true}
                   - {path: data.instance_id, not_null: true}
@@ -137,7 +138,7 @@ cases:
     exclusive: true
     timeout: 1500
     covers:
-      - "after a failed deploy of the default, a requested start waits (refresh_failed) and is never copied from the previous seed"
+      - "after a failed deploy of the default, a requested start waits with instance.default_seed_in_flight (its message names the failed refresh) and is never copied from the previous seed"
       - "the failed refresh keeps the start waiting through the signals of later changes"
       - "the deploy that recovers the seed resumes the task-bound start into its own copy"
     summary: >-
@@ -193,11 +194,12 @@ cases:
           - api:
               method: GET
               path: "tasks/${recovering.id}"
+              # No `request: none`: the resume itself starts Operations (such as schedule.install_instance_definitions)
+              # while this read waits for it.
               until_seconds: 900
               save: {data.instance_id: task_instance}
               expect:
                 status: 200
-                request: none
                 json:
                   - {path: data.start_waiting, is_null: true}
                   - {path: data.instance_id, not_null: true}

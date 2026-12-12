@@ -225,6 +225,9 @@ class CasesValidationTest(unittest.TestCase):
                 self.assertTrue(failures)
                 with self.assertRaisesRegex(steps.Infra, 'until_seconds'):
                     steps.api(runner.Run(FakeFleet(), None, tmp, target='gateway'), dict(step, method='POST'))
+                quiet = dict(step, expect=dict(step['expect'], request='none'))
+                with self.assertRaisesRegex(steps.Infra, 'request: none'):
+                    steps.api(runner.Run(FakeFleet(), None, tmp, target='gateway'), quiet)
         finally:
             steps.API_UNTIL_INTERVAL = original
 
