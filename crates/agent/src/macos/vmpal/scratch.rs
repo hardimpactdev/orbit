@@ -3,8 +3,16 @@
 //! `vmpal cp` runs as the `primary_user`, while the agent runs as root, so the folder and the bundle in it belong to that
 //! user. The folder is removed with everything in it when the value drops, on success and on every failure.
 
-use std::os::unix::fs::chown;
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
+
+/// Where scratch folders go. The default temporary folder of a root LaunchDaemon on macOS is `/var/folders/.../T`, mode
+/// `0700 root:wheel`, which the `primary_user` cannot enter. `/private/tmp` is mode `1777`, so the user can reach its
+/// own folder there. The folder itself stays `0700`, so only that user and root can read it.
+#[cfg(target_os = "macos")]
+const SCRATCH_PARENT: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const SCRATCH_PARENT: &str = "/tmp";
 
 /// A private temporary folder, owned by `owner` when there is one.
 #[derive(Debug)]
@@ -17,10 +25,13 @@ impl Scratch {
     /// # Errors
     /// The folder could not be made or handed over.
     pub(crate) fn new(owner: Option<u32>) -> Result<Self, String> {
-        let dir = tempfile::Builder::new()
-            .prefix("orbit-bundle-")
-            .tempdir()
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("orbit-bundle-");
+        let dir = builder
+            .tempdir_in(SCRATCH_PARENT)
             .map_err(|e| format!("cannot make a scratch folder: {e}"))?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot make the scratch folder private: {e}"))?;
         let scratch = Self { dir, owner };
         scratch.share(scratch.dir.path())?;
         Ok(scratch)
@@ -62,5 +73,25 @@ mod tests {
         assert!(file.exists());
         drop(scratch);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn the_folder_sits_in_a_world_traversable_parent() {
+        let scratch = Scratch::new(None).expect("scratch");
+        let parent = scratch.root().parent().expect("parent").to_path_buf();
+        if cfg!(target_os = "macos") {
+            assert_eq!(parent, Path::new("/private/tmp"));
+        }
+        assert!(!parent.starts_with("/var/folders"));
+        let mode = std::fs::metadata(&parent)
+            .expect("parent metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o001, 0o001, "parent must be world-traversable");
+        let own = std::fs::metadata(scratch.root())
+            .expect("folder metadata")
+            .permissions()
+            .mode();
+        assert_eq!(own & 0o077, 0, "the folder itself stays private");
     }
 }
