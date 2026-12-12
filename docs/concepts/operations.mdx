@@ -228,7 +228,7 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
 
 ### Live events
 
-UI and HUD clients can subscribe to `orbit.events.>` over NATS WebSockets using a short-lived grant from [`realtime:auth`](/api/realtime/auth) to receive `operation.created` and `operation.updated` record events as Operations advance, without polling. See [Live events](/concepts/live-events).
+UI clients such as Conn's Orbit Panel can subscribe to `orbit.events.>` over NATS WebSockets using a short-lived grant from [`realtime:auth`](/api/realtime/auth) to receive `operation.created` and `operation.updated` record events as Operations advance, without polling. See [Live events](/concepts/live-events).
 
 ### Listing and filtering history
 

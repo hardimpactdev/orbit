@@ -31,7 +31,7 @@ Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`, PHP Gateway, An
 - Each dev container uses one `/etc/orbit/instance.env` (`APP_URL`, `ORBIT_DEV_SERVER_ORIGIN`). Delete `vite_upstream`, `published_vite*`, `DevProjection`, `rendered_projection`, `dev_server_stale`, `wake_rendered`, `BridgeBand (5173..5199)`, and `UnsetEnvironment=VITE_DEV_SERVER_CERT VITE_DEV_SERVER_KEY`.
 
 ### 3. WebSockets & Live Events
-- **Gateway → Orbit HUD (control plane live events):** Stays on **NATS WebSockets (`<prefix>.events.>`)** via `nats.ws` authenticated by the API bearer token through the NATS auth callout — zero dependency on the `websocket` / Reverb role.
+- **Gateway → Orbit Panel in Conn (control plane live events):** Stays on **NATS WebSockets (`<prefix>.events.>`)** via `nats.ws` authenticated by the API bearer token through the NATS auth callout — zero dependency on the `websocket` / Reverb role.
 - **Hosted user apps (`websocket` role):** Runs **upstream Laravel Reverb (`orbit-reverb`) in a Docker container** (no PHP/Composer/git installed on the host).
 - **Dynamic app registration:** Gateway writes/rotates/deletes Project websocket apps into a **NATS KV bucket** (`orbit_websocket_apps`). `orbit-agent` watches that KV bucket (`kv.watch_all()`) and atomically updates a read-only bind-mounted `apps.json` in the Reverb container. Reverb hot-reloads on `mtime` in `<10ms` with zero restarts and zero dropped connections.
 - Delete `reverb_release.rs`, `registry-cert.sh`, loopback Caddy HTTPS+Bearer site, `websocket_runtime.rs`, and multi-node `owing/confirmed/registry_pending/catch_up` consensus.
@@ -76,7 +76,7 @@ Locked in with Nick on 2026-12-08 after the dedicated slice-readiness audit:
 
 ### 9. Unified NATS WebSocket Auth for HUD + Conn (Slices 3/4 & Ext 4)
 - HTTP API and MCP authenticate via WireGuard IP once Slice 4 switches to WireGuard (protected by browser CORS; zero static API bearer tokens).
-- **All** NATS WebSocket clients — both **Orbit HUD** and **Conn** — call `POST /api/v1/realtime/auth` to mint a short-lived **15-minute scoped NATS WS token** before connecting/reconnecting. Never admit browser WebSockets purely by WireGuard IP (prevents Cross-Site WebSocket Hijacking).
+- **All** NATS WebSocket clients — **Conn**, including its **Orbit Panel** — call `POST /api/v1/realtime/auth` to mint a short-lived **15-minute scoped NATS WS token** before connecting/reconnecting. Never admit browser WebSockets purely by WireGuard IP (prevents Cross-Site WebSocket Hijacking).
 
 ### 10. On-Demand GitHub Tokens in Dev Containers (Slice 4)
 - Delete the 5-minute background push loop (`github/token.rs`).
