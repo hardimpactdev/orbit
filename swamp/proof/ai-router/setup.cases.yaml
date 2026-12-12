@@ -194,3 +194,85 @@ cases:
             code: validation_failed
             request: none
     expect: []
+
+  - id: forwarding-serves-codex-its-catalogue-in-a-dev-instance
+    batch: prod-fleet
+    exclusive: true
+    timeout: 900
+    covers:
+      - "With a client key, AI Router forwarding writes /etc/codex/config.toml into a development Instance: the bridge forwarder as Codex's provider, authenticated by an auth.command that prints ROUTER_TOKEN (no env_key, no token in the file)"
+      - "The app-dev runtime folder gives every container the pinned Codex CLI: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.177.1/codex"
+      - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Gateway relay, and lists the router's catalogue entries (models[].slug)"
+    summary: >-
+      Configure AI Router against a stub that serves Codex's catalogue, create a development Instance, and run the
+      container's Codex as the Conn Server would: it lists the stub's model through the forwarder.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "GET /v1/models?client_version=0.177.1":
+              status: 200
+              body: {"models": [{"slug": "proof-codex-model", "display_name": "Proof Codex Model", "visibility": "list", "supported_in_api": true, "priority": 1, "shell_type": "shell_command", "support_verbosity": false, "truncation_policy": {"mode": "tokens", "limit": 10000}, "supported_reasoning_levels": [{"effort": "medium", "description": "Balanced"}], "experimental_supported_tools": [], "model_messages": {"instructions_template": "You are a proof model.", "instructions_variables": null}}]}
+            "GET /v1/models": {status: 200, body: {"object": "list", "data": [{"id": "proof-codex-model"}]}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, slug: proof-codex}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: codex-dev}
+    act:
+      - node_sh:
+          on: app-dev
+          timeout: 120
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -s
+          stdin: |
+            # Only the Conn Server's PATH leaves its environment: no other value reaches an argument or the output.
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            conn_path=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^PATH=//p')
+            cd /home/agent
+            env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c '
+              p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing
+              echo "codex-version=$(codex --version)"
+            '
+            # The catalogue call needs ROUTER_TOKEN: systemd reads the Conn Server's own environment file into a
+            # transient unit as agent, so the token is in no argument; the listing stays in a variable and only the
+            # proof model's slug is printed.
+            models=$(systemd-run --quiet --wait --pipe --collect -p User=agent -p WorkingDirectory=/home/agent \
+              -p EnvironmentFile=/etc/systemd/system/conn-server.service.d/model.env -E PATH="$conn_path" \
+              codex debug models 2>/dev/null) || echo codex-models-failed
+            printf '%s\n' "$models" | grep -o '"slug":"proof-codex-model"' | head -n 1
+          contains:
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/codex
+            - codex-version=codex-cli 0.177.1
+            - '"slug":"proof-codex-model"'
+          lacks:
+            - codex-missing
+            - codex-models-failed
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -c 'stat -c "%U %a" /etc/codex/config.toml; cat /etc/codex/config.toml'
+          contains:
+            - "root 644"
+            - 'model_provider = "orbit"'
+            - "[model_providers.orbit.auth]"
+            - ":8319/v1"
+          lacks:
+            - env_key
+            - proof-client-key
+      - node_sh:
+          on: gateway
+          cmd: curl -s --noproxy '*' "http://127.0.0.1:${cliproxy.port}/__stub/requests"
+          contains:
+            - /v1/models?client_version=0.177.1
