@@ -201,7 +201,7 @@ cases:
     timeout: 900
     covers:
       - "With a client key, AI Router forwarding writes /etc/codex/config.toml into a development Instance: the bridge forwarder as Codex's provider, authenticated by an auth.command that prints ROUTER_TOKEN (no env_key, no token in the file)"
-      - "The app-dev runtime folder gives every container the pinned Codex CLI at /opt/orbit-runtime/current/bin/codex"
+      - "The app-dev runtime folder gives every container the pinned Codex CLI: the Conn Server's PATH resolves codex to /opt/orbit-runtime/codex/0.177.1/codex"
       - "Codex in the Conn Server's environment fetches GET /v1/models?client_version=<version> through the bridge forwarder and the Gateway relay, and lists the router's catalogue entries (models[].slug)"
     summary: >-
       Configure AI Router against a stub that serves Codex's catalogue, create a development Instance, and run the
@@ -235,16 +235,30 @@ cases:
       - node_sh:
           on: app-dev
           timeout: 120
-          cmd: |
-            incus exec --project orbit-instances "${inst.container}" -- sh -c '
-              pid=$(systemctl show --property=MainPID --value conn-server.service)
-              cd /home/agent
-              xargs -0 -a "/proc/$pid/environ" sh -c "exec env -i \"\$@\" setpriv --reuid=agent --regid=agent --init-groups sh -c \"command -v codex; codex --version; codex debug models\"" sh
-            ' | grep -E '^/|^codex-cli|"slug":"proof-codex-model"' | sed 's/.*\("slug":"proof-codex-model"\).*/\1/'
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -s
+          stdin: |
+            # Only the Conn Server's PATH leaves its environment: no other value reaches an argument or the output.
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            conn_path=$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^PATH=//p')
+            cd /home/agent
+            env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c '
+              p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing
+              echo "codex-version=$(codex --version)"
+            '
+            # The catalogue call needs ROUTER_TOKEN: systemd reads the Conn Server's own environment file into a
+            # transient unit as agent, so the token is in no argument; the listing stays in a variable and only the
+            # proof model's slug is printed.
+            models=$(systemd-run --quiet --wait --pipe --collect -p User=agent -p WorkingDirectory=/home/agent \
+              -p EnvironmentFile=/etc/systemd/system/conn-server.service.d/model.env -E PATH="$conn_path" \
+              codex debug models 2>/dev/null) || echo codex-models-failed
+            printf '%s\n' "$models" | grep -o '"slug":"proof-codex-model"' | head -n 1
           contains:
-            - /opt/orbit-runtime/current/bin/codex
-            - codex-cli 0.177.1
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/codex
+            - codex-version=codex-cli 0.177.1
             - '"slug":"proof-codex-model"'
+          lacks:
+            - codex-missing
+            - codex-models-failed
     expect:
       - node_sh:
           on: app-dev

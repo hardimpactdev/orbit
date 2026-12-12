@@ -483,7 +483,8 @@ cases:
           expect:
             status: 202
             operation: [{path: status, equals: succeeded}]
-      # The nested project's containers mount the runtime folder too: Conn finds both agents on its PATH.
+      # The nested project's containers mount the runtime folder too: Conn's PATH (and nothing else from its
+      # environment) finds both agents.
       - node_sh:
           on: app-dev
           timeout: 120
@@ -491,15 +492,22 @@ cases:
             for c in "instance-${staged}" "instance-${one}"; do
               incus exec --project orbit-nested "$c" -- sh -c '
                 pid=$(systemctl show --property=MainPID --value conn-server.service)
+                conn_path=$(tr "\0" "\n" < "/proc/$pid/environ" | sed -n "s/^PATH=//p")
                 cd /home/agent
-                xargs -0 -a "/proc/$pid/environ" sh -c "exec env -i \"\$@\" setpriv --reuid=agent --regid=agent --init-groups sh -c \"command -v claude codex; codex --version\"" sh
+                env -i HOME=/home/agent PATH="$conn_path" setpriv --reuid=agent --regid=agent --init-groups sh -c "
+                  for t in claude codex; do
+                    p=\$(command -v \$t) && echo \"\$t-resolved=\$(readlink -f \$p)\" || echo \$t-missing
+                  done
+                  echo codex-version=\$(codex --version)
+                "
               '
             done
           contains:
-            - /opt/orbit-runtime/
-            - bin/claude
-            - bin/codex
-            - codex-cli 0.177.1
+            - claude-resolved=/opt/orbit-runtime/claude/2.1.337/claude
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/codex
+            - codex-version=codex-cli 0.177.1
+          lacks:
+            - -missing
       - api:
           method: PATCH
           path: "projects/${proj.slug}"
