@@ -72,6 +72,71 @@ pub async fn node_converged(node: &str) {
     }
 }
 
+/// Copy-admission signals spawned and not yet handled by every enabled extension.
+static ADMISSION_SIGNALS: LazyLock<tokio::sync::watch::Sender<usize>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Sends the typed copy-admission signal for Instance `instance` once the caller's transaction commits (now, outside
+/// one). Call it wherever a change to a Project's default may reopen copy admission: its create or deploy ended, its
+/// automatic deployment's public tick result changed, or its automatic deployment policy changed. A non-default
+/// Instance sends nothing. Extensions recheck admission themselves; the signal never admits a copy.
+pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
+    laravel::db::after_commit(move || async move {
+        spawn_copy_admission_signal(instance);
+        Ok(())
+    })
+    .await
+}
+
+/// Spawns the copy-admission signal for Instance `instance` now. Use it only where the change has already committed.
+pub fn spawn_copy_admission_signal(instance: i64) {
+    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
+    laravel::task::spawn(async move {
+        match crate::db::instances::get(instance).await {
+            Ok(Some(i)) if i.is_default() => copy_admission_may_have_reopened(i.project_id).await,
+            Ok(_) => {}
+            Err(_) => tracing::warn!(
+                instance,
+                "could not read an Instance for its copy-admission signal"
+            ),
+        }
+        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
+    });
+}
+
+/// Waits until every copy-admission signal sent so far has been handled by every enabled extension, including the
+/// work an extension awaits in its hook.
+pub async fn copy_admission_signals_settled() {
+    let mut pending = ADMISSION_SIGNALS.subscribe();
+    // The sender lives in a static, so the channel never closes.
+    let _ = pending.wait_for(|pending| *pending == 0).await;
+}
+
+/// Tells enabled extensions that copy admission for `project`'s default may have reopened. A hook failure is logged
+/// and changes nothing in core.
+async fn copy_admission_may_have_reopened(project: i64) {
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!(
+                project,
+                "could not read enabled extensions for a copy-admission signal"
+            );
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.copy_admission_may_have_reopened(project).await {
+            tracing::warn!(
+                project,
+                extension = extension.slug(),
+                code = error.code,
+                "copy-admission hook failed"
+            );
+        }
+    }
+}
+
 /// Reconciles runtime state of enabled extensions after node roles change.
 pub async fn reconcile_enabled_runtimes() {
     let enabled = match crate::db::extensions::enabled().await {

@@ -889,6 +889,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         crate::state::AutoDeployWakeReason::OperationFinished
     };
+    let seeded = admission_instance(op);
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -899,6 +900,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
                 }
             }
         }
+        // Only after the holds went: a waiting copy that rechecks admission must not find this Operation running.
+        if let Some(instance) = seeded {
+            crate::extensions::spawn_copy_admission_signal(instance);
+        }
         Ok(())
     })
     .await?;
@@ -908,6 +913,15 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .delete()
         .await?;
     Ok(())
+}
+
+/// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.
+/// A failed one counts too: copy admission decides whether the failure keeps copies waiting.
+fn admission_instance(op: &Operation) -> Option<i64> {
+    use crate::operations::kinds::instances::{CREATE, DEPLOY};
+    matches!(op.kind.as_str(), CREATE | DEPLOY)
+        .then(|| op.input["instance_id"].as_i64())
+        .flatten()
 }
 
 /// One step a running Operation finished: its result and when it was done.
@@ -1108,6 +1122,30 @@ pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_create_or_deploy_may_reopen_copy_admission() {
+        use crate::operations::kinds::instances::{CREATE, DEPLOY};
+        let op = |kind: &str, status| Operation {
+            id: Uuid::nil(),
+            node: "dev".into(),
+            kind: kind.into(),
+            input: serde_json::json!({"instance_id": 4}),
+            status,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        assert_eq!(admission_instance(&op(DEPLOY, Status::Succeeded)), Some(4));
+        assert_eq!(admission_instance(&op(CREATE, Status::Succeeded)), Some(4));
+        assert_eq!(admission_instance(&op(DEPLOY, Status::Failed)), Some(4));
+        assert_eq!(
+            admission_instance(&op("instance.destroy", Status::Succeeded)),
+            None
+        );
+    }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn only_a_keyed_node_is_admitted_and_its_seal_key_is_recorded_once() {

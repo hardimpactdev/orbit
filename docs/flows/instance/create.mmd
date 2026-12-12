@@ -91,6 +91,7 @@ sequenceDiagram
       %%> Result:
       %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)
       %%> - a copy's end (succeeded or failed) releases its hold on the default's seed and wakes the default's automatic deployment worker, which starts a manual deploy queued behind the copies once no copy holds the seed, and retries an automatic deploy whose last tick was `busy`
+      %%> - for a Project's `default`, once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts); a failed create sends it too
     else order, schedule, or Route fails
       G->>D: Mark Instance failed<br/>status: failed
       opt Instance has a reserved Route

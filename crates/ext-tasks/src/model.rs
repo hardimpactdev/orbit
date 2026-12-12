@@ -105,6 +105,7 @@ words!(pub AttentionReason {
     TurnFailed = "turn_failed",
     CheckFailed = "check_failed",
     PublishFailed = "publish_failed",
+    StartFailed = "start_failed",
 });
 
 words!(pub AgentScope {
@@ -156,6 +157,8 @@ pub enum AttentionReason {
     CheckFailed,
     /// A reviewed branch or its pull request could not be published.
     PublishFailed,
+    /// A start that waited for the Project's default failed for another reason when it resumed.
+    StartFailed,
 }
 
 /// Where an agent starts and stops: one per subtask, or one for the whole task.

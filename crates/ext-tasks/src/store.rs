@@ -400,20 +400,50 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
 pub(crate) struct TaskInstance {
     pub name: String,
     pub instance_id: Option<i64>,
+    /// Whether a start was requested and has not yet gone through or failed for good.
+    pub requested: bool,
+    /// A requested start that waits for the Project's default to refresh its seed.
+    pub waiting: Option<Waiting>,
+    /// The start policy of the waiting start, as its validated request body.
+    pub start_policy: Option<String>,
+}
+
+/// Why a requested start waits, and since when.
+#[derive(Debug, Clone)]
+pub(crate) struct Waiting {
+    pub code: String,
+    pub message: String,
+    pub since: DateTime<Utc>,
 }
 
 pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
-    sql("SELECT name, instance_id FROM task_instances WHERE task_id = ?1")?
-        .bind(task)
-        .select_one()
-        .await?
-        .map(|r| {
-            Ok(TaskInstance {
-                name: r.try_get(0)?,
-                instance_id: r.try_get(1)?,
-            })
+    sql(
+        "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
+            start_requested_at IS NOT NULL AS requested
+         FROM task_instances WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .select_one()
+    .await?
+    .map(|r| {
+        let code: Option<String> = r.try_get(2)?;
+        let waiting = match (code, opt_time(&r, 4)?) {
+            (Some(code), Some(since)) => Some(Waiting {
+                code,
+                message: r.try_get::<Option<String>>(3)?.unwrap_or_default(),
+                since,
+            }),
+            _ => None,
+        };
+        Ok(TaskInstance {
+            name: r.try_get(0)?,
+            instance_id: r.try_get(1)?,
+            waiting,
+            start_policy: r.try_get(5)?,
+            requested: r.try_get::<i64>(6)? != 0,
         })
-        .transpose()
+    })
+    .transpose()
 }
 
 pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
@@ -425,12 +455,75 @@ pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE task_instances SET instance_id = ?2 WHERE task_id = ?1")?
+/// Records that a start was requested, before it asks for its copy: a copy-admission signal that comes before the
+/// wait is recorded still finds the task.
+pub(crate) async fn request_start(task: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE task_instances SET start_requested_at = COALESCE(start_requested_at, ?2) WHERE task_id = ?1")?
         .bind(task)
-        .bind(instance)
+        .bind(ts(now))
         .statement()
         .await?;
+    Ok(())
+}
+
+/// Records that a requested start waits, keeping the first time it began to wait.
+pub(crate) async fn wait(
+    task: i64,
+    code: &str,
+    message: &str,
+    start_policy: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql(
+        "UPDATE task_instances SET waiting_code = ?2, waiting_message = ?3,
+            waiting_since = COALESCE(waiting_since, ?4), start_policy = ?5
+         WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(code)
+    .bind(message)
+    .bind(ts(now))
+    .bind(start_policy)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Ends a start's request and any wait. Returns whether it was waiting.
+pub(crate) async fn end_request(task: i64) -> Result<bool> {
+    Ok(sql("UPDATE task_instances
+            SET start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL, waiting_since = NULL,
+                start_policy = NULL
+            WHERE task_id = ?1 AND (start_requested_at IS NOT NULL OR waiting_code IS NOT NULL)")?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
+/// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all.
+pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
+    sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
+         ORDER BY b.task_id")?
+    .bind(project)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
+}
+
+pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
+    sql(
+        "UPDATE task_instances SET instance_id = ?2, waiting_code = NULL, waiting_message = NULL,
+            waiting_since = NULL, start_policy = NULL
+         WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(instance)
+    .statement()
+    .await?;
     sql("UPDATE tasks SET status = ?2, started_at = ?3, updated_at = ?3 WHERE id = ?1")?
         .bind(task)
         .bind(crate::model::TaskStatus::Running.as_str())

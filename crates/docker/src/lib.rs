@@ -528,11 +528,10 @@ impl Client {
     /// # Errors
     /// Returns an error when the daemon cannot restart the container.
     pub async fn restart(&self, container: &str) -> Result<()> {
-        Ok(self
-            .0
+        self.0
             .restart_container(container, None)
             .await
-            .map_err(|e| container_error(e, "docker.restart_failed"))?)
+            .map_err(|e| container_error(e, "docker.restart_failed"))
     }
 
     /// Moves a container to a different name.
