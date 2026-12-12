@@ -1,4 +1,5 @@
-//! `instance.create`, `instance.destroy` and orphan reconciliation for macOS VMPal clones.
+//! `instance.create`, `instance.destroy` and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
+//! not yet run at startup; see the module note in `mod.rs`.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
@@ -212,6 +213,8 @@ pub(crate) fn destroy(host: &dyn Host, params: &Value) -> Result<Value, ActionEr
 ///
 /// # Errors
 /// The list could not be read, or a clone could not be removed.
+// Unwired until the Gateway serves a node-scoped inventory of non-destroyed Instances; tests exercise it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn reconcile_orphans(
     host: &dyn Host,
     inventory: &HashSet<u64>,

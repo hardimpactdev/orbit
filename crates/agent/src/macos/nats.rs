@@ -539,44 +539,6 @@ fn vmpal_result(
     }
 }
 
-/// Stops and deletes `orbit-task-*` clones whose Instance the Gateway no longer lists for this node, once at startup.
-///
-/// It runs before the order loop starts, so no create can race it. Without the Gateway's inventory nothing is
-/// deleted: an unknown inventory is never read as an empty one.
-pub async fn reconcile_vmpal_orphans(
-    client: &async_nats::Client,
-    prefix: &str,
-    ctx: &Arc<MacContext>,
-) {
-    let subject = orbit_proto::conn::inventory_subject(prefix, &ctx.node);
-    let inventory = match client.request(subject, Default::default()).await {
-        Ok(answer) => serde_json::from_slice::<orbit_proto::conn::Inventory>(&answer.payload),
-        Err(err) => {
-            tracing::warn!(%err, "Gateway inventory unavailable; VM orphans are not reconciled");
-            return;
-        }
-    };
-    let inventory: HashSet<u64> = match inventory {
-        Ok(inventory) => inventory.instances.into_iter().collect(),
-        Err(err) => {
-            tracing::warn!(%err, "Gateway inventory unreadable; VM orphans are not reconciled");
-            return;
-        }
-    };
-    let primary_user = ctx.primary_user.clone();
-    let swept = tokio::task::spawn_blocking(move || {
-        let run_as = vmpal_run_as(primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
-        vmpal::reconcile_orphans(run_as, &inventory)
-    })
-    .await;
-    match swept {
-        Ok(Ok(removed)) if removed.is_empty() => {}
-        Ok(Ok(removed)) => tracing::info!(?removed, "removed orphaned VM clones"),
-        Ok(Err(err)) => tracing::warn!(%err, "VM orphan reconciliation failed"),
-        Err(err) => tracing::warn!(%err, "VM orphan reconciliation panicked"),
-    }
-}
-
 /// The orders this agent runs now, by id. It outlives one consumer pull, so a redelivery after a pull restart never
 /// runs an order a second time while the first run goes on.
 #[derive(Clone, Default)]

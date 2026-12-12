@@ -505,7 +505,6 @@ async fn serve(
         let node_removed = Arc::clone(&node_removed);
         let in_flight = nats::InFlight::default();
         async move {
-            nats::reconcile_vmpal_orphans(&client, &prefix, &ctx).await;
             loop {
                 if let Err(err) = nats::run_orders(
                     client.clone(),

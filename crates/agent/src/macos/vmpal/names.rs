@@ -8,14 +8,17 @@ pub(crate) const CLONE_PREFIX: &str = "orbit-task-";
 /// The longest template or clone name.
 const MAX_NAME_LEN: usize = 64;
 
-/// A template name as the chart admits it: `1..=64` ASCII `[A-Za-z0-9._-]`, and neither `.` nor `..`.
+/// A template name as the chart admits it: `1..=64` ASCII `[A-Za-z0-9._-]`, not starting with `-`, and neither `.`
+/// nor `..`.
 ///
-/// No path separator can pass, so the name stays one plain VM name.
+/// No path separator can pass, so the name stays one plain VM name. A leading `-` is refused so `vmpal` never reads
+/// the name as a flag.
 pub(crate) fn validate_template_name(name: &str) -> Result<(), ActionError> {
     let valid = !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && name != "."
         && name != ".."
+        && !name.starts_with('-')
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
@@ -24,7 +27,7 @@ pub(crate) fn validate_template_name(name: &str) -> Result<(), ActionError> {
     } else {
         Err(ActionError::coded(
             "validation.failed",
-            "vm_template.name must be 1-64 ASCII letters, digits, '.', '_' or '-', and not '.' or '..'",
+            "vm_template.name must be 1-64 ASCII letters, digits, '.', '_' or '-', not start with '-', and not be '.' or '..'",
         ))
     }
 }
@@ -53,13 +56,24 @@ mod tests {
 
     #[test]
     fn template_names_follow_the_chart_rule() {
-        for ok in ["mac-base", "nick-vm", "a", "v1.2_x-y", &"a".repeat(64)] {
+        for ok in [
+            "mac-base",
+            "nick-vm",
+            "a",
+            "v1.2_x-y",
+            "a-",
+            "_-",
+            &"a".repeat(64),
+        ] {
             assert!(validate_template_name(ok).is_ok(), "{ok}");
         }
         for bad in [
             "",
             ".",
             "..",
+            "-foo",
+            "--help",
+            "-",
             "a/b",
             "../x",
             "a b",

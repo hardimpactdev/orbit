@@ -8,11 +8,11 @@ use std::collections::HashSet;
 use serde_json::json;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::Host;
+use super::lifecycle::{Host, reconcile_orphans};
 use super::names::clone_name;
 use super::parse::parse_list;
 use super::system::SystemHost;
-use super::{create, destroy, reconcile_orphans};
+use super::{create, destroy};
 
 #[test]
 fn clone_boot_and_destroy_a_real_template() {
@@ -61,7 +61,7 @@ fn clone_boot_and_destroy_a_real_template() {
 
     // The sweep keeps the clone while its Instance is known, and removes it once it is not.
     assert!(
-        reconcile_orphans(None, &HashSet::from([instance_id]))
+        reconcile_orphans(&host, &HashSet::from([instance_id]))
             .expect("sweep")
             .is_empty()
     );
