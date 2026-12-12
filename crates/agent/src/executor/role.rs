@@ -165,6 +165,7 @@ where
         varnish_ignore_cookies: None,
         nested_fleet: None,
         nested_fleet_source: None,
+        max_concurrent_vms: None,
     };
     rs.validate()
         .map_err(|e| format!("invalid role settings in agent.env: {e}"))?;

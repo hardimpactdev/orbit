@@ -415,6 +415,10 @@ pub(crate) struct TaskInstance {
     pub waiting: Option<Waiting>,
     /// The start policy of the waiting start, as its validated request body.
     pub start_policy: Option<String>,
+    /// The macOS node whose VM slots the start was admitted or queued against.
+    pub host: Option<String>,
+    /// Whether the task's Instance holds one of the host's slots.
+    pub slot_held: bool,
 }
 
 /// Why a requested start waits, and since when.
@@ -428,7 +432,7 @@ pub(crate) struct Waiting {
 pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
     sql(
         "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
-            start_requested_at IS NOT NULL AS requested
+            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held
          FROM task_instances WHERE task_id = ?1",
     )?
     .bind(task)
@@ -450,6 +454,8 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
             waiting,
             start_policy: r.try_get(5)?,
             requested: r.try_get::<i64>(6)? != 0,
+            host: r.try_get(7)?,
+            slot_held: r.try_get::<i64>(8)? != 0,
         })
     })
     .transpose()
@@ -510,22 +516,25 @@ pub(crate) async fn wait(
     Ok(())
 }
 
-/// Ends a start's request and any wait. Returns whether it was waiting.
+/// Ends a start's request and any wait, and its place in a host's queue. Returns whether it was waiting. A held slot
+/// stays: [`give_back_slot`] returns it once no VM can exist.
 pub(crate) async fn end_request(task: i64) -> Result<bool> {
     Ok(sql("UPDATE task_instances
             SET start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL, waiting_since = NULL,
-                start_policy = NULL
-            WHERE task_id = ?1 AND (start_requested_at IS NOT NULL OR waiting_code IS NOT NULL)")?
+                start_policy = NULL, queued_at = NULL
+            WHERE task_id = ?1 AND (start_requested_at IS NOT NULL OR waiting_code IS NOT NULL OR queued_at IS NOT NULL)")?
     .bind(task)
     .update()
     .await?
         > 0)
 }
 
-/// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all.
+/// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all. A
+/// macOS start that still queues for a slot is not one: its host's queue starts it ([`crate::queue`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
+            AND (b.host IS NULL OR b.slot_taken_at IS NOT NULL)
          ORDER BY b.task_id")?
     .bind(project)
     .select()
@@ -595,4 +604,193 @@ pub(crate) async fn conn_instances() -> Result<Vec<i64>> {
         .iter()
         .map(|r| r.try_get(0).map_err(Error::from))
         .collect()
+}
+
+/// What the host's VM slots answered a start.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// The start holds a slot and may ask for its copy.
+    Slot,
+    /// No slot is free, or starts are queued ahead; the start waits at this 1-based place.
+    Queued { position: i64 },
+}
+
+/// Counts the slots held on `host`.
+async fn slots_held(host: &str) -> Result<i64> {
+    Ok(
+        sql("SELECT COUNT(*) FROM task_instances WHERE host = ?1 AND slot_taken_at IS NOT NULL")?
+            .bind(host)
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0),
+    )
+}
+
+/// The queued starts of `host` that sort before (`queued_at`, task) in the queue.
+async fn queued_ahead(host: &str, queued_at: &str, task: i64) -> Result<i64> {
+    Ok(sql(
+        "SELECT COUNT(*) FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host = ?1 AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
+            AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
+    )?
+    .bind(host)
+    .bind(queued_at)
+    .bind(task)
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0))
+}
+
+/// Takes a slot of `host` for the start, or queues it. One transaction counts the held slots and the starts queued
+/// ahead, so two starts cannot take the last slot together. A start that queued before keeps its original `queued_at`.
+/// A slot the start already holds is kept.
+pub(crate) async fn admit(task: i64, host: &str, cap: u8, now: DateTime<Utc>) -> Result<Admission> {
+    let row =
+        sql("SELECT queued_at, slot_taken_at IS NOT NULL FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .select_one()
+            .await?;
+    let (queued_at, held) = match row {
+        Some(row) => (
+            row.try_get::<Option<String>>(0)?,
+            row.try_get::<i64>(1)? != 0,
+        ),
+        None => (None, false),
+    };
+    if held {
+        return Ok(Admission::Slot);
+    }
+    let queued_at = queued_at.unwrap_or_else(|| ts(now));
+    let ahead = queued_ahead(host, &queued_at, task).await?;
+    if ahead == 0 && slots_held(host).await? < i64::from(cap) {
+        sql(
+            "UPDATE task_instances SET host = ?2, queued_at = ?3, slot_taken_at = ?4,
+                waiting_code = NULL, waiting_message = NULL, waiting_since = NULL
+             WHERE task_id = ?1",
+        )?
+        .bind(task)
+        .bind(host)
+        .bind(&queued_at)
+        .bind(ts(now))
+        .statement()
+        .await?;
+        return Ok(Admission::Slot);
+    }
+    sql("UPDATE task_instances SET host = ?2, queued_at = ?3 WHERE task_id = ?1")?
+        .bind(task)
+        .bind(host)
+        .bind(&queued_at)
+        .statement()
+        .await?;
+    Ok(Admission::Queued {
+        position: ahead + 1,
+    })
+}
+
+/// Takes the oldest queued start of `host` that is not in `tried`, and a slot for it, if a slot is free: FIFO by
+/// `queued_at`, then task. The slot is taken in the same transaction that ends the entry's queue wait. `tried` holds the
+/// starts one drain already began, so a start requeued by `instance.vm_limit_reached` waits for the next wake.
+pub(crate) async fn take_next(
+    host: &str,
+    cap: u8,
+    tried: &[i64],
+    now: DateTime<Utc>,
+) -> Result<Option<i64>> {
+    if slots_held(host).await? >= i64::from(cap) {
+        return Ok(None);
+    }
+    let next = sql(
+        "SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host = ?1 AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
+            AND b.task_id NOT IN (SELECT value FROM json_each(?2))
+         ORDER BY b.queued_at, b.task_id LIMIT 1",
+    )?
+    .bind(host)
+    .bind(serde_json::to_string(tried).unwrap_or_else(|_| "[]".into()))
+    .scalar::<i64>()
+    .await?;
+    let Some(task) = next else {
+        return Ok(None);
+    };
+    sql(
+        "UPDATE task_instances SET slot_taken_at = ?2, waiting_code = NULL, waiting_message = NULL,
+            waiting_since = NULL
+         WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(Some(task))
+}
+
+/// Gives a held slot back and keeps the start queued at its original place, with its wait recorded.
+pub(crate) async fn requeue(
+    task: i64,
+    code: &str,
+    message: &str,
+    start_policy: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE task_instances SET slot_taken_at = NULL WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    wait(task, code, message, start_policy, now).await
+}
+
+/// Leaves the host's queue and gives a held slot back, as a failure that waiting cannot fix does: the start's request
+/// ends next. Returns whether a slot was held. A task that already has its Instance keeps its slot: its VM exists.
+pub(crate) async fn drop_slot(task: i64) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET slot_taken_at = NULL, queued_at = NULL
+            WHERE task_id = ?1 AND instance_id IS NULL
+                AND (slot_taken_at IS NOT NULL OR queued_at IS NOT NULL)",
+    )?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
+/// Gives a slot taken for a start that did not begin back, and keeps the start queued at its original place.
+pub(crate) async fn give_back_slot(task: i64) -> Result<bool> {
+    Ok(sql("UPDATE task_instances SET slot_taken_at = NULL WHERE task_id = ?1 AND slot_taken_at IS NOT NULL")?
+        .bind(task)
+        .update()
+        .await?
+        > 0)
+}
+
+/// A queued start's 1-based place in its host's queue, or none when it does not queue.
+pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
+    let Some(row) = sql("SELECT host, queued_at FROM task_instances
+         WHERE task_id = ?1 AND host IS NOT NULL AND slot_taken_at IS NULL AND queued_at IS NOT NULL
+            AND start_requested_at IS NOT NULL")?
+    .bind(task)
+    .select_one()
+    .await?
+    else {
+        return Ok(None);
+    };
+    let host: String = row.try_get(0)?;
+    let queued_at: String = row.try_get(1)?;
+    Ok(Some(queued_ahead(&host, &queued_at, task).await? + 1))
+}
+
+/// The hosts that have a start queued for a slot.
+pub(crate) async fn queued_hosts() -> Result<Vec<String>> {
+    sql(
+        "SELECT DISTINCT b.host FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.host IS NOT NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
+         ORDER BY b.host",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
 }

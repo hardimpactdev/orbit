@@ -137,6 +137,42 @@ async fn copy_admission_may_have_reopened(project: i64) {
     }
 }
 
+/// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
+/// Call it only when the node's `max_concurrent_vms` rose above the cap in force; a lower or equal cap sends nothing.
+pub async fn vm_capacity_raised(node: &str) -> crate::db::Result<()> {
+    let node = node.to_owned();
+    laravel::db::after_commit(move || async move {
+        ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
+        laravel::task::spawn(async move {
+            tell_vm_capacity_raised(&node).await;
+            ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
+        });
+        Ok(())
+    })
+    .await
+}
+
+/// Tells enabled extensions that `node` may run more task VMs. A hook failure is logged and changes nothing in core.
+async fn tell_vm_capacity_raised(node: &str) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!(
+            node,
+            "could not read enabled extensions for a VM-capacity signal"
+        );
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.vm_capacity_raised(node).await {
+            tracing::warn!(
+                node,
+                extension = extension.slug(),
+                code = error.code,
+                "VM-capacity hook failed"
+            );
+        }
+    }
+}
+
 /// Reconciles runtime state of enabled extensions after node roles change.
 pub async fn reconcile_enabled_runtimes() {
     let enabled = match crate::db::extensions::enabled().await {

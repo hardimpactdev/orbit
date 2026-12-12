@@ -34,6 +34,9 @@ pub const MIN_VARNISH_MEMORY_MB: u32 = 16;
 pub const MAX_VARNISH_MEMORY_MB: u32 = 4096;
 pub const DEFAULT_VARNISH_MEMORY_MB: u32 = 128;
 
+/// Most VMs Apple's Virtualization.framework runs on one macOS host at once, and the default cap.
+pub const MAX_CONCURRENT_VMS_LIMIT: u8 = 2;
+
 /// Conservative default list of non-auth tracking/CDN cookies Varnish ignores before deciding
 /// whether an incoming request is cookieless (cacheable) or carries app cookies (`pass`).
 /// Entries match exact cookie names or prefix wildcards ending in `*`.
@@ -130,9 +133,19 @@ pub struct RoleSettings {
     /// fallback to the Instance image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet_source: Option<String>,
+    /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
+    /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_vms: Option<u8>,
 }
 
 impl RoleSettings {
+    /// The cap on concurrent task VMs in force: the stored value, else [`MAX_CONCURRENT_VMS_LIMIT`].
+    #[must_use]
+    pub fn concurrent_vms(&self) -> u8 {
+        self.max_concurrent_vms.unwrap_or(MAX_CONCURRENT_VMS_LIMIT)
+    }
+
     /// Whether the node hosts nested-fleet Instances.
     #[must_use]
     pub fn hosts_nested_fleet(&self) -> bool {
@@ -251,6 +264,14 @@ impl RoleSettings {
                 format!("must be at least {MIN_ZFS_ARC_MAX_BYTES} bytes (64 MiB)"),
             ));
         }
+        if let Some(cap) = self.max_concurrent_vms
+            && !(1..=MAX_CONCURRENT_VMS_LIMIT).contains(&cap)
+        {
+            return Err(err(
+                "max_concurrent_vms",
+                format!("must be an integer from 1 to {MAX_CONCURRENT_VMS_LIMIT}"),
+            ));
+        }
         if let Some(source) = &self.nested_fleet_source
             && !crate::nested_fleet::valid_source(source)
         {
@@ -343,7 +364,12 @@ impl RoleSettings {
     /// Canonical SHA-256 hex digest of these non-secret settings, for converge drift comparison.
     #[must_use]
     pub fn digest(&self) -> String {
-        let bytes = serde_json::to_vec(self).expect("RoleSettings serializes");
+        // The Gateway alone reads `max_concurrent_vms`: changing it is never converge drift.
+        let held = Self {
+            max_concurrent_vms: None,
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&held).expect("RoleSettings serializes");
         let sum = Sha256::digest(bytes);
         sum.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -370,6 +396,29 @@ mod tests {
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_empty());
         assert_eq!(s.digest().len(), 64);
+    }
+
+    #[test]
+    fn max_concurrent_vms_is_one_or_two_and_never_converge_drift() {
+        assert_eq!(RoleSettings::default().concurrent_vms(), 2);
+        for cap in [1, 2] {
+            let s = RoleSettings {
+                max_concurrent_vms: Some(cap),
+                ..Default::default()
+            };
+            assert_eq!(s.validate(), Ok(()));
+            assert_eq!(s.concurrent_vms(), cap);
+            assert_eq!(s.digest(), RoleSettings::default().digest());
+        }
+        for cap in [0, 3, 255] {
+            let err = RoleSettings {
+                max_concurrent_vms: Some(cap),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "max_concurrent_vms");
+        }
     }
 
     #[test]

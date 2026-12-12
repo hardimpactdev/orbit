@@ -24,6 +24,14 @@ pub(crate) fn is_test_only(operation: &orbit_extension::Operation) -> bool {
         .is_some_and(|slug| TEST_ONLY.contains(&slug))
 }
 
+/// Waits until every registered extension has drained the background work it started so far.
+#[cfg(test)]
+pub(crate) async fn settle_background() {
+    for extension in registry().iter() {
+        extension.background_settled().await;
+    }
+}
+
 pub async fn reconcile_runtime(slug: &str) {
     if let Some(extension) = registry().find(slug)
         && let Err(error) = extension.reconcile_runtime().await

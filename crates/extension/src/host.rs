@@ -57,6 +57,9 @@ pub struct NodeFacts {
     pub serves_routes: bool,
     /// Its active core roles.
     pub roles: Vec<String>,
+    /// The most task VMs it runs at once, from its `max_concurrent_vms` setting (default `2`). Only a macOS node's cap
+    /// is read.
+    pub max_concurrent_vms: u8,
 }
 
 /// Credentials and network address for a managed database.
@@ -455,6 +458,8 @@ pub struct OperationFacts {
     pub status: OperationStatus,
     /// The redacted failure message, if it failed.
     pub error: Option<String>,
+    /// The failure's machine-readable code, if it failed, such as `instance.vm_limit_reached`.
+    pub error_code: Option<String>,
 }
 
 /// A serialized public result for a successful extension Operation.

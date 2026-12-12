@@ -107,6 +107,7 @@ pub fn operation_facts(op: db::Operation) -> OperationFacts {
             db::Status::Failed | db::Status::Cancelled => OperationStatus::Failed,
         },
         error: op.error,
+        error_code: op.error_code,
     }
 }
 
@@ -389,6 +390,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                     wireguard_peer: node.wireguard_ip.is_some(),
                     wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
                     serves_routes: crate::validation::domain::serves_routes(&node),
+                    max_concurrent_vms: node.settings.concurrent_vms(),
                     name: node.name,
                     platform: node.platform,
                     roles: node

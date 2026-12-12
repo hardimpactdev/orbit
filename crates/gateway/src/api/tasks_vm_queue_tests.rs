@@ -1,0 +1,330 @@
+//! The per-host VM queue of macOS task starts: `max_concurrent_vms` slots per node, a FIFO queue when none is free, and the
+//! event-driven wakes (a cancel, a failed clone, a raised cap, a Gateway start) that start the oldest queued start. No
+//! timer retries a start, so each test sends the event and waits for the queue to settle.
+
+use std::sync::Arc;
+
+use axum::http::{Method, StatusCode};
+use laravel::Application;
+use orbit_proto::{ActionError, action, instance::INSTANCE_VM_LIMIT_REACHED};
+use serde_json::{Value, json};
+
+use super::runner::{MAC, count, created, creates, node, runner, set_project_runner, start, todo};
+use super::{T, lifecycle_done, ready, reserved, show};
+use crate::api::tests::{TestState, call};
+use crate::bus::{Bus, fake::Agent};
+use crate::db;
+
+/// The macOS node answers each template as its name says: `mac-base` clones, `mac-fail` fails the clone and
+/// `mac-limit` answers the host's own VM limit.
+fn answering(state: &mut crate::AppState) {
+    let agent = Agent::new(|kind, params| match kind {
+        action::INSTANCE_CREATE => match params["vm_template"]["name"].as_str() {
+            Some("mac-fail") => Err(ActionError::coded("instance.clone_failed", "clone failed")),
+            Some("mac-limit") => Err(ActionError::coded(
+                INSTANCE_VM_LIMIT_REACHED,
+                "the host is at its virtual machine limit",
+            )),
+            _ => Ok(json!({
+                "container": format!("vm-{}", params["instance_id"]),
+                "address": "192.168.64.5",
+                "conn": {"environment_id": format!("env-{}", params["instance_id"])},
+            })),
+        },
+        _ => Ok(json!({})),
+    });
+    state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+}
+
+fn mac_app() -> Application {
+    crate::app::testing_with(answering)
+}
+
+/// A Gateway with the macOS node `nick` and a Project whose runner is `mac-base` on it.
+async fn fixture(app: &Application) -> (TestState, i64) {
+    let (s, project) = ready(app).await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (s, project)
+}
+
+async fn set_cap(s: &TestState, cap: Value) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{MAC}/settings"),
+        Some(json!({"max_concurrent_vms": cap})),
+    )
+    .await
+}
+
+/// Starts the task and waits for its `tasks.provision` Operation to end.
+async fn begin(app: &Application, s: &TestState, task: &Value) -> db::Operation {
+    let (status, body) = start(s, task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(app, &body["data"], "tasks.provision").await;
+    db::get_operation(done.id).await.unwrap().unwrap()
+}
+
+/// A task whose clone is already running on the host and holds one of its slots. The test Gateway has no NATS server,
+/// so a clone it admits never finishes provisioning (the AI Router guard write waits); this is the state a finished
+/// start leaves.
+async fn running(s: &TestState, task: &Value, instance: i64) {
+    let id = task["id"].as_i64().unwrap();
+    db::sql(
+        "INSERT INTO task_instances (task_id, name, instance_id, host, queued_at, slot_taken_at)
+         VALUES (?1, 'task-seeded-' || ?1, ?2, 'nick', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(instance)
+    .statement()
+    .await
+    .unwrap();
+    db::sql(
+        "UPDATE tasks SET status = 'running', started_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .statement()
+    .await
+    .unwrap();
+    assert_eq!(show(s, &task["id"]).await["status"], "running");
+}
+
+/// Cancels the task and waits for its Operation; the release it commits wakes the host's queue.
+async fn cancel(app: &Application, s: &TestState, task: &Value) {
+    let (status, body) = call(s, Method::POST, &format!("{T}/{}/cancel", task["id"]), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(app, &body["data"], "tasks.cancel").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    crate::extensions::settle_background().await;
+}
+
+/// The queue is waiting: the task is `todo`, shows the VM-limit wait at `position` and holds no VM.
+async fn queued_at(s: &TestState, task: &Value, position: i64) {
+    let shown = show(s, &task["id"]).await;
+    assert_eq!(shown["status"], "todo", "{shown}");
+    assert_eq!(shown["needs_attention"], false, "{shown}");
+    assert_eq!(shown["instance_id"], Value::Null, "{shown}");
+    assert_eq!(
+        shown["start_waiting"]["code"], INSTANCE_VM_LIMIT_REACHED,
+        "{shown}"
+    );
+    assert_eq!(shown["start_waiting"]["position"], position, "{shown}");
+}
+
+/// Waits for the `n`th (0-based) `tasks.provision` Operation to end. A drain starts its Operations oldest start first, so
+/// the order names them.
+async fn provision_ended(app: &Application, n: i64) {
+    let id = db::sql(
+        "SELECT id FROM operations WHERE kind = 'tasks.provision' ORDER BY rowid LIMIT 1 OFFSET ?1",
+    )
+    .unwrap()
+    .bind(n)
+    .scalar::<String>()
+    .await
+    .unwrap()
+    .unwrap();
+    app.resolve::<dyn orbit_extension::Host>()
+        .await
+        .wait_operation(id.parse().unwrap(), std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+}
+
+async fn slots() -> i64 {
+    count("SELECT COUNT(*) FROM task_instances WHERE slot_taken_at IS NOT NULL").await
+}
+
+/// The reserved name the `n`th `instance.create` order (0-based) asked for.
+fn ordered(s: &TestState, n: usize) -> String {
+    creates(s)[n].params["instance_name"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_queue_fifo_per_host_and_each_release_wakes_the_oldest(app: Application) {
+    let (s, project) = fixture(&app).await;
+    let [t1, t2, t3, t4, t5] = [
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+    ];
+
+    // The default cap is two: two running clones hold the host's two slots.
+    running(&s, &t1, 9001).await;
+    running(&s, &t2, 9002).await;
+    assert_eq!(slots().await, 2);
+
+    // The next starts wait, each Operation succeeding with the wait, and queue in the order they asked.
+    for (task, position) in [(&t3, 1), (&t4, 2), (&t5, 3)] {
+        let record = begin(&app, &s, task).await;
+        assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
+        assert_eq!(
+            record.result.as_ref().unwrap()["waiting"]["code"],
+            INSTANCE_VM_LIMIT_REACHED
+        );
+        queued_at(&s, task, position).await;
+        // The reservation holds the task's name, and a queued start holds no slot and no VM.
+        assert!(reserved(&task["id"]).await.is_some());
+    }
+    assert!(creates(&s).is_empty());
+    assert_eq!(slots().await, 2);
+
+    // A cancel frees a slot once the VM is gone, and wakes the host's queue: the oldest queued start asks for its copy.
+    cancel(&app, &s, &t1).await;
+    created(&s, 1).await;
+    assert_eq!(Some(ordered(&s, 0)), reserved(&t3["id"]).await);
+    queued_at(&s, &t4, 1).await;
+    queued_at(&s, &t5, 2).await;
+    assert_eq!(slots().await, 2);
+
+    // The next release starts the next in line; a queued start cancelled meanwhile holds no slot and wakes no one.
+    cancel(&app, &s, &t2).await;
+    created(&s, 2).await;
+    assert_eq!(Some(ordered(&s, 1)), reserved(&t4["id"]).await);
+    cancel(&app, &s, &t5).await;
+    crate::extensions::settle_background().await;
+    assert_eq!(creates(&s).len(), 2);
+    assert_eq!(reserved(&t5["id"]).await, None);
+    assert_eq!(show(&s, &t5["id"]).await["status"], "cancelled");
+    // Two clones hold the two slots, and the three ended tasks left nothing behind.
+    assert_eq!(slots().await, 2);
+    assert_eq!(count("SELECT COUNT(*) FROM task_instances").await, 2);
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_a_failed_clone_frees_its_slot_and_wakes_the_oldest_waiter(app: Application) {
+    let (s, project) = fixture(&app).await;
+    let (status, body) = set_cap(&s, json!(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["max_concurrent_vms"], 1);
+    let failing = todo(&s, project, json!({"runner": runner(MAC, "mac-fail")})).await;
+    let waiting = todo(&s, project, json!({})).await;
+
+    // The failing clone holds the only slot while its order is out; the next start queues behind it.
+    let agent = Arc::clone(s.bus.agent().unwrap());
+    agent.hold_kind(action::INSTANCE_CREATE);
+    let (status, body) = start(&s, &failing).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    agent.wait_for_held_receipt().await;
+    let record = begin(&app, &s, &waiting).await;
+    assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
+    queued_at(&s, &waiting, 1).await;
+
+    // The clone fails: the slot comes back, the start is not retried, and the oldest waiter runs.
+    s.bus.release_held();
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(done.status, orbit_extension::OperationStatus::Failed);
+    crate::extensions::settle_background().await;
+    created(&s, 2).await;
+    assert_eq!(Some(ordered(&s, 1)), reserved(&waiting["id"]).await);
+    let failed = show(&s, &failing["id"]).await;
+    assert_eq!(failed["status"], "todo");
+    assert_eq!(failed["start_waiting"], Value::Null);
+    assert_eq!(slots().await, 1);
+    assert_eq!(creates(&s).len(), 2);
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_a_host_at_its_own_vm_limit_requeues_at_the_original_place(app: Application) {
+    let (s, project) = fixture(&app).await;
+    let limited = todo(&s, project, json!({"runner": runner(MAC, "mac-limit")})).await;
+    let later = todo(&s, project, json!({})).await;
+
+    // A VM Orbit does not track filled the host: the clone is refused, the slot returns and the start waits, with no
+    // retry timer and no attention flag.
+    let record = begin(&app, &s, &limited).await;
+    assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
+    assert_eq!(
+        record.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_VM_LIMIT_REACHED
+    );
+    queued_at(&s, &limited, 1).await;
+    assert_eq!(slots().await, 0);
+    let place = |task: Value| async move {
+        db::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+            .unwrap()
+            .bind(task["id"].as_i64().unwrap())
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let original = place(limited.clone()).await;
+
+    // A start that asks later queues behind it, even with a slot free: nothing wakes the queue yet.
+    let record = begin(&app, &s, &later).await;
+    assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
+    queued_at(&s, &later, 2).await;
+    crate::extensions::settle_background().await;
+    assert_eq!(creates(&s).len(), 1);
+
+    // A lower cap sends no wake; a raised one does. The queue drains oldest first: the limited start asks again and
+    // goes back to its place, and the next start runs in the free slot.
+    assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
+    crate::extensions::settle_background().await;
+    assert_eq!(creates(&s).len(), 1);
+    assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
+    created(&s, 3).await;
+    // Operations 2 and 3 are the raise's drain: the limited start (ended, requeued) and the later one.
+    provision_ended(&app, 2).await;
+    assert_eq!(creates(&s)[1].params["vm_template"]["name"], "mac-limit");
+    assert_eq!(Some(ordered(&s, 2)), reserved(&later["id"]).await);
+    assert_eq!(place(limited.clone()).await, original);
+    queued_at(&s, &limited, 1).await;
+    assert_eq!(slots().await, 1);
+
+    // The Gateway starting drains every host's queue once, so a wake a restart lost still runs.
+    orbit_gateway_core::extensions::reconcile_enabled_runtimes().await;
+    created(&s, 4).await;
+    provision_ended(&app, 4).await;
+    queued_at(&s, &limited, 1).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn tasks_a_changed_cap_keeps_running_clones_and_a_raise_wakes_the_queue(app: Application) {
+    let (s, project) = fixture(&app).await;
+    assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
+    let [t1, t2, t3] = [
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+        todo(&s, project, json!({})).await,
+    ];
+    running(&s, &t1, 9001).await;
+    begin(&app, &s, &t2).await;
+    queued_at(&s, &t2, 1).await;
+    assert!(creates(&s).is_empty());
+
+    // A raise starts the queued start at once, with no release.
+    assert_eq!(set_cap(&s, json!(2)).await.0, StatusCode::OK);
+    created(&s, 1).await;
+    assert_eq!(Some(ordered(&s, 0)), reserved(&t2["id"]).await);
+    assert_eq!(slots().await, 2);
+
+    // A lower cap stops no VM and an unchanged one sends nothing; new starts see the lower cap.
+    assert_eq!(set_cap(&s, json!(1)).await.0, StatusCode::OK);
+    let (status, body) = set_cap(&s, json!(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["skipped"], "node.unchanged");
+    assert_eq!(show(&s, &t1["id"]).await["status"], "running");
+    assert_eq!(slots().await, 2);
+    begin(&app, &s, &t3).await;
+    queued_at(&s, &t3, 1).await;
+
+    // The release leaves the host at its cap of one, held by the second clone: the queue holds.
+    cancel(&app, &s, &t1).await;
+    assert_eq!(creates(&s).len(), 1);
+    queued_at(&s, &t3, 1).await;
+    assert_eq!(slots().await, 1);
+}

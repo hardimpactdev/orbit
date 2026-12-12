@@ -38,9 +38,9 @@ sequenceDiagram
     else destroy fails
       H--xI: VM not removed
       I--xG: Operation failed
-      G->>D: Keep the slot held<br/>task needs_attention
+      G->>D: Keep the slot held<br/>Operation fails back to the caller
       %%> Errors:
-      %%> - the slot stays held until a later `instance.destroy` succeeds, then releases and wakes as above; no wake is sent from this branch, so no queued start is woken early
+      %%> - the cancel or complete Operation fails back to its caller, who can retry it; the task keeps its status and its slot stays held until a later `instance.destroy` succeeds, then releases and wakes as above; no wake is sent from this branch, so no queued start is woken early
     end
   else a host's cap is raised
     C->>G: Change max_concurrent_vms<br/>node settings · new value above the old one

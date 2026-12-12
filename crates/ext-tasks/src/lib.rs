@@ -21,6 +21,7 @@ mod metrics;
 mod model;
 mod pricing;
 mod publish;
+mod queue;
 mod receipt;
 mod relay;
 mod runner;
@@ -112,6 +113,8 @@ impl Extension for Tasks {
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
+                // Every host's VM queue drains once, so a wake a restart lost still runs.
+                queue::wake_queued(&host).await?;
             }
             relay::invalidate(&*host).await
         })
@@ -126,11 +129,23 @@ impl Extension for Tasks {
         })
     }
 
+    fn vm_capacity_raised<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            queue::wake(&host, node).await;
+            Ok(())
+        })
+    }
+
     fn migrations(&self) -> Migrations {
         tasks_migrations()
     }
 
     fn services(&self, services: &mut Registrar) {
+        services.instance(queue::Queues::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
             groups::Groups,
         ));
@@ -190,6 +205,11 @@ impl Extension for Tasks {
             }
             Ok(())
         })
+    }
+
+    /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
+    fn background_settled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(queue::settled())
     }
 
     fn destroying_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -445,6 +465,128 @@ mod tests {
         assert!(store::clear(id, Utc::now()).await.unwrap());
         assert!(store::get(id).await.unwrap().unwrap().attention.is_none());
         assert!(!store::clear(id, Utc::now()).await.unwrap());
+    }
+
+    /// A `todo` task with a requested start, as a macOS start that asked for its copy is.
+    async fn requested(project: i64) -> i64 {
+        let id = store::insert(
+            &store::New {
+                project_id: project,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status: "todo",
+                deliverables: None,
+                issue: None,
+                pr_mode: None,
+                runner: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        store::reserve_instance(id, &format!("task-{id}"))
+            .await
+            .unwrap();
+        store::request_start(id, Utc::now()).await.unwrap();
+        id
+    }
+
+    #[laravel::test(app = app)]
+    async fn a_host_queue_admits_up_to_its_cap_and_hands_slots_out_in_fifo_order(
+        _app: Application,
+    ) {
+        use store::Admission::{Queued, Slot};
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let [a, b, c, other] = [
+            requested(1).await,
+            requested(1).await,
+            requested(1).await,
+            requested(1).await,
+        ];
+
+        // One slot: the first start takes it, the others queue in the order they asked and keep their place.
+        assert_eq!(store::admit(a, "nick", 1, now).await.unwrap(), Slot);
+        assert_eq!(
+            store::admit(b, "nick", 1, now).await.unwrap(),
+            Queued { position: 1 }
+        );
+        assert_eq!(
+            store::admit(c, "nick", 1, now).await.unwrap(),
+            Queued { position: 2 }
+        );
+        assert_eq!(
+            store::admit(b, "nick", 1, now).await.unwrap(),
+            Queued { position: 1 }
+        );
+        // A held slot is never counted twice, and another host's slots are its own.
+        assert_eq!(store::admit(a, "nick", 1, now).await.unwrap(), Slot);
+        assert_eq!(store::admit(other, "studio", 1, now).await.unwrap(), Slot);
+        assert_eq!(store::take_next("nick", 1, &[], now).await.unwrap(), None);
+        // A queued start is no requested start for the Project resume: its host's queue starts it.
+        assert_eq!(store::requested_starts(None).await.unwrap(), vec![a, other]);
+        assert_eq!(
+            store::queued_hosts().await.unwrap(),
+            vec!["nick".to_owned()]
+        );
+
+        // The task ends: its row and slot go together, and the oldest waiter takes the slot.
+        store::end(a, crate::model::TaskStatus::Cancelled, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store::take_next("nick", 1, &[], now).await.unwrap(),
+            Some(b)
+        );
+        assert_eq!(store::take_next("nick", 1, &[], now).await.unwrap(), None);
+        assert_eq!(store::position(c).await.unwrap(), Some(1));
+
+        // A requeue gives the slot back and keeps the original place, ahead of a later start.
+        let queued_at = |task| async move {
+            store::sql("SELECT queued_at FROM task_instances WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar::<String>()
+                .await
+                .unwrap()
+        };
+        let before = queued_at(b).await;
+        store::requeue(b, "instance.vm_limit_reached", "full", None, now)
+            .await
+            .unwrap();
+        assert_eq!(queued_at(b).await, before);
+        assert_eq!(store::position(b).await.unwrap(), Some(1));
+        assert_eq!(store::position(c).await.unwrap(), Some(2));
+        // A raised cap hands out every free slot, oldest first.
+        assert_eq!(
+            store::take_next("nick", 2, &[], now).await.unwrap(),
+            Some(b)
+        );
+        assert_eq!(
+            store::take_next("nick", 2, &[], now).await.unwrap(),
+            Some(c)
+        );
+        assert_eq!(store::take_next("nick", 2, &[], now).await.unwrap(), None);
+        // A failure that waiting cannot fix leaves the queue and frees the slot.
+        // A task that already has its Instance keeps its slot, whoever asks for it back.
+        store::sql("UPDATE task_instances SET instance_id = 4242 WHERE task_id = ?1")
+            .unwrap()
+            .bind(other)
+            .statement()
+            .await
+            .unwrap();
+        assert!(!store::drop_slot(other).await.unwrap());
+        assert_eq!(store::admit(other, "studio", 1, now).await.unwrap(), Slot);
+        assert!(store::drop_slot(c).await.unwrap());
+        assert_eq!(store::position(c).await.unwrap(), None);
+        assert_eq!(store::take_next("nick", 2, &[], now).await.unwrap(), None);
     }
 
     #[laravel::test(app = app)]

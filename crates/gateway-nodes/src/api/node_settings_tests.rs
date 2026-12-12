@@ -319,6 +319,62 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
 
 /// `nested_fleet` turns on while app-dev is active, and is refused off until app-dev goes.
 #[laravel::test(app = crate::app::testing)]
+async fn max_concurrent_vms_is_one_or_two_on_a_macos_node_and_defaults_to_two(app: Application) {
+    let state = state(&app).await;
+    node("nick", &[]).await;
+    node("beast", &["app-dev"]).await;
+    db::node_settings::set_platform("nick", "macos")
+        .await
+        .unwrap();
+    let cap = |node: &'static str, value: Value| {
+        let state = &state;
+        async move {
+            call(
+                state,
+                Method::PATCH,
+                &format!("/api/v1/nodes/{node}/settings"),
+                Some(json!({"max_concurrent_vms": value})),
+            )
+            .await
+        }
+    };
+
+    // Unset, a macOS node uses two; one and two are stored, and the setting needs no converge to take effect.
+    let (_, shown) = call(&state, Method::GET, "/api/v1/nodes/nick", None).await;
+    assert_eq!(shown["data"]["settings"].get("max_concurrent_vms"), None);
+    for value in [1, 2] {
+        let (status, res) = cap("nick", json!(value)).await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["settings"]["max_concurrent_vms"], value);
+    }
+    let (status, res) = cap("nick", json!(2)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+    let (status, res) = cap("nick", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"].get("max_concurrent_vms"), None);
+
+    // Anything else, and any value on a node that is not macOS, is a validation failure that changes nothing.
+    for bad in [
+        json!(0),
+        json!(3),
+        json!(-1),
+        json!(1.5),
+        json!("2"),
+        json!(true),
+    ] {
+        let (status, res) = cap("nick", bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{bad}");
+    }
+    let (status, res) = cap("beast", json!(1)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    let (_, shown) = call(&state, Method::GET, "/api/v1/nodes/nick", None).await;
+    assert_eq!(shown["data"]["settings"].get("max_concurrent_vms"), None);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn nested_fleet_turns_on_with_app_dev_and_stays_on_while_it_is_active(app: Application) {
     let state = state(&app).await;
     node("beast", &["app-dev"]).await;
