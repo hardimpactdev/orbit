@@ -72,7 +72,15 @@ fn clone_boot_and_destroy_a_real_template() {
     assert!(listed(&host).contains(&name));
 
     destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy");
-    assert!(!listed(&host).contains(&name));
+    // VMPal still lists a deleted clone for a second or so: poll for up to 5 s.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while listed(&host).contains(&name) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} still listed 5 s after destroy"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     // A second destroy is progress, not an error.
     destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy again");
 }

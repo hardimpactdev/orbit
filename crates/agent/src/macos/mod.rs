@@ -11,7 +11,7 @@ pub mod sync;
 mod vmpal;
 pub mod wireguard;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -19,9 +19,11 @@ use std::time::Duration;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
+use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
 use orbit_proto::state::STATE_INTERVAL_SECS;
 use orbit_proto::{
-    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, kv, managed, rpc, subject,
+    DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord, kv, managed, rpc,
+    subject,
 };
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, mpsc, watch};
@@ -43,6 +45,54 @@ pub fn default_state_dir() -> String {
             |_| "/tmp/orbit-agent-state".into(),
             |h| format!("{h}/Library/Application Support/Orbit/agent"),
         )
+    }
+}
+
+/// What every heartbeat carries about the agent Tool, read once at start: the `/opt/orbit-agent/<version>` this agent
+/// runs from and its binary's SHA-256. An agent outside that folder reports neither.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentFacts {
+    pub runtime_version: Option<String>,
+    pub sha256: Option<String>,
+}
+
+impl AgentFacts {
+    /// The facts of the agent binary `exe` in the agent folder `root`.
+    fn of(root: &Path, exe: &Path) -> Self {
+        let runtime_version = runtime::version_for_root(root, exe);
+        Self {
+            sha256: runtime_version
+                .as_ref()
+                .and_then(|_| runtime::sha256_file(exe).ok()),
+            runtime_version,
+        }
+    }
+
+    fn read() -> Self {
+        match launchd::own_exe() {
+            Ok(exe) => Self::of(Path::new(launchd::RUNTIME), &exe),
+            Err(err) => {
+                tracing::warn!(%err, "could not resolve the agent's own binary");
+                Self::default()
+            }
+        }
+    }
+}
+
+/// The agent swap's last record in the state folder.
+fn install_record(state: &Path) -> Option<InstallRecord> {
+    serde_json::from_slice(&std::fs::read(agent_install::record_path(state)).ok()?).ok()
+}
+
+/// Writes the health file the agent swap waits for, after a heartbeat the presence bucket stored.
+fn write_health(state: &Path, runtime_version: Option<String>, sent_at: DateTime<Utc>) {
+    let health = Health {
+        pid: std::process::id(),
+        runtime_version,
+        sent_at,
+    };
+    if let Err(err) = agent_install::write_json(&agent_install::health_path(state), &health) {
+        tracing::warn!(%err, "health file write failed");
     }
 }
 
@@ -200,6 +250,11 @@ async fn serve(
     wg: wireguard::WireGuardManager,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    // A swap a reboot cut off left its record at `Swapping`; settle it before the first heartbeat reports it.
+    let install_node = launchd::node(Path::new(&state_dir));
+    tokio::task::spawn_blocking(move || agent_install::recover_interrupted(&install_node))
+        .await
+        .context("settle an interrupted agent install")?;
     let nats_connected = Arc::new(AtomicBool::new(false));
     let nats_handle = Arc::new(RwLock::new(None));
     let changed = Arc::new(Notify::new());
@@ -418,18 +473,21 @@ async fn serve(
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
+    let agent = AgentFacts::read();
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
         primary_user,
         started_at,
         sync: Arc::clone(&sync),
+        runtime_version: agent.runtime_version.clone(),
     });
 
     let mut presence_loop = tokio::spawn({
         let js = js.clone();
         let node = node.clone();
         let seal_public = seal_public.clone();
+        let state = PathBuf::from(&state_dir);
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
             loop {
@@ -439,15 +497,17 @@ async fn serve(
                     version: env!("CARGO_PKG_VERSION").into(),
                     started_at,
                     sent_at: Utc::now(),
-                    runtime_version: None,
-                    sha256: None,
-                    install: None,
+                    runtime_version: agent.runtime_version.clone(),
+                    sha256: agent.sha256.clone(),
+                    install: install_record(&state),
                     seal_key: seal_public.clone(),
                 };
-                if let Ok(payload) = serde_json::to_vec(&hb)
-                    && let Err(err) = kv::put(&js, presence_subj.clone(), payload).await
-                {
-                    tracing::warn!(%err, "presence put failed");
+                let Ok(payload) = serde_json::to_vec(&hb) else {
+                    continue;
+                };
+                match kv::put(&js, presence_subj.clone(), payload).await {
+                    Ok(()) => write_health(&state, agent.runtime_version.clone(), hb.sent_at),
+                    Err(err) => tracing::warn!(%err, "presence put failed"),
                 }
             }
         }
@@ -660,6 +720,7 @@ mod tests {
             primary_user: None,
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
+            runtime_version: None,
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
@@ -690,6 +751,7 @@ mod tests {
                 "cargo",
                 "pnpm",
                 "npm",
+                "agent",
             ]
         );
 
@@ -1091,5 +1153,43 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             "DNS key removed during shutdown: {:?}",
             sys.commands()
         );
+    }
+
+    /// launchd starts the agent through `current`: the version is the folder that link points at.
+    #[test]
+    fn agent_facts_follow_current_to_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("orbit-agent");
+        std::fs::create_dir_all(root.join("v7/bin")).unwrap();
+        std::fs::write(root.join("v7/bin/orbit-agent"), "agent").unwrap();
+        std::os::unix::fs::symlink("v7", root.join("current")).unwrap();
+
+        let facts = AgentFacts::of(&root, &root.join("current/bin/orbit-agent"));
+        assert_eq!(facts.runtime_version.as_deref(), Some("v7"));
+        assert_eq!(
+            facts.sha256,
+            runtime::sha256_file(&root.join("v7/bin/orbit-agent")).ok()
+        );
+        // A legacy app bundle install is outside the agent folder and reports no agent Tool.
+        assert_eq!(
+            AgentFacts::of(
+                &root,
+                Path::new("/Applications/Orbit.app/Contents/MacOS/orbit-agent")
+            ),
+            AgentFacts::default()
+        );
+    }
+
+    #[test]
+    fn the_health_file_names_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        write_health(dir.path(), Some("v7".into()), now);
+        let health: Health =
+            serde_json::from_slice(&std::fs::read(agent_install::health_path(dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(health.pid, std::process::id());
+        assert_eq!(health.runtime_version.as_deref(), Some("v7"));
+        assert_eq!(health.sent_at, now);
     }
 }

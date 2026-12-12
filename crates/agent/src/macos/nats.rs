@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use orbit_agent_tools::agent_install::{self, launchd, swap};
 use orbit_proto::jetstream::with_progress_ack;
 use orbit_proto::rpc::{self, ManagerScan, ScanState, ToolScanReply};
 use orbit_proto::seal::SealKey;
@@ -38,6 +39,15 @@ pub struct MacContext {
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
     pub sync: Arc<MacSync>,
+    /// The agent Tool's version: the `/opt/orbit-agent/<version>` folder this agent runs from.
+    pub runtime_version: Option<String>,
+}
+
+impl MacContext {
+    /// Where the agent Tool lives on this Mac.
+    fn agent_node(&self) -> agent_install::Node {
+        launchd::node(Path::new(&self.state_dir))
+    }
 }
 
 impl MacContext {
@@ -51,6 +61,12 @@ impl MacContext {
             .collect();
         for (mgr, pkgs) in host::tools_for_node_state(&scan.items) {
             tools.insert(mgr, pkgs);
+        }
+        if let Some(version) = &self.runtime_version {
+            tools.insert(
+                agent_install::MANAGER.into(),
+                BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
+            );
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
@@ -260,6 +276,9 @@ struct ToolOrderParams {
     /// Whether Orbit installed or adopted the package. An older Gateway leaves it out for the Tools it owns.
     #[serde(default = "owned_when_unset")]
     package_owned: bool,
+    /// For the `agent` manager: the pinned tarball `{url, sha256, source}` ([`orbit_agent_tools::tarball`]).
+    #[serde(default)]
+    release: Option<Value>,
 }
 
 fn owned_when_unset() -> bool {
@@ -285,8 +304,42 @@ fn tool_writes() -> std::sync::MutexGuard<'static, ()> {
 fn supported_macos_manager(manager: &str) -> bool {
     matches!(
         manager,
-        "brew" | "brew-cask" | "mas" | "composer" | "bun" | "vp" | "uv" | "cargo" | "pnpm" | "npm"
+        "brew"
+            | "brew-cask"
+            | "mas"
+            | "composer"
+            | "bun"
+            | "vp"
+            | "uv"
+            | "cargo"
+            | "pnpm"
+            | "npm"
+            | agent_install::MANAGER
     )
+}
+
+/// The agent Tool's input as the shared agent install reads it.
+fn agent_input(p: &ToolOrderParams) -> Result<orbit_agent_tools::ToolInput, ActionError> {
+    serde_json::from_value(json!({
+        "id": p.id.and_then(|id| u64::try_from(id).ok()),
+        "manager": p.manager,
+        "package": p.package,
+        "desired_version": p.desired_version,
+        "package_owned": p.package_owned,
+        "release": p.release,
+    }))
+    .map_err(|err| ActionError::coded("tool.release_invalid", format!("invalid agent Tool: {err}")))
+}
+
+/// Installs or updates the agent Tool: builds the pinned version next to the running one and prepares its swap, which
+/// the order consumer starts once the receipt is stored ([`MacOrderHandler::on_settled`]).
+fn agent_write(ctx: &MacContext, p: &ToolOrderParams) -> Result<Value, ActionError> {
+    let input = agent_input(p)?;
+    let mut out = agent_install::write(&ctx.agent_node(), &input).map_err(ActionError::from)?;
+    if let Some(id) = p.id {
+        out["id"] = json!(id);
+    }
+    Ok(out)
 }
 
 fn unsupported_manager(manager: &str) -> ActionError {
@@ -349,8 +402,14 @@ fn apply_tool_write(
     p: &ToolOrderParams,
     update: bool,
 ) -> Result<Value, ActionError> {
-    if !supported_macos_manager(&p.manager) {
+    if !supported_macos_manager(&p.manager) || p.manager == agent_install::MANAGER {
         return Err(unsupported_manager(&p.manager));
+    }
+    if p.release.is_some() {
+        return Err(ActionError::coded(
+            "tool.package_invalid",
+            "release is for the agent manager",
+        ));
     }
     let pin = checked_pin(p)?;
     let _writes = tool_writes();
@@ -385,6 +444,9 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
     if !supported_macos_manager(&p.manager) {
         return Err(unsupported_manager(&p.manager));
     }
+    if p.manager == agent_install::MANAGER {
+        return Err(agent_install::core_refusal().into());
+    }
     if !p.package_owned {
         return Ok(json!({
             "status": "removed",
@@ -407,7 +469,7 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
 
 pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     let brew = host::find_program_for_user(primary_user, "brew");
-    let entries: [(&str, Option<String>); 10] = [
+    let entries: [(&str, Option<String>); 11] = [
         ("brew", brew.clone()),
         ("brew-cask", brew),
         ("mas", host::find_program_for_user(primary_user, "mas")),
@@ -421,6 +483,7 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
         ("cargo", host::find_program_for_user(primary_user, "cargo")),
         ("pnpm", host::find_program_for_user(primary_user, "pnpm")),
         ("npm", host::find_program_for_user(primary_user, "npm")),
+        (agent_install::MANAGER, Some(launchd::RUNTIME.into())),
     ];
     let managers: Vec<Value> = entries
         .into_iter()
@@ -465,7 +528,7 @@ fn dispatch_order_with(
             ActionResult::success(run_id, macos_tool_managers(ctx.primary_user.as_deref()))
         }
         action::TOOL_INSTALL => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => match apply_tool_write(ctx.primary_user.as_deref(), &p, false) {
+            Ok(p) => match tool_write(ctx, &p, false) {
                 Ok(out) => ActionResult::success(run_id, out),
                 Err(err) => ActionResult::failure(run_id, err),
             },
@@ -475,7 +538,7 @@ fn dispatch_order_with(
             ),
         },
         action::TOOL_UPDATE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => match apply_tool_write(ctx.primary_user.as_deref(), &p, true) {
+            Ok(p) => match tool_write(ctx, &p, true) {
                 Ok(out) => ActionResult::success(run_id, out),
                 Err(err) => ActionResult::failure(run_id, err),
             },
@@ -497,8 +560,26 @@ fn dispatch_order_with(
         action::TOOL_CONVERGE => match serde_json::from_value::<ConvergeParams>(params.clone()) {
             Ok(p) => {
                 let mut results = Vec::with_capacity(p.tools.len());
-                for tool in &p.tools {
-                    match apply_tool_write(ctx.primary_user.as_deref(), tool, false) {
+                // The agent Tool comes last, so its swap, which starts after the answer, never cuts another Tool's
+                // write; a node has one agent Tool.
+                let (agents, others): (Vec<_>, Vec<_>) = p
+                    .tools
+                    .iter()
+                    .partition(|tool| tool.manager == agent_install::MANAGER);
+                let ordered = others
+                    .into_iter()
+                    .map(|tool| (tool, false))
+                    .chain(agents.iter().enumerate().map(|(i, tool)| (*tool, i > 0)));
+                for (tool, second_agent) in ordered {
+                    let outcome = if second_agent {
+                        Err(ActionError::coded(
+                            "tool.invalid",
+                            "a node has one agent Tool; this converge names it twice",
+                        ))
+                    } else {
+                        tool_write(ctx, tool, false)
+                    };
+                    match outcome {
                         Ok(out) => results.push(out),
                         Err(err) => {
                             let mut failed = json!({
@@ -582,6 +663,16 @@ fn dispatch_order_with(
                 format!("action {other} is not supported on macos"),
             ),
         ),
+    }
+}
+
+/// One Tool write: the agent Tool through the shared agent install, every other manager through the user's package
+/// managers.
+fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
+    if p.manager == agent_install::MANAGER {
+        agent_write(ctx, p)
+    } else {
+        apply_tool_write(ctx.primary_user.as_deref(), p, update)
     }
 }
 
@@ -687,6 +778,66 @@ fn is_tool_mutation(kind: &str) -> bool {
     )
 }
 
+/// Receipt and acknowledgement attempts for an order that prepared an agent swap: the swap restarts the agent, so the
+/// receipt must be stored first.
+const SWAP_RECEIPT_TRIES: usize = 3;
+const SWAP_ACK_TRIES: usize = 3;
+/// How long a started swap may take to restart this agent before it takes agent writes again. Covers the swap's
+/// `launchctl` bound and its health wait.
+const SWAP_RESTART_WAIT: Duration = Duration::from_secs(
+    swap::COMMAND_LIMIT.as_secs()
+        + swap::HEALTH_WAIT.as_secs()
+        + swap::HEALTH_WINDOW.as_secs()
+        + 30,
+);
+
+/// An agent swap an order prepared, waiting for the order's receipt. Dropped unstarted (the journal write failed, or
+/// the receipt was never stored), it removes its plan file and frees the agent's swap guard.
+pub(crate) struct PendingSwap {
+    plan: Option<swap::Plan>,
+    node: agent_install::Node,
+}
+
+impl PendingSwap {
+    fn take(&mut self) -> Option<swap::Plan> {
+        self.plan.take()
+    }
+}
+
+impl Drop for PendingSwap {
+    fn drop(&mut self) {
+        if let Some(plan) = self.plan.take() {
+            agent_install::abandon(
+                &self.node,
+                &plan,
+                "tool.agent_swap_receipt_unconfirmed",
+                "the order's receipt was not stored, so the swap did not start",
+            );
+        }
+    }
+}
+
+/// Starts the agent swap after its order's receipt is stored. The swap restarts this agent; a swap that started but
+/// did not restart it within [`SWAP_RESTART_WAIT`] frees the swap guard, so a later agent write can run.
+async fn start_swap(client: &async_nats::Client, mut pending: PendingSwap) {
+    let Some(plan) = pending.take() else {
+        return;
+    };
+    let _ = client.flush().await;
+    let node = pending.node.clone();
+    let id = plan.id;
+    let started = tokio::task::spawn_blocking(move || agent_install::start(&node, &plan))
+        .await
+        .unwrap_or(false);
+    if started {
+        tokio::spawn(async move {
+            tokio::time::sleep(SWAP_RESTART_WAIT).await;
+            tracing::warn!(%id, "the agent swap did not restart this agent; taking agent writes again");
+            agent_install::release_swap(id);
+        });
+    }
+}
+
 /// Platform hooks for macOS orders on the shared [`OrderConsumer`].
 struct MacOrderHandler {
     client: async_nats::Client,
@@ -699,7 +850,7 @@ struct MacOrderHandler {
 
 impl OrderHandler for MacOrderHandler {
     type Claim = Claim;
-    type After = ();
+    type After = PendingSwap;
 
     fn claim(&self, order_id: &str) -> Result<Self::Claim, ClaimBusy> {
         self.in_flight.claim(order_id).ok_or(ClaimBusy::Running)
@@ -729,14 +880,43 @@ impl OrderHandler for MacOrderHandler {
             };
             let kind = request.kind;
             let params = request.params;
-            let result = tokio::task::spawn_blocking(move || {
-                dispatch_order_with(&ctx, &kind, &params, Some(&sink))
+            tokio::task::spawn_blocking(move || {
+                let result = dispatch_order_with(&ctx, &kind, &params, Some(&sink));
+                // The swap an agent Tool write prepared on this thread starts once the receipt is stored.
+                let pending = agent_install::take_pending().map(|plan| PendingSwap {
+                    plan: Some(plan),
+                    node: ctx.agent_node(),
+                });
+                (result, pending)
             })
             .await
-            .unwrap_or_else(|_| ActionResult::failure(Uuid::nil(), "order task panicked"));
-            (result, None)
+            .unwrap_or_else(|_| {
+                (
+                    ActionResult::failure(Uuid::nil(), "order task panicked"),
+                    None,
+                )
+            })
         })
         .await
+    }
+
+    fn receipt_tries(&self, after: Option<&Self::After>) -> usize {
+        if after.is_some() {
+            SWAP_RECEIPT_TRIES
+        } else {
+            1
+        }
+    }
+
+    fn ack_tries(&self, after: Option<&Self::After>) -> usize {
+        if after.is_some() { SWAP_ACK_TRIES } else { 1 }
+    }
+
+    async fn on_receipt_failed(&self, after: Option<Self::After>) {
+        // Dropping the pending swap abandons it off the async runtime's worker.
+        if let Some(pending) = after {
+            let _ = tokio::task::spawn_blocking(move || drop(pending)).await;
+        }
     }
 
     async fn on_settled(
@@ -744,9 +924,20 @@ impl OrderHandler for MacOrderHandler {
         order: &Order,
         result: &ActionResult,
         fresh: bool,
-        _acked: bool,
-        _after: Option<Self::After>,
+        acked: bool,
+        after: Option<Self::After>,
     ) {
+        if let Some(pending) = after {
+            if !acked {
+                tracing::warn!(
+                    id = %order.id,
+                    "order not acknowledged; the journal answers it after the restart"
+                );
+            }
+            // The receipt is stored: the Gateway has the `swapping` answer before the swap restarts this agent.
+            start_swap(&self.client, pending).await;
+            return;
+        }
         if fresh {
             if is_tool_mutation(&order.kind) {
                 let sync = Arc::clone(&self.ctx.sync);
@@ -843,6 +1034,7 @@ mod tests {
             state_dir,
             primary_user: None,
             started_at: Utc::now(),
+            runtime_version: None,
         }
     }
 
@@ -978,6 +1170,107 @@ mod tests {
         assert_eq!(resent.result, first.result);
         assert!(receipt_headers(&order.id, resent.fresh).is_none());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The agent Tool's write holds one process-wide lock; tests that reach it take turns so neither sees the other's
+    /// write as a busy install.
+    static AGENT_TOOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn agent_tool_turn() -> std::sync::MutexGuard<'static, ()> {
+        AGENT_TOOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The agent Tool is the core Tool: it cannot be removed, and it is written only by the shared agent install.
+    #[test]
+    fn the_agent_tool_cannot_be_removed_and_needs_launchd() {
+        let _turn = agent_tool_turn();
+        let removed = dispatch_order(
+            &ctx(),
+            action::TOOL_REMOVE,
+            &json!({"manager": "agent", "package": "orbit-agent"}),
+        );
+        assert_eq!(removed.error_code.as_deref(), Some("tool.core"));
+
+        // This test process is no LaunchDaemon: the swap would never be restarted by launchd, so the write refuses
+        // before it downloads anything.
+        let sha = "a".repeat(64);
+        let installed = dispatch_order(
+            &ctx(),
+            action::TOOL_INSTALL,
+            &json!({"manager": "agent", "package": "orbit-agent", "desired_version": "v2",
+                    "release": {"url": "https://example.test/orbit-agent.tar.gz", "sha256": sha,
+                                "source": "orbit-agent"}}),
+        );
+        assert_eq!(
+            installed.error_code.as_deref(),
+            Some("tool.agent_not_under_launchd"),
+            "{installed:?}"
+        );
+        assert!(agent_install::take_pending().is_none());
+
+        // A release pin belongs to the agent manager only.
+        let err = apply_tool_write(
+            None,
+            &params(json!({"manager": "brew", "package": "jq", "release": {"url": "https://x"}})),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "tool.package_invalid");
+    }
+
+    /// The agent Tool comes last in a converge, and a second agent Tool is refused.
+    #[test]
+    fn converge_runs_the_agent_tool_last_and_once() {
+        let _turn = agent_tool_turn();
+        let result = dispatch_order(
+            &ctx(),
+            action::TOOL_CONVERGE,
+            &json!({"tools": [
+                {"id": 1, "manager": "agent", "package": "orbit-agent", "desired_version": "v2"},
+                {"id": 2, "manager": "apt", "package": "jq"},
+                {"id": 3, "manager": "agent", "package": "orbit-agent", "desired_version": "v3"},
+            ]}),
+        );
+        assert!(result.ok, "{result:?}");
+        let tools = result.output["tools"].as_array().unwrap();
+        let ids: Vec<_> = tools.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, [2, 1, 3]);
+        assert_eq!(tools[0]["error_code"], "node.unsupported_platform");
+        assert_eq!(tools[1]["status"], "failed");
+        assert_eq!(tools[2]["error_code"], "tool.invalid");
+    }
+
+    /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
+    #[test]
+    fn an_unstarted_swap_is_abandoned_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = launchd::node(dir.path());
+        let plan = swap::Plan {
+            id: Uuid::new_v4(),
+            root: node.runtime.clone(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            unit: node.unit.clone(),
+            state: node.state.clone(),
+        };
+        let plan_file = agent_install::plan_path(&node.state, plan.id);
+        agent_install::write_json(&plan_file, &plan).unwrap();
+        drop(PendingSwap {
+            plan: Some(plan.clone()),
+            node,
+        });
+        assert!(!plan_file.exists());
+        let record: orbit_proto::InstallRecord =
+            serde_json::from_slice(&std::fs::read(agent_install::record_path(dir.path())).unwrap())
+                .unwrap();
+        assert_eq!(record.id, plan.id);
+        assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_swap_receipt_unconfirmed")
+        );
     }
 
     #[test]

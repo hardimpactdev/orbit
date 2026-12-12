@@ -35,6 +35,10 @@
 //! covers that gap. [`wake`] runs the bind check again, and the agent calls it on every event that may follow a
 //! bridge change: a NATS (re)connect, a state sync, and a clone registration.
 //!
+//! The Gateway's model guards are followed only while a clone exists. A wake only checks the listener; the guard
+//! follower restarts on a reconnect or a clone registration, never on the state sync's wake. A guard follower that
+//! keeps failing the same way warns once, not on every retry.
+//!
 //! macOS needs no `pf` rule for this: `pf` is disabled by default and Orbit installs no anchor, so the clone's
 //! connection to the bridge address reaches the listener out of the box. A host that enables `pf` with a default
 //! `block in` must add `pass in on bridge100 proto tcp to 192.168.64.1 port 8319`.
@@ -75,11 +79,13 @@ fn clone_peer(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4 != BRIDGE && v4.octets()[..3] == SHARED_NETWORK)
 }
 
-/// The Instances that exist on this node, and a counter that moves whenever one is registered.
+/// The Instances that exist on this node, a counter that moves whenever one is registered, and one that moves on
+/// every wake (a registration included).
 #[derive(Debug)]
 pub(crate) struct Clones {
     live: Mutex<BTreeSet<u64>>,
     registrations: watch::Sender<u64>,
+    wakes: watch::Sender<u64>,
 }
 
 impl Clones {
@@ -87,6 +93,7 @@ impl Clones {
         Self {
             live: Mutex::new(BTreeSet::new()),
             registrations: watch::channel(0).0,
+            wakes: watch::channel(0).0,
         }
     }
 
@@ -96,15 +103,22 @@ impl Clones {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Admits the Instance's placeholder and wakes the forwarder to bind.
+    /// Admits the Instance's placeholder, starts the guard follower if it idles, and wakes the forwarder to bind.
     pub(crate) fn register(&self, instance_id: u64) {
         self.live().insert(instance_id);
+        self.registrations.send_modify(|count| *count += 1);
         self.wake();
     }
 
-    /// Wakes the forwarder to check its listener, and to bind when it has none and a clone exists.
+    /// Wakes the forwarder to check its listener, and to bind when it has none and a clone exists. It leaves the guard
+    /// follower alone.
     pub(crate) fn wake(&self) {
-        self.registrations.send_modify(|count| *count += 1);
+        self.wakes.send_modify(|count| *count += 1);
+    }
+
+    /// Whether the Gateway's guards are worth following: only a clone's model requests need them.
+    fn follows_guards(&self) -> bool {
+        !self.live().is_empty()
     }
 
     /// Refuses the Instance's placeholder from now on.
@@ -122,6 +136,32 @@ impl Clones {
 
     fn registrations(&self) -> watch::Receiver<u64> {
         self.registrations.subscribe()
+    }
+
+    fn wakes(&self) -> watch::Receiver<u64> {
+        self.wakes.subscribe()
+    }
+}
+
+/// Warns about a failure once per change: the same failure again is only logged at debug level until it changes or a
+/// run succeeds.
+#[derive(Debug, Default)]
+struct WarnOnce {
+    last: Option<String>,
+}
+
+impl WarnOnce {
+    /// Whether `failure` is new and deserves a warning.
+    fn first(&mut self, failure: &str) -> bool {
+        if self.last.as_deref() == Some(failure) {
+            return false;
+        }
+        self.last = Some(failure.to_owned());
+        true
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
     }
 }
 
@@ -249,7 +289,7 @@ async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Resu
         .await
         .context("connect the model forwarder to NATS")?;
     let (current, snapshot) = watch::channel(None);
-    let mut registrations = clones.registrations();
+    let mut wakes = clones.wakes();
 
     let guards = {
         let (client, prefix, node) = (
@@ -261,12 +301,22 @@ async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Resu
         let mut registered = clones.registrations();
         async move {
             // The guard follower ends only on a malformed Gateway message. Retry on the next reconnect or clone
-            // rather than on a timer.
+            // rather than on a timer. With no clone it idles until the first registration.
+            let mut warned = WarnOnce::default();
             loop {
-                if let Err(error) =
-                    follow(&client, &prefix, &node, connection.clone(), current.clone()).await
-                {
-                    tracing::warn!(%error, "model guards stopped; waiting for a reconnect or a clone");
+                if clones.follows_guards() {
+                    match follow(&client, &prefix, &node, connection.clone(), current.clone()).await
+                    {
+                        Ok(()) => warned.clear(),
+                        Err(error) => {
+                            let error = error.to_string();
+                            if warned.first(&error) {
+                                tracing::warn!(%error, "model guards stopped; waiting for a reconnect or a clone");
+                            } else {
+                                tracing::debug!(%error, "model guards stopped again");
+                            }
+                        }
+                    }
                 }
                 tokio::select! {
                     changed = connection_changes.changed() => if changed.is_err() { return },
@@ -284,7 +334,7 @@ async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Resu
         if !std::mem::take(&mut restored) {
             tokio::select! {
                 () = &mut guards => break Err(anyhow::anyhow!("the model guard follower ended")),
-                changed = registrations.changed() => {
+                changed = wakes.changed() => {
                     if changed.is_err() {
                         break Ok(());
                     }
@@ -543,24 +593,56 @@ mod tests {
         assert!(clones.admits("instance-7"));
     }
 
+    /// A wake (such as the 30 s state sync) checks the listener only: the guard follower is not restarted.
     #[test]
-    fn waking_moves_the_counter_without_admitting_anyone() {
+    fn waking_moves_only_the_wake_counter_without_admitting_anyone() {
         let clones = Clones::new();
-        let seen = clones.registrations();
+        let woken = clones.wakes();
+        let registered = clones.registrations();
         clones.wake();
-        assert!(seen.has_changed().unwrap());
+        assert!(woken.has_changed().unwrap());
+        assert!(!registered.has_changed().unwrap());
         assert!(!clones.admits("instance-7"));
     }
 
     #[test]
-    fn registering_moves_the_counter_the_forwarder_waits_on() {
+    fn registering_moves_both_counters_the_forwarder_waits_on() {
         let clones = Clones::new();
-        let mut seen = clones.registrations();
-        assert!(!seen.has_changed().unwrap());
+        let mut registered = clones.registrations();
+        let mut woken = clones.wakes();
+        assert!(!registered.has_changed().unwrap());
         clones.register(7);
-        assert!(seen.has_changed().unwrap());
-        seen.mark_unchanged();
+        assert!(registered.has_changed().unwrap());
+        assert!(woken.has_changed().unwrap());
+        registered.mark_unchanged();
+        woken.mark_unchanged();
         clones.revoke(7);
-        assert!(!seen.has_changed().unwrap());
+        assert!(!registered.has_changed().unwrap());
+        assert!(!woken.has_changed().unwrap());
+    }
+
+    /// An idle node follows no guards; the first clone starts the follower and the last one leaving idles it again.
+    #[test]
+    fn guards_are_followed_only_while_a_clone_exists() {
+        let clones = Clones::new();
+        assert!(!clones.follows_guards());
+        clones.wake();
+        assert!(!clones.follows_guards());
+        clones.register(7);
+        assert!(clones.follows_guards());
+        clones.revoke(7);
+        assert!(!clones.follows_guards());
+    }
+
+    #[test]
+    fn a_repeated_failure_warns_once_per_change() {
+        let mut warned = WarnOnce::default();
+        assert!(warned.first("request timed out"));
+        assert!(!warned.first("request timed out"));
+        assert!(!warned.first("request timed out"));
+        assert!(warned.first("no responders"));
+        assert!(warned.first("request timed out"));
+        warned.clear();
+        assert!(warned.first("request timed out"));
     }
 }

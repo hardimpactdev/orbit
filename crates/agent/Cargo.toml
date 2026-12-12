@@ -63,6 +63,8 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # The in-process WireGuard data plane of the macOS agent: no wg-quick and no Homebrew.
 [target.'cfg(target_os = "macos")'.dependencies]
 boringtun = { version = "0.7.1", default-features = false }
+# The agent Tool's self-update: the same versioned layout and swap as Linux, under launchd.
+orbit-agent-tools = { path = "../agent-tools" }
 
 [dev-dependencies]
 axum.workspace = true
