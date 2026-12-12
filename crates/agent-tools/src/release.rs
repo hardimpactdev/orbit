@@ -27,8 +27,8 @@ use super::apt::{Apt, Kind, valid_package};
 use super::{ToolError, ToolInput, process_targets, verify_processes, write_file};
 use crate::agent_install::runtime::sha256_file;
 use crate::check::Revert;
-use crate::tarball::{Symlinks, executable, unpack};
 pub use crate::tarball::{ReleaseInput, download};
+use crate::tarball::{Symlinks, executable, unpack};
 
 fn valid_version(version: &str) -> bool {
     (1..=64).contains(&version.len())
