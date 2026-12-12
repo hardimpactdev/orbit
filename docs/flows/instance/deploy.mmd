@@ -72,6 +72,7 @@ sequenceDiagram
       G->>D: Save seed and apply Process plan<br/>seed_snapshot · seed_commit · finish Operation
       %%> Result:
       %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); marks `instance.deploy` `succeeded`
+      %%> - once the Operation's holds are released, tells each enabled extension the default's seed may be ready (the tasks extension resumes waiting task starts); a failed deploy tells nobody
     else deploy fails or times out
       G->>D: Mark Operation failed<br/>previous seed and records stay
       %%> Result:

@@ -5,29 +5,36 @@ use std::{sync::Arc, time::Duration};
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
 use orbit_extension::{
-    AgentHomeFile, Host, HostResult, OperationFacts, OperationStatus, Refusal, RestrictedClone,
+    AgentHomeFile, Host, HostResult, OperationFacts, OperationOutput, OperationStatus, Refusal,
+    RestrictedClone,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     SLUG, check,
-    model::TaskStatus,
+    model::{AttentionReason, TaskStatus},
     publish,
     store::{self, Row},
     tasks, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
+const PROVISION: &str = "tasks.provision";
+/// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
+const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
-#[derive(Debug, Default, Deserialize)]
+/// A requested start's optional task model policy, as its validated request body.
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
+    #[serde(skip_serializing_if = "Option::is_none")]
     allowed_models: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
 }
 
 impl Start {
-    pub(crate) fn parse(body: &[u8]) -> HostResult<Option<TaskPolicy>> {
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
         let start = if body.is_empty() {
             Self::default()
         } else {
@@ -35,10 +42,19 @@ impl Start {
                 crate::validation("Send an optional list of allowed_models and max_requests.")
             })?
         };
-        if start.allowed_models.is_none() && start.max_requests.is_none() {
+        start.policy()?;
+        Ok(start)
+    }
+
+    fn requested(&self) -> bool {
+        self.allowed_models.is_some() || self.max_requests.is_some()
+    }
+
+    fn policy(&self) -> HostResult<Option<TaskPolicy>> {
+        if !self.requested() {
             return Ok(None);
         }
-        let models = start.allowed_models.unwrap_or_else(default_models);
+        let models = self.allowed_models.clone().unwrap_or_else(default_models);
         for required in workflow::required_models() {
             if !models.iter().any(|model| model == required) {
                 return Err(crate::validation(format!(
@@ -46,7 +62,19 @@ impl Start {
                 )));
             }
         }
-        TaskPolicy::new(models, start.max_requests).map(Some)
+        TaskPolicy::new(models, self.max_requests).map(Some)
+    }
+
+    /// The policy a waiting start stored with its wait.
+    fn stored(text: &str) -> HostResult<Self> {
+        serde_json::from_str(text)
+            .map_err(|_| Refusal::new(500, "internal", "Could not read the waiting start policy."))
+    }
+
+    fn stored_text(&self) -> Option<String> {
+        self.requested()
+            .then(|| serde_json::to_string(self).ok())
+            .flatten()
     }
 }
 
@@ -81,10 +109,33 @@ fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     ))
 }
 
+/// Who asked for a provisioning attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// `task:start`.
+    Requested,
+    /// The Project's default finished refreshing, or the Gateway started, while the start waited.
+    Resumed,
+}
+
+/// What a provisioning attempt reached.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum Outcome {
+    Started { task_id: i64, instance_id: i64 },
+    Waiting { task_id: i64, waiting: WaitingView },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct WaitingView {
+    code: &'static str,
+    message: String,
+}
+
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
-    policy: Option<TaskPolicy>,
+    start: Start,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     check_start(
@@ -92,18 +143,135 @@ pub(crate) async fn start(
         store::task_instance(id).await?.and_then(|i| i.instance_id),
     )?;
     let worker = Arc::clone(&host);
-    host.start_operation(
-        "tasks.provision",
+    host.start_operation_with_output(
+        PROVISION,
         lock,
         Box::pin(async move {
-            provision(&*worker, id, policy).await?;
-            workflow::start(&worker, id).await
+            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested).await?)
         }),
     )
     .await
 }
 
-async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> HostResult<i64> {
+/// How a resume claims its task's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// Waits for a start, cancel or complete that holds the task, then reads the task again.
+    Wait,
+    /// Skips a task another caller holds: that caller settles it. For Gateway start and switch changes, which must
+    /// not wait on a task.
+    Try,
+}
+
+/// Resumes the waiting starts of one Project, or of every Project. Each resume starts a new `tasks.provision`
+/// Operation and returns without waiting for it.
+pub(crate) async fn resume_waiting(
+    host: &Arc<dyn Host>,
+    project: Option<i64>,
+    claim: Claim,
+) -> HostResult<()> {
+    let resumes = store::waiting_starts(project)
+        .await?
+        .into_iter()
+        .map(|id| async move {
+            if let Err(error) = resume(Arc::clone(host), id, claim).await {
+                tracing::warn!(
+                    task = id,
+                    code = error.code,
+                    "a waiting task start did not resume"
+                );
+            }
+        });
+    futures::future::join_all(resumes).await;
+    Ok(())
+}
+
+async fn resume(host: Arc<dyn Host>, id: i64, claim: Claim) -> HostResult<()> {
+    let lock = match claim {
+        Claim::Wait => host.lock(SLUG, &id.to_string()).await?,
+        Claim::Try => match host.try_lock(SLUG, &id.to_string()) {
+            Ok(lock) => lock,
+            Err(_) => return Ok(()),
+        },
+    };
+    // Read again under the lock: a cancel, or a start that went through meanwhile, ended the wait.
+    let Some(task) = store::get(id).await? else {
+        return Ok(());
+    };
+    let waiting = store::task_instance(id)
+        .await?
+        .is_some_and(|binding| binding.waiting.is_some());
+    if !waiting || tasks::status_of(&task)? != TaskStatus::Todo {
+        return Ok(());
+    }
+    let worker = Arc::clone(&host);
+    host.start_internal_operation(
+        PROVISION,
+        lock,
+        Box::pin(async move {
+            attempt(&worker, id, None, Trigger::Resumed)
+                .await
+                .map(|_| ())
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// One provisioning attempt. A refusal because the default is not ready records the wait; any other failure ends it
+/// and is not retried.
+async fn attempt(
+    host: &Arc<dyn Host>,
+    id: i64,
+    start: Option<Start>,
+    trigger: Trigger,
+) -> HostResult<Outcome> {
+    match provision(&**host, id, start).await {
+        Ok(Provisioned::Instance(instance)) => {
+            workflow::start(host, id).await?;
+            Ok(Outcome::Started {
+                task_id: id,
+                instance_id: instance,
+            })
+        }
+        Ok(Provisioned::Waiting(waiting)) => Ok(Outcome::Waiting {
+            task_id: id,
+            waiting,
+        }),
+        Err(error) => {
+            end_wait(id, trigger, &error).await?;
+            Err(error)
+        }
+    }
+}
+
+/// Ends a wait after a failure that waiting cannot fix. A resumed start has no caller, so the task needs attention.
+async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
+    tasks::transaction(async {
+        let mut changed = store::stop_waiting(id).await?;
+        if trigger == Trigger::Resumed {
+            changed |= store::flag(
+                id,
+                AttentionReason::StartFailed,
+                Some(&error.message),
+                Utc::now(),
+            )
+            .await?;
+        }
+        if changed {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+enum Provisioned {
+    Instance(i64),
+    Waiting(WaitingView),
+}
+
+async fn provision(host: &dyn Host, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
     let (project, binding) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
@@ -116,11 +284,20 @@ async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> Host
             store::TaskInstance {
                 name,
                 instance_id: None,
+                waiting: None,
+                start_policy: None,
             }
         };
         Ok((task.project_id, binding))
     })
     .await?;
+    // A start without a policy keeps the one its waiting start stored.
+    let start = match (start, binding.start_policy.as_deref()) {
+        (Some(start), _) if start.requested() => start,
+        (_, Some(stored)) => Start::stored(stored)?,
+        (start, None) => start.unwrap_or_default(),
+    };
+    let policy = start.policy()?;
     if let Some(instance) = binding.instance_id {
         if host
             .instance(instance)
@@ -130,20 +307,43 @@ async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> Host
             if let Some(policy) = policy {
                 policy.apply(host, instance).await?;
             }
-            return Ok(instance);
+            return Ok(Provisioned::Instance(instance));
         }
         return Err(Refusal::conflict(
             "tasks.instance_unavailable",
             "The provisioned task Instance is no longer active.",
         ));
     }
-    let (instance, operation) = host
+    let cloned = host
         .instance_clone(RestrictedClone {
             project,
             name: binding.name,
             files: receipt_files(),
         })
-        .await?;
+        .await;
+    let (instance, operation) = match cloned {
+        Ok(cloned) => cloned,
+        Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
+            let stored = start.stored_text();
+            tasks::transaction(async {
+                store::wait(
+                    id,
+                    SEED_IN_FLIGHT,
+                    &refusal.message,
+                    stored.as_deref(),
+                    Utc::now(),
+                )
+                .await?;
+                tasks::publish(tasks::UPDATED, id).await
+            })
+            .await?;
+            return Ok(Provisioned::Waiting(WaitingView {
+                code: SEED_IN_FLIGHT,
+                message: refusal.message,
+            }));
+        }
+        Err(refusal) => return Err(refusal),
+    };
     wait(host, operation).await?;
     let policy = match policy {
         Some(policy) => policy,
@@ -152,11 +352,24 @@ async fn provision(host: &dyn Host, id: i64, policy: Option<TaskPolicy>) -> Host
     policy.apply(host, instance).await?;
     tasks::transaction(async {
         store::provisioned(id, instance, Utc::now()).await?;
+        clear_start_failed(id).await?;
         workflow::changed(id).await
     })
     .await?;
     crate::relay::changed(host).await;
-    Ok(instance)
+    Ok(Provisioned::Instance(instance))
+}
+
+/// A start that went through clears an earlier resumed start's failure.
+async fn clear_start_failed(id: i64) -> HostResult<()> {
+    let failed = store::get(id)
+        .await?
+        .and_then(|task| task.attention)
+        .is_some_and(|attention| attention.reason == AttentionReason::StartFailed);
+    if failed {
+        store::clear(id, Utc::now()).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -295,4 +508,22 @@ fn receipt_files() -> Vec<AgentHomeFile> {
         executable,
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Start;
+
+    #[test]
+    fn a_waiting_start_keeps_only_a_requested_policy() {
+        assert_eq!(Start::parse(b"").unwrap().stored_text(), None);
+        let text = Start::parse(br#"{"max_requests": 7}"#)
+            .unwrap()
+            .stored_text()
+            .unwrap();
+        assert_eq!(text, r#"{"max_requests":7}"#);
+        let stored = Start::stored(&text).unwrap();
+        assert!(stored.requested());
+        assert_eq!(stored.max_requests, Some(7));
+    }
 }

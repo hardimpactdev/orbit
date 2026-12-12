@@ -229,6 +229,13 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Notifies an enabled extension after a Project's default Instance finished a create or deploy successfully
+    /// and released its holds. Treat it as an invalidation: core clone admission still decides whether a copy can
+    /// start, and refuses `instance.default_seed_in_flight` while the default is not ready.
+    fn default_seed_ready(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Instance IDs for which this enabled extension needs Conn observations.
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
         Box::pin(async { Ok(Vec::new()) })

@@ -72,6 +72,31 @@ pub async fn node_converged(node: &str) {
     }
 }
 
+/// Tells enabled extensions that a Project's default finished a create or deploy successfully. A hook failure is
+/// logged and never changes the default's Operation.
+pub async fn default_seed_ready(project: i64) {
+    let enabled = match crate::db::extensions::enabled().await {
+        Ok(enabled) => enabled,
+        Err(_) => {
+            tracing::warn!(
+                project,
+                "could not read enabled extensions after a default seed refresh"
+            );
+            return;
+        }
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.default_seed_ready(project).await {
+            tracing::warn!(
+                project,
+                extension = extension.slug(),
+                code = error.code,
+                "default seed hook failed"
+            );
+        }
+    }
+}
+
 /// Reconciles runtime state of enabled extensions after node roles change.
 pub async fn reconcile_enabled_runtimes() {
     let enabled = match crate::db::extensions::enabled().await {

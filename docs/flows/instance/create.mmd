@@ -88,6 +88,7 @@ sequenceDiagram
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded
       %%> Result:
       %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)
+      %%> - for a Project's `default`, once the Operation's holds are released, tells each enabled extension the default's seed may be ready (the tasks extension resumes waiting task starts)
     else order, schedule, or Route fails
       G->>D: Mark Instance failed<br/>status: failed
       opt Instance has a reserved Route

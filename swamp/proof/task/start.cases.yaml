@@ -1,0 +1,145 @@
+# Tasks extension `task:start` (`tasks.provision`): a start requested while the Project's default refreshes its seed
+# waits on the task record without holding a lock, and resumes with the same reserved copy once the deploy succeeds.
+command: task:start
+chart: task/start
+target: gateway
+sources: [gateway, app-dev]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: start-waits-for-default-refresh-and-resumes
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1200
+    covers:
+      - "POST /tasks/{task}/start while the default deploys succeeds tasks.provision with result.waiting instance.default_seed_in_flight"
+      - "task:show shows start_waiting and keeps the task todo with no Instance; task:update refuses 409 tasks.provisioning"
+      - "a repeated start is admitted (no lock held) and keeps waiting"
+      - "an untouched todo task is never started"
+      - "after the default's deploy succeeds, a new tasks.provision clones the reserved name and the wait ends"
+    summary: >-
+      Hold the default's deploy by pausing the app-dev agent, start a todo task and see it wait, release the agent,
+      and see the start resume on its own after the deploy succeeds.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${proj.id}"
+            title: Proof waiting start
+            status: todo
+            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
+            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
+          save: {data.id: task_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${proj.id}"
+            title: Proof untouched todo
+            status: todo
+            brief: "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes."
+            deliverables: [{id: tests, type: command, description: Tests pass., command: "true"}]
+          save: {data.id: untouched_id}
+          expect: {status: 201, request: none}
+    stages:
+      - act:
+          # The paused agent keeps the default's deploy running, so clone admission refuses the copy.
+          - node_sh: {on: app-dev, cmd: "systemctl kill --kill-whom=main --signal=STOP orbit-agent.service"}
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              save: {data.id: deploy_op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: instance.deploy}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/start"
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {status: backlog}
+              expect: {status: 409, code: tasks.provisioning, request: none}
+      - act:
+          - node_sh: {on: app-dev, cmd: "systemctl kill --kill-whom=main --signal=CONT orbit-agent.service"}
+          - api:
+              method: GET
+              path: "operations/${deploy_op}"
+              operation_seconds: 600
+              expect:
+                status: 200
+                operation:
+                  - {path: status, equals: succeeded}
+          # Core told the tasks extension; the newest tasks.provision is the resumed start.
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.provision, limit: 1}
+              follow_path: data.0.id
+              operation_seconds: 900
+              expect:
+                status: 200
+                operation:
+                  - {path: kind, equals: tasks.provision}
+                  - {path: status, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.start_waiting, is_null: true}
+          - api:
+              method: GET
+              path: "tasks/${untouched_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}

@@ -874,6 +874,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         crate::state::AutoDeployWakeReason::OperationFinished
     };
+    let seeded = seeded_instance(op);
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -884,6 +885,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
                 }
             }
         }
+        if let Some(instance) = seeded {
+            laravel::task::spawn(default_seed_ready(instance));
+        }
         Ok(())
     })
     .await?;
@@ -893,6 +897,25 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .delete()
         .await?;
     Ok(())
+}
+
+/// The Instance whose successful create or deploy may have given its Project's default a new seed.
+fn seeded_instance(op: &Operation) -> Option<i64> {
+    use crate::operations::kinds::instances::{CREATE, DEPLOY};
+    (op.status == Status::Succeeded && matches!(op.kind.as_str(), CREATE | DEPLOY))
+        .then(|| op.input["instance_id"].as_i64())
+        .flatten()
+}
+
+/// Tells enabled extensions when the finished Operation's Instance is a Project's default.
+async fn default_seed_ready(instance: i64) {
+    match instances::get(instance).await {
+        Ok(Some(i)) if i.is_default() => {
+            crate::extensions::default_seed_ready(i.project_id).await;
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(%err, instance, "read the Instance after its seed refresh"),
+    }
 }
 
 /// One step a running Operation finished: its result and when it was done.
@@ -1093,6 +1116,31 @@ pub async fn latest_instance_operation(instance_id: i64, kind: &str) -> Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_successful_create_or_deploy_may_refresh_a_seed() {
+        use crate::operations::kinds::instances::{CREATE, DEPLOY};
+        let op = |kind: &str, status| Operation {
+            id: Uuid::nil(),
+            node: "dev".into(),
+            kind: kind.into(),
+            input: serde_json::json!({"instance_id": 4}),
+            status,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        };
+        assert_eq!(seeded_instance(&op(DEPLOY, Status::Succeeded)), Some(4));
+        assert_eq!(seeded_instance(&op(CREATE, Status::Succeeded)), Some(4));
+        assert_eq!(seeded_instance(&op(DEPLOY, Status::Failed)), None);
+        assert_eq!(seeded_instance(&op(DEPLOY, Status::Cancelled)), None);
+        assert_eq!(
+            seeded_instance(&op("instance.destroy", Status::Succeeded)),
+            None
+        );
+    }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn only_a_keyed_node_is_admitted_and_its_seal_key_is_recorded_once() {
