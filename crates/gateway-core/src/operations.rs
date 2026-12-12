@@ -394,6 +394,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     use crate::locks::{Key, ResourceKind};
 
     let mut keys = kinds::instances::held_instances(kind, input);
+    keys.extend(kinds::instances::seed_instance(kind, input).map(kinds::instances::seed_key));
     keys.extend(kinds::routes::held_route(kind, input));
     if kind::PROCESS.contains(&kind) || kind == kinds::NODE_SERVICE_ATTACH {
         keys.extend(input["process"].as_i64().map(kinds::process_key));
@@ -930,6 +931,32 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    /// A copy's `instance.create` holds its own Instance and its default's seed, also when it resumes from its input;
+    /// the default itself stays free, and a default's own create holds no seed.
+    #[test]
+    fn a_copy_create_holds_its_defaults_seed_but_not_the_default() {
+        let create = kinds::instances::CREATE;
+        assert_eq!(
+            held_keys(create, &json!({"instance_id": 9, "seed_instance_id": 4})),
+            [
+                kinds::instances::instance_key(9),
+                kinds::instances::seed_key(4)
+            ]
+        );
+        assert_eq!(
+            held_keys(create, &json!({"instance_id": 4})),
+            [kinds::instances::instance_key(4)]
+        );
+        assert!(
+            held_keys(
+                kinds::instances::DEPLOY,
+                &json!({"instance_id": 4, "seed_instance_id": 4})
+            )
+            .iter()
+            .all(|k| k.0 != crate::locks::ResourceKind::Seed)
+        );
     }
 
     /// The agent's worst case for a database action touching `names` databases and logins: the sum

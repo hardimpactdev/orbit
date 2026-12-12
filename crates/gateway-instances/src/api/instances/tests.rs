@@ -2082,3 +2082,199 @@ async fn a_create_retry_reads_the_default_s_desired_state_again(app: Application
         ]
     );
 }
+
+// ---- the default's seed and its copies ----
+
+const SEED_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SEED_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A running copy create of default `id`, as the copy's admission records it.
+async fn running_copy(id: i64, copy: i64) -> db::Operation {
+    crate::operations::record(
+        "dev",
+        crate::operations::instances::CREATE,
+        json!({"instance_id": copy, "seed_instance_id": id}),
+    )
+    .await
+    .unwrap()
+}
+
+async fn finish(op: &db::Operation) {
+    let mut done = op.clone();
+    done.status = db::Status::Failed;
+    db::finish_operation(&done).await.unwrap();
+}
+
+/// A finished deploy row of the default, as `instance.deploy` records it.
+async fn deployed(id: i64, commit: &str, succeeded: bool) -> i64 {
+    use crate::db::deployments as ddb;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let row = ddb::open(
+        &ddb::Start {
+            instance_id: id,
+            operation: &operation,
+            kind: ddb::kind::DEPLOY,
+            origin: ddb::origin::AUTOMATIC,
+            branch: Some("main"),
+            commit: Some(commit),
+            from_commit: Some(SEED_A),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let finish = ddb::Finish {
+        succeeded,
+        failed_step: (!succeeded).then(|| "steps".into()),
+        error_code: (!succeeded).then(|| "deployment.step_failed".into()),
+        ..ddb::Finish::default()
+    };
+    ddb::finish(&operation, &finish, Utc::now()).await.unwrap();
+    row
+}
+
+/// Copies share the default's seed: each running copy create holds it, any number at once, and neither a manual nor an
+/// automatic deploy swaps it until the last copy ends. In the other direction a running deploy refuses copies.
+#[laravel::test(app = crate::app::testing)]
+async fn copies_hold_the_seed_in_parallel_and_deploys_wait_for_the_last(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(id, &format!("seed-{SEED_A}"), SEED_A, Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+
+    // A copy's admission names the seed it holds.
+    let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": "one"})).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["input"]["seed_instance_id"], id);
+    settle(&s, &body["data"]).await;
+
+    let first = running_copy(id, 901).await;
+    let second = running_copy(id, 902).await;
+    // A further copy is admitted beside them.
+    let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": "two"})).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+
+    let url = format!("{I}/{id}/deploy");
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    let auto = crate::operations::auto_deploy::admit(&s, id, SEED_B).await;
+    assert_eq!(auto.unwrap_err().0, "operation.target_busy");
+
+    finish(&first).await;
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "one copy still holds the seed: {body}"
+    );
+
+    finish(&second).await;
+    let op = crate::operations::auto_deploy::admit(&s, id, SEED_B)
+        .await
+        .expect("the last copy freed the seed");
+    // The deploy now holds the default: a copy waits for it, and its hold is the deploy's alone.
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "three"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_seed_in_flight");
+    assert_eq!(body["error"]["details"]["reason"], "refreshing");
+    settle(&s, &serde_json::to_value(&op).unwrap()).await;
+}
+
+/// While the default deploys automatically, copies wait with a reason: after a failed refresh until a deploy succeeds,
+/// and while the policy is still bringing the seed up to the branch. A default without automatic deployment keeps
+/// admitting copies from its last seed.
+#[laravel::test(app = crate::app::testing)]
+async fn copies_wait_after_a_failed_refresh_and_while_catching_up(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(id, &format!("seed-{SEED_A}"), SEED_A, Utc::now())
+        .await
+        .unwrap();
+    let failed = deployed(id, SEED_B, false).await;
+    let copy = |name: &'static str| {
+        let s = &s;
+        async move { create(s, json!({"project": "shop", "node": "dev", "name": name})).await }
+    };
+    let (st, body) = copy("manual").await;
+    assert_eq!(
+        st,
+        StatusCode::ACCEPTED,
+        "automatic deployment is off: {body}"
+    );
+    settle(&s, &body["data"]).await;
+
+    idb::set_auto_deploy(id, true, 0, Utc::now()).await.unwrap();
+    let (st, body) = copy("after-failure").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_seed_in_flight");
+    let details = &body["error"]["details"];
+    assert_eq!(details["reason"], "refresh_failed");
+    assert_eq!(details["deployment_id"], failed);
+    assert_eq!(details["commit"], SEED_B);
+    assert_eq!(details["error_code"], "deployment.step_failed");
+    assert_eq!(details["seed_commit"], SEED_A);
+
+    // A succeeded deploy clears the failure; the tick's state decides whether the seed is still behind.
+    deployed(id, SEED_B, true).await;
+    idb::set_seed(id, &format!("seed-{SEED_B}"), SEED_B, Utc::now())
+        .await
+        .unwrap();
+    for (last, waits) in [
+        (json!({"result": "deploying", "commit": SEED_B}), true),
+        (json!({"result": "started", "commit": SEED_A}), true),
+        (json!({"result": "busy", "commit": SEED_A}), true),
+        (json!({"result": "busy", "commit": SEED_B}), false),
+        (json!({"result": "busy", "commit": null}), false),
+        (json!({"result": "gate_pending", "commit": SEED_A}), false),
+        (json!({"result": "up_to_date", "commit": SEED_B}), false),
+        (json!({"result": "failed", "commit": null}), false),
+    ] {
+        idb::set_auto_deploy_state(id, &last, false).await.unwrap();
+        let (st, body) = copy("catch-up").await;
+        if waits {
+            assert_eq!(st, StatusCode::CONFLICT, "{last}: {body}");
+            assert_eq!(body["error"]["details"]["reason"], "catching_up", "{last}");
+        } else {
+            assert_eq!(st, StatusCode::ACCEPTED, "{last}: {body}");
+            settle(&s, &body["data"]).await;
+            // The failed create leaves the copy to retry under the next state.
+            let project = crate::db::projects::get_project("shop")
+                .await
+                .unwrap()
+                .unwrap();
+            let failed = idb::by_name(project.id, "catch-up").await.unwrap().unwrap();
+            assert_eq!(failed.status, status::FAILED);
+        }
+    }
+}
+
+static WOKEN: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+fn wake_recording_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.hooks.wake_auto_deploy = Some(|id, _| {
+            WOKEN.lock().unwrap().push(id);
+            Box::pin(async {})
+        });
+    })
+}
+
+/// A copy's end wakes its default's automatic deployment, so a deploy refused as busy starts without waiting for a
+/// timer.
+#[laravel::test(app = wake_recording_app)]
+async fn a_finished_copy_wakes_its_defaults_automatic_deployment(_app: Application) {
+    let op = running_copy(41, 902).await;
+    finish(&op).await;
+    let woken = WOKEN.lock().unwrap().clone();
+    assert!(woken.contains(&41) && woken.contains(&902), "{woken:?}");
+}
