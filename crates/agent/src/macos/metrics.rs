@@ -554,6 +554,7 @@ mod tests {
             primary_user: None,
             started_at: chrono::Utc::now(),
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),
+            runtime_version: None,
         };
         for (kind, params) in [
             (action::METRICS_EXPORTER_CONVERGE, json!({})),

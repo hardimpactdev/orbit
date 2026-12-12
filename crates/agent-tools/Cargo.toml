@@ -4,19 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-command = { path = "../command" }
 chrono.workspace = true
 libc.workspace = true
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }
-orbit-redact = { path = "../redact" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+orbit-redact = { path = "../redact" }
 
 # Safety lints are scoped to production code in the crate root.
 [lints]

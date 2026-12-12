@@ -1,6 +1,6 @@
-//! The swap of the agent Tool's install or update. It runs outside the agent, in the transient unit
-//! `<prefix>-agent-install.service`, from the previous version's binary, so restarting the agent
-//! does not stop it and a new version that fails cannot stop the way back.
+//! The swap of the agent Tool's install or update. It runs outside the agent, in its own job (the transient unit
+//! `<prefix>-agent-install.service` on Linux, the one-shot LaunchDaemon `<unit>-install` on macOS), from the previous
+//! version's binary, so restarting the agent does not stop it and a new version that fails cannot stop the way back.
 //!
 //! Ported from the old agent's `commands/agent.rs` (`replace`, `Observer::restart_and_check`):
 //! replace, restart the agent, require it to come up and stay active for the health window, and on
@@ -25,7 +25,7 @@ pub const HEALTH_WAIT: Duration = Duration::from_secs(30);
 /// The agent must stay active this long after its first heartbeat (Orbit's `HEALTH_WINDOW`).
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(500);
-/// How long one `systemctl` command may take.
+/// How long one `systemctl` or `launchctl` command may take.
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(90);
 
 /// What the swap needs; the agent Tool's write leaves it next to the agent's state.
@@ -46,7 +46,7 @@ pub struct Plan {
 
 /// The node, as the swap sees it. Tests use a fake.
 pub trait Host {
-    /// Clears a start limit, then restarts the unit. Whether `systemctl restart` succeeded.
+    /// Restarts the agent's service (clearing a systemd start limit first). Whether the restart succeeded.
     fn restart(&mut self, unit: &str) -> bool;
     fn main_pid(&mut self, unit: &str) -> Option<u32>;
     fn active(&mut self, unit: &str) -> bool;
@@ -55,7 +55,7 @@ pub trait Host {
     /// The agent's last heartbeat health file.
     fn health(&mut self) -> Option<Health>;
     /// Executable paths of running processes on the host, used to keep versions still referenced
-    /// by live sibling units (such as `<prefix>-proxy.service`). Returns `Err` when `/proc` cannot
+    /// by live sibling units (such as `<prefix>-proxy.service`). Returns `Err` when the process table cannot
     /// be read so callers fail closed instead of pruning blindly.
     fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
         Ok(Vec::new())
@@ -132,29 +132,6 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
     }
 }
 
-/// Sibling egress proxy unit for `<prefix>-agent.service` (`<prefix>-proxy.service`).
-fn proxy_unit_for(agent_unit: &str) -> Option<String> {
-    agent_unit
-        .strip_suffix("-agent.service")
-        .map(|prefix| format!("{prefix}-proxy.service"))
-}
-
-/// Reads `/proc/<pid>/exe` links under `proc_root`, skipping vanished/inaccessible entries.
-/// Returns `Err` if `proc_root` itself cannot be read so callers fail closed.
-fn proc_exes(proc_root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let entries = std::fs::read_dir(proc_root)?;
-    Ok(entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
-        .collect())
-}
-
 pub(super) fn store(plan: &Plan, record: &InstallRecord) {
     if let Err(err) = write_json(&record_path(&plan.state), record) {
         tracing::error!(%err, "could not write the install record");
@@ -213,14 +190,20 @@ fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
     if !host.restart(&plan.unit) {
         return false;
     }
-    let binary = runtime::agent(&plan.root, version);
     let deadline = host.now() + HEALTH_WAIT;
     let pid = loop {
         if let Some(pid) = host.main_pid(&plan.unit) {
             let beat = host
                 .health()
                 .is_some_and(|h| h.pid == pid && h.runtime_version.as_deref() == Some(version));
-            if beat && host.exe(pid).as_deref() == Some(binary.as_path()) {
+            // The binary may be reported through `current` or an aliased root; it must resolve to `version`'s.
+            if beat
+                && host
+                    .exe(pid)
+                    .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
+                    .as_deref()
+                    == Some(version)
+            {
                 break pid;
             }
         }
@@ -239,8 +222,8 @@ fn healthy(plan: &Plan, host: &mut impl Host, version: &str) -> bool {
     true
 }
 
-/// The swap's process: reads the plan, runs the swap on this node and exits 0 when the new version
-/// runs, 2 when the previous version runs again, 3 when neither came up.
+/// The swap's process: reads the plan, runs the swap on this node with the platform's [`Host`] and exits 0 when the
+/// new version runs, 2 when the previous version runs again, 3 when neither came up.
 pub fn main(plan_file: &Path) -> ExitCode {
     let plan: Plan = match std::fs::read(plan_file)
         .map_err(|e| e.to_string())
@@ -252,13 +235,11 @@ pub fn main(plan_file: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mut host = System {
-        state: plan.state.clone(),
-        proxy_unit: proxy_unit_for(&plan.unit),
-    };
+    let mut host = super::platform::swap_host(&plan);
     let record = run(&plan, &mut host);
     // The plan is spent: the record holds the outcome.
     super::remove_plan(plan_file);
+    super::platform::swap_ended(&plan);
     tracing::info!(outcome = ?record.outcome, error = ?record.error, "agent install ended");
     ExitCode::from(match record.outcome {
         InstallOutcome::Installed => 0,
@@ -267,19 +248,15 @@ pub fn main(plan_file: &Path) -> ExitCode {
     })
 }
 
-/// The real node: systemd and `/proc`.
-struct System {
-    state: PathBuf,
-    proxy_unit: Option<String>,
-}
-
-fn quiet(program: &str, args: &[&str]) -> bool {
+/// Runs a service manager command within [`COMMAND_LIMIT`]; whether it succeeded.
+pub(super) fn quiet(program: &str, args: &[&str]) -> bool {
     let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
     command.args(args).discard_stdout().discard_stderr();
     command.run().is_ok_and(|out| out.success())
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
+/// Runs a service manager command within [`COMMAND_LIMIT`]; its standard output when it succeeded.
+pub(super) fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
     command
         .args(args)
@@ -290,54 +267,9 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
     out.success().then(|| out.stdout_lossy())
 }
 
-impl Host for System {
-    fn restart(&mut self, unit: &str) -> bool {
-        // A start limit hit by earlier restarts must not fail a valid binary.
-        quiet("systemctl", &["reset-failed", unit]);
-        quiet("systemctl", &["restart", unit])
-    }
-
-    fn main_pid(&mut self, unit: &str) -> Option<u32> {
-        output(
-            "systemctl",
-            &["show", "--property=MainPID", "--value", unit],
-        )?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|pid| *pid > 0)
-    }
-
-    fn active(&mut self, unit: &str) -> bool {
-        quiet("systemctl", &["is-active", "--quiet", unit])
-    }
-
-    fn exe(&mut self, pid: u32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
-    }
-
-    fn health(&mut self) -> Option<Health> {
-        serde_json::from_slice(&std::fs::read(super::health_path(&self.state)).ok()?).ok()
-    }
-
-    fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
-        let mut exes = proc_exes(Path::new("/proc"))?;
-        if let Some(proxy_unit) = self.proxy_unit.clone()
-            && let Some(pid) = self.main_pid(&proxy_unit)
-            && let Some(exe) = self.exe(pid)
-        {
-            exes.push(exe);
-        }
-        Ok(exes)
-    }
-
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
+/// The agent's last heartbeat health file in `state`.
+pub(super) fn read_health(state: &Path) -> Option<Health> {
+    serde_json::from_slice(&std::fs::read(super::health_path(state)).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -612,33 +544,9 @@ mod tests {
         }
     }
 
+    /// Fail closed: an unreadable process table skips pruning old agent versions.
     #[test]
-    fn proxy_unit_and_proc_exes_helpers() {
-        assert_eq!(
-            proxy_unit_for("orbit-agent.service").as_deref(),
-            Some("orbit-proxy.service")
-        );
-        assert_eq!(
-            proxy_unit_for("orbit-alt-agent.service").as_deref(),
-            Some("orbit-alt-proxy.service")
-        );
-        assert_eq!(proxy_unit_for("custom.service"), None);
-
-        let dir = std::env::temp_dir().join(format!("orbit-proc-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("1234")).unwrap();
-        std::fs::create_dir_all(dir.join("self")).unwrap();
-        std::os::unix::fs::symlink("/opt/orbit-agent/v0/bin/orbit-agent", dir.join("1234/exe"))
-            .unwrap();
-        std::os::unix::fs::symlink("/opt/orbit-agent/v9/bin/orbit-agent", dir.join("self/exe"))
-            .unwrap();
-        assert_eq!(
-            proc_exes(&dir).unwrap(),
-            vec![PathBuf::from("/opt/orbit-agent/v0/bin/orbit-agent")]
-        );
-        assert!(proc_exes(&dir.join("missing")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // Fail closed: unreadable /proc skips pruning old agent versions.
+    fn an_unreadable_process_table_skips_pruning() {
         let plan = plan();
         seed_version(&plan.root, "v0-old");
         let mut host = Fake::new(&plan, &["v2"]);
@@ -646,6 +554,39 @@ mod tests {
         let record = run(&plan, &mut host);
         assert_eq!(record.outcome, InstallOutcome::Installed);
         assert!(plan.root.join("v0-old").is_dir());
+        clean(&plan);
+    }
+
+    /// The new agent may be reported through `current`: it still counts as the new version.
+    #[test]
+    fn an_agent_reported_through_current_counts_as_its_version() {
+        let plan = plan();
+        struct ViaCurrent(Fake);
+        impl Host for ViaCurrent {
+            fn restart(&mut self, unit: &str) -> bool {
+                self.0.restart(unit)
+            }
+            fn main_pid(&mut self, unit: &str) -> Option<u32> {
+                self.0.main_pid(unit)
+            }
+            fn active(&mut self, unit: &str) -> bool {
+                self.0.active(unit)
+            }
+            fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
+                Some(self.0.plan.root.join("current").join(runtime::AGENT))
+            }
+            fn health(&mut self) -> Option<Health> {
+                self.0.health()
+            }
+            fn now(&self) -> Instant {
+                self.0.now()
+            }
+            fn sleep(&mut self, d: Duration) {
+                self.0.sleep(d)
+            }
+        }
+        let mut host = ViaCurrent(Fake::new(&plan, &["v1", "v2"]));
+        assert_eq!(run(&plan, &mut host).outcome, InstallOutcome::Installed);
         clean(&plan);
     }
 }

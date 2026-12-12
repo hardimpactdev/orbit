@@ -5,9 +5,14 @@
 //! 1. [`write`] downloads the pinned tarball, checks its SHA-256 before unpacking it, and builds
 //!    the next version `/opt/<prefix>-agent/<version>` next to the running version
 //!    ([`runtime::build`]).
-//! 2. Once the action's result is journaled and its receipt sent, the executor bus starts the swap ([`start`]) in the transient
-//!    unit `<prefix>-agent-install.service`, from the running version's binary. The swap ([`swap`])
-//!    flips `current`, restarts the agent, and flips back when the new agent does not come up.
+//! 2. Once the action's result is journaled and its receipt sent, the order consumer starts the swap ([`start`]) in its
+//!    own job, from the running version's binary: the transient unit `<prefix>-agent-install.service` on Linux
+//!    ([`systemd`]), the one-shot LaunchDaemon `<unit>-install` on macOS ([`launchd`]). The swap ([`swap`]) flips
+//!    `current`, restarts the agent, and flips back when the new agent does not come up.
+//!
+//! Both platforms share the layout (`<root>/<version>/bin/orbit-agent`, `current -> <version>`, the markers), the pin
+//! check, the download and unpack ([`crate::tarball`]), the plan and record files and the swap's state machine. Only how
+//! the agent's service manager is asked to start, restart and report the agent differs.
 //!
 //! The heartbeat reports the outcome: `runtime_version` names the version that runs, `sha256` its
 //! binary, and `install` the swap's record ([`record_path`]).
@@ -18,8 +23,22 @@
 //! `observer_fetch`); here the agent fetches it itself, as the release Tools do
 //! ([`crate::release`]).
 
+#[cfg(target_os = "macos")]
+pub mod launchd;
 pub mod runtime;
 pub mod swap;
+#[cfg(target_os = "linux")]
+mod systemd;
+
+#[cfg(target_os = "macos")]
+use launchd as platform;
+#[cfg(target_os = "linux")]
+use systemd as platform;
+
+#[cfg(target_os = "macos")]
+pub use launchd::start;
+#[cfg(target_os = "linux")]
+pub use systemd::{start, under_systemd};
 
 use std::cell::RefCell;
 use std::fs;
@@ -36,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{ToolError, ToolInput, release, write_file};
+use crate::{ToolError, ToolInput, tarball, write_file};
 
 /// The agent Tool's manager.
 pub const MANAGER: &str = "agent";
@@ -168,23 +187,20 @@ pub fn take_pending() -> Option<swap::Plan> {
 /// Where the agent Tool lives on this node.
 #[derive(Debug, Clone)]
 pub struct Node {
-    /// `/opt/<prefix>-agent`, the agent's own folder
+    /// The agent's own folder: `/opt/<prefix>-agent` on Linux, `/opt/orbit-agent` on macOS.
     pub runtime: PathBuf,
+    /// The agent's service: its systemd unit, or its LaunchDaemon label.
     pub unit: String,
     pub state: PathBuf,
-    /// `<prefix>-agent-install`: the swap's transient unit.
+    /// The swap's own job: the transient unit `<prefix>-agent-install` on Linux, the one-shot LaunchDaemon
+    /// `<unit>-install` on macOS.
     pub swap_unit: String,
-}
-
-/// Whether systemd started this process, as indicated by its per-unit invocation ID.
-pub fn under_systemd() -> bool {
-    std::env::var_os("INVOCATION_ID").is_some()
 }
 
 /// The checked parts of an agent Tool.
 struct Pin<'a> {
     version: &'a str,
-    release: &'a release::ReleaseInput,
+    release: &'a tarball::ReleaseInput,
 }
 
 fn pin(input: &ToolInput) -> Result<Pin<'_>, ToolError> {
@@ -230,12 +246,14 @@ enum Staged {
 }
 
 /// Checks the running version, downloads and checks the pin, and builds its version folder. It
-/// changes nothing that runs: only the swap flips `current`.
+/// changes nothing that runs: only the swap flips `current`. `verify` checks the unpacked binary of a new version
+/// before it is built in (its code signature on macOS).
 fn prepare<S: System>(
     system: &S,
     node: &Node,
     exe: &Path,
     input: &ToolInput,
+    verify: impl Fn(&Path) -> Result<(), ToolError>,
 ) -> Result<Staged, ToolError> {
     let Pin { version, release } = pin(input)?;
     let root = &node.runtime;
@@ -294,6 +312,7 @@ fn prepare<S: System>(
     }
     let stage = Stage::new(root, version).map_err(|e| failed("stage", e))?;
     let binary = stage.fetch(system, release)?;
+    verify(&binary)?;
     runtime::build(
         root,
         version,
@@ -325,14 +344,14 @@ impl Stage {
     fn fetch<S: System>(
         &self,
         system: &S,
-        release: &release::ReleaseInput,
+        release: &tarball::ReleaseInput,
     ) -> Result<PathBuf, ToolError> {
-        let tarball = self.0.join("release.tar.gz");
-        release::download(system, release, &tarball)?;
+        let file = self.0.join("release.tar.gz");
+        tarball::download(system, release, &file)?;
         let unpacked = self.0.join("unpacked");
         fs::create_dir(&unpacked)
             .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("unpack: {e}")))?;
-        release::unpack(system, release, &tarball, &unpacked)
+        tarball::unpack(system, release, &file, &unpacked)
     }
 }
 
@@ -354,13 +373,22 @@ fn read_only(path: &Path) -> bool {
     }
 }
 
-/// One `systemctl` or `systemd-run` call's bound: each asks the manager one thing and returns.
+/// One service manager call's bound (`systemctl`, `systemd-run`, `launchctl`, `codesign`): each asks one thing and
+/// returns.
 const COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn quiet(program: &str, args: &[&str]) -> bool {
-    let mut command = orbit_command::BoundedCommand::new(program, COMMAND_LIMIT);
-    command.args(args).discard_stdout().discard_stderr();
-    command.run().is_ok_and(|out| out.success())
+/// Runs `command` within [`COMMAND_LIMIT`] with its output discarded, and returns how it exited.
+fn run_bounded(command: &mut Command) -> io::Result<std::process::ExitStatus> {
+    let mut bounded = orbit_command::BoundedCommand::new(command.get_program(), COMMAND_LIMIT);
+    bounded
+        .args(command.get_args())
+        .discard_stdout()
+        .discard_stderr();
+    match bounded.run() {
+        Ok(out) => Ok(out.status),
+        Err(orbit_command::Error::Spawn(err)) => Err(err),
+        Err(err) => Err(io::Error::other(err.to_string())),
+    }
 }
 
 fn busy() -> ToolError {
@@ -376,16 +404,11 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
     if active_swap().is_some() {
         return Err(busy());
     }
-    if !under_systemd() {
-        return Err(ToolError::new(
-            "tool.agent_not_under_systemd",
-            "the swap needs the agent's systemd unit",
-        ));
-    }
-    if quiet("systemctl", &["is-active", "--quiet", &node.swap_unit]) {
+    platform::ready(node)?;
+    if platform::swap_running(node) {
         return Err(busy());
     }
-    let exe = fs::read_link("/proc/self/exe")
+    let exe = platform::own_exe()
         .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("own binary: {e}")))?;
     let sha256 = input.release.as_ref().map(|r| r.sha256.clone());
     let answer = |status: &str, outcome: &str, installed: &str| {
@@ -395,7 +418,8 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
             "source_sha256": sha256, "unit": node.unit, "acquired": outcome == "applied",
         })
     };
-    match prepare(&orbit_host::NodeSystem::new(), node, &exe, input)? {
+    let system = orbit_host::NodeSystem::new();
+    match prepare(&system, node, &exe, input, platform::verify_binary)? {
         Staged::Unchanged { version } => {
             let mut out = answer("installed", "unchanged", &version);
             out["binary_sha256"] = json!(runtime::sha256_file(&exe).ok());
@@ -418,54 +442,25 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
             *active_swap() = Some(plan.id);
             let mut out = answer("swapping", "applied", &previous);
             out["install_id"] = json!(plan.id);
-            out["swap_unit"] = json!(format!("{}.service", node.swap_unit));
+            out["swap_unit"] = json!(platform::swap_job(node));
             PENDING.with(|p| *p.borrow_mut() = Some(plan));
             Ok(out)
         }
     }
 }
 
-/// Starts the swap in its transient unit, from the running version's binary. Runs after the
-/// action's answer is sent. A swap that cannot start leaves the running version, records why and
-/// removes its plan file. Returns whether the swap started.
-pub fn start(node: &Node, plan: &swap::Plan) -> bool {
-    start_with(node, plan, |command| {
-        // systemd starts the swap in its own unit, outside this process group: `systemd-run` returns once it has started.
-        let mut bounded = orbit_command::BoundedCommand::new(command.get_program(), COMMAND_LIMIT);
-        bounded
-            .args(command.get_args())
-            .discard_stdout()
-            .discard_stderr();
-        match bounded.run() {
-            Ok(out) => Ok(out.status),
-            Err(orbit_command::Error::Spawn(err)) => Err(err),
-            Err(err) => Err(io::Error::other(err.to_string())),
-        }
-    })
-}
-
-/// The `systemd-run` command that starts `plan`'s swap with its own plan file.
-fn swap_command(node: &Node, plan: &swap::Plan) -> Command {
-    let mut command = Command::new("systemd-run");
-    command
-        .arg(format!("--unit={}", node.swap_unit))
-        .args(["--collect", "--quiet", "--property=Type=exec"])
-        .arg(runtime::agent(&plan.root, &plan.previous))
-        .arg(SWAP_ARG)
-        .arg(plan_path(&node.state, plan.id));
-    command
-}
-
-/// [`start`] with `run` carrying out the `systemd-run` command.
+/// Runs the platform's swap start command for `plan` (`systemd-run`, or `launchctl bootstrap`). A swap that cannot start
+/// leaves the running version, records why and removes its plan file. Returns whether the swap started.
 fn start_with(
     node: &Node,
     plan: &swap::Plan,
+    mut command: Command,
     run: impl FnOnce(&mut Command) -> io::Result<std::process::ExitStatus>,
 ) -> bool {
-    let started = run(&mut swap_command(node, plan));
+    let started = run(&mut command);
     match started {
         Ok(status) if status.success() => {
-            tracing::info!(id = %plan.id, version = %plan.version, unit = %node.swap_unit, "agent swap started");
+            tracing::info!(id = %plan.id, version = %plan.version, job = %node.swap_unit, "agent swap started");
             true
         }
         other => {
@@ -474,7 +469,10 @@ fn start_with(
                 node,
                 plan,
                 "tool.agent_swap_start_failed",
-                &format!("systemd-run ended with {other:?}"),
+                &format!(
+                    "{} ended with {other:?}",
+                    command.get_program().to_string_lossy()
+                ),
             );
             false
         }

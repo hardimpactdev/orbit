@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::time::Duration;
 
 use orbit_host::Exit;
@@ -11,6 +12,7 @@ use orbit_host::download::{Download, Transport};
 use serde_json::json;
 
 use super::*;
+use crate::write_file;
 
 #[derive(Default)]
 struct Fake {

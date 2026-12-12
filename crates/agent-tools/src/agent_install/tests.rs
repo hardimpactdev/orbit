@@ -114,6 +114,11 @@ fn tool(version: &str, sha: &str) -> ToolInput {
     .unwrap()
 }
 
+/// The binary check of a platform that checks nothing beyond the digest.
+fn no_check(_: &Path) -> Result<(), ToolError> {
+    Ok(())
+}
+
 fn only_entries(root: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(root)
         .unwrap()
@@ -129,7 +134,7 @@ fn builds_the_pin_next_to_the_running_version_and_flips_nothing() {
     let fake = Fake::default();
     let (bytes, sha) = tarball("v2 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha));
+    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), no_check);
     assert_eq!(
         staged,
         Ok(Staged::Ready {
@@ -162,7 +167,13 @@ fn a_pin_that_already_runs_is_unchanged_and_downloads_nothing() {
         format!("{}\n", "a".repeat(64)),
     )
     .unwrap();
-    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v1", &"a".repeat(64)));
+    let staged = prepare(
+        &fake,
+        &b.node,
+        &b.exe(),
+        &tool("v1", &"a".repeat(64)),
+        no_check,
+    );
     assert_eq!(
         staged,
         Ok(Staged::Unchanged {
@@ -170,7 +181,14 @@ fn a_pin_that_already_runs_is_unchanged_and_downloads_nothing() {
         })
     );
     assert_eq!(*fake.downloads.borrow(), 0);
-    let err = prepare(&fake, &b.node, &b.exe(), &tool("v1", &"b".repeat(64))).unwrap_err();
+    let err = prepare(
+        &fake,
+        &b.node,
+        &b.exe(),
+        &tool("v1", &"b".repeat(64)),
+        no_check,
+    )
+    .unwrap_err();
     assert_eq!(err.code, "tool.agent_version_conflict");
 }
 
@@ -180,7 +198,7 @@ fn a_bootstrapped_version_is_recorded_when_its_binary_is_the_pin() {
     let fake = Fake::default();
     let (bytes, sha) = tarball("v1 binary");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v1", &sha));
+    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v1", &sha), no_check);
     assert_eq!(
         staged,
         Ok(Staged::Unchanged {
@@ -193,7 +211,14 @@ fn a_bootstrapped_version_is_recorded_when_its_binary_is_the_pin() {
     let other = Box_::new();
     let (bytes, sha) = tarball("another v1");
     *fake.tarball.borrow_mut() = Some(bytes);
-    let err = prepare(&fake, &other.node, &other.exe(), &tool("v1", &sha)).unwrap_err();
+    let err = prepare(
+        &fake,
+        &other.node,
+        &other.exe(),
+        &tool("v1", &sha),
+        no_check,
+    )
+    .unwrap_err();
     assert_eq!(err.code, "tool.agent_version_conflict");
     assert_eq!(runtime::marker(other.root(), "v1", ".orbit-sha256"), None);
 }
@@ -205,8 +230,29 @@ fn a_tarball_that_is_not_the_pin_is_refused_before_it_is_unpacked() {
     let (bytes, _) = tarball("tampered");
     *fake.tarball.borrow_mut() = Some(bytes);
     let (_, sha) = tarball("v2 binary");
-    let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha)).unwrap_err();
+    let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), no_check).unwrap_err();
     assert_eq!(err.code, "tool.release_checksum_mismatch");
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+}
+
+#[test]
+fn a_binary_the_platform_refuses_is_never_built_in() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let err = prepare(
+        &fake,
+        &b.node,
+        &b.exe(),
+        &tool("v2", &sha),
+        |binary: &Path| {
+            assert_eq!(fs::read_to_string(binary).unwrap(), "v2 binary");
+            Err(ToolError::new("tool.agent_signature_invalid", "unsigned"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "tool.agent_signature_invalid");
     assert_eq!(only_entries(b.root()), ["current", "v1"]);
 }
 
@@ -218,6 +264,7 @@ fn a_failed_download_changes_nothing() {
         &b.node,
         &b.exe(),
         &tool("v2", &"a".repeat(64)),
+        no_check,
     )
     .unwrap_err();
     assert_eq!(err.code, "tool.release_download_failed");
@@ -232,7 +279,7 @@ fn a_tarball_without_the_agent_is_refused() {
     *fake.tarball.borrow_mut() = Some(bytes);
     let mut input = tool("v2", &sha);
     input.release.as_mut().unwrap().source = "bin/orbit-agent".into();
-    let err = prepare(&fake, &b.node, &b.exe(), &input).unwrap_err();
+    let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
     assert_eq!(err.code, "tool.release_layout_mismatch");
     assert_eq!(only_entries(b.root()), ["current", "v1"]);
 }
@@ -246,6 +293,7 @@ fn refuses_an_agent_outside_the_runtime_folder_and_a_drifted_current() {
         &b.node,
         Path::new("/usr/local/bin/orbit-agent"),
         &tool("v2", &"a".repeat(64)),
+        no_check,
     )
     .unwrap_err();
     assert_eq!(err.code, "tool.agent_not_in_runtime");
@@ -253,7 +301,14 @@ fn refuses_an_agent_outside_the_runtime_folder_and_a_drifted_current() {
     fs::create_dir_all(b.root().join("v2/bin")).unwrap();
     fs::remove_file(b.root().join("current")).unwrap();
     std::os::unix::fs::symlink("v2", b.root().join("current")).unwrap();
-    let err = prepare(&fake, &b.node, &b.exe(), &tool("v2", &"a".repeat(64))).unwrap_err();
+    let err = prepare(
+        &fake,
+        &b.node,
+        &b.exe(),
+        &tool("v2", &"a".repeat(64)),
+        no_check,
+    )
+    .unwrap_err();
     assert_eq!(err.code, "tool.agent_runtime_drift");
     assert_eq!(*fake.downloads.borrow(), 0);
 }
@@ -271,7 +326,7 @@ fn checks_the_pin() {
         .unwrap();
         f(&mut value);
         let input: ToolInput = serde_json::from_value(value).unwrap();
-        prepare(&fake, &b.node, &b.exe(), &input).unwrap_err()
+        prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err()
     };
     assert_eq!(
         with(&|v| v["package"] = json!("conn-server")).code,
@@ -354,10 +409,13 @@ fn each_plan_has_its_own_file_and_the_swap_reads_that_file() {
     assert_eq!(read(&a), first);
     assert_eq!(read(&c), second);
 
-    let command = swap_command(&b.node, &first);
-    let args: Vec<_> = command.get_args().map(|a| a.to_owned()).collect();
-    assert_eq!(args.last().map(PathBuf::from), Some(a.clone()));
-    assert_eq!(args[args.len() - 2], SWAP_ARG);
+    #[cfg(target_os = "linux")]
+    {
+        let command = systemd::swap_command(&b.node, &first);
+        let args: Vec<_> = command.get_args().map(|a| a.to_owned()).collect();
+        assert_eq!(args.last().map(PathBuf::from), Some(a.clone()));
+        assert_eq!(args[args.len() - 2], SWAP_ARG);
+    }
 }
 
 /// A swap that cannot start records the failure under its install id and removes its plan file;
@@ -369,7 +427,7 @@ fn a_swap_that_cannot_start_records_why_and_removes_only_its_plan() {
     for plan in [&failed, &other] {
         write_json(&plan_path(&b.node.state, plan.id), plan).unwrap();
     }
-    let started = start_with(&b.node, &failed, |_| {
+    let started = start_with(&b.node, &failed, Command::new("swap-start"), |_| {
         Err(io::Error::new(io::ErrorKind::NotFound, "no systemd-run"))
     });
     assert!(!started);
@@ -385,7 +443,7 @@ fn a_swap_that_cannot_start_records_why_and_removes_only_its_plan() {
     );
 
     // A started swap keeps its plan file: the swap reads it and removes it when it ends.
-    let ok = start_with(&b.node, &other, |_| {
+    let ok = start_with(&b.node, &other, Command::new("swap-start"), |_| {
         use std::os::unix::process::ExitStatusExt as _;
         Ok(std::process::ExitStatus::from_raw(0))
     });
