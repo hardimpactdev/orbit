@@ -54,13 +54,15 @@ sequenceDiagram
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (90 min timeout)
-    %%> - sends teardown steps for a development Instance (with `nested: true` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed), or `flavor: "production"` for a production Instance
+    %%> - sends teardown steps for a development Instance (with `nested: true` and the Project's `fleet` for a nested Instance, whose container and inner volume are in the node's nested project, also after a create that failed; an asleep nested Instance is woken first, as one with teardown steps is), or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
     alt development Instance
       Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
       %%> What it does:
       %%> - runs Project teardown steps as `agent` in `/srv/workspace` when a workspace was checked out (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
-      %%> - with `nested`: detaches the `inner-pool` device first, so the container's delete is not refused for an attached volume
+      %%> - with `nested`, before the inner volume comes off, the container is brought to a confirmed stop, never detached while it runs: a running container's inner guests are stopped through the inner Incus (typed client, nodes before the Gateway), then the container itself (graceful, then forced only after its guests stopped), and its state is read back `Stopped`
+      %%> - with `nested`, fails closed (`instance.nested_detach_unsafe`) and detaches and deletes nothing when its state cannot be read, it is frozen or in another state, a guest or the container does not stop, or it is not `Stopped` afterwards; the destroy can be retried once that is fixed
+      %%> - with `nested`: then detaches the `inner-pool` device from the stopped container, so its delete is not refused for an attached volume; a container already gone, already stopped or already detached is a retry that goes on from where it stopped
       %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears its sleep state and wake socket swap
       %%> - with `nested`: then deletes the inner volume `inner-{id}` with its snapshots (a volume already gone counts as removed); an Instance's volume is in use by no copy, because an Instance with copies is refused above
     else production Instance

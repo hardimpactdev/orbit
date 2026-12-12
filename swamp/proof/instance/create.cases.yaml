@@ -421,7 +421,8 @@ cases:
           type: monorepo
           repository_url: "https://github.com/hardimpactdev/orbit.git"
           default_branch: main
-          root: "."
+          # A monorepo Project's root names a folder in it; "." is refused (422). Orbit's own Project uses docs.
+          root: docs
     act:
       - api:
           method: POST

@@ -454,8 +454,220 @@ impl Inner {
     }
 }
 
+/// What a cold detach of the inner volume needs from the Instance container.
+pub(super) trait Outer {
+    /// The container's status; none when it is gone.
+    fn status(&mut self) -> Result<Option<String>, String>;
+    /// Stops the inner guests of `fleet`, nodes before the Gateway.
+    fn stop_guests(&mut self, fleet: &NestedFleet) -> Result<(), ActionError>;
+    /// Stops the container (graceful, then forced) and waits for Incus's answer.
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+/// Brings the container to a confirmed stop before its inner volume comes off: a volume detached from a running
+/// container is unplugged under its mounted filesystem (on ZFS a block device), which Incus cannot finish and leaves the
+/// pool stuck. A running container's inner guests stop first (when the fleet is known), then the container, and its
+/// state is read back. Answers whether the container is there (stopped) for the detach; `false` when it is gone. Fails
+/// closed (`instance.nested_detach_unsafe`) when the state cannot be read, the container is in any other state, or a
+/// stop fails or does not hold: nothing is detached, and the destroy or create can be retried.
+pub(super) fn quiesce(
+    o: &mut impl Outer,
+    fleet: Option<&NestedFleet>,
+) -> Result<bool, ActionError> {
+    let refuse = |why: String| {
+        ActionError::coded(
+            "instance.nested_detach_unsafe",
+            format_args!("{why}; the inner volume stays attached and nothing is deleted"),
+        )
+    };
+    let status = o
+        .status()
+        .map_err(|e| refuse(format!("the container's state is unknown: {e}")))?;
+    match status.as_deref() {
+        None => return Ok(false),
+        Some("Stopped") => return Ok(true),
+        Some("Running") => {}
+        Some(other) => {
+            return Err(refuse(format!(
+                "the container is {other}; wake or stop it, then retry"
+            )));
+        }
+    }
+    if let Some(fleet) = fleet {
+        o.stop_guests(fleet)
+            .map_err(|e| refuse(format!("its inner guests did not stop: {e}")))?;
+    }
+    o.stop()
+        .map_err(|e| refuse(format!("the container did not stop: {e}")))?;
+    match o
+        .status()
+        .map_err(|e| {
+            refuse(format!(
+                "the container's state is unknown after its stop: {e}"
+            ))
+        })?
+        .as_deref()
+    {
+        Some("Stopped") => Ok(true),
+        Some(other) => Err(refuse(format!("the container is {other} after its stop"))),
+        None => Err(refuse("the container went away during its stop".into())),
+    }
+}
+
+/// The real container, through the typed Incus client.
+pub(super) struct Running<'a> {
+    pub project: &'a str,
+    pub name: &'a str,
+}
+
+impl Outer for Running<'_> {
+    fn status(&mut self) -> Result<Option<String>, String> {
+        Ok(super::incus::instance(self.project, self.name)?.map(|c| c.status))
+    }
+
+    fn stop_guests(&mut self, fleet: &NestedFleet) -> Result<(), ActionError> {
+        let mut inside = super::fleet::Container {
+            project: self.project,
+            name: self.name,
+        };
+        super::fleet::stop(&mut inside, fleet).map(drop)
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        let order = orbit_incus::InstanceRequest::new(
+            self.project,
+            self.name,
+            300,
+            orbit_incus::InstanceState::Stopped,
+        )
+        .map_err(incus_error)?;
+        orbit_incus::instance_ensure(&order)
+            .map(drop)
+            .map_err(incus_error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A container's states, read in turn, and what each stop does.
+    #[derive(Default)]
+    struct Box_ {
+        states: Vec<Option<&'static str>>,
+        unreadable: bool,
+        guests_fail: bool,
+        stop_fails: bool,
+        ran: Vec<&'static str>,
+    }
+
+    impl Outer for Box_ {
+        fn status(&mut self) -> Result<Option<String>, String> {
+            self.ran.push("status");
+            if self.unreadable {
+                return Err("incus did not answer".into());
+            }
+            let s = if self.states.len() > 1 {
+                self.states.remove(0)
+            } else {
+                self.states[0]
+            };
+            Ok(s.map(str::to_owned))
+        }
+        fn stop_guests(&mut self, _fleet: &NestedFleet) -> Result<(), ActionError> {
+            self.ran.push("guests");
+            if self.guests_fail {
+                return Err(ActionError::coded("x", "app-dev did not stop"));
+            }
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.ran.push("stop");
+            if self.stop_fails {
+                return Err("timed out".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn quiesce_fleet() -> NestedFleet {
+        serde_json::from_value(
+            serde_json::json!({"api": "http://10.232.2.11:8080", "nodes": ["app-dev"]}),
+        )
+        .unwrap()
+    }
+
+    /// A running container stops its guests, then itself, and is read back stopped before any detach.
+    #[test]
+    fn a_running_container_stops_guests_then_itself_before_the_detach() {
+        let mut o = Box_ {
+            states: vec![Some("Running"), Some("Stopped")],
+            ..Box_::default()
+        };
+        assert!(quiesce(&mut o, Some(&quiesce_fleet())).unwrap());
+        assert_eq!(o.ran, ["status", "guests", "stop", "status"]);
+    }
+
+    /// A stopped or missing container is a retry that goes on; nothing is stopped again.
+    #[test]
+    fn a_stopped_or_missing_container_goes_on_without_a_stop() {
+        let mut stopped = Box_ {
+            states: vec![Some("Stopped")],
+            ..Box_::default()
+        };
+        assert!(quiesce(&mut stopped, Some(&quiesce_fleet())).unwrap());
+        let mut gone = Box_ {
+            states: vec![None],
+            ..Box_::default()
+        };
+        assert!(!quiesce(&mut gone, None).unwrap());
+        assert_eq!(stopped.ran, ["status"]);
+        assert_eq!(gone.ran, ["status"]);
+    }
+
+    /// Every unsafe case fails closed before a detach: an unknown or frozen state, guests or the container that do not
+    /// stop, and a container still running after its stop.
+    #[test]
+    fn every_unsafe_case_fails_closed() {
+        let cases = [
+            Box_ {
+                states: vec![Some("Running")],
+                unreadable: true,
+                ..Box_::default()
+            },
+            Box_ {
+                states: vec![Some("Frozen")],
+                ..Box_::default()
+            },
+            Box_ {
+                states: vec![Some("Running")],
+                guests_fail: true,
+                ..Box_::default()
+            },
+            Box_ {
+                states: vec![Some("Running")],
+                stop_fails: true,
+                ..Box_::default()
+            },
+            Box_ {
+                states: vec![Some("Running"), Some("Running")],
+                ..Box_::default()
+            },
+        ];
+        for mut o in cases {
+            let err = quiesce(&mut o, Some(&quiesce_fleet())).unwrap_err();
+            assert_eq!(err.code(), "instance.nested_detach_unsafe", "{err}");
+            assert!(err.message().contains("stays attached"), "{err}");
+        }
+        // A guest that does not stop never lets the container stop.
+        let mut o = Box_ {
+            states: vec![Some("Running")],
+            guests_fail: true,
+            ..Box_::default()
+        };
+        let _ = quiesce(&mut o, Some(&quiesce_fleet()));
+        assert!(!o.ran.contains(&"stop"));
+    }
+
     use super::*;
 
     fn fleet() -> NestedFleet {

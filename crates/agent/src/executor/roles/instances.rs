@@ -104,9 +104,16 @@ pub fn project(s: &Settings, flavor: Flavor) -> String {
 
 /// Whether the node's settings name `nested_fleet`.
 pub fn hosts_nested(s: &Settings) -> bool {
-    s.role_settings
-        .as_ref()
-        .is_some_and(orbit_proto::RoleSettings::hosts_nested_fleet)
+    // The persisted Gateway settings, as [`project`] reads them: an action's settings may not carry them loaded.
+    let read;
+    let rs = match &s.role_settings {
+        Some(rs) => Some(rs),
+        None => {
+            read = s.effective().role_settings;
+            read.as_ref()
+        }
+    };
+    rs.is_some_and(orbit_proto::RoleSettings::hosts_nested_fleet)
 }
 
 /// The Incus project of the node's nested-fleet Instances: `<prefix>-nested`, its own name so it never meets the
@@ -4300,6 +4307,30 @@ exit 0
         assert_eq!(config["features.networks"], "false");
         assert_eq!(config["restricted.backups"], "allow");
         assert!(!config.contains_key("restricted.containers.nesting"));
+    }
+
+    /// An action's settings carry no Gateway settings loaded; the node still hosts nested fleets when its persisted
+    /// settings name `nested_fleet`, so a nested Instance's Processes and files are found in the nested project.
+    #[test]
+    fn hosts_nested_reads_the_persisted_settings() {
+        let mut base = settings("orbit");
+        base.state = std::env::temp_dir()
+            .join(format!("orbit-nested-settings-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        assert!(base.role_settings.is_none());
+        assert!(!hosts_nested(&base));
+        base.save_role_settings(&orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            ..orbit_proto::RoleSettings::default()
+        })
+        .unwrap();
+        assert!(
+            base.role_settings.is_none(),
+            "nothing loaded into the action's settings"
+        );
+        assert!(hosts_nested(&base));
+        std::fs::remove_dir_all(&base.state).unwrap();
     }
 
     /// A node whose settings name `nested_fleet` gets a separate nested project; the shared Instance project and the

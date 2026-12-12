@@ -585,16 +585,34 @@ fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> 
     };
     if let Err(e) = orbit_incus::instance_ensure(&order).map_err(incus::incus_error) {
         if unshift.is_some() && e.starts_with("incus.idmap_unshift") {
-            // A nested copy's inner volume comes off first: Incus refuses to delete a container that attaches one. The
-            // volume stays for the next create, which copies it again, or for the destroy, which removes it.
-            let _ = orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
-                project: project.into(),
-                instance: name.into(),
-                device: orbit_proto::nested_fleet::DEVICE.into(),
-                state: State::Absent,
-                timeout_ms: 60_000,
-                ..orbit_incus::DeviceRequest::default()
-            });
+            // A nested copy's inner volume comes off first: Incus refuses to delete a container that attaches one. It
+            // comes off only a container confirmed stopped ([`nested::quiesce`]); otherwise the container and its volume
+            // stay for the destroy. The volume stays for the next create, which copies it again, or for the destroy,
+            // which removes it.
+            let holds_inner = incus::read(project, name)
+                .map(|c| c.is_some_and(|c| c.expanded_devices.contains_key(orbit_proto::nested_fleet::DEVICE)))
+                .map_err(|r| format!("instance.clone_idmap_unshift_failed: {e}. Its devices are unknown, so it stays: {r}"))?;
+            if holds_inner {
+                match nested::quiesce(&mut nested::Running { project, name }, None) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(format!("instance.clone_idmap_unshift_failed: {e}")),
+                    Err(q) => {
+                        return Err(format!(
+                            "instance.clone_idmap_unshift_failed: {e}. {}",
+                            q.message()
+                        ));
+                    }
+                }
+                orbit_incus::device_ensure(&orbit_incus::DeviceRequest {
+                    project: project.into(),
+                    instance: name.into(),
+                    device: orbit_proto::nested_fleet::DEVICE.into(),
+                    state: State::Absent,
+                    timeout_ms: 60_000,
+                    ..orbit_incus::DeviceRequest::default()
+                })
+                .map_err(|d| format!("instance.clone_idmap_unshift_failed: {e}. Its inner volume did not come off, so it stays: {}", incus::incus_error(d)))?;
+            }
             let cleanup = InstanceRequest {
                 project: project.into(),
                 name: name.into(),
@@ -1097,6 +1115,9 @@ struct DestroyParams {
     /// A nested-fleet Instance: its inner volume `inner-<id>` goes with the container.
     #[serde(default)]
     nested: bool,
+    /// The Project's nested fleet, whose inner guests stop before the container does ([`nested::quiesce`]).
+    #[serde(default)]
+    fleet: Option<orbit_proto::nested_fleet::NestedFleet>,
 }
 
 /// One teardown step, as the Gateway sends it.
@@ -1240,9 +1261,19 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         pool: instances::pool(s, FLAVOR),
         id: p.instance_id,
     });
-    // The inner volume comes off first: Incus refuses to delete a container whose devices attach a custom volume.
+    // The inner volume comes off first: Incus refuses to delete a container whose devices attach a custom volume. It
+    // comes off only a container confirmed stopped, its inner guests first; anything else fails closed, attached.
     if existed && let Some(inner) = &inner {
-        inner.detach(&name)?;
+        let there = nested::quiesce(
+            &mut nested::Running {
+                project: &project,
+                name: &name,
+            },
+            p.fleet.as_ref(),
+        )?;
+        if there {
+            inner.detach(&name)?;
+        }
     }
     if existed {
         orbit_incus::instance_ensure(&InstanceRequest {

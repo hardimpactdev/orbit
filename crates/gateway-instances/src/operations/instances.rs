@@ -1048,7 +1048,13 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             let teardown = crate::db::steps::teardown_steps(p.id)
                 .await
                 .map_err(db_err)?;
-            if !teardown.is_empty() && i.power == idb::power::ASLEEP {
+            let nested = crate::db::nested_fleets::instance(i.id)
+                .await
+                .map_err(db_err)?
+                .is_some();
+            // A nested Instance's container is stopped through its inner guests before its volume comes off, so a
+            // frozen one is woken first, as one with teardown steps is.
+            if (!teardown.is_empty() || nested) && i.power == idb::power::ASLEEP {
                 match super::power::ensure_awake(&state, &i, Some("destroy-wake")).await {
                     Ok(()) => {}
                     // A failed Instance's container may already be gone; let destroy finish cleaning up.
@@ -1056,11 +1062,8 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
                     Err(e) => return Err(e),
                 }
             }
-            let nested = crate::db::nested_fleets::instance(i.id)
-                .await
-                .map_err(db_err)?
-                .is_some();
-            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested})
+            let fleet = nested_fleet(&i, &p).await?;
+            json!({"instance_id": i.id, "application": application(&i, &p), "teardown_steps": teardown, "nested": nested, "fleet": fleet})
         };
         let out = if let Some(worker_node) = i.worker_node.as_deref() {
             let mut web_out = send_step(
