@@ -53,10 +53,51 @@ const RUST_SCOPE: &[&str] = &[
 
 /// Provisioning call sites inside files that are otherwise out of scope: the file and the functions to read.
 /// Role converge starts the Schedule run reporter in each running development container.
-const CALL_SITES: &[(&str, &[&str])] = &[(
-    "crates/agent/src/executor/schedules/guest.rs",
-    &["start_reporter", "activate_reporter"],
-)];
+/// Two paths leave `roles/`: the container host's converge installs and starts the Schedule run reporter in each
+/// running container, and the model forwarder's reconcile refreshes running Instances' model settings. Each named
+/// function must exist; a rename fails the guard until this list follows it.
+const CALL_SITES: &[(&str, &[&str])] = &[
+    (
+        "crates/agent/src/executor/schedules/mod.rs",
+        &[
+            "converge_reporter",
+            "ensure_reporter",
+            "shared_orbit_directory",
+        ],
+    ),
+    (
+        "crates/agent/src/executor/schedules/guest.rs",
+        &[
+            "meta",
+            "read",
+            "write",
+            "make_dir",
+            "chmod",
+            "list",
+            "start_reporter",
+            "activate_reporter",
+            "run_until",
+        ],
+    ),
+    (
+        "crates/agent/src/executor/instance/mod.rs",
+        &[
+            "sync_model_forwarding",
+            "sync_project_model_forwarding",
+            "wait_systemd",
+            "wait_systemd_with",
+            "system_state",
+        ],
+    ),
+    (
+        "crates/agent/src/executor/instance/rebind.rs",
+        &["sync_running_model_env", "sync_model_env"],
+    ),
+    (
+        "crates/agent/src/executor/instance/incus.rs",
+        &["exec", "exec_in", "exec_status", "run"],
+    ),
+];
 
 /// Runtime payloads a role installs but does not run to provision: attributed to their owner, not scanned.
 struct Payload {
@@ -249,6 +290,44 @@ fn item_end(bytes: &[u8], mut i: usize) -> usize {
     bytes.len()
 }
 
+/// The given functions' bodies in `code`, everything else blanked; or the names that no function in `code` has.
+fn call_site_code(code: &str, functions: &[&str]) -> Result<String, Vec<String>> {
+    let mut kept: String = code
+        .bytes()
+        .map(|b| if b == b'\n' { '\n' } else { ' ' })
+        .collect();
+    let mut missing = Vec::new();
+    for function in functions {
+        let found: Vec<usize> = code
+            .match_indices(&format!("fn {function}("))
+            .map(|(at, _)| at)
+            .filter(|&at| at == 0 || !code.as_bytes()[at - 1].is_ascii_alphanumeric())
+            .collect();
+        if found.is_empty() {
+            missing.push((*function).to_owned());
+        }
+        for start in found {
+            let end = item_end(code.as_bytes(), start);
+            kept.replace_range(start..end, &code[start..end]);
+        }
+    }
+    if missing.is_empty() {
+        Ok(kept)
+    } else {
+        Err(missing)
+    }
+}
+
+/// The folder of the crate that owns `file`: the nearest ancestor holding a `Cargo.toml`, which is what
+/// `CARGO_MANIFEST_DIR` names when that crate compiles.
+fn crate_root(file: &Path) -> PathBuf {
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("Cargo.toml").is_file())
+        .expect("every scanned source belongs to a crate")
+        .to_owned()
+}
+
 /// Test code and documentation, which the guard does not read.
 fn out_of_scope(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or(relative);
@@ -301,7 +380,7 @@ fn scan(root: &Path) -> BTreeMap<String, Vec<usize>> {
             let code = production(&fs::read_to_string(&file).expect("readable source"));
             for include in INCLUDE.captures_iter(&code) {
                 let base = if include.get(1).is_some() {
-                    root.join("crates/agent")
+                    crate_root(&file)
                 } else {
                     file.parent().expect("a source has a folder").to_owned()
                 };
@@ -312,23 +391,10 @@ fn scan(root: &Path) -> BTreeMap<String, Vec<usize>> {
     }
     for (file, functions) in CALL_SITES {
         let code = production(&fs::read_to_string(root.join(file)).expect("readable call site"));
-        let mut kept = code
-            .bytes()
-            .map(|b| if b == b'\n' { '\n' } else { ' ' })
-            .collect::<String>();
-        let mut seen = 0;
-        for function in *functions {
-            for (start, _) in code.match_indices(&format!("fn {function}(")) {
-                let end = item_end(code.as_bytes(), start);
-                kept.replace_range(start..end, &code[start..end]);
-                seen += 1;
-            }
+        match call_site_code(&code, functions) {
+            Ok(kept) => record((*file).to_owned(), rust_shells(&kept)),
+            Err(missing) => panic!("{file}: no fn {missing:?}; update CALL_SITES"),
         }
-        assert!(
-            seen > 0,
-            "{file}: none of {functions:?} found; update CALL_SITES"
-        );
-        record((*file).to_owned(), rust_shells(&kept));
     }
     for folder in CONTENT_SCOPE {
         walk(&root.join(folder), &mut embedded);
@@ -480,6 +546,50 @@ fn what_does_not_provision_through_a_shell_is_left_alone() {
     ] {
         assert!(out_of_scope(path), "{path}");
     }
+}
+
+#[test]
+fn every_named_call_site_function_must_exist() {
+    let code = "fn ensure_reporter(&mut self) { self.start(); }\nfn shared_orbit_directory() {}\n";
+    let kept = call_site_code(code, &["ensure_reporter", "shared_orbit_directory"]).unwrap();
+    assert!(kept.contains("self.start()"));
+    // A rename leaves the old name unfound, and each missing name is reported.
+    let renamed = code.replace("fn ensure_reporter(", "fn install_reporter(");
+    assert_eq!(
+        call_site_code(
+            &renamed,
+            &[
+                "ensure_reporter",
+                "shared_orbit_directory",
+                "start_reporter"
+            ]
+        ),
+        Err(vec![
+            "ensure_reporter".to_owned(),
+            "start_reporter".to_owned()
+        ])
+    );
+    // A longer name that ends in a listed one does not count.
+    assert_eq!(
+        call_site_code("fn rerun(x) {}", &["run"]),
+        Err(vec!["run".to_owned()])
+    );
+}
+
+#[test]
+fn an_included_path_after_cargo_manifest_dir_resolves_in_its_own_crate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        crate_root(&root.join("crates/host/src/lib.rs")),
+        root.join("crates/host")
+    );
+    assert_eq!(
+        crate_root(&root.join("crates/agent/src/executor/roles/caddy.rs")),
+        root.join("crates/agent")
+    );
 }
 
 #[test]
