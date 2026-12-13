@@ -107,14 +107,30 @@ impl AssetOrigin {
         {
             return None;
         }
-        let sha = url.path().strip_prefix(PATH)?.strip_suffix("/download")?;
+        let sha = download_commit(url)?;
         let mut platforms = url.query_pairs().filter(|(key, _)| key == "platform");
         let platform = match (platforms.next(), platforms.next()) {
             (None, _) => Platform::default(),
             (Some((_, value)), None) => Platform::parse(&value)?,
             (Some(_), Some(_)) => return None,
         };
-        hex(sha, 40).then_some((sha, platform))
+        Some((sha, platform))
+    }
+
+    /// Whether `url` is one of this origin's agent-asset downloads as a Tool pin stores it: no
+    /// login or fragment, and at most one query parameter, a known `platform`.
+    pub fn owns_pin(&self, url: &str) -> bool {
+        let Ok(url) = Url::parse(url) else {
+            return false;
+        };
+        url.fragment().is_none()
+            && url.query().is_none_or(|query| {
+                query
+                    .strip_prefix("platform=")
+                    .and_then(Platform::parse)
+                    .is_some()
+            })
+            && self.asset(&url).is_some()
     }
 
     pub fn sign(&self, pin: &Release) -> anyhow::Result<Release> {
@@ -144,6 +160,17 @@ impl AssetOrigin {
         release.url = url.into();
         Ok(release)
     }
+}
+
+/// The commit a Gateway agent-asset download URL names.
+fn download_commit(url: &Url) -> Option<&str> {
+    let sha = url.path().strip_prefix(PATH)?.strip_suffix("/download")?;
+    hex(sha, 40).then_some(sha)
+}
+
+/// Whether `url` is an agent-asset download pin of the Gateway's own configured origin.
+pub fn is_own_pin_url(url: &str) -> bool {
+    AssetOrigin::configured().is_some_and(|origin| origin.owns_pin(url))
 }
 
 /// Keep signed URLs out of durable Tool state and mint a fresh grant at dispatch.
@@ -346,6 +373,37 @@ mod tests {
             let url = Url::parse(&format!("{}?{bad}", linux.url)).unwrap();
             assert_eq!(origin.asset(&url), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn pin_urls_carry_at_most_a_known_platform_and_name_the_origin() {
+        let origin = AssetOrigin::parse("https://gateway.orbit").unwrap();
+        let base = format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download",
+            commit()
+        );
+        assert!(origin.owns_pin(&base));
+        for good in ["?platform=darwin-arm64", "?platform=linux-x86_64"] {
+            assert!(origin.owns_pin(&format!("{base}{good}")), "{good}");
+        }
+        for bad in [
+            "?",
+            "?foo=bar",
+            "?platform=bogus",
+            "?platform=darwin-arm64&extra=1",
+            "?platform=darwin-arm64&platform=darwin-arm64",
+            "#x",
+        ] {
+            assert!(!origin.owns_pin(&format!("{base}{bad}")), "{bad}");
+        }
+        assert!(!origin.owns_pin(&base.replace("https://", "http://")));
+        assert!(!origin.owns_pin(&base.replace("https://", "https://u@")));
+        assert!(!origin.owns_pin(&base.replace("/download", "/other")));
+        assert!(!origin.owns_pin(&base.replace("gateway.orbit", "evil.example")));
+        assert!(!origin.owns_pin(&format!(
+            "{}?platform=darwin-arm64",
+            base.replace("gateway.orbit", "evil.example")
+        )));
     }
 
     #[test]

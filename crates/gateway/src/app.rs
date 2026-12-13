@@ -925,6 +925,58 @@ mod tests {
         (dir, app)
     }
 
+    /// Nodes that run an agent without the core agent Tool get it, once.
+    #[test]
+    fn enrolled_nodes_without_the_agent_tool_get_it() {
+        const BACKFILL: &str = "2026_12_13_000000_agent_tools_for_enrolled_nodes";
+        let (dir, app) = scratch("agent-tool-backfill");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            for statement in [
+                "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('mac', '10.44.0.6', 'macos', 1, '2026-12-01T00:00:00Z')",
+                "INSERT INTO nodes (name, host, platform, agent, created_at) VALUES ('ipad', '10.44.0.7', 'ipados', 0, '2026-12-01T00:00:00Z')",
+            ] {
+                crate::db::sql(statement).unwrap().statement().await.unwrap();
+            }
+            crate::db::insert_node("linux", "10.0.0.1", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            let agent_tools = async || -> Vec<String> {
+                crate::db::sql(
+                    "SELECT node || ' ' || status || ' ' || owned FROM tools
+                     WHERE manager = 'agent' AND package = 'orbit-agent' ORDER BY node",
+                )
+                .unwrap()
+                .select()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get(0).unwrap())
+                .collect()
+            };
+            assert_eq!(agent_tools().await, ["linux installed 1"]);
+            for _ in 0..2 {
+                crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
+                    .unwrap()
+                    .bind(BACKFILL)
+                    .statement()
+                    .await
+                    .unwrap();
+                migrate().await.unwrap();
+                assert_eq!(
+                    agent_tools().await,
+                    ["linux installed 1", "mac installed 1"]
+                );
+            }
+            let mac = crate::db::tools::find("mac", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(mac.is_core());
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A database every earlier migration ran on is taken as the schema: it keeps its rows, loses the columns and
     /// tables nothing reads (the heartbeat column `last_seen` and the dev-server bookkeeping too), and records only the
     /// schema migration.

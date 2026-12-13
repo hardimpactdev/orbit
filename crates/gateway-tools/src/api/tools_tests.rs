@@ -295,6 +295,91 @@ async fn the_agent_version_is_set_with_update_and_needs_a_pin_without_a_unit(app
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
 }
 
+/// A pin may name its platform only on the configured Gateway origin's agent-asset download; no
+/// other query is admitted, and no other host admits any.
+#[laravel::test(app = crate::app::testing_with_origin)]
+async fn agent_pins_may_name_the_gateway_download_platform(app: Application) {
+    let state = state(&app).await;
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac1", "UMACKEY").await.unwrap();
+    db::access::insert_operator_node("mac2", "10.44.0.9", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac2", "UMACKEY2").await.unwrap();
+    let download = format!(
+        "https://gateway.orbit/api/v1/gateway/agent-assets/{}/download",
+        "c".repeat(40)
+    );
+    let pin = |query: &str| {
+        json!({"desired_version": "v2", "release":
+            {"url": format!("{download}{query}"), "sha256": SHA, "source": "orbit-agent"}})
+    };
+
+    let mut install = pin("?platform=darwin-arm64");
+    install["node"] = json!("mac2");
+    install["manager"] = json!("agent");
+    install["package"] = json!("orbit-agent");
+    let (status, answer) = post(&state, "/api/v1/tools", install).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+
+    let id = agent_tool("mac1").await.id;
+    let uri = format!("/api/v1/tools/{id}/update");
+    for bad in [
+        "?platform=darwin-arm64&extra=1",
+        "?platform=bogus",
+        "?foo=bar",
+    ] {
+        let (status, answer) = post(&state, &uri, pin(bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {answer}");
+        assert_eq!(answer["error"]["code"], "tool.release_invalid", "{bad}");
+    }
+    let external = json!({"desired_version": "v2", "release": {
+        "url": format!(
+            "https://evil.example/api/v1/gateway/agent-assets/{}/download?platform=darwin-arm64",
+            "c".repeat(40)
+        ),
+        "sha256": SHA, "source": "orbit-agent"}});
+    let (status, answer) = post(&state, &uri, external).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.release_invalid");
+    for good in ["?platform=darwin-arm64", "?platform=linux-x86_64", ""] {
+        let (status, answer) = post(&state, &uri, pin(good)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{good}: {answer}");
+        finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    }
+    let (status, answer) = post(&state, &uri, pin("?platform=darwin-arm64")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        agent_tool("mac1").await.release.unwrap().url,
+        format!("{download}?platform=darwin-arm64")
+    );
+
+    // An empty update keeps the stored darwin pin.
+    let (status, answer) = call(&state, Method::POST, &uri, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+
+    // A release Tool admits no query at all, the agent-asset download included.
+    node("n1").await;
+    for query in ["?platform=darwin-arm64", "?foo=bar"] {
+        let mut install = pin(query);
+        install["node"] = json!("n1");
+        install["manager"] = json!("release");
+        install["package"] = json!("conn-server");
+        let (status, answer) = post(&state, "/api/v1/tools", install).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{query}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "tool.release_invalid", "{query}");
+    }
+}
+
 fn with_release_agent() -> Application {
     let agent = crate::bus::fake::Agent::new(|kind, params| {
         let tool = if kind == action::TOOL_CONVERGE {

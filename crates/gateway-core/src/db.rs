@@ -393,16 +393,30 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
 
 /// Marks a registered node as running a managed agent and stores its fresh NATS nkey public key
 /// (clearing any prior seal key so the next presence put binds the agent's current seal key).
+/// A node with an agent has the core agent Tool.
 pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
-    let n = sql("UPDATE nodes SET agent = 1, nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+    crate::db::transaction(async |_| {
+        let n = sql("UPDATE nodes SET agent = 1, nats_key = ?2, seal_key = NULL WHERE name = ?1")?
+            .bind(name)
+            .bind(nats_key)
+            .update()
+            .await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        sql(
+            "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             ON CONFLICT (node, manager, package) DO NOTHING",
+        )?
         .bind(name)
-        .bind(nats_key)
-        .update()
+        .bind(ts(Utc::now()))
+        .statement()
         .await?;
-    if n > 0 {
         realtime::updated(Record::Node(name)).await?;
-    }
-    Ok(n > 0)
+        Ok(true)
+    })
+    .await
 }
 
 /// Revokes a failed, unjoined node's NATS and WireGuard access and clears its check-in fields.
@@ -1186,6 +1200,45 @@ mod tests {
         assert_eq!(n.roles[0].status, "pending");
         assert!(node_removal::delete("a", false).await.unwrap());
         assert!(list_roles("a").await.unwrap().is_empty());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_self_enrolled_node_gets_the_agent_tool_and_its_version() {
+        assert!(
+            access::insert_operator_node("mac", "10.44.0.6", "macos", Utc::now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            tools::find("mac", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(enable_node_agent("mac", "nkey").await.unwrap());
+        assert!(enable_node_agent("mac", "nkey2").await.unwrap());
+        let agent = tools::find("mac", "agent", "orbit-agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(agent.is_core() && agent.owned);
+        assert_eq!(agent.status, "installed");
+        assert_eq!(agent.installed_version, None);
+        admit_presence("mac", "k1", "v1", Some("0.9.0"))
+            .await
+            .unwrap();
+        let agent = tools::find("mac", "agent", "orbit-agent")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.installed_version.as_deref(), Some("0.9.0"));
+        assert!(!enable_node_agent("ghost", "nkey").await.unwrap());
+        assert!(
+            tools::find("ghost", "agent", "orbit-agent")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]
