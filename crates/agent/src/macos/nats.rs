@@ -100,7 +100,10 @@ pub(crate) type MacRelay = Relay<GuestInstances<vmpal::SystemGuest>>;
 
 /// The relay for the clones of `ctx`'s node.
 pub(crate) fn conn_relay(ctx: &MacContext) -> Result<MacRelay, reqwest::Error> {
-    Relay::new(GuestInstances::new(conn_guest(ctx)), vmpal::GUEST_WORKSPACE)
+    Relay::new(
+        GuestInstances::new(conn_guest(ctx)),
+        vmpal::GUEST_CONN_WORKSPACE_ROOT,
+    )
 }
 
 /// The clones as the Conn relay reaches them: through the host's forwards and `vmpal exec` as the `primary_user`.
@@ -1277,6 +1280,97 @@ mod tests {
             record.error_code.as_deref(),
             Some("tool.agent_swap_receipt_unconfirmed")
         );
+    }
+
+    /// A Conn whose one project is stored at the real path macOS gives `/srv/workspace` (`/etc/synthetic.conf`).
+    async fn mock_conn(
+        headers: axum::http::HeaderMap,
+        axum::Json(request): axum::Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+
+        assert_eq!(headers["authorization"], "Bearer prompt-session");
+        let structured = match request["params"]["name"].as_str() {
+            None if request["method"] == "initialize" => {
+                return axum::response::Response::builder()
+                    .header("mcp-session-id", "test-mcp")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+            }
+            None => return axum::http::StatusCode::ACCEPTED.into_response(),
+            Some("conn_project_list") => json!({
+                "projects": [{"id": "project-1", "workspaceRoot": "/Users/Shared/srv/workspace"}],
+                "nextCursor": null
+            }),
+            Some("conn_thread_launch") => {
+                assert_eq!(request["params"]["arguments"]["projectId"], "project-1");
+                json!({"threadId": "thread-1"})
+            }
+            Some(_) => {
+                json!({"threadId": "thread-1", "runId": "run:thread-1:1", "status": "queued"})
+            }
+        };
+        axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(format!(
+                "event: message\ndata: {}\n\n",
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": false, "structuredContent": structured}})
+            )))
+            .unwrap()
+    }
+
+    struct ConnAt(String);
+
+    impl orbit_agent::conn_relay::Instances for ConnAt {
+        async fn session(
+            &self,
+            _: u64,
+            _: orbit_agent::conn_relay::Access,
+        ) -> Result<orbit_agent::conn_relay::Session, String> {
+            Ok(orbit_agent::conn_relay::Session::new(
+                self.0.clone(),
+                zeroize::Zeroizing::new("prompt-session".into()),
+            ))
+        }
+
+        async fn receipt(&self, _: u64, _: &str) -> orbit_proto::conn::ReceiptFile {
+            orbit_proto::conn::ReceiptFile::Missing
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mac_relay_finds_the_project_conn_stores_at_the_canonical_workspace() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let conn = ConnAt(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/mcp", axum::routing::post(mock_conn)),
+            )
+            .await
+            .unwrap();
+        });
+        let turn = || rpc::TaskTurn {
+            instance_id: 7,
+            request_id: Uuid::new_v4(),
+            target: rpc::TaskTurnTarget::New {
+                title: "Task".into(),
+                model: rpc::TaskTurnModel {
+                    instance_id: "codex".into(),
+                    model: "gpt".into(),
+                    options: BTreeMap::new(),
+                },
+            },
+            prompt: "Do it".into(),
+        };
+
+        let mac = Relay::new(ConnAt(conn.0.clone()), vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();
+        assert_eq!(mac.task_turn(turn()).await.unwrap().thread_id, "thread-1");
+        // The guest path the commands use is not what Conn stores.
+        let linux = Relay::new(conn, vmpal::GUEST_WORKSPACE).unwrap();
+        let error = linux.task_turn(turn()).await.unwrap_err();
+        assert!(error.starts_with("conn.project_missing"), "{error}");
+        server.abort();
     }
 
     #[test]
