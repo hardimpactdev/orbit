@@ -365,3 +365,50 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         }
     }).await;
 }
+
+/// Registers `name` with `platform` and a nats key, optionally holding the active `app-dev` role, and signs its proof.
+async fn register(name: &str, platform: &str, app_dev: bool) -> String {
+    let key = nkeys::KeyPair::new_user();
+    let now = chrono::Utc::now();
+    let roles: Vec<String> = if app_dev {
+        vec!["app-dev".into()]
+    } else {
+        vec![]
+    };
+    db::insert_node(name, "10.44.0.50", &roles, now)
+        .await
+        .unwrap();
+    db::sql("UPDATE nodes SET platform = ?2 WHERE name = ?1")
+        .unwrap()
+        .bind(name)
+        .bind(platform)
+        .statement()
+        .await
+        .unwrap();
+    if app_dev {
+        db::set_role(name, "app-dev", "active", now).await.unwrap();
+    }
+    db::set_nats_key(name, &key.public_key()).await.unwrap();
+    orbit_ai_forwarder::node_proof(&key, "alt", name).unwrap()
+}
+
+#[tokio::test]
+async fn a_macos_runner_without_app_dev_is_admitted_but_an_unroled_linux_node_is_refused() {
+    let app = crate::app::testing();
+    app.scope(async || {
+        let mac = register("mac-runner", "macos", false).await;
+        admit("alt", "mac-runner", &mac).await.unwrap();
+
+        let linux = register("linux-plain", "linux", false).await;
+        let refusal = admit("alt", "linux-plain", &linux).await.unwrap_err();
+        assert_eq!(refusal.status, 403);
+
+        let dev = register("linux-dev", "linux", true).await;
+        admit("alt", "linux-dev", &dev).await.unwrap();
+
+        // A macOS node still needs a valid proof for its own key.
+        let refusal = admit("alt", "mac-runner", &dev).await.unwrap_err();
+        assert_eq!(refusal.status, 403);
+    })
+    .await;
+}
