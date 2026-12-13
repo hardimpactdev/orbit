@@ -59,6 +59,14 @@ class WorkflowTests(unittest.TestCase):
                  for job in (load(path.name).get("jobs") or {}).values()]
         self.assertEqual(names.count(github.CHECK), 1)
 
+    def test_only_the_plan_job_reads_pull_requests(self):
+        # The proof lookup reads pull requests and their events (github.py proof); read access only.
+        self.assertEqual(self.ci["permissions"], {"contents": "read"})
+        self.assertEqual(self.jobs["plan"]["permissions"],
+                         {"contents": "read", "actions": "read", "pull-requests": "read"})
+        others = [name for name, job in self.jobs.items() if "pull-requests" in (job.get("permissions") or {})]
+        self.assertEqual(others, ["plan"])
+
     def test_plan_outputs_cover_what_jobs_read(self):
         outputs = set(self.jobs["plan"]["outputs"])
         text = (WORKFLOWS / "ci.yml").read_text()

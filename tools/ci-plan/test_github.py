@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -6,6 +7,13 @@ import unittest
 from unittest.mock import patch
 
 import github
+
+# The evidence #132 left: its head commit and branch, main before it, and the merge its run tested.
+HEAD = "ddef4cc8d83b6cf12e9b590e8afdd46454b7052f"
+BASE = "c8d75c4cbb968243f7651da029c0cff11e3a92b2"
+MERGE = "4a16d9c60b3fe88376e286d2547ebaf6b90d620f"
+BRANCH = "refactor/rust-agent-cli-staging"
+QUOTED = "example%3Arefactor%2Frust-agent-cli-staging"
 
 
 class GitHubTests(unittest.TestCase):
@@ -50,31 +58,57 @@ class GitHubTests(unittest.TestCase):
         return trees
 
     def fake_github(self, *, event="pull_request", head="example/orbit", path=github.WORKFLOW,
-                    conclusion="success", base_ref="main", pr_head=None, merge_tree=None,
-                    head_changes=None, base_missing=(), head_branch=None, pulls=True,
-                    head_is_tree=False, artifact_digest=None):
-        """A repository whose main tree is `base_tree`, and one CI run with one tree proof artifact."""
+                    conclusion="success", base_ref="main", pr_head=None, landed_tree=None,
+                    head_changes=None, merge_changes=None, base_missing=(), head_branch=BRANCH,
+                    pulls=False, head_is_tree=False, artifact_digest=None, expired=False,
+                    calls=None, attempt=None, branch_pulls=((132,),), pull=None, events=("merged",),
+                    parents=None, merge_tree=None, parent_tree=None, failing=None):
+        """main at `base_tree`, and one CI run of #132 (head HEAD on BRANCH) with one tree proof artifact.
+
+        By default the run is the evidence #132 left: its attempt records ci.yml's local calls at
+        refs/pull/132/merge (MERGE), whose parents are main (BASE) and HEAD."""
         tree, base_tree = "1" * 40, "2" * 40
         # A merge group's commit is the tree it tested; a pull request's head is not.
         head_tree = tree if head_is_tree else "head-tree"
         main = {name: f"main:{name}" for name in github.TRUSTED}
         base_objects = {name: oid for name, oid in main.items() if name not in base_missing}
-        head_objects = {**main, **(head_changes or {})}
-        trees = {**self.trees_for(base_tree, base_objects), **self.trees_for(head_tree, head_objects)}
-        commits = {"head-sha": head_tree, "merge-sha": merge_tree or tree}
-        run = {"event": event, "path": path, "run_attempt": 2, "head_sha": "head-sha",
+        trees = {**self.trees_for(base_tree, base_objects),
+                 **self.trees_for(head_tree, {**main, **(head_changes or {})})}
+        if not head_is_tree:
+            trees.update(self.trees_for(tree, {**main, **(merge_changes or {})}))
+        commits = {HEAD: {"tree": {"sha": head_tree}},
+                   BASE: {"tree": {"sha": parent_tree or base_tree}},
+                   MERGE: {"tree": {"sha": merge_tree or tree},
+                           "parents": [{"sha": sha} for sha in (parents or (BASE, HEAD))]},
+                   "landed-sha": {"tree": {"sha": landed_tree or tree}}}
+        run = {"id": 42, "event": event, "path": path, "run_attempt": 2, "head_sha": HEAD,
                "head_branch": head_branch, "head_repository": {"full_name": head} if head else None,
-               "pull_requests": [{"number": 7}] if pulls else []}
-        pull = {"base": {"ref": base_ref, "repo": {"full_name": "example/orbit"}},
-                "head": {"sha": pr_head or "head-sha"}, "merge_commit_sha": "merge-sha"}
+               "pull_requests": [{"number": 132}] if pulls is True else (pulls or [])}
+        if calls is None:
+            calls = [{"path": f"example/orbit/.github/workflows/macos-ipc.yml@{MERGE}", "sha": MERGE,
+                      "ref": "refs/pull/132/merge"}]
+        recorded = {**run, "referenced_workflows": calls, **(attempt or {})}
+        found = {"number": 132,
+                 "base": {"ref": base_ref, "repo": {"full_name": "example/orbit"}},
+                 "head": {"ref": BRANCH, "sha": pr_head or HEAD, "repo": {"full_name": "example/orbit"}},
+                 "merge_commit_sha": "landed-sha"}
+        if pull:
+            found = {**found, **pull(found)}
+
+        def fail_on(route):
+            if failing and route.startswith(failing):
+                raise subprocess.CalledProcessError(1, ["gh", "api", route], stderr="gh: Server Error (HTTP 502)")
 
         def api(route, *args):
+            fail_on(route)
             if route == "actions/runs/42":
                 return run
-            if route == "pulls/7":
-                return pull
+            if route == "actions/runs/42/attempts/2":
+                return recorded
+            if route == "pulls/132":
+                return found
             if route.startswith("git/commits/"):
-                return {"tree": {"sha": commits[route.removeprefix("git/commits/")]}}
+                return commits[route.removeprefix("git/commits/")]
             if route.startswith("git/trees/"):
                 entries = trees[route.removeprefix("git/trees/")]
                 return {"tree": [{"path": name, "sha": sha} for name, sha in entries.items()]}
@@ -82,14 +116,21 @@ class GitHubTests(unittest.TestCase):
 
         name = github.proof_name(tree, base_tree, self.DIGEST)
         uploaded = github.proof_name(tree, base_tree, artifact_digest or self.DIGEST)
-        artifact = {"expired": False, "name": uploaded, "workflow_run": {"id": 42}}
+        artifact = {"expired": expired, "name": uploaded, "workflow_run": {"id": 42}}
         jobs = {"jobs": [{"name": github.CHECK, "conclusion": conclusion}]}
 
         def pages(route):
+            fail_on(route)
             if route.startswith("actions/artifacts?"):
                 self.assertIn(f"name={name}", route)
                 # GitHub filters by exact name; a proof of another plan is not returned.
                 return [{"artifacts": [artifact] if uploaded == name else []}]
+            if route.startswith("pulls?"):
+                # Every pull request, in any state, from the run's branch: the branch is encoded.
+                self.assertEqual(route, f"pulls?state=all&head={QUOTED}&per_page=100")
+                return [[{"number": n} for n in page] for page in branch_pulls]
+            if route == "issues/132/events?per_page=100":
+                return [[{"event": event} for event in events]]
             self.assertIn("/attempts/2/jobs", route)
             return [jobs]
 
@@ -102,11 +143,18 @@ class GitHubTests(unittest.TestCase):
               patch.object(github, "pages", side_effect=pages)):
             return github.proved(tree, base_tree, self.DIGEST)
 
-    def test_a_main_pull_request_run_of_mains_ci_proves_the_tree(self):
+    def test_a_merged_pull_requests_run_proves_the_tree_from_its_recorded_merge(self):
+        # #132: GitHub no longer lists the pull request on the run, the merge is recorded on the attempt.
         self.assertTrue(self.proved())
+        # GitHub still listing it changes nothing.
+        self.assertTrue(self.proved(pulls=True))
+        # Skipped callers may or may not be recorded; every recorded one must agree.
+        every = [{"path": f"example/orbit/{name}@{MERGE}", "sha": MERGE, "ref": "refs/pull/132/merge"}
+                 for name in github.TRUSTED if name.startswith(".github/workflows/") and name != github.WORKFLOW]
+        self.assertTrue(self.proved(calls=every))
 
     def test_a_merge_group_into_main_proves_the_tree_its_commit_tested(self):
-        group = {"event": "merge_group", "head": None, "pulls": False, "head_is_tree": True,
+        group = {"event": "merge_group", "head": None, "head_is_tree": True,
                  "head_branch": "gh-readonly-queue/main/pr-7-abc"}
         self.assertTrue(self.proved(**group))
         self.assertFalse(self.proved(**{**group, "head_is_tree": False}))
@@ -122,19 +170,95 @@ class GitHubTests(unittest.TestCase):
             ("failed Required checks", {"conclusion": "failure"}),
             ("cancelled Required checks", {"conclusion": "cancelled"}),
             ("skipped Required checks", {"conclusion": "skipped"}),
-            ("pull request into another branch", {"base_ref": "release"}),
-            ("run of an older head", {"pr_head": "newer-sha"}),
-            ("merge commit of another tree", {"merge_tree": "3" * 40}),
-            ("run without a pull request", {"pulls": False}),
             ("proof of another plan (incomplete)", {"artifact_digest": "fedcba9876543210"}),
+            ("expired proof", {"expired": True}),
+        ]:
+            with self.subTest(label):
+                self.assertFalse(self.proved(**state))
+
+    def test_the_recorded_merge_must_be_one_local_call_set_of_this_attempt(self):
+        def call(**change):
+            return {"path": f"example/orbit/.github/workflows/macos-ipc.yml@{MERGE}", "sha": MERGE,
+                    "ref": "refs/pull/132/merge", **change}
+        other = "5" * 40
+        for label, state in [
+            ("no recorded call (none recorded)", {"calls": []}),
+            ("explicit SHA call without a ref", {"calls": [call(ref=None)]}),
+            ("explicit ref call", {"calls": [call(path="example/orbit/.github/workflows/macos-ipc.yml@refs/pull/132/merge")]}),
+            ("a branch ref", {"calls": [call(ref="refs/heads/main")]}),
+            ("calls at two merges", {"calls": [call(), call(sha=other, path=f"example/orbit/.github/workflows/macos-ipc.yml@{other}")]}),
+            ("calls for two pull requests", {"calls": [call(), call(ref="refs/pull/133/merge")]}),
+            ("a call into another repository", {"calls": [call(path=f"fork/orbit/.github/workflows/macos-ipc.yml@{MERGE}")]}),
+            ("a call to a workflow main does not call", {"calls": [call(path=f"example/orbit/.github/workflows/other.yml@{MERGE}")]}),
+            ("the caller itself", {"calls": [call(path=f"example/orbit/{github.WORKFLOW}@{MERGE}")]}),
+            ("a short SHA", {"calls": [call(sha=MERGE[:12], path=f"example/orbit/.github/workflows/macos-ipc.yml@{MERGE[:12]}")]}),
+            ("another attempt", {"attempt": {"run_attempt": 1}}),
+            ("an attempt of another head", {"attempt": {"head_sha": "e" * 40}}),
+            ("an attempt of another workflow", {"attempt": {"path": ".github/workflows/other.yml"}}),
+        ]:
+            with self.subTest(label):
+                self.assertFalse(self.proved(**state))
+
+    def test_the_pull_request_is_the_only_one_ever_opened_from_the_runs_branch(self):
+        for label, state in [
+            ("no run branch", {"head_branch": None}),
+            ("no pull request found (missing)", {"branch_pulls": ((),)}),
+            ("a sibling on the same branch", {"branch_pulls": ((132, 140),)}),
+            ("a closed earlier sibling on a later page", {"branch_pulls": ((132,), (97,))}),
+            ("only a sibling", {"branch_pulls": ((140,),)}),
+            ("GitHub lists another pull request on the run", {"pulls": [{"number": 140}]}),
+            ("the pull request's head is another branch", {"pull": lambda p: {"head": {**p["head"], "ref": "other"}}}),
+            ("the pull request's head is a fork", {"pull": lambda p: {"head": {**p["head"], "repo": {"full_name": "fork/orbit"}}}}),
+            ("the pull request's fork is gone", {"pull": lambda p: {"head": {**p["head"], "repo": None}}}),
+            ("the pull request into another repository", {"pull": lambda p: {"base": {**p["base"], "repo": {"full_name": "fork/orbit"}}}}),
+            ("pull request into another branch", {"base_ref": "release"}),
+            ("run of an older head", {"pr_head": "e" * 40}),
+            ("landed with another tree", {"landed_tree": "3" * 40}),
+            ("never merged", {"pull": lambda p: {"merge_commit_sha": None}}),
+        ]:
+            with self.subTest(label):
+                self.assertFalse(self.proved(**state))
+
+    def test_a_pull_request_whose_base_ever_changed_proves_nothing(self):
+        for event in github.RETARGETS:
+            with self.subTest(event):
+                # Retargeted to main before the merge: its current base and merge commit look right.
+                self.assertFalse(self.proved(events=("labeled", event, "merged")))
+        self.assertTrue(self.proved(events=("head_ref_force_pushed", "head_ref_deleted", "merged")))
+
+    def test_the_recorded_merge_is_main_and_the_head_with_the_proofs_trees(self):
+        for label, state in [
+            ("merge of another tree", {"merge_tree": "3" * 40}),
+            ("merge into another base tree", {"parent_tree": "3" * 40}),
+            ("merge of another head", {"parents": (BASE, "e" * 40)}),
+            ("head as the first parent", {"parents": (HEAD, BASE)}),
+            ("not a merge", {"parents": (HEAD,)}),
+            ("an octopus merge", {"parents": (BASE, HEAD, "e" * 40)}),
         ]:
             with self.subTest(label):
                 self.assertFalse(self.proved(**state))
 
     def test_a_run_that_changed_any_trusted_input_does_not_prove_the_tree(self):
         for name in github.TRUSTED:
-            with self.subTest(name):
+            with self.subTest(head=name):
                 self.assertFalse(self.proved(head_changes={name: "forged"}))
+            with self.subTest(merge=name):
+                # The merge it ran (refs/pull/N/merge) took another base's CI.
+                self.assertFalse(self.proved(merge_changes={name: "forged"}))
+
+    def test_an_error_reading_the_evidence_is_never_a_proof(self):
+        for route in ("actions/artifacts?", "actions/runs/42", "actions/runs/42/attempts/2", "pulls?",
+                      "pulls/132", "issues/132/events", f"git/commits/{MERGE}", f"git/commits/{BASE}",
+                      "git/commits/landed-sha", "git/trees/", "actions/runs/42/attempts/2/jobs"):
+            with self.subTest(route):
+                tree, base_tree, api, pages = self.fake_github(failing=route)
+                with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                      patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "api", side_effect=api),
+                      patch.object(github, "pages", side_effect=pages),
+                      patch("builtins.print") as printed):
+                    github.main()
+                self.assertIn("proved=false", [call.args[0] for call in printed.call_args_list if call.args])
 
     def test_trusted_inputs_cover_every_definition_selector_and_gate_input(self):
         for name in (".github/workflows/ci.yml", ".github/workflows/conn-gpui-checks.yml",

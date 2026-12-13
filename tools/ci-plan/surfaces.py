@@ -12,7 +12,7 @@ every changed path to the surfaces it can affect, across both products:
 - Unknown paths are conservative: an unknown path inside a Conn workspace selects that whole
   workspace (a deleted or renamed crate lands here), an unknown path elsewhere in `conn/` or a
   new top-level entry selects every check, and so does a change to the selector, the CI
-  definitions or the import record.
+  definitions or the import record (its prose guide, monorepo/README.md, excepted).
 
 `monorepo/check.py` runs the same selection locally; CI runs it through `plan.py`.
 """
@@ -73,6 +73,9 @@ TRUSTED_PREFIXES = (
     "tools/ci-plan/",
     "monorepo/",
 )
+# The cross-product guide is prose inside monorepo/: no check, build or test reads it, and
+# neither docs site includes it. Exact path only; every other monorepo/ file stays trusted.
+TRUSTED_PROSE = ("monorepo/README.md",)
 
 # Orbit sources that define the NATS wire Conn speaks (subjects, messages, the realtime config).
 # Conn reaches them over the network, not a path dependency: conn-orbit decodes Orbit's record
@@ -113,6 +116,10 @@ MACOS_APP = "apps/macos/"
 STATIC_PHP = ("tools/static-php/", ".github/workflows/static-php.yml")
 RELEASE_TOOL_WORKFLOWS = ".github/workflows/"
 
+# The iPhone app's standalone prose: outside every Xcode target (project.yml lists the sources),
+# the scripts' inputs and both docs sites. test_surfaces checks that the project files never name
+# them. Everything else under conn/apps/ios/ selects the iOS checks.
+IOS_DOCS = ("conn/apps/ios/*.md", "conn/apps/ios/docs/*.md", "conn/apps/ios/scripts/thread-qa/README.md")
 # Paths that no check reads. Each entry is deliberate; anything unlisted is conservative.
 CONN_INERT = (
     "conn/*.md", "conn/LICENSE", "conn/t3.json", "conn/.gitignore",
@@ -126,6 +133,7 @@ CONN_INERT = (
     "conn/apps/server/docs/**", "conn/apps/gpui/docs/**",
     "conn/apps/server/*.md", "conn/apps/gpui/*.md",
     "conn/apps/gpui/references.pin", "conn/apps/gpui/icons/**",
+    *IOS_DOCS,
 )
 # Top-level entries outside conn/ that Orbit's planner already understands (or ignores on
 # purpose, as before the import). A new top-level entry is unknown and runs everything.
@@ -133,10 +141,15 @@ ORBIT_KNOWN = (
     "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "swamp/**", "tools/**",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
     "AGENTS.md", "AGENTS.orbit.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
-    "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml",
+    "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", *TRUSTED_PROSE,
 )
 
 # Root CI jobs that check (not release). plan.py emits a subset; gate.py requires exactly it.
+def is_prose(path: str) -> bool:
+    """The exempt standalone prose: TRUSTED_PROSE and IOS_DOCS, which no CI job reads."""
+    return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
+
+
 CHECK_JOBS = ("rust", "nats", "macos-agent", "macos-ipc", "docs", "swamp", "tooling",
               "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
 
@@ -385,7 +398,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
-        if any(path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
+        if path not in TRUSTED_PROSE and any(
+                path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
             result.full.append(f"CI definition or selector changed: {path}")
             result.clean = True
         if path.startswith(".github/"):
@@ -494,7 +508,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/apps/gpui/crates/conn-panel-browser/"):
             result.overlay = True
-        if path.startswith("conn/apps/ios/"):
+        if path.startswith("conn/apps/ios/") and not is_prose(path):
             result.ios = True
             surfaced.append(path)
             hit = True
