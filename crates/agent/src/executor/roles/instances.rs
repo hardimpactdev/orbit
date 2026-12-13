@@ -31,6 +31,8 @@ use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime
 use crate::executor::schedules::reporter;
 use runtime::Flavor;
 
+pub(crate) mod pkg_cache;
+
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
@@ -827,6 +829,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         nested_project: (flavor == Flavor::Development && hosts_nested(s))
             .then(|| nested_project(s)),
         address_problems: s.address_problems(),
+        zram_helper: super::zram_unit::Helper::new(&s.agent_folder()),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
         s, flavor,
@@ -1354,21 +1357,7 @@ fn runtime_mount_problems(
 
 /// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
 fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let Some(state) = local
-        .query_optional::<Value>(
-            &format!("/1.0/instances/{name}/state?project={project}"),
-            deadline,
-        )
-        .map_err(|f| format!("{}: {}", f.code, f.detail))?
-    else {
-        return Ok(None);
-    };
-    let Some(pid) = state
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|pid| *pid > 0)
-    else {
+    let Some(pid) = container_pid(local, project, name)? else {
         return Ok(None);
     };
     match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
@@ -1380,6 +1369,24 @@ fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Optio
         }
         Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
     }
+}
+
+/// The node's pid of a container's init process from Incus, or `None` when the container is missing or stopped.
+fn container_pid(local: &Local, project: &str, name: &str) -> Result<Option<u64>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(state) = local
+        .query_optional::<Value>(
+            &format!("/1.0/instances/{name}/state?project={project}"),
+            deadline,
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    else {
+        return Ok(None);
+    };
+    Ok(state
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0))
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -1427,6 +1434,8 @@ pub struct Host {
     /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
     /// the drift check names each, and converge retries it.
     pub address_problems: String,
+    /// The executable in the agent folder that `zram-swap.service` runs ([`super::zram_unit`]).
+    pub zram_helper: super::zram_unit::Helper,
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -1586,119 +1595,17 @@ pub(crate) fn ensure_prepare_profile(
     orbit_incus::profile_ensure(&request).map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
-/// Initializes `/srv/orbit-cache/{composer,npm,bun,pnpm}` once (guarded by `.initialized-v1` so
-/// subsequent wakes avoid redundant `install`/`setfacl` calls), then spawns a detached,
-/// non-blocking `flock -n /srv/orbit-cache/.prune.lock` pass (throttled every 24 hours, stamping
-/// `.last-prune` BEFORE cleanup) that prunes ONLY stale immutable Composer archive files
-/// (`*.zip`, `*.tar.gz`, `*.tgz`, `*.tar`) under `/srv/orbit-cache/composer/files/` older than
-/// 30 days and empty subdirectories there. Active extracted Bun/pnpm/npm trees are never mutated
-/// in place; their size is bounded by the ZFS volume quota.
-const PKG_CACHE_PREPARE_SCRIPT: &str = r#"cache=$1
-max_age_days=$2
-interval_mins=$3
-shift 3
-[ -d "$cache" ] || exit 0
-init_marker="$cache/.initialized-v1"
-needs_init=0
-if [ ! -f "$init_marker" ]; then
-    needs_init=1
-else
-    for sub in "$@"; do
-        if [ ! -d "$cache/$sub" ]; then
-            needs_init=1
-            break
-        fi
-    done
-fi
-if [ "$needs_init" -eq 1 ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-        install -d -o agent -g www-data -m 2770 "$cache"
-        for sub in "$@"; do
-            install -d -o agent -g www-data -m 2770 "$cache/$sub"
-        done
-        if command -v setfacl >/dev/null 2>&1; then
-            setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache" || true
-            for sub in "$@"; do
-                setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache/$sub" || true
-            done
-        fi
-        : > "$init_marker" 2>/dev/null || true
-        chown agent:www-data "$init_marker" 2>/dev/null || true
-        chmod 0660 "$init_marker" 2>/dev/null || true
-    else
-        for sub in "$@"; do
-            mkdir -p "$cache/$sub"
-        done
-        : > "$init_marker" 2>/dev/null || true
-    fi
-fi
-stamp="$cache/.last-prune"
-if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-    exit 0
-fi
-lock="$cache/.prune.lock"
-if command -v flock >/dev/null 2>&1; then
-    nohup flock -n "$lock" sh -eu -c '
-        cache=$1
-        max_age_days=$2
-        interval_mins=$3
-        stamp="$cache/.last-prune"
-        if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-            exit 0
-        fi
-        : > "$stamp" 2>/dev/null || true
-        if [ "$(id -u)" -eq 0 ]; then
-            chown agent:www-data "$stamp" 2>/dev/null || true
-            chmod 0660 "$stamp" 2>/dev/null || true
-        fi
-        composer_files="$cache/composer/files"
-        if [ -d "$composer_files" ]; then
-            find "$composer_files" -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.tgz" -o -name "*.tar" \) -mtime +"$max_age_days" -delete 2>/dev/null || true
-            find "$composer_files" -mindepth 1 -type d -empty -delete 2>/dev/null || true
-        fi
-    ' sh "$cache" "$max_age_days" "$interval_mins" </dev/null >/dev/null 2>&1 &
-fi"#;
-
-/// Best-effort helper to initialize `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
-/// container and kick off detached throttled Composer archive cleanup. Never fails the caller:
-/// errors are logged with `tracing::warn!` and ignored.
+/// Best-effort preparation of `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
+/// container, with its detached throttled Composer archive prune ([`pkg_cache`]). Never fails the
+/// caller: errors are logged with `tracing::warn!` and ignored.
 pub(crate) fn prepare_pkg_cache(project: &str, name: &str) {
-    let _ = prepare_pkg_cache_with(project, name, |argv| {
-        crate::executor::instance::incus::exec(project, name, 30, argv)
-    });
-}
-
-/// Runs the package-cache preparation script through `exec_fn`, logging a warning and returning
-/// `false` on error instead of propagating failure.
-pub(crate) fn prepare_pkg_cache_with(
-    project: &str,
-    name: &str,
-    exec_fn: impl FnOnce(&[&str]) -> Result<String, String>,
-) -> bool {
-    let max_age = PKG_CACHE_MAX_AGE_DAYS.to_string();
-    let interval = PKG_CACHE_TRIM_INTERVAL_MINS.to_string();
-    let mut argv = vec![
-        "sh",
-        "-eu",
-        "-c",
-        PKG_CACHE_PREPARE_SCRIPT,
-        "sh",
-        PKG_CACHE_MOUNT,
-        &max_age,
-        &interval,
-    ];
-    argv.extend(PKG_CACHE_SUBDIRS);
-    match exec_fn(&argv) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(
-                %project,
-                container = %name,
-                %error,
-                "failed to prepare shared package cache; continuing"
-            );
-            false
-        }
+    if let Err(error) = pkg_cache::prepare(project, name) {
+        tracing::warn!(
+            %project,
+            container = %name,
+            %error,
+            "failed to prepare shared package cache; continuing"
+        );
     }
 }
 
@@ -1943,7 +1850,7 @@ pub fn converge(
     {
         changes += 1;
     }
-    if !host.isolated && converge_zram_swap(nested)? {
+    if !host.isolated && converge_zram_swap(nested, &host.zram_helper)? {
         changes += 1;
     }
 
@@ -2792,50 +2699,6 @@ pub fn zram_swap_size_bytes(meminfo: &str) -> Result<u64, String> {
     Ok(half)
 }
 
-/// The compression algorithms the zram unit tries in order; a kernel without any keeps its own default.
-pub const ZRAM_ALGORITHMS: [&str; 4] = ["lz4", "zstd", "lzo-rle", "lzo"];
-
-/// Renders `/etc/systemd/system/zram-swap.service` (50% RAM, priority 100).
-///
-/// The unit picks the first of [`ZRAM_ALGORITHMS`] the kernel lists, so a kernel without `lz4` falls back instead of
-/// failing under `set -eu`. It formats `/dev/zram0` only right after it sized the device itself: a `/dev/zram0` that
-/// something else configured is turned on only when it already holds swap, and otherwise the unit fails without
-/// formatting it. Shell variables are written `$$name`, which systemd passes on as `$name`.
-#[must_use]
-pub fn render_zram_swap_unit(size_bytes: u64) -> String {
-    let algorithms = ZRAM_ALGORITHMS.join(" ");
-    let script = [
-        "modprobe zram".to_owned(),
-        "if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi".to_owned(),
-        "if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi".to_owned(),
-        format!(
-            "if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then \
-             for alg in {algorithms}; do \
-             if tr -d \"[]\" < /sys/block/zram0/comp_algorithm | tr \" \" \"\\n\" | grep -qx \"$$alg\"; then \
-             echo \"$$alg\" > /sys/block/zram0/comp_algorithm; break; fi; done; \
-             echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; \
-             elif [ \"$(blkid -p -o value -s TYPE /dev/zram0 2>/dev/null || true)\" != \"swap\" ]; then \
-             echo \"/dev/zram0 is in use and holds no swap: not formatting it\" >&2; exit 1; fi"
-        ),
-        "swapon -p 100 /dev/zram0".to_owned(),
-    ]
-    .join("; ");
-    format!(
-        "[Unit]\n\
-         Description=Configure zram swap\n\
-         After=local-fs.target\n\
-         \n\
-         [Service]\n\
-         Type=oneshot\n\
-         RemainAfterExit=yes\n\
-         ExecStart=/bin/sh -eu -c '{script}'\n\
-         ExecStop=/bin/sh -eu -c 'swapoff /dev/zram0 || true; echo 1 > /sys/block/zram0/reset || true'\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    )
-}
-
 /// Whether `/proc/swaps` content lists at least one active swap device.
 #[must_use]
 pub fn parse_active_swaps(content: &str) -> bool {
@@ -2895,34 +2758,62 @@ pub struct ZramSwapPaths<'a> {
     pub unit: &'a Path,
     pub meminfo: &'a Path,
     pub swaps: &'a Path,
+    /// The executable the unit runs.
+    pub helper: &'a super::zram_unit::Helper,
+    /// The running agent binary (`/proc/self/exe`).
+    pub running: &'a Path,
+    /// The owner the agent folder and binary must have: root on a node.
+    pub owner: u32,
+}
+
+/// What converge asks systemd to do with `zram-swap.service`. Tests use a fake.
+pub trait ZramUnitControl {
+    fn is_enabled(&self) -> bool;
+    fn enable(&self) -> Result<(), String>;
+    /// `systemctl daemon-reload`, after the unit file changed.
+    fn reload(&self) -> Result<(), String>;
+    /// Enables and restarts the unit, reloading systemd first when `reload`.
+    fn activate(&self, reload: bool) -> Result<(), String>;
+}
+
+struct Systemctl;
+
+impl ZramUnitControl for Systemctl {
+    fn is_enabled(&self) -> bool {
+        host_command("systemctl", &["is-enabled", "--quiet", ZRAM_SWAP_UNIT])
+            .is_ok_and(|out| out.success())
+    }
+
+    fn enable(&self) -> Result<(), String> {
+        run_systemctl(&["enable", ZRAM_SWAP_UNIT])
+    }
+
+    fn reload(&self) -> Result<(), String> {
+        run_systemctl(&["daemon-reload"])
+    }
+
+    fn activate(&self, reload: bool) -> Result<(), String> {
+        if reload {
+            self.reload()?;
+        }
+        run_systemctl(&["enable", ZRAM_SWAP_UNIT])?;
+        run_systemctl(&["restart", ZRAM_SWAP_UNIT])
+    }
 }
 
 /// Ensures `zram` swap is provisioned and active on a non-nested `app-prod` host without
 /// disrupting live swap on an already-configured node. Skips cleanly inside nested containers or
 /// on kernels without the `zram` module.
-pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
+pub fn converge_zram_swap(nested: bool, helper: &super::zram_unit::Helper) -> Result<bool, String> {
     let paths = ZramSwapPaths {
         unit: Path::new(ZRAM_SWAP_UNIT_PATH),
         meminfo: Path::new("/proc/meminfo"),
         swaps: Path::new("/proc/swaps"),
+        helper,
+        running: Path::new("/proc/self/exe"),
+        owner: 0,
     };
-    converge_zram_swap_with(
-        &paths,
-        nested,
-        probe_zram_module,
-        |unit| {
-            host_command("systemctl", &["is-enabled", "--quiet", unit])
-                .is_ok_and(|out| out.success())
-        },
-        |unit| run_systemctl(&["enable", unit]),
-        |unit, reload| {
-            if reload {
-                run_systemctl(&["daemon-reload"])?;
-            }
-            run_systemctl(&["enable", unit])?;
-            run_systemctl(&["restart", unit])
-        },
-    )
+    converge_zram_swap_with(&paths, nested, probe_zram_module, &Systemctl)
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
@@ -2939,75 +2830,101 @@ fn run_systemctl(args: &[&str]) -> Result<(), String> {
     ))
 }
 
+/// Writes `content` to `path` (mode 0644) with one rename.
+fn write_unit_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("service.new");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Testable core of [`converge_zram_swap`].
+///
+/// A unit Orbit did not write is never rewritten, enabled or restarted. Orbit's unit, or a shell unit an earlier agent
+/// wrote, gets the executable refreshed to the running agent first; a shell unit is then replaced by Orbit's unit with
+/// the same size. Active swap is never restarted.
 pub fn converge_zram_swap_with(
     paths: &ZramSwapPaths<'_>,
     nested: bool,
     zram_available: impl Fn() -> bool,
-    is_enabled: impl Fn(&str) -> bool,
-    enable_unit: impl Fn(&str) -> Result<(), String>,
-    activate_unit: impl Fn(&str, bool) -> Result<(), String>,
+    units: &impl ZramUnitControl,
 ) -> Result<bool, String> {
+    use super::zram_unit::{Unit, classify, render};
     if nested {
         return Ok(false);
     }
-    let unit_exists = paths.unit.exists();
     let swap_active = has_active_swap(paths.swaps);
-    match (unit_exists, swap_active) {
-        (true, true) => {
-            // Existing unit + active swap (for example live app-prod): never overwrite or restart
-            // the unit, which would swapoff active swap. Only ensure it stays enabled for reboot.
-            if !is_enabled(ZRAM_SWAP_UNIT) {
-                enable_unit(ZRAM_SWAP_UNIT)?;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        (false, true) => {
+    let content = match std::fs::read_to_string(paths.unit) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read {}: {e}", paths.unit.display())),
+    };
+    let Some(content) = content else {
+        if swap_active {
             tracing::info!("skipping zram-swap.service provisioning: host already has active swap");
-            Ok(false)
+            return Ok(false);
         }
-        (true, false) => {
-            if !zram_available() {
-                tracing::warn!(
-                    "skipping zram-swap.service activation: zram kernel module is unavailable"
-                );
-                return Ok(false);
-            }
-            activate_unit(ZRAM_SWAP_UNIT, false)?;
-            Ok(true)
+        if !zram_available() {
+            tracing::warn!(
+                "skipping zram-swap.service provisioning: zram kernel module is unavailable"
+            );
+            return Ok(false);
         }
-        (false, false) => {
-            if !zram_available() {
-                tracing::warn!(
-                    "skipping zram-swap.service provisioning: zram kernel module is unavailable"
-                );
-                return Ok(false);
-            }
-            let meminfo = std::fs::read_to_string(paths.meminfo)
-                .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
-            let size_bytes = zram_swap_size_bytes(&meminfo)?;
-            let unit_content = render_zram_swap_unit(size_bytes);
-            if let Some(parent) = paths.unit.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let tmp = paths.unit.with_extension("service.new");
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
-                .open(&tmp)
-                .and_then(|mut f| f.write_all(unit_content.as_bytes()))
-                .and_then(|()| std::fs::rename(&tmp, paths.unit))
-                .map_err(|e| format!("write {}: {e}", paths.unit.display()))?;
-            activate_unit(ZRAM_SWAP_UNIT, true)?;
-            Ok(true)
-        }
+        let meminfo = std::fs::read_to_string(paths.meminfo)
+            .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
+        let size_bytes = zram_swap_size_bytes(&meminfo)?;
+        paths.helper.publish(paths.running, paths.owner)?;
+        write_unit_file(paths.unit, &render(&paths.helper.path, size_bytes))?;
+        units.activate(true)?;
+        return Ok(true);
+    };
+    let unit = classify(&content, &paths.helper.path);
+    if unit == Unit::Foreign {
+        tracing::warn!(
+            unit = %paths.unit.display(),
+            "leaving zram-swap.service alone: Orbit did not write it"
+        );
+        return Ok(false);
     }
+    if !swap_active && !zram_available() {
+        tracing::warn!("skipping zram-swap.service activation: zram kernel module is unavailable");
+        return Ok(false);
+    }
+    let mut changed = paths.helper.publish(paths.running, paths.owner)?;
+    let mut reload = false;
+    if let Unit::Legacy(size_bytes) = unit {
+        write_unit_file(paths.unit, &render(&paths.helper.path, size_bytes))?;
+        changed = true;
+        reload = true;
+    }
+    if swap_active {
+        // Active swap is never restarted; a replaced unit file only needs systemd to read it again.
+        if reload {
+            units.reload()?;
+        }
+        if !units.is_enabled() {
+            units.enable()?;
+            changed = true;
+        }
+    } else {
+        units.activate(reload)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Whether `pool` is already this prefix's ZFS Incus pool on `dataset`.
@@ -4263,6 +4180,7 @@ mod tests {
             isolated: true,
             nested_project: None,
             address_problems: s.address_problems(),
+            zram_helper: super::super::zram_unit::Helper::new(&s.agent_folder()),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), true);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
@@ -5018,102 +4936,8 @@ mod tests {
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
     }
 
-    /// Runs the zram unit's `ExecStart` script against a scratch `/sys/block/zram0` and `/proc/swaps`, with stub
-    /// `modprobe`, `mkswap`, `swapon` and `blkid` that log their calls. Answers (exit success, calls, algorithm file).
-    fn run_zram_script(
-        algorithms: &str,
-        disksize: &str,
-        swaps: &str,
-        blkid: &str,
-    ) -> (bool, String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let zram = root.join("zram0");
-        std::fs::create_dir_all(&zram).unwrap();
-        std::fs::write(zram.join("comp_algorithm"), algorithms).unwrap();
-        std::fs::write(zram.join("disksize"), disksize).unwrap();
-        std::fs::write(root.join("swaps"), swaps).unwrap();
-        std::fs::write(root.join("blkid-type"), blkid).unwrap();
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let log = root.join("calls");
-        for (name, body) in [
-            ("modprobe", String::new()),
-            ("mkswap", format!("echo mkswap \"$@\" >> {}", log.display())),
-            ("swapon", format!("echo swapon \"$@\" >> {}", log.display())),
-            (
-                "blkid",
-                format!("cat {}", root.join("blkid-type").display()),
-            ),
-        ] {
-            let path = bin.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let unit = render_zram_swap_unit(4096);
-        let script = unit
-            .split_once("ExecStart=/bin/sh -eu -c '")
-            .and_then(|(_, rest)| rest.split_once("'\n"))
-            .map(|(script, _)| script)
-            .unwrap()
-            .replace("$$", "$")
-            .replace("/sys/block/zram0", &zram.display().to_string())
-            .replace("/proc/swaps", &root.join("swaps").display().to_string());
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let ok = std::process::Command::new("/bin/sh")
-            .args(["-eu", "-c", &script])
-            .env("PATH", path)
-            .status()
-            .unwrap()
-            .success();
-        let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        let algorithm = std::fs::read_to_string(zram.join("comp_algorithm")).unwrap();
-        (ok, calls, algorithm)
-    }
-
     #[test]
-    fn zram_unit_probes_algorithms_and_never_formats_a_foreign_device() {
-        let empty = "Filename\tType\tSize\tUsed\tPriority\n";
-        // lz4 when the kernel has it.
-        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] lz4 zstd\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "lz4\n");
-        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
-        // A kernel without lz4 falls back to zstd instead of failing.
-        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] zstd\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "zstd\n");
-        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
-        // Without any known algorithm the kernel's default stays.
-        let (ok, _, algorithm) = run_zram_script("[deflate] 842\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "[deflate] 842\n");
-        // A device something else sized as swap is only turned on.
-        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "swap\n");
-        assert!(ok);
-        assert_eq!(calls, "swapon -p 100 /dev/zram0\n");
-        // A device something else sized for another use is never formatted.
-        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "ext4\n");
-        assert!(!ok);
-        assert_eq!(calls, "");
-        // An active zram swap is left alone.
-        let (ok, calls, _) = run_zram_script(
-            "[lz4]\n",
-            "4096\n",
-            &format!("{empty}/dev/zram0\tpartition\t4\t0\t100\n"),
-            "",
-        );
-        assert!(ok);
-        assert_eq!(calls, "");
-    }
-
-    #[test]
-    fn zram_swap_sizing_rendering_and_idempotent_converge() {
+    fn zram_swap_sizing_and_drift_state() {
         const GIB: u64 = 1024 * 1024 * 1024;
         // 4 GiB host -> 2 GiB zram; odd KiB aligns down to 4 KiB page.
         assert_eq!(
@@ -5124,21 +4948,6 @@ mod tests {
             zram_swap_size_bytes("MemTotal:        3997695 kB\n"),
             Ok((3_997_695 * 1024 / 2) & !4095)
         );
-        let unit = render_zram_swap_unit(2 * GIB);
-        assert!(unit.contains("modprobe zram"));
-        assert!(unit.contains("for alg in lz4 zstd lzo-rle lzo; do"));
-        assert!(unit.contains("echo \"$$alg\" > /sys/block/zram0/comp_algorithm"));
-        assert!(!unit.contains("echo lz4 >"), "lz4 is probed, never forced");
-        assert!(unit.contains(&format!("echo {} > /sys/block/zram0/disksize", 2 * GIB)));
-        assert!(unit.contains("grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps"));
-        assert_eq!(
-            unit.matches("mkswap").count(),
-            1,
-            "only a device the unit sized is formatted"
-        );
-        assert!(!unit.contains("|| { mkswap"));
-        assert!(!unit.contains("!= \"0\" ]; then exit 0"));
-
         assert!(!parse_active_swaps(
             "Filename\tType\tSize\tUsed\tPriority\n"
         ));
@@ -5159,169 +4968,265 @@ mod tests {
             Some(false)
         );
         assert_eq!(swap_check_state_with(false, true, || false, || false), None);
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let unit_path = dir.path().join("zram-swap.service");
-        let meminfo_path = dir.path().join("meminfo");
-        let swaps_path = dir.path().join("swaps");
-        std::fs::write(&meminfo_path, "MemTotal:        4194304 kB\n").unwrap();
-        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
-        let paths = ZramSwapPaths {
-            unit: &unit_path,
-            meminfo: &meminfo_path,
-            swaps: &swaps_path,
+    const SWAPS_EMPTY: &str = "Filename\tType\tSize\tUsed\tPriority\n";
+    const SWAPS_ZRAM: &str =
+        "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n";
+    /// The size a 4 GiB host gets.
+    const ZRAM_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+    /// A scratch unit, `/proc/meminfo`, `/proc/swaps` and agent folder, with a recording systemd.
+    struct ZramHost {
+        dir: tempfile::TempDir,
+        helper: super::super::zram_unit::Helper,
+        owner: u32,
+        enabled: std::cell::Cell<bool>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ZramHost {
+        fn new() -> Self {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("meminfo"), "MemTotal:        4194304 kB\n").unwrap();
+            std::fs::write(root.join("swaps"), SWAPS_EMPTY).unwrap();
+            let folder = root.join("agent");
+            for version in ["1.0", "2.0"] {
+                let bin = folder.join(version).join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::write(bin.join("orbit-agent"), version).unwrap();
+                std::fs::set_permissions(
+                    bin.join("orbit-agent"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let owner = std::fs::metadata(&folder).unwrap().uid();
+            let host = Self {
+                helper: super::super::zram_unit::Helper::new(folder.to_str().unwrap()),
+                dir,
+                owner,
+                enabled: std::cell::Cell::new(false),
+                calls: std::cell::RefCell::default(),
+            };
+            host.run_from("1.0");
+            host
+        }
+
+        /// Makes the running agent `<folder>/<version>/bin/orbit-agent`, as `/proc/self/exe` names it.
+        fn run_from(&self, version: &str) {
+            let running = self.dir.path().join("exe");
+            let _ = std::fs::remove_file(&running);
+            std::os::unix::fs::symlink(
+                self.helper.folder.join(version).join("bin/orbit-agent"),
+                running,
+            )
+            .unwrap();
+        }
+
+        fn unit(&self) -> std::path::PathBuf {
+            self.dir.path().join("zram-swap.service")
+        }
+
+        fn set_swaps(&self, swaps: &str) {
+            std::fs::write(self.dir.path().join("swaps"), swaps).unwrap();
+        }
+
+        fn helper_text(&self) -> Option<String> {
+            std::fs::read_to_string(&self.helper.path).ok()
+        }
+
+        fn converge(&self, nested: bool, zram: bool) -> Result<bool, String> {
+            let (unit, meminfo, swaps, running) = (
+                self.unit(),
+                self.dir.path().join("meminfo"),
+                self.dir.path().join("swaps"),
+                self.dir.path().join("exe"),
+            );
+            let paths = ZramSwapPaths {
+                unit: &unit,
+                meminfo: &meminfo,
+                swaps: &swaps,
+                helper: &self.helper,
+                running: &running,
+                owner: self.owner,
+            };
+            converge_zram_swap_with(&paths, nested, || zram, self)
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.take()
+        }
+    }
+
+    impl ZramUnitControl for ZramHost {
+        fn is_enabled(&self) -> bool {
+            self.enabled.get()
+        }
+        fn enable(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("enable".into());
+            self.enabled.set(true);
+            Ok(())
+        }
+        fn reload(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("daemon-reload".into());
+            Ok(())
+        }
+        fn activate(&self, reload: bool) -> Result<(), String> {
+            if reload {
+                self.reload()?;
+            }
+            self.calls.borrow_mut().push("enable+restart".into());
+            self.enabled.set(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn zram_converge_skips_nested_unavailable_and_foreign_swap_hosts() {
+        let host = ZramHost::new();
+        assert_eq!(host.converge(true, true), Ok(false));
+        assert_eq!(host.converge(false, false), Ok(false));
+        host.set_swaps(SWAPS_ZRAM);
+        assert_eq!(host.converge(false, true), Ok(false));
+        assert!(!host.unit().exists());
+        assert_eq!(host.helper_text(), None, "no executable without a unit");
+        assert!(host.calls().is_empty());
+    }
+
+    #[test]
+    fn zram_converge_installs_then_repeats_without_restarting() {
+        let host = ZramHost::new();
+        assert_eq!(host.converge(false, true), Ok(true));
+        let unit = std::fs::read_to_string(host.unit()).unwrap();
+        assert_eq!(
+            unit,
+            super::super::zram_unit::render(&host.helper.path, ZRAM_SIZE)
+        );
+        assert_eq!(host.helper_text().as_deref(), Some("1.0"));
+        assert_eq!(host.calls(), ["daemon-reload", "enable+restart"]);
+        host.set_swaps(SWAPS_ZRAM);
+        assert_eq!(host.converge(false, true), Ok(false));
+        assert!(host.calls().is_empty(), "active swap is never restarted");
+        // Disabled since: enabled again, still not restarted.
+        host.enabled.set(false);
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.calls(), ["enable"]);
+    }
+
+    #[test]
+    fn zram_converge_refreshes_the_executable_and_survives_rollback_and_pruning() {
+        let host = ZramHost::new();
+        host.converge(false, true).unwrap();
+        host.set_swaps(SWAPS_ZRAM);
+        host.enabled.set(true);
+        host.calls();
+        // A newer agent relinks the executable to itself, without touching the unit or the swap.
+        host.run_from("2.0");
+        let unit = std::fs::read_to_string(host.unit()).unwrap();
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.helper_text().as_deref(), Some("2.0"));
+        assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), unit);
+        assert!(host.calls().is_empty());
+        assert_eq!(
+            host.converge(false, true),
+            Ok(false),
+            "already the running agent"
+        );
+        // Pruning version 2.0 and rolling back to 1.0 leave the executable whole.
+        std::fs::remove_dir_all(host.helper.folder.join("2.0")).unwrap();
+        assert_eq!(host.helper_text().as_deref(), Some("2.0"));
+        // Swap off and the executable gone: converge publishes it again and restarts the unit.
+        host.run_from("1.0");
+        std::fs::remove_file(&host.helper.path).unwrap();
+        host.set_swaps(SWAPS_EMPTY);
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.helper_text().as_deref(), Some("1.0"));
+        assert_eq!(host.calls(), ["enable+restart"]);
+    }
+
+    #[test]
+    fn zram_converge_migrates_stock_units_and_leaves_foreign_ones() {
+        let size = 1_028_358_144;
+        for legacy in super::super::zram_unit::tests::legacy(size) {
+            // Active swap: replaced with the same size and reloaded, never restarted.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            host.set_swaps(SWAPS_ZRAM);
+            host.enabled.set(true);
+            assert_eq!(host.converge(false, true), Ok(true));
+            assert_eq!(
+                std::fs::read_to_string(host.unit()).unwrap(),
+                super::super::zram_unit::render(&host.helper.path, size)
+            );
+            assert_eq!(host.calls(), ["daemon-reload"]);
+            assert_eq!(host.converge(false, true), Ok(false));
+            // Swap off: replaced and started.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            assert_eq!(host.converge(false, true), Ok(true));
+            assert_eq!(host.calls(), ["daemon-reload", "enable+restart"]);
+            // Kernel without zram and swap off: left as it is.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            assert_eq!(host.converge(false, false), Ok(false));
+            assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), legacy);
+            // An edited copy is the operator's: never rewritten, enabled or restarted.
+            for edited in [
+                format!("{legacy}# local\n"),
+                legacy.replace("-p 100", "-p 50"),
+            ] {
+                for swaps in [SWAPS_EMPTY, SWAPS_ZRAM] {
+                    let host = ZramHost::new();
+                    std::fs::write(host.unit(), &edited).unwrap();
+                    host.set_swaps(swaps);
+                    assert_eq!(host.converge(false, true), Ok(false));
+                    assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), edited);
+                    assert!(host.calls().is_empty());
+                    assert_eq!(host.helper_text(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zram_converge_refuses_an_executable_it_cannot_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        // A running binary outside the agent folder's versions.
+        let host = ZramHost::new();
+        let elsewhere = host.dir.path().join("orbit-agent");
+        std::fs::write(&elsewhere, "x").unwrap();
+        let running = host.dir.path().join("exe");
+        std::fs::remove_file(&running).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &running).unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("is not an agent version"), "{err}");
+        assert!(!host.unit().exists());
+        // A binary others may write.
+        let host = ZramHost::new();
+        let binary = host.helper.folder.join("1.0/bin/orbit-agent");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o757)).unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("writable only by it"), "{err}");
+        assert_eq!(host.helper_text(), None);
+        // An agent folder others may write.
+        let host = ZramHost::new();
+        std::fs::set_permissions(&host.helper.folder, std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("writable only by it"), "{err}");
+        // A binary of another owner.
+        let host = ZramHost::new();
+        let other = ZramHost {
+            owner: host.owner + 1,
+            ..host
         };
-
-        // 1. Nested host skips cleanly.
-        let activated = std::cell::Cell::new(0_u32);
-        let enabled = std::cell::Cell::new(0_u32);
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                true,
-                || true,
-                |_| false,
-                |_| {
-                    enabled.set(enabled.get() + 1);
-                    Ok(())
-                },
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 0);
-
-        // 2. Host without zram kernel module skips gracefully without failing converge.
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || false,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 0);
-
-        // 3. Fresh non-nested host with zram writes unit and activates it with daemon-reload.
-        let saw_reload = std::cell::Cell::new(false);
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |name, reload| {
-                    assert_eq!(name, ZRAM_SWAP_UNIT);
-                    saw_reload.set(reload);
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(true)
-        );
-        assert!(unit_path.exists());
-        assert!(saw_reload.get());
-        assert_eq!(activated.get(), 1);
-        let written = std::fs::read_to_string(&unit_path).unwrap();
-        assert_eq!(written, unit);
-
-        // 4. Existing custom unit + active swap (e.g. live app-prod): never overwrites or restarts.
-        let custom = "[Unit]\nDescription=Live custom zram\n";
-        std::fs::write(&unit_path, custom).unwrap();
-        std::fs::write(
-            &swaps_path,
-            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n",
-        )
-        .unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| true,
-                |_| {
-                    enabled.set(enabled.get() + 1);
-                    Ok(())
-                },
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(activated.get(), 1);
-        assert_eq!(enabled.get(), 0);
-
-        // 5. Active swap without unit file: leaves existing swap untouched.
-        std::fs::remove_file(&unit_path).unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 1);
-
-        // 6. Unit exists, swap inactive, zram missing: skips without failing.
-        std::fs::write(&unit_path, custom).unwrap();
-        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || false,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert_eq!(activated.get(), 1);
-
-        // 7. Unit exists, swap inactive, zram available: enables and restarts without overwriting.
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |_, reload| {
-                    assert!(!reload);
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(true)
-        );
-        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(activated.get(), 2);
+        let err = other.converge(false, true).unwrap_err();
+        assert!(err.contains("must be owned by uid"), "{err}");
+        assert!(!other.unit().exists());
     }
 
     #[test]
@@ -6475,256 +6380,5 @@ mod tests {
             del_prepare < del_vol && put_profile < del_vol && del_vol < del_proj,
             "{writes:?}"
         );
-    }
-
-    #[test]
-    fn prepare_pkg_cache_with_swallows_errors_and_never_fails_caller() {
-        let mut saw_argv = false;
-        let ok = prepare_pkg_cache_with("orbit-instances", "instance-1", |argv| {
-            saw_argv = argv.contains(&PKG_CACHE_MOUNT) && argv.contains(&"pnpm");
-            Err("incus.operation_timeout: exec timed out".into())
-        });
-        assert!(saw_argv);
-        assert!(!ok);
-
-        assert!(prepare_pkg_cache_with(
-            "orbit-instances",
-            "instance-1",
-            |_| Ok(String::new())
-        ));
-    }
-
-    #[test]
-    fn pkg_cache_prepare_script_initializes_once_prunes_only_composer_archives_and_honors_flock() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("orbit-cache");
-        std::fs::create_dir_all(&cache).unwrap();
-
-        let wait_unlocked = || {
-            let lock = cache.join(".prune.lock");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&lock)
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: flock on a valid file descriptor is safe.
-                    let rc =
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                    if rc == 0 {
-                        // SAFETY: release our test lock immediately.
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("timed out waiting for detached prune lock");
-        };
-
-        let run = |interval_mins: &str| {
-            let out = std::process::Command::new("sh")
-                .args([
-                    "-eu",
-                    "-c",
-                    PKG_CACHE_PREPARE_SCRIPT,
-                    "sh",
-                    cache.to_str().unwrap(),
-                    "30",
-                    interval_mins,
-                ])
-                .args(PKG_CACHE_SUBDIRS)
-                .output()
-                .expect("run pkg cache prepare script");
-            assert!(
-                out.status.success(),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // Stamp must be written before any `find ... -delete` runs.
-        let stamp_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find(": > \"$stamp\"")
-            .expect("writes stamp");
-        let delete_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find("-delete")
-            .expect("runs prune");
-        assert!(stamp_pos < delete_pos, "stamp must precede cleanup");
-
-        // First run creates all 4 subdirs, `.initialized-v1`, and detached `.last-prune`.
-        run("1440");
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "missing {sub}");
-        }
-        assert!(cache.join(".initialized-v1").is_file());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !cache.join(".last-prune").is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(cache.join(".last-prune").is_file());
-
-        // Populate stale (>30d) files across Composer files, Composer repo, npm, bun, pnpm,
-        // plus a fresh Composer archive.
-        let old_archive_dir = cache.join("composer/files/old-vendor/pkg");
-        let fresh_archive_dir = cache.join("composer/files/new-vendor/pkg");
-        let composer_repo_dir = cache.join("composer/repo/https---repo.packagist.org");
-        let bun_tree = cache.join("bun/@scope/pkg@1.0.0");
-        let pnpm_tree = cache.join("pnpm/v3/files/ab");
-        let npm_tree = cache.join("npm/_cacache/content-v2/sha512");
-        for d in [
-            &old_archive_dir,
-            &fresh_archive_dir,
-            &composer_repo_dir,
-            &bun_tree,
-            &pnpm_tree,
-            &npm_tree,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let old_zip = old_archive_dir.join("stale.zip");
-        let old_targz = old_archive_dir.join("stale.tar.gz");
-        let fresh_zip = fresh_archive_dir.join("fresh.zip");
-        let old_repo_json = composer_repo_dir.join("packages.json");
-        let old_bun_file = bun_tree.join("index.js");
-        let old_pnpm_file = pnpm_tree.join("object");
-        let old_npm_file = npm_tree.join("blob");
-        for f in [
-            &old_zip,
-            &old_targz,
-            &fresh_zip,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            std::fs::write(f, b"data").unwrap();
-        }
-        for old in [
-            &old_zip,
-            &old_targz,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            let status = std::process::Command::new("touch")
-                .args(["-d", "40 days ago", old.to_str().unwrap()])
-                .status()
-                .expect("touch old file");
-            assert!(status.success());
-        }
-
-        // Within the throttle window, stale archives are not pruned yet.
-        run("1440");
-        wait_unlocked();
-        assert!(old_zip.is_file());
-
-        // Backdate `.last-prune`, hold `.prune.lock` exclusively, and verify non-blocking skip.
-        let backdate = || {
-            let status = std::process::Command::new("touch")
-                .args([
-                    "-d",
-                    "2 days ago",
-                    cache.join(".last-prune").to_str().unwrap(),
-                ])
-                .status()
-                .expect("backdate stamp");
-            assert!(status.success());
-        };
-        backdate();
-        let old_stamp_mtime = std::fs::metadata(cache.join(".last-prune"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        {
-            use std::os::unix::io::AsRawFd;
-            let lock_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(cache.join(".prune.lock"))
-                .unwrap();
-            // SAFETY: exclusive non-blocking flock held across the test run.
-            assert_eq!(
-                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                0
-            );
-            run("1440");
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(old_zip.is_file(), "held lock must skip pruning");
-            assert_eq!(
-                std::fs::metadata(cache.join(".last-prune"))
-                    .unwrap()
-                    .modified()
-                    .unwrap(),
-                old_stamp_mtime,
-                "held lock must not advance stamp"
-            );
-            // SAFETY: release lock.
-            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        }
-
-        // With the lock free and stamp stale, ONLY stale Composer archives under `composer/files`
-        // (and empty dirs under `composer/files`) are pruned; Bun/pnpm/npm/repo trees stay intact.
-        run("1440");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while old_zip.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(!old_zip.exists(), "stale composer .zip should be pruned");
-        assert!(
-            !old_targz.exists(),
-            "stale composer .tar.gz should be pruned"
-        );
-        assert!(
-            !old_archive_dir.exists(),
-            "empty composer/files subdir should be pruned"
-        );
-        assert!(fresh_zip.is_file(), "fresh composer archive must stay");
-        assert!(
-            old_repo_json.is_file(),
-            "composer repo metadata outside files/ must stay"
-        );
-        assert!(
-            old_bun_file.is_file(),
-            "live bun tree must never be mutated by mtime find"
-        );
-        assert!(
-            old_pnpm_file.is_file(),
-            "live pnpm store must never be mutated by mtime find"
-        );
-        assert!(
-            old_npm_file.is_file(),
-            "live npm cache must never be mutated by mtime find"
-        );
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "top-level {sub} must stay");
-        }
-
-        // Missing mount directory is a clean no-op and never creates the directory.
-        let missing = dir.path().join("unmounted");
-        let out = std::process::Command::new("sh")
-            .args([
-                "-eu",
-                "-c",
-                PKG_CACHE_PREPARE_SCRIPT,
-                "sh",
-                missing.to_str().unwrap(),
-                "30",
-                "1440",
-            ])
-            .args(PKG_CACHE_SUBDIRS)
-            .output()
-            .expect("run unmounted");
-        assert!(out.status.success());
-        assert!(!missing.exists());
     }
 }
