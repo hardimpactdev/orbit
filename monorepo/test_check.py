@@ -335,9 +335,12 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_ios_selection_on_the_real_graphs(self):
         tracked_ios = sorted(p for p in tracked() if p.startswith("conn/apps/ios/"))
         self.assertTrue(any(p.startswith("conn/apps/ios/ConnCore/Generated/") for p in tracked_ios))
+        prose = {p for p in tracked_ios if any(surfaces.match(p, g) for g in surfaces.IOS_DOCS)}
+        self.assertEqual(prose, {"conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                                 "conn/apps/ios/scripts/thread-qa/README.md"})
         for path in tracked_ios:
             with self.subTest(path):
-                self.assertEqual(select(path).jobs(), {"conn-ios"})
+                self.assertEqual(select(path).jobs(), set() if path in prose else {"conn-ios"})
         result = select("conn/crates/conn-ffi/src/lib.rs")
         self.assertTrue({"conn-gpui", "conn-ios"} <= result.jobs())
         # conn-ffi builds from conn-ws, so a server wire change checks the Swift bindings too.
@@ -519,6 +522,49 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(result.tooling)
         # Conn's parser test includes conn/t3.json, so it also checks the shared core.
         self.assertIn("conn-state", select("conn/t3.json").core)
+
+    def test_the_prose_exemptions_are_no_checks_input(self):
+        """monorepo/README.md and the iPhone app's standalone prose select nothing, so nothing may
+        read them: no Xcode target or project file, no compile-time include, no CI definition or
+        check script, and neither docs site."""
+        prose = ["monorepo/README.md", *sorted(p for p in tracked() if p.startswith("conn/apps/ios/")
+                                              and any(surfaces.match(p, g) for g in surfaces.IOS_DOCS))]
+        self.assertEqual(len(prose), 4)
+        ios = ROOT / "conn/apps/ios"
+        import yaml
+        spec = yaml.safe_load((ios / "project.yml").read_text())
+        sources = {(s["path"] if isinstance(s, dict) else s) for target in spec["targets"].values()
+                   for s in (target.get("sources") or [])}
+        project = (ios / "Conn.xcodeproj/project.pbxproj").read_text()
+        self.assertNotIn(".md", project)
+        workspace = check.ci_plan.metadata(ROOT)
+        # Check definitions and scripts that could open one. The selector and these tests name them
+        # to exempt them, check.py names the iPhone README only in a comment, and thread-qa's lab
+        # only in an error message (asserted below).
+        readers = [p for p in tracked() if p.startswith((".github/", "monorepo/", "tools/ci-plan/",
+                                                         "conn/apps/ios/scripts/", "contracts/"))
+                   and not p.endswith(".md") and p not in {
+                       "tools/ci-plan/surfaces.py", "tools/ci-plan/test_surfaces.py",
+                       "monorepo/check.py", "monorepo/test_check.py", "conn/apps/ios/scripts/thread-qa/lab.py"}]
+        site = [(ROOT / "docs/docs.json").read_text(), (ROOT / "conn/docs/docs.json").read_text()]
+        for path in prose:
+            with self.subTest(path):
+                self.assertEqual(select(path).jobs(), set())
+                orbit, sel = check.selection([path])
+                self.assertEqual((orbit.releases, orbit.docs, sel.full, sel.clean), ([], False, [], False))
+                if path.startswith("conn/apps/ios/"):
+                    rel = path.removeprefix("conn/apps/ios/")
+                    self.assertFalse(any(rel == s or rel.startswith(s.rstrip("/") + "/") for s in sources), rel)
+                # Compile-time includes in Conn's and Orbit's Rust, as the planner reads them.
+                self.assertNotIn(path, surfaces.included_by(ROOT))
+                self.assertEqual(workspace.includes({path})[:2], (set(), set()))
+                for file in readers:
+                    self.assertNotIn(path, (ROOT / file).read_text(errors="replace"), file)
+                for document in site:
+                    self.assertNotIn(path.removesuffix(".md"), document)
+        # thread-qa's lab names its README only in an error message; it reads no file by that name.
+        lab = (ios / "scripts/thread-qa/lab.py").read_text()
+        self.assertNotIn('"README.md"', lab)
 
     def test_conn_only_and_docs_only_changes_release_nothing(self):
         for paths in (["conn/apps/ios/project.yml"], ["conn/crates/conn-ffi/src/lib.rs"],

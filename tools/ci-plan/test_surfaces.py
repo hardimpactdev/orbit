@@ -354,6 +354,52 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full or result.core or result.gpui)
         self.assertEqual(self.loads, 0)
 
+    def test_standalone_ios_prose_selects_no_check(self):
+        for path in ("conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                     "conn/apps/ios/scripts/thread-qa/README.md"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertEqual(result.jobs(), set())
+                self.assertFalse(result.full or result.unknown or result.ios)
+        self.assertEqual(self.loads, 0)
+
+    def test_ios_inputs_beside_the_prose_still_select_the_ios_checks(self):
+        # Adjacent files, other Markdown in the app or its targets, and new folders stay checked.
+        for path in ("conn/apps/ios/scripts/thread-qa/check.py", "conn/apps/ios/scripts/thread-qa/lab.py",
+                     "conn/apps/ios/scripts/thread-qa/report.json", "conn/apps/ios/scripts/thread-qa/NOTES.md",
+                     "conn/apps/ios/scripts/README.md", "conn/apps/ios/docs/features.json",
+                     "conn/apps/ios/docs/sub/x.md", "conn/apps/ios/Conn/Help.md", "conn/apps/ios/ConnTests/x.md",
+                     "conn/apps/ios/README.txt", "conn/apps/ios/.gitignore"):
+            with self.subTest(path):
+                self.assertEqual(self.select(path).jobs(), {"conn-ios"})
+        # A mixed diff (a rename or delete lists both paths) keeps the checked side's selection.
+        for paths in (("conn/apps/ios/README.md", "conn/apps/ios/project.yml"),
+                      ("conn/apps/ios/docs/features.md", "conn/apps/ios/Conn/Features.swift")):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.select(*paths).jobs(), {"conn-ios"})
+        # Prose beside a shared crate change keeps that crate's users.
+        result = self.select("conn/apps/ios/README.md", "conn/crates/conn-ffi/src/lib.rs")
+        self.assertTrue({"conn-gpui", "conn-ios"} <= result.jobs())
+
+    def test_the_cross_product_guide_is_prose_and_the_rest_of_monorepo_stays_trusted(self):
+        result = self.select("monorepo/README.md")
+        self.assertEqual((result.jobs(), result.full, result.clean, result.unknown), (set(), [], False, []))
+        self.assertEqual(result.orbit_paths, {"monorepo/README.md"})
+        for path in ("monorepo/check.py", "monorepo/task-check.sh", "monorepo/import.json",
+                     "monorepo/NOTES.md", "monorepo/docs/README.md", "monorepo/README.md.orig",
+                     "tools/ci-plan/README.md", ".github/workflows/ci.yml"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertTrue(result.full and result.clean, path)
+                self.assertEqual(result.jobs(), everything(self.root, "").jobs())
+        # Beside a trusted input (a mixed diff), every check still runs cold.
+        for paths in (("monorepo/README.md", "monorepo/check.py"),
+                      ("monorepo/README.md", ".github/workflows/conn-ios-checks.yml"),
+                      ("monorepo/README.md", "tools/ci-plan/surfaces.py")):
+            with self.subTest(paths=paths):
+                result = self.select(*paths)
+                self.assertTrue(result.full and result.clean)
+
     def test_conn_ffi_inputs_select_ios_and_dev_only_users_do_not(self):
         self.assertIn("conn-ios", self.select("conn/crates/conn-ffi/src/lib.rs").jobs())
         self.assertIn("conn-ios", self.select("conn/Cargo.lock").jobs())
