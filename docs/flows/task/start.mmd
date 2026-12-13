@@ -23,7 +23,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
   %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, or is `running`/`reviewing` with its Instance (`409 tasks.not_ready`)
   %%> - no other start, cancel or complete holds the task (`409 extension.busy`)
-  %%> - a task whose Project names a macOS runner node: the node exists (`422 validation.failed`), is a macOS node (`422 validation.failed`, `details.node`), and is online (`503 node.unavailable`); the Project holds a `vm_template` (`422 validation.failed`)
+  %%> - a task whose Project names a macOS runner node: the node exists (`422 validation.failed`), is a macOS node (`422 validation.failed`, `details.node`), and is online (`503 node.unavailable`); the Project holds a `vm_template` (`422 validation.failed`) and a `default_branch` (`422 validation.failed`, `project`), the base the VM's checkout branches from
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
@@ -77,11 +77,24 @@ sequenceDiagram
             %%> - the start keeps its original `queued_at`, so it returns to its own FIFO position, and is not flagged `needs_attention`; no retry timer runs, the next release or cap increase wakes it
             G-->>C: Operation succeeded<br/>result.waiting · instance.vm_limit_reached
           else clone fails
-            H--xI: Clone or boot failed
-            I--xG: Operation failed
-            G->>D: Give the slot back, clear the request and any wait<br/>reservation kept for a retried start or cancel
-          G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
-            G--xC: Operation failed<br/>tasks.instance_operation_failed
+            H--xI: Clone, boot or guest setup failed
+            I->>H: Rollback instance.destroy<br/>stop · delete the clone · checkpointed
+            %%> What it does:
+            %%> - core's create rollback destroys the VM before it marks the Instance `failed` (see `instance/create`), so a VM that started and then failed its guest setup never keeps running while its slot is free
+            alt rollback destroy succeeds
+              H-->>I: VM and clone removed
+              I--xG: Operation failed
+              G->>D: Give the slot back, clear the request and any wait<br/>reservation kept for a retried start or cancel
+              G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
+              G--xC: Operation failed<br/>tasks.instance_operation_failed
+            else node offline or rollback destroy fails
+              H--xI: VM may still run
+              I--xG: Operation failed<br/>instance.rollback_destroy_failed
+              G->>D: Keep the slot held, clear the request<br/>reservation kept for a retried start or cancel
+              %%> What it does:
+              %%> - the slot stays held and no queued start is woken, because the VM may still count against the host; the task's cancel, or a later `instance.destroy` that succeeds, releases the slot and wakes the queue (see `task/slot-release`)
+              G--xC: Operation failed<br/>instance.rollback_destroy_failed
+            end
           else clone succeeds
             H-->>I: VM running · Conn Server reachable
             I-->>G: Operation succeeded

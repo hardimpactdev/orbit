@@ -122,6 +122,7 @@ pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
 }
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
+const STEP_ROLLBACK_DESTROY: &str = "rollback.destroy";
 const STEP_ROLLBACK_STATUS: &str = "rollback.status";
 const STEP_ROLLBACK_WITHDRAW_ROUTES: &str = "rollback.withdraw_routes";
 
@@ -139,6 +140,9 @@ pub(super) async fn finish_failed_provision_rollback(
 async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResult {
     let error: JobError = serde_json::from_value(rollback.clone())
         .map_err(|e| format!("read the recorded provision failure: {e}"))?;
+    // A macOS Instance's VM goes before the Instance is marked failed, so none outlives a failed create. When it cannot
+    // go, the create fails with a code that tells the tasks extension the VM may still hold its slot.
+    let destroy_failed = destroy_vm_for_rollback(state, id).await.err();
     if load_step(STEP_ROLLBACK_STATUS).await?.is_none() {
         idb::set_status(id, status::FAILED, Utc::now())
             .await
@@ -159,7 +163,37 @@ async fn provision_rollback(state: &AppState, id: i64, rollback: &Value) -> JobR
         }
         record_step(STEP_ROLLBACK_WITHDRAW_ROUTES, &json!({})).await?;
     }
+    if let Some(d) = destroy_failed {
+        return Err(error
+            .map_message(|text| format!("{text}; destroying the VM also failed: {d}"))
+            .with_code(orbit_proto::instance::INSTANCE_ROLLBACK_DESTROY_FAILED));
+    }
     Err(error)
+}
+
+/// Sends a macOS Instance's rollback `instance.destroy` once (`rollback.destroy`); a Linux Instance has none. The agent
+/// answers `removed` for a clone already gone, so a VM limit or boot failure that removed its clone destroys again.
+async fn destroy_vm_for_rollback(state: &AppState, id: i64) -> Result<(), JobError> {
+    if load_step(STEP_ROLLBACK_DESTROY).await?.is_some()
+        || idb::vm_template(id).await.map_err(db_err)?.is_none()
+    {
+        return Ok(());
+    }
+    let Some(i) = idb::get(id).await.map_err(db_err)? else {
+        return Ok(());
+    };
+    require_online(state, &i.node).await?;
+    send_step(
+        state,
+        &i.node,
+        action::INSTANCE_DESTROY,
+        "rollback-destroy",
+        json!({"instance_id": i.id}),
+    )
+    .await?;
+    record_step(STEP_ROLLBACK_DESTROY, &json!({}))
+        .await
+        .map_err(JobError::from)
 }
 
 const STEP_CREATE_CONTAINER: &str = "create.container";
@@ -657,8 +691,10 @@ async fn create_phases(
 }
 
 /// A macOS Instance: one whole-action `instance.create` order that carries the typed `vm_template` and no `source`.
-/// The VM runs Conn Server only, so the create has no Route, Schedule, database or seed phase. Its one phase is
-/// checkpointed, so a Gateway restart records the answer of an order that already ran instead of sending it again.
+/// The VM runs Conn Server only, so the create has no Route, Schedule, database or seed phase. The order names the
+/// repository, a read-only token for it and the base branch, so the guest checks the Instance's branch out into its
+/// workspace. Its one phase is checkpointed, so a Gateway restart records the answer of an order that already ran
+/// instead of sending it again.
 async fn create_vm(
     state: &AppState,
     i: &Instance,
@@ -669,42 +705,29 @@ async fn create_vm(
     let made = match load_step(STEP_CREATE_CONTAINER).await? {
         Some(saved) => saved,
         None => {
-            let params = json!({
-                "instance_id": i.id,
-                "instance_name": i.name,
-                "branch": i.branch,
-                "vm_template": orbit_proto::instance::VmTemplate { name: template },
-                "agent_home_files": files,
-                "conn": conn_params(i, &project_by_id(i.project_id).await?).await?,
-            });
+            let p = project_by_id(i.project_id).await?;
+            let params = vm_create_params(state, i, &p, template, files).await?;
             let made = send_action(state, &i.node, action::INSTANCE_CREATE, params).await?;
-            let field = |k: &str| {
-                made[k]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or(format!("create: the answer has no {k}"))
-            };
-            let (container, address) = (field("container")?, field("address")?);
-            let branch = made["branch"]
-                .as_str()
-                .or(i.branch.as_deref())
-                .unwrap_or_default();
-            let commit = made["commit"].as_str().unwrap_or_default();
-            idb::set_container(i.id, &container, &address, branch, commit, Utc::now())
-                .await
-                .map_err(db_err)?;
-            let environment = made["conn"]["environment_id"]
-                .as_str()
-                .ok_or("create: the answer has no Conn environment id")?;
-            crate::db::conn::set_environment_id(i.id, environment, Utc::now())
+            let answer = VmAnswer::read(&made, i)?;
+            idb::set_vm(
+                i.id,
+                &answer.container,
+                answer.address.as_deref(),
+                &answer.branch,
+                answer.commit.as_str(),
+                Utc::now(),
+            )
+            .await
+            .map_err(db_err)?;
+            crate::db::conn::set_environment_id(i.id, &answer.environment, Utc::now())
                 .await
                 .map_err(db_err)?;
             let saved = json!({
-                "container": container,
-                "address": address,
-                "branch": branch,
-                "commit": commit,
-                "conn_environment_id": environment,
+                "container": answer.container,
+                "address": answer.address,
+                "branch": answer.branch,
+                "commit": answer.commit.as_str(),
+                "conn_environment_id": answer.environment,
                 "phases": made["phases"],
             });
             record_step(STEP_CREATE_CONTAINER, &saved).await?;
@@ -721,6 +744,91 @@ async fn create_vm(
         "phases": made["phases"],
         "seconds": secs(started),
     }))
+}
+
+/// The params of a macOS `instance.create` order. `source_token` is a secret: it goes in the sealed order only.
+async fn vm_create_params(
+    state: &AppState,
+    i: &Instance,
+    p: &Project,
+    template: String,
+    files: Option<&[orbit_proto::instance::AgentHomeFile]>,
+) -> Result<Value, JobError> {
+    let repository_url = p
+        .repository_identity
+        .as_deref()
+        .filter(|identity| identity.starts_with("github.com/"))
+        .and_then(|identity| crate::github::repository::Repository::parse(identity).ok())
+        .map(|r| r.https_url())
+        .ok_or_else(|| {
+            JobError::coded(
+                "project.repository_required",
+                "a macOS Instance checks out a github.com repository, and the Project has none",
+            )
+        })?;
+    let base_branch = p.default_branch.as_deref().filter(|b| !b.is_empty()).ok_or_else(|| {
+        JobError::coded(
+            "validation.failed",
+            "project: a macOS Instance branches from the Project's default_branch, and the Project has none",
+        )
+    })?;
+    let source_token =
+        crate::github::source_token(&state.github_api, p, crate::github::Access::Read)
+            .await?
+            .map(|t| t.token);
+    Ok(json!({
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "branch": i.branch,
+        "vm_template": orbit_proto::instance::VmTemplate { name: template },
+        "repository_url": repository_url,
+        "source_token": source_token,
+        "base_branch": base_branch,
+        "agent_home_files": files,
+        "conn": conn_params(i, p).await?,
+    }))
+}
+
+/// What a macOS `instance.create` answers: the clone, its optional NAT address, the checked-out branch and commit, and
+/// the guest's Conn environment.
+#[derive(Debug)]
+struct VmAnswer {
+    container: String,
+    address: Option<String>,
+    branch: String,
+    commit: orbit_proto::instance_check::Commit,
+    environment: String,
+}
+
+impl VmAnswer {
+    /// Reads the answer; one without `container`, `conn.environment_id` or a full commit SHA fails the create.
+    fn read(made: &Value, i: &Instance) -> Result<Self, JobError> {
+        let invalid = |what: &str| {
+            JobError::coded(
+                "instance.create_answer_invalid",
+                format_args!("the macOS create answer has no {what}"),
+            )
+        };
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let address = match &made["address"] {
+            Value::Null => None,
+            Value::String(address) if !address.is_empty() => Some(address.clone()),
+            _ => return Err(invalid("valid address")),
+        };
+        Ok(Self {
+            container: text(&made["container"]).ok_or_else(|| invalid("container"))?,
+            address,
+            branch: text(&made["branch"])
+                .or_else(|| i.branch.clone())
+                .ok_or_else(|| invalid("branch"))?,
+            commit: made["commit"]
+                .as_str()
+                .and_then(orbit_proto::instance_check::Commit::parse)
+                .ok_or_else(|| invalid("full Git commit SHA"))?,
+            environment: text(&made["conn"]["environment_id"])
+                .ok_or_else(|| invalid("Conn environment id"))?,
+        })
+    }
 }
 
 /// The databases `instance.create` attaches, read and checked before its order.

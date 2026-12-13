@@ -79,9 +79,12 @@ sequenceDiagram
         %%> - a clean requeue: the start returns to its own place in the queue, is not flagged `needs_attention` and is not retried
         %%> - the drain ends for this host; the next release or cap increase wakes it again, and no timer does
       else clone fails for another reason
-        H--xI: Clone or boot failed
+        H--xI: Clone, boot or guest setup failed
+        I->>H: Rollback instance.destroy<br/>checkpointed · see instance/create
         I--xG: Operation failed
         G->>D: Give the slot back, clear the request<br/>needs_attention start_failed
+        %%> What it does:
+        %%> - when the rollback destroy fails (`instance.rollback_destroy_failed`), the slot stays held instead and the drain ends for this host: the VM may still run, so only a later `instance.destroy` that succeeds releases it, as in the `destroy fails` branch above
         %%> Errors:
         %%> - any other refusal or failure is not retried: the task needs attention with reason `start_failed`, as in `task/start`; when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`
       end

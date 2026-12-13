@@ -566,6 +566,21 @@ pub async fn set_container(
     realtime::updated(Record::Instance(id)).await
 }
 
+/// Records a macOS Instance's VM as `instance.create` answered it: its clone name, its NAT address when the host reports
+/// one (Conn is reached on the host's forwarded loopback port either way), its branch and its commit.
+pub async fn set_vm(
+    id: i64,
+    container: &str,
+    address: Option<&str>,
+    branch: &str,
+    commit: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE instances SET container = ?2, address = ?3, branch = ?4, starting_commit = ?5, updated_at = ?6
+         WHERE id = ?1")?.bind(id).bind(container).bind(address).bind(branch).bind(commit).bind(ts(now)).update().await?;
+    realtime::updated(Record::Instance(id)).await
+}
+
 /// Marks a new Instance as production, cloned from `candidate` at `commit` on `branch`.
 pub async fn set_production(
     id: i64,

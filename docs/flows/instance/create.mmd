@@ -11,7 +11,7 @@ sequenceDiagram
   %% deviation: a node whose `platform` is `macos` runs the Instance as a VMPal copy-on-write clone of a typed `vm_template` instead of an Incus container; the Linux path is unchanged
   %% not built yet: hostname files before first start
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-  %% not built yet: the macOS VMPal path is charted for stage 3, which builds its core and agent contracts
+  %% not built yet: the macOS agent's guest phases (`home`, `model`, `conn`, `checkout`, `project`) are charted for the agent's stage 3
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -36,6 +36,7 @@ sequenceDiagram
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) and private IPv4 `host` (`422`); a Linux node also needs an active `app-dev` role (`409 instance.host_unavailable`), while a macOS node (`platform` `macos`, with `vm_template`) needs no `app-dev` role, because `node/role-add` only runs on managed Linux nodes: its admission gate is `platform: macos`, online, and an available forwarded Conn port: a macOS node that is offline returns `409 instance.host_unavailable`; a free Conn Server port is needed on either platform (`409 conn.port_unavailable`); retrying an existing Instance with the same placement replays or retries it (a retry records its Route for `domain` again when it was destroyed; `409 route.domain_conflict` when another Route holds the domain), while differing placement returns `409 instance.placement_conflict` and a destroying Instance returns `409 instance.removal_conflict`
   %%> - a macOS node (`platform` `macos`) takes `vm_template` and nothing else of the clone source: it is required there (`422 validation.failed` when missing) and any other node refuses it (`409 instance.host_unavailable`); one rule checks `vm_template.name` (`422 validation.failed` when it fails): non-empty, at most 64 characters, only ASCII letters, digits, `.`, `_` and `-` (so no path separator), not starting with `-` (so the VMPal CLI never parses a name as a flag), and neither `.` nor `..`; `source` is not an HTTP field (Gateway builds it, and HTTP refuses unknown fields), so the exclusion holds at the order: a macOS order carries `vm_template` and no `source`, a Linux order carries `source`/seed and no `vm_template`, and the agent refuses any order that carries both
   %%> - a macOS Instance is a clone of the typed template, never of a Project default: the default and seed checks below do not apply to it, and `stage`, `seed_archive`, `databases` and `domain` sent with it are `422 validation.failed`; the host port that reaches its Conn Server comes from the same free-port check (`409 conn.port_unavailable`)
+  %%> - a macOS Instance checks out its branch from the Project's `default_branch`, so a Project without one is `422 validation.failed` (`project`)
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_elsewhere`)
   %%> - for a copy: the default's seed is settled, else retryable `409 instance.default_seed_in_flight` with `details.reason` and an actionable message: `seeding` (the default's create has not taken its seed), `refreshing` (an `instance.deploy` of the default runs or is queued behind copies), `refresh_failed` (the newest finished deploy of the default failed, whether or not automatic deployment is on: the previous seed stays, `details` names the deployment, commit, failed step and error code; only a deploy of the default that succeeds clears it, never toggling automatic deployment), and, only while the default's automatic deployment is on and not paused, `catching_up` (the last tick `started` or is `deploying`, or is `busy` on a commit other than the seed's, so the seed is behind the newest eligible commit of the branch; a tick that is `backing_off` follows a failed deploy and answers `refresh_failed`)
   %%> - a retry follows its record: a copy clones, and holds the seed of, the Instance it was recorded from (also after a promotion renamed it `default-{id}`), under the same seed rules; a staged default holds no seed; its stage and nesting must match (`409 instance.placement_conflict`)
@@ -86,6 +87,8 @@ sequenceDiagram
     %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
     else macOS node (VMPal)
+      %%> What it does:
+      %%> - the order carries `instance_id`, `instance_name`, `branch`, the typed `vm_template`, `repository_url` (the plain `https://github.com/{owner}/{name}.git`), `source_token` (a read-only GitHub App token, or null for a public repository; never logged or recorded), `base_branch` (the Project's `default_branch`), `agent_home_files` and `conn` (`port`, `label`, `title`); it never carries `source`
       N->>H: Deliver order<br/>journal check first
       Note over H: Confirm the template, clone it, pin the network, start the VM<br/>list · clone · set · start · status
       %%> What it does:
@@ -96,9 +99,22 @@ sequenceDiagram
       %%> - each host command runs as a fixed argv vector, `launchctl asuser <uid> sudo -n -H -u #<uid> -- /Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine --cli ...`, so the VM lives in the logged-in user's GUI session; it never goes through `sh -c` or an interpolated shell string, and the template and clone names are the validated names
       %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
       alt VM running
+        Note over H: Prepare the guest<br/>home files · model and Codex config · Conn ready · checkout · project add
+        %%> What it does:
+        %%> - `home`: installs each `agent_home_files` entry in the guest account's home
+        %%> - `model`: delivers the guest's model environment and Codex config, so the implementer's model clients reach the Gateway's model forwarder
+        %%> - `conn`: waits until the guest's Conn Server answers on the forwarded host port and reads its `environment_id`
+        %%> - `checkout`: clones `repository_url` with `source_token` into `/srv/workspace`, makes `branch` from `base_branch` (or checks out `branch` when it already exists), and reads the checked-out `commit`; the token stays out of the remote URL, argv and logs
+        %%> - `project`: runs `conn-server project add /srv/workspace` with `conn.title`, so the Conn environment opens the checkout
         H--)N: Progress per phase<br/>orbit.agent.{node}.progress
         N--)G: Record Operation progress
         H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+        %%> Returns:
+        %%> - `container` (the clone name), optional `address` (the guest's NAT address; null when the host does not report it, since Conn is reached on `127.0.0.1:<host_port>`), `branch`, `commit` (a full Git commit SHA) and `conn.environment_id`
+      else guest setup fails after the VM started
+        H-->>N: Publish failed receipt<br/>phase · VM left for the rollback destroy
+        %%> Errors:
+        %%> - a failed `home`, `model`, `conn`, `checkout` or `project` phase is a plain failed receipt; the VM still runs, so the Gateway's rollback destroys it below
       else host is at its VM limit
         Note over H: Remove the partial clone<br/>VZErrorVirtualMachineLimitExceeded
         %%> What it does:
@@ -113,7 +129,8 @@ sequenceDiagram
       G->>D: Save container, Processes, seed, attachments, and checkpoint<br/>address · branch · starting_commit · database_connection_targets · create.container
       %%> What it does:
       %%> - saves container metadata, Processes, Conn environment ID, seed, each attachment and its encrypted keys, and records `create.container` in `operation_steps` (without secrets) so a resume skips completed container setup; a Gateway stop mid-attach resends the same order, which continues on the node
-      %%> - a macOS Instance saves its VM instead: the clone name, the NAT address, the forwarded host port Conn Server answers on and the Conn environment ID; it has no container, seed or attachment
+      %%> - a macOS Instance saves its VM instead: the clone name, the NAT address when the answer has one, the branch, the commit, the forwarded host port Conn Server answers on and the Conn environment ID; it has no container, seed or attachment
+      %%> - an answer without `container` or `conn.environment_id`, or whose `commit` is not a full Git commit SHA, fails the create (`instance.create_answer_invalid`) and goes to the rollback below
       opt Instance has a reserved Route
         G->>N: Publish route.caddy_converge order<br/>&lt;op&gt;.route.caddy-converge.0 on orbit.agent.{node}.orders
         N->>A: Converge web server sites
@@ -134,6 +151,18 @@ sequenceDiagram
       %%> - a copy's end (succeeded or failed) releases its hold on the default's seed and wakes the default's automatic deployment worker, which starts a manual deploy queued behind the copies once no copy holds the seed, and retries an automatic deploy whose last tick was `busy`
       %%> - for a Project's `default`, once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts); a failed create sends it too
     else order, schedule, or Route fails
+      opt macOS Instance (VMPal)
+        G->>N: Publish rollback instance.destroy order<br/>&lt;op&gt;.instance.destroy.rollback-destroy · checkpointed
+        N->>H: Stop the VM and delete its clone<br/>stop --force · delete --force --permanently
+        H-->>N: Receipt
+        N-->>G: Deliver receipt
+        G->>D: Checkpoint the rollback destroy<br/>rollback.destroy
+        %%> What it does:
+        %%> - runs before the Instance is marked `failed`, so no VM the create made outlives it; the order carries only `instance_id`, and a clone that is already gone (a VM limit or boot failure removed it) answers `removed` again
+        %%> - the step is checkpointed in `operation_steps`, so a resumed rollback never sends it twice
+        %%> Errors:
+        %%> - when the node is offline or the destroy fails, the create fails with `instance.rollback_destroy_failed` (the original error and the destroy error in its message) and the VM may still run: the tasks extension keeps the task's VM slot held until a later `instance.destroy` succeeds (see `task/start`)
+      end
       G->>D: Mark Instance failed<br/>status: failed
       opt Instance has a reserved Route
         G->>N: Withdraw Route<br/>route.caddy_converge

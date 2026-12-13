@@ -138,8 +138,9 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
 }
 
 /// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`) and is
-/// online (`503 node.unavailable`).
-pub(crate) async fn admit(host: &Arc<dyn Host>, runner: &Runner) -> HostResult<()> {
+/// online (`503 node.unavailable`), and the Project names the `default_branch` the VM's checkout branches from
+/// (`422 validation.failed`).
+pub(crate) async fn admit(host: &Arc<dyn Host>, runner: &Runner, project: i64) -> HostResult<()> {
     let node = host.node(&runner.node).await?.ok_or_else(|| {
         refusal(format!("runner.node: node {} does not exist", runner.node))
             .with_details(json!({"node": runner.node}))
@@ -152,6 +153,17 @@ pub(crate) async fn admit(host: &Arc<dyn Host>, runner: &Runner) -> HostResult<(
             format!("Node {} is offline.", node.name),
         )
         .with_details(json!({"node": node.name})));
+    }
+    let branch = host
+        .project_by_id(project)
+        .await?
+        .and_then(|p| p.default_branch)
+        .filter(|b| !b.is_empty());
+    if branch.is_none() {
+        return Err(refusal(
+            "project: a macOS runner checks out a branch from the Project's default_branch, and the Project has none",
+        )
+        .with_details(json!({"project": project})));
     }
     Ok(())
 }

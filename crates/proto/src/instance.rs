@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 /// task as needing attention and runs no retry timer.
 pub const INSTANCE_VM_LIMIT_REACHED: &str = "instance.vm_limit_reached";
 
+/// Code of a failed macOS `instance.create` whose rollback `instance.destroy` also failed or could not reach the node.
+///
+/// The VM may still run on the host, so the tasks extension keeps the task's VM slot held until a later
+/// `instance.destroy` succeeds (`task/start`, `task/slot-release`).
+pub const INSTANCE_ROLLBACK_DESTROY_FAILED: &str = "instance.rollback_destroy_failed";
+
 /// A file installed under the agent user's home before workspace setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHomeFile {

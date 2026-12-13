@@ -127,10 +127,7 @@ pub(crate) async fn prepare_merge(state: &AppState, id: i64, round: MergeRound) 
         base: round.base,
         base_branch: round.base_branch,
         starting_commit: target.base_commit,
-        repository_url: format!(
-            "https://github.com/{}/{}.git",
-            target.repository.owner, target.repository.name
-        ),
+        repository_url: target.repository.https_url(),
         source_token: token.token,
     };
     operations::send_action(
@@ -205,10 +202,7 @@ pub(crate) async fn push(
 ) -> HostResult<()> {
     let target = target(id, commit).await?;
     task_pr::with_token(&state.github_api, &target.repository, async |token| {
-        let url = format!(
-            "https://github.com/{}/{}.git",
-            target.repository.owner, target.repository.name
-        );
+        let url = target.repository.https_url();
         let remote = git_push::Remote::GitHub { url: &url, token };
         #[cfg(test)]
         let remote = state

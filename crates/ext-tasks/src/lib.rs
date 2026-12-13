@@ -140,6 +140,31 @@ impl Extension for Tasks {
         })
     }
 
+    /// A destroyed task Instance frees its host's VM slot and wakes the host's queue (`task/slot-release`). This covers a
+    /// standalone `instance:destroy` of a clone whose rollback destroy failed and left its slot held.
+    fn teardown_instance(&self, instance: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            let Some(facts) = host.instance(instance).await? else {
+                return Ok(());
+            };
+            let released = tasks::transaction(async {
+                Ok(
+                    store::release_destroyed_slot(facts.project_id, &facts.name, &facts.node)
+                        .await?,
+                )
+            })
+            .await?;
+            if released {
+                queue::wake(&host, &facts.node).await;
+            }
+            Ok(())
+        })
+    }
+
     fn migrations(&self) -> Migrations {
         tasks_migrations()
     }

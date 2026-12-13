@@ -41,6 +41,11 @@ impl Repository {
         })
     }
 
+    /// The plain HTTPS clone URL a node fetches with a separate token: `https://github.com/{owner}/{name}.git`.
+    pub fn https_url(&self) -> String {
+        format!("https://github.com/{}/{}.git", self.owner, self.name)
+    }
+
     pub(super) fn path(&self) -> String {
         format!("/repos/{}/{}", self.owner, self.name)
     }

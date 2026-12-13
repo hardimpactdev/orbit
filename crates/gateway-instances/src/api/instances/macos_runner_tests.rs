@@ -1,34 +1,114 @@
 //! A restricted clone on a macOS runner node: one `instance.create` order that carries the typed `vm_template` and no
 //! `source`, admitted without an `app-dev` role or a Linux default, and refused without leaving anything behind.
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use laravel::Application;
 use orbit_extension::{MacRunner, RestrictedClone};
-use orbit_proto::{action, instance::VmTemplate};
-use serde_json::json;
+use orbit_proto::{
+    ActionError, action,
+    instance::{AgentHomeFile, INSTANCE_ROLLBACK_DESTROY_FAILED, VmTemplate},
+};
+use serde_json::{Value, json};
 
-use crate::api::tests::{TestState, state};
+use crate::api::tests::{TestState, call, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, conn as cdb, instances as idb};
 
 const NODE: &str = "nick";
 
-/// An agent that answers `instance.create` as a macOS host does: its VM's name, NAT address and Conn environment.
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The answer of a macOS host's `instance.create`: its VM's name, NAT address, checkout and Conn environment.
+fn vm_answer() -> Value {
+    json!({
+        "container": "task-vm",
+        "address": "192.168.64.5",
+        "branch": "task-1-abc",
+        "commit": COMMIT,
+        "conn": {"environment_id": "env-mac"},
+    })
+}
+
+/// Makes the app's macOS agent answer `instance.create` with `create` and `instance.destroy` with `destroy`.
+fn answering(
+    state: &mut crate::AppState,
+    create: fn() -> Result<Value, ActionError>,
+    destroy: fn() -> Result<Value, ActionError>,
+) {
+    state.conn_ports = (3800, 3800);
+    let agent = Agent::new(move |kind, _| match kind {
+        action::INSTANCE_CREATE => create(),
+        action::INSTANCE_DESTROY => destroy(),
+        _ => Ok(json!({})),
+    });
+    state.bus =
+        std::sync::Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+}
+
+fn removed() -> Result<Value, ActionError> {
+    Ok(json!({"platform": "macos", "removed": true}))
+}
+
 fn mac_app() -> Application {
+    crate::app::testing_with(|state| answering(state, || Ok(vm_answer()), removed))
+}
+
+fn mac_app_without_address() -> Application {
     crate::app::testing_with(|state| {
-        state.conn_ports = (3800, 3800);
-        let agent = Agent::new(|kind, _| match kind {
-            action::INSTANCE_CREATE => Ok(json!({
-                "container": "task-vm",
-                "address": "192.168.64.5",
-                "conn": {"environment_id": "env-mac"},
-            })),
-            _ => Ok(json!({})),
-        });
-        state.bus = std::sync::Arc::new(
-            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
-        );
+        answering(
+            state,
+            || {
+                let mut answer = vm_answer();
+                answer["address"] = Value::Null;
+                Ok(answer)
+            },
+            removed,
+        )
+    })
+}
+
+fn mac_app_without_commit() -> Application {
+    crate::app::testing_with(|state| {
+        answering(
+            state,
+            || {
+                let mut answer = vm_answer();
+                answer.as_object_mut().unwrap().remove("commit");
+                Ok(answer)
+            },
+            removed,
+        )
+    })
+}
+
+fn mac_app_with_short_commit() -> Application {
+    crate::app::testing_with(|state| {
+        answering(
+            state,
+            || {
+                let mut answer = vm_answer();
+                answer["commit"] = json!("abc1234");
+                Ok(answer)
+            },
+            removed,
+        )
+    })
+}
+
+fn mac_app_whose_checkout_and_destroy_fail() -> Application {
+    crate::app::testing_with(|state| {
+        answering(
+            state,
+            || {
+                Err(ActionError::from_parts(
+                    "checkout failed".into(),
+                    None,
+                    Some("checkout".into()),
+                ))
+            },
+            || Err(ActionError::from_parts("VM still there".into(), None, None)),
+        )
     })
 }
 
@@ -52,6 +132,10 @@ async fn mac_node(s: &TestState, name: &str, platform: &str, online: bool) {
 
 /// A Project with a repository and no Instance at all, so no default and no seed.
 async fn project() -> i64 {
+    project_branching_from(Some("main")).await
+}
+
+async fn project_branching_from(default_branch: Option<&str>) -> i64 {
     let fields = db::projects::ProjectFields {
         name: "shop".into(),
         slug: "shop".into(),
@@ -60,7 +144,7 @@ async fn project() -> i64 {
         repository_url: Some("https://github.com/a/shop".into()),
         repository_identity: Some("github.com/a/shop".into()),
         source_access: "github_app".into(),
-        default_branch: Some("main".into()),
+        default_branch: default_branch.map(str::to_owned),
         root: Some("public".into()),
         node: None,
         instructions: None,
@@ -78,7 +162,11 @@ fn clone(project: i64, node: &str, template: &str) -> RestrictedClone {
     RestrictedClone {
         project,
         name: "task-1-abc".into(),
-        files: Vec::new(),
+        files: vec![AgentHomeFile {
+            path: ".config/orbit/receipt".into(),
+            content: "receipt".into(),
+            executable: false,
+        }],
         runner: Some(MacRunner {
             node: node.into(),
             vm_template: VmTemplate {
@@ -129,6 +217,22 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     assert_eq!(order.node, NODE);
     assert_eq!(order.params["vm_template"], json!({"name": "mac-base"}));
     assert_eq!(order.params["instance_id"], id);
+    // The guest checks the branch out of the plain repository URL, from the Project's default branch.
+    assert_eq!(
+        order.params["repository_url"],
+        "https://github.com/a/shop.git"
+    );
+    assert_eq!(order.params["base_branch"], "main");
+    assert_eq!(order.params["branch"], "task-1-abc");
+    // No GitHub App is installed in the test app, so the source token is null; the field is always sent.
+    assert!(order.params.get("source_token").is_some());
+    assert_eq!(order.params["source_token"], Value::Null);
+    assert_eq!(
+        order.params["agent_home_files"],
+        json!([{"path": ".config/orbit/receipt", "content": "receipt", "executable": false}])
+    );
+    assert_eq!(order.params["conn"]["title"], "shop");
+    assert_eq!(order.params["conn"]["port"], 3800);
     // The VM clones a template: the order names no default, no seed and no checkout of its own.
     for linux_only in [
         "source",
@@ -151,6 +255,10 @@ async fn a_macos_clone_sends_the_typed_template_and_no_source(app: Application) 
     assert_eq!(instance.status, idb::status::ACTIVE);
     assert_eq!(instance.source_instance_id, None);
     assert_eq!(instance.container.as_deref(), Some("task-vm"));
+    assert_eq!(instance.address.as_deref(), Some("192.168.64.5"));
+    assert_eq!(instance.branch.as_deref(), Some("task-1-abc"));
+    // A successful create sends no rollback destroy.
+    assert!(!runs.iter().any(|run| run.kind == action::INSTANCE_DESTROY));
     assert_eq!(
         idb::vm_template(id).await.unwrap().as_deref(),
         Some("mac-base")
@@ -315,4 +423,129 @@ async fn a_linux_clone_still_needs_the_default(app: Application) {
     .unwrap_err();
     assert_eq!(refused.code, "instance.default_missing");
     assert_eq!(instances().await, 0);
+}
+
+async fn operation_view(s: &TestState, id: uuid::Uuid) -> Value {
+    let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
+    body["data"].clone()
+}
+
+async fn starting_commit(id: i64) -> Option<String> {
+    db::sql("SELECT starting_commit FROM instances WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .scalar::<Option<String>>()
+        .await
+        .unwrap()
+        .flatten()
+}
+
+/// Conn is reached on the host's forwarded loopback port, so a VM without a reported NAT address is still created.
+#[laravel::test(app = mac_app_without_address)]
+async fn a_macos_create_without_an_address_succeeds(app: Application) {
+    let s = state(&app).await;
+    mac_node(&s, NODE, "macos", true).await;
+    let project = project().await;
+    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
+        .await
+        .unwrap();
+    super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
+
+    let done = operation_view(&s, operation.id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let instance = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(instance.status, idb::status::ACTIVE);
+    assert_eq!(instance.address, None);
+    assert_eq!(starting_commit(id).await.as_deref(), Some(COMMIT));
+}
+
+/// A create whose answer has no full commit SHA fails instead of recording an empty commit, and its rollback destroys
+/// the VM before the Instance is marked failed.
+async fn create_without_a_valid_commit_fails(app: Application) {
+    let s = state(&app).await;
+    mac_node(&s, NODE, "macos", true).await;
+    let project = project().await;
+    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
+        .await
+        .unwrap();
+    super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
+
+    let done = operation_view(&s, operation.id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["error_code"], "instance.create_answer_invalid",
+        "{done}"
+    );
+    let instance = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(instance.status, idb::status::FAILED);
+    assert_eq!(starting_commit(id).await, None);
+    let runs = s.bus.agent().unwrap().runs();
+    let kinds: Vec<&str> = runs.iter().map(|run| run.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [action::INSTANCE_CREATE, action::INSTANCE_DESTROY],
+        "the rollback destroys the VM the create made"
+    );
+    assert_eq!(runs[1].node, NODE);
+    assert_eq!(runs[1].params["instance_id"], id);
+}
+
+#[laravel::test(app = mac_app_without_commit)]
+async fn a_macos_create_without_a_commit_fails_and_destroys_its_vm(app: Application) {
+    create_without_a_valid_commit_fails(app).await;
+}
+
+#[laravel::test(app = mac_app_with_short_commit)]
+async fn a_macos_create_with_a_short_commit_fails_and_destroys_its_vm(app: Application) {
+    create_without_a_valid_commit_fails(app).await;
+}
+
+/// A rollback destroy that fails surfaces as `instance.rollback_destroy_failed`, which keeps the task's VM slot held.
+#[laravel::test(app = mac_app_whose_checkout_and_destroy_fail)]
+async fn a_failed_rollback_destroy_fails_the_create_with_its_own_code(app: Application) {
+    let s = state(&app).await;
+    mac_node(&s, NODE, "macos", true).await;
+    let project = project().await;
+    let (id, operation) = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
+        .await
+        .unwrap();
+    super::tests::settle(&s, &json!({"id": operation.id.to_string()})).await;
+
+    let done = operation_view(&s, operation.id).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["error_code"], INSTANCE_ROLLBACK_DESTROY_FAILED,
+        "{done}"
+    );
+    let error = done["error"].as_str().unwrap();
+    assert!(error.contains("checkout failed"), "{error}");
+    assert!(error.contains("VM still there"), "{error}");
+    assert_eq!(
+        idb::get(id).await.unwrap().unwrap().status,
+        idb::status::FAILED
+    );
+    assert!(
+        s.bus
+            .agent()
+            .unwrap()
+            .runs()
+            .iter()
+            .any(|run| run.kind == action::INSTANCE_DESTROY)
+    );
+}
+
+/// A macOS Instance branches from its Project's default branch, so a Project without one is refused before anything
+/// is made.
+#[laravel::test(app = mac_app)]
+async fn a_project_without_a_default_branch_is_refused(app: Application) {
+    let s = state(&app).await;
+    mac_node(&s, NODE, "macos", true).await;
+    let project = project_branching_from(None).await;
+    let refused = super::clone_restricted(&s, clone(project, NODE, "mac-base"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.code, "validation.failed");
+    assert_eq!(instances().await, 0);
+    assert!(s.bus.agent().unwrap().runs().is_empty());
 }

@@ -12,7 +12,7 @@ use orbit_extension::{
     AgentHomeFile, Host, HostLock, HostResult, OperationFacts, OperationOutput, OperationStatus,
     Refusal, RestrictedClone,
 };
-use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
+use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -150,7 +150,7 @@ pub(crate) async fn start(
     if instance.is_none()
         && let Some(runner) = runner::effective(&task).await?
     {
-        runner::admit(&host, &runner).await?;
+        runner::admit(&host, &runner, task.project_id).await?;
     }
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
@@ -496,6 +496,14 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
         {
             return Ok(Provisioned::Waiting(waiting));
         }
+        if finished.error_code.as_deref() == Some(INSTANCE_ROLLBACK_DESTROY_FAILED) {
+            return Err(Refusal::conflict(
+                INSTANCE_ROLLBACK_DESTROY_FAILED,
+                finished
+                    .error
+                    .unwrap_or_else(|| format!("{} failed.", finished.kind)),
+            ));
+        }
         return Err(failed(finished));
     }
     let policy = match policy {
@@ -558,7 +566,9 @@ fn vm_limit_message(node: &str, cap: u8, position: i64) -> String {
 
 /// A macOS clone's `instance.create` that failed. A host at its own VM limit created nothing, so the start returns its
 /// slot and queues again at its original place, and no timer retries it: the next release or cap increase wakes it.
-/// Any other failure gives the slot back and wakes the host's queue; the caller ends the request.
+/// A create whose rollback could not destroy its VM keeps the slot held and wakes no one: the VM may still run, and only
+/// a later destroy that succeeds (the task's cancel) frees the slot. Any other failure gives the slot back and wakes the
+/// host's queue; the caller ends the request.
 async fn clone_failed(
     host: &Arc<dyn Host>,
     id: i64,
@@ -587,6 +597,9 @@ async fn clone_failed(
             code: INSTANCE_VM_LIMIT_REACHED,
             message,
         }));
+    }
+    if finished.error_code.as_deref() == Some(INSTANCE_ROLLBACK_DESTROY_FAILED) {
+        return Ok(None);
     }
     tasks::transaction(async { Ok(store::drop_slot(id).await?) }).await?;
     queue::wake(host, node).await;
