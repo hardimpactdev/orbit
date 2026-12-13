@@ -638,27 +638,50 @@ fn systemd_state_ready(output: &str) -> bool {
 /// exist yet, and `systemctl is-system-running --wait` then exits immediately with `offline` or a bus connect error:
 /// retry until it reports `running` or `degraded`, or the 90-second deadline expires.
 fn wait_systemd(project: &str, name: &str) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        match exec(
+    wait_systemd_with(name, SYSTEMD_WAIT, || {
+        incus::exec_status(
             project,
             name,
-            90,
-            &[
-                "sh",
-                "-c",
-                "state=$(systemctl is-system-running --wait 2>&1 || true); printf '%s' \"$state\"",
-            ],
-        ) {
+            SYSTEMD_WAIT.as_secs(),
+            &["systemctl", "is-system-running", "--wait"],
+        )
+        .map(|done| system_state(&done.stdout, &done.stderr))
+    })
+}
+
+/// How long [`wait_systemd`] waits for a container's systemd, and each `systemctl is-system-running --wait` at most.
+const SYSTEMD_WAIT: Duration = Duration::from_secs(90);
+
+/// What `systemctl is-system-running` reported: its standard output, then its standard error (a bus connect error has
+/// no state). Its exit code is not used: `degraded` exits non-zero yet counts as up.
+fn system_state(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut state = String::from_utf8_lossy(stdout).into_owned();
+    state.push_str(&String::from_utf8_lossy(stderr));
+    state
+}
+
+/// [`wait_systemd`]'s loop: `read` answers one state, or an error when the command could not run. Retries every 50 ms
+/// until the state is ready or `limit` has passed, then names the last state or error.
+fn wait_systemd_with(
+    name: &str,
+    limit: Duration,
+    mut read: impl FnMut() -> Result<String, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    let secs = limit.as_secs();
+    loop {
+        match read() {
             Ok(state) if systemd_state_ready(&state) => return Ok(()),
             Ok(state) if Instant::now() >= deadline => {
                 return Err(format!(
-                    "systemd in {name} did not come up within 90s ({})",
+                    "systemd in {name} did not come up within {secs}s ({})",
                     state.trim()
                 ));
             }
             Err(e) if Instant::now() >= deadline => {
-                return Err(format!("systemd in {name} did not come up within 90s: {e}"));
+                return Err(format!(
+                    "systemd in {name} did not come up within {secs}s: {e}"
+                ));
             }
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
@@ -1542,6 +1565,52 @@ mod tests {
             "Failed to connect to system scope bus via local transport: No such file or directory\n"
         ));
         assert!(!systemd_state_ready(""));
+    }
+
+    #[test]
+    fn system_state_keeps_a_non_zero_degraded_and_a_bus_error() {
+        // The exit code is not an input: `degraded` exits 1 and still counts as up.
+        assert!(systemd_state_ready(&system_state(b"degraded\n", b"")));
+        assert!(systemd_state_ready(&system_state(b"running\n", b"")));
+        // A bus that does not exist yet answers only on standard error, and is not up.
+        let bus = system_state(
+            b"",
+            b"Failed to connect to bus: No such file or directory\n",
+        );
+        assert!(bus.contains("Failed to connect to bus"), "{bus}");
+        assert!(!systemd_state_ready(&bus));
+    }
+
+    #[test]
+    fn wait_systemd_retries_until_ready_and_names_the_last_state_or_failure() {
+        let mut answers = vec![
+            Err("systemctl: incus.exec_failed".to_owned()),
+            Ok("offline".to_owned()),
+            Ok("starting\n".to_owned()),
+            Ok("degraded\n".to_owned()),
+        ]
+        .into_iter();
+        let mut reads = 0;
+        let waited = wait_systemd_with("instance-7", Duration::from_secs(60), || {
+            reads += 1;
+            answers.next().expect("no read after a ready state")
+        });
+        assert_eq!(waited, Ok(()));
+        assert_eq!(reads, 4);
+
+        // At the deadline, the last state or process failure is the error.
+        let stuck = wait_systemd_with("instance-7", Duration::ZERO, || Ok("offline\n".to_owned()));
+        assert_eq!(
+            stuck,
+            Err("systemd in instance-7 did not come up within 0s (offline)".to_owned())
+        );
+        let failed = wait_systemd_with("instance-7", Duration::ZERO, || {
+            Err("systemctl did not finish within 90s".to_owned())
+        });
+        assert_eq!(
+            failed,
+            Err("systemd in instance-7 did not come up within 0s: systemctl did not finish within 90s".to_owned())
+        );
     }
 
     #[test]
