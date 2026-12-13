@@ -13,3 +13,15 @@ pub fn testing_builder(
         crate::api::tools::routes,
     )
 }
+
+/// [`testing`] with `https://gateway.orbit` as the Gateway's agent-asset origin.
+pub fn testing_with_origin() -> Application {
+    testing_builder(|_| {})
+        .with_config(|config, _| {
+            config.set(
+                orbit_gateway_core::release_assets::AssetOrigin::parse("https://gateway.orbit")
+                    .expect("test origin"),
+            );
+        })
+        .create()
+}

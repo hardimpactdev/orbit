@@ -284,12 +284,13 @@ fn valid_https(url: &str) -> bool {
         && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
 }
 
-/// An agent pin may also name the Gateway's own agent-asset download, with its `platform` query.
+/// An agent pin may also name the configured Gateway origin's own agent-asset download, with its
+/// `platform` query. Any other host admits no query.
 fn valid_agent_url(url: &str) -> bool {
     valid_https(url)
         || (url.len() <= 2048
             && !url.contains(char::is_whitespace)
-            && orbit_gateway_core::release_assets::is_pin_url(url))
+            && orbit_gateway_core::release_assets::is_own_pin_url(url))
 }
 
 fn check_release(release: &Release, core: bool) -> ApiResult<()> {

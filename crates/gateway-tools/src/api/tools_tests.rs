@@ -295,8 +295,9 @@ async fn the_agent_version_is_set_with_update_and_needs_a_pin_without_a_unit(app
     finished(&state, answer["data"]["id"].as_str().unwrap()).await;
 }
 
-/// A Gateway agent-asset pin may name its platform; no other query is admitted.
-#[laravel::test(app = crate::app::testing)]
+/// A pin may name its platform only on the configured Gateway origin's agent-asset download; no
+/// other query is admitted, and no other host admits any.
+#[laravel::test(app = crate::app::testing_with_origin)]
 async fn agent_pins_may_name_the_gateway_download_platform(app: Application) {
     let state = state(&app).await;
     db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
@@ -335,6 +336,15 @@ async fn agent_pins_may_name_the_gateway_download_platform(app: Application) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {answer}");
         assert_eq!(answer["error"]["code"], "tool.release_invalid", "{bad}");
     }
+    let external = json!({"desired_version": "v2", "release": {
+        "url": format!(
+            "https://evil.example/api/v1/gateway/agent-assets/{}/download?platform=darwin-arm64",
+            "c".repeat(40)
+        ),
+        "sha256": SHA, "source": "orbit-agent"}});
+    let (status, answer) = post(&state, &uri, external).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.release_invalid");
     for good in ["?platform=darwin-arm64", "?platform=linux-x86_64", ""] {
         let (status, answer) = post(&state, &uri, pin(good)).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{good}: {answer}");
