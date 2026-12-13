@@ -1680,7 +1680,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(app.buttons["inbox.thread.old-primary"].waitForExistence(timeout: 15))
 
         // Denied: the read is refused, no hold starts and the linked server is never reached.
-        app.open(link)
+        XCUIDevice.shared.system.open(link)
         let denied = try await proof("session-denied")
         XCTAssertTrue(denied.holds.isEmpty, "a refused session starts no hold")
         XCTAssertEqual(denied.linked.heldSockets, 0)
@@ -1689,7 +1689,7 @@ final class ConnSpikeUITests: XCTestCase {
 
         // Cancelled: the hold ends cancelled while the app polls it, and nothing connects.
         try await step("session-cancel")
-        app.open(link)
+        XCUIDevice.shared.system.open(link)
         let cancelled = try await proof("session-cancelled")
         XCTAssertTrue(cancelled.holds.contains { $0.status == "cancelled" && $0.error_code == "operation.cancelled" })
         XCTAssertFalse(cancelled.holds.contains { $0.status == "succeeded" }, "no hold succeeds while cancelled")
@@ -1698,7 +1698,7 @@ final class ConnSpikeUITests: XCTestCase {
 
         // Allowed: pending, a running hold, then the held bearer opens the intended thread.
         try await step("session-allow")
-        app.open(link)
+        XCUIDevice.shared.system.open(link)
         let opened = try await proof("session-opened")
         let reads = opened.sessionReads
         let firstPending = try XCTUnwrap(reads.firstIndex(of: 409), "the pending refusal was read")
@@ -1718,10 +1718,10 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertEqual(Set(opened.linked.threads), ["old-linked"], "the intended thread, and only it, was subscribed")
         assertQuiet(opened, "opened")
 
-        // The live linked inventory reaches the inbox (a reset session has no cached rows).
-        let back = app.buttons["Back"]
-        if back.waitForExistence(timeout: 5) { back.tap() }
-        XCTAssertTrue(app.buttons["inbox.thread.old-linked"].waitForExistence(timeout: 15))
+        // The held bearer serves the intended thread live (a reset session has no cached rows).
+        let message = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Saved linked message")).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.navigationBars["old-linked"].exists)
     }
 
     func testChildArtifactFollowUpProject() async throws {
