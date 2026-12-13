@@ -926,10 +926,6 @@ pub(super) fn check_os_release(path: &Path, releases: &[String]) -> Result<(), S
     }
 }
 
-pub(super) fn run_script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
-    script(body, args, user)
-}
-
 /// How long one pinned download may take.
 /// Installs a checked artifact beside the destination, then renames it into place.
 fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
