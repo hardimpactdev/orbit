@@ -5,6 +5,7 @@
 //! its `manager_ensure` and `unit_ensure`; packages, users, scripts and the HTTP wait stay
 //! commands here.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
@@ -52,6 +53,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
+        Step::DisableStockUnit { unit } => format!("disable stock unit {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
         Step::InstanceImage(i) => format!("instance image {}/{}", i.project, i.image),
         Step::DatabaseRemove { prefix, .. } => format!("remove database servers under {prefix}"),
@@ -280,6 +282,7 @@ impl Run {
                 restart_when,
                 reload_when,
             } => self.service(unit, restart_when, reload_when),
+            Step::DisableStockUnit { unit } => Ok(disable_stock_unit(&NodeSystem::new(), unit)),
             Step::InstanceHost(host) => {
                 let (changed, problems) =
                     super::instances::converge(host, self.dev_addresses.as_ref())?;
@@ -444,17 +447,9 @@ impl Run {
 
     fn remove_unit(&mut self, system: &impl System, unit: &str) -> Result<bool, String> {
         let path = format!("/etc/systemd/system/{unit}");
-        let stopped = orbit_host::unit_ensure(
-            system,
-            &UnitEnsure {
-                unit: unit.into(),
-                enabled: false,
-                state: UnitState::Stopped,
-                budget_ms: 60_000,
-            },
-        )
-        .map_err(host_error)?
-        .changed();
+        let stopped = stop_and_disable(system, unit)
+            .map_err(host_error)?
+            .changed();
         if !system.path(&path).exists() {
             return Ok(stopped);
         }
@@ -468,6 +463,187 @@ impl Run {
         .map_err(host_error)?;
         reload_manager(system)?;
         Ok(true)
+    }
+}
+
+/// Stops and disables `unit` through `orbit-host`'s `unit_ensure`, which fails at the first command or read-back that fails.
+fn stop_and_disable(
+    system: &impl System,
+    unit: &str,
+) -> Result<orbit_host::Changes, orbit_host::Failure> {
+    orbit_host::unit_ensure(
+        system,
+        &UnitEnsure {
+            unit: unit.into(),
+            enabled: false,
+            state: UnitState::Stopped,
+            budget_ms: 60_000,
+        },
+    )
+}
+
+/// [`Step::DisableStockUnit`]: stops and disables a distribution unit at best effort, leaving its unit files; answers
+/// whether a disable or stop took effect.
+///
+/// `unit_ensure` converges the unit first. When it fails, the disable and the stop stay independent: each one it did not
+/// send runs once, when systemd still reports the unit enabled or active, so a failed disable, read or load state never
+/// leaves the daemon running. A mutation `unit_ensure` sent is never repeated. Failures are logged, never returned.
+fn disable_stock_unit(system: &impl System, unit: &str) -> bool {
+    let watched = Watched {
+        system,
+        seen: RefCell::default(),
+    };
+    let failure = match stop_and_disable(&watched, unit) {
+        Ok(changes) => return changes.changed(),
+        Err(failure) => failure,
+    };
+    let error = orbit_redact::redact_tail(&failure.detail, 5);
+    tracing::warn!(unit, code = failure.code, %error, "stock unit not stopped and disabled");
+    if failure.code == "host.input_invalid" {
+        // The name never reached systemctl; nothing below may send it.
+        return false;
+    }
+    let seen = watched.seen.into_inner();
+    // `unit_ensure` disables only an enabled unit, so an accepted disable changed it.
+    let disabled = seen
+        .disable
+        .unwrap_or_else(|| StockAction::Disable.run_if_needed(system, unit));
+    // It stops a present unit even when stopped; only stopping one the first read found running changes it.
+    let stopped = match seen.stop {
+        Some(accepted) => accepted && seen.running_before,
+        None => StockAction::Stop.run_if_needed(system, unit),
+    };
+    disabled || stopped
+}
+
+/// What `unit_ensure` sent to systemd for a stock unit, as the [`System`] it ran on saw it.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Whether the first `systemctl show` reported the unit in any state but inactive or failed.
+    running_before: bool,
+    /// Whether systemd accepted the `disable`; `None` when none was sent.
+    disable: Option<bool>,
+    /// Whether systemd accepted the `stop`; `None` when none was sent.
+    stop: Option<bool>,
+}
+
+/// A [`System`] that records into [`Seen`] each `systemctl` mutation and the first read of a unit.
+struct Watched<'sys, S> {
+    system: &'sys S,
+    seen: RefCell<Seen>,
+}
+
+impl<S: System> System for Watched<'_, S> {
+    fn root(&self) -> &Path {
+        self.system.root()
+    }
+
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.system.change(seconds, argv)
+    }
+
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+        self.system.run_clean(limit, argv)
+    }
+
+    fn run_for(&self, limit: Duration, argv: &[String]) -> Result<orbit_host::Exit, String> {
+        let exit = self.system.run_for(limit, argv);
+        let accepted = exit.as_ref().is_ok_and(orbit_host::Exit::success);
+        let mut seen = self.seen.borrow_mut();
+        match argv.get(1).map(String::as_str) {
+            Some("disable") => seen.disable = Some(accepted),
+            Some("stop") => seen.stop = Some(accepted),
+            Some("show") if accepted && seen.disable.is_none() && seen.stop.is_none() => {
+                let shown = exit
+                    .as_ref()
+                    .map(orbit_host::Exit::stdout)
+                    .unwrap_or_default();
+                seen.running_before = shown.lines().any(|line| {
+                    line.strip_prefix("ActiveState=")
+                        .is_some_and(|state| !matches!(state.trim(), "inactive" | "failed"))
+                });
+            }
+            _ => {}
+        }
+        exit
+    }
+
+    fn now(&self) -> Instant {
+        self.system.now()
+    }
+}
+
+/// Each `systemctl` query or change of a stock unit after `unit_ensure` failed, as long as `unit_ensure`'s own budget.
+const STOCK_LIMIT: Duration = Duration::from_secs(60);
+
+/// A change to a stock unit that `unit_ensure` did not send before it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StockAction {
+    Disable,
+    Stop,
+}
+
+impl StockAction {
+    /// The `systemctl` query that tells whether the unit still needs this change.
+    fn query(self) -> &'static str {
+        match self {
+            Self::Disable => "is-enabled",
+            Self::Stop => "is-active",
+        }
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Stop => "stop",
+        }
+    }
+
+    /// Whether the query's answer, which it prints whatever its exit code, says the change is needed.
+    fn needed(self, answer: &str) -> bool {
+        match self {
+            Self::Disable => matches!(answer, "enabled" | "enabled-runtime"),
+            Self::Stop => matches!(
+                answer,
+                "active" | "reloading" | "activating" | "deactivating" | "refreshing"
+            ),
+        }
+    }
+
+    /// Queries `unit` and makes this change once when systemd reports it needed; answers whether it took effect.
+    fn run_if_needed(self, system: &impl System, unit: &str) -> bool {
+        let Some(answer) = stock_systemctl(system, self.query(), unit) else {
+            return false;
+        };
+        if !self.needed(answer.stdout().trim()) {
+            return false;
+        }
+        match stock_systemctl(system, self.verb(), unit) {
+            Some(exit) if exit.success() => true,
+            Some(exit) => {
+                let error = orbit_redact::redact_tail(&exit.stderr(), 5);
+                tracing::warn!(unit, verb = self.verb(), %error, "stock unit change failed");
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// Runs `systemctl <verb> -- <unit>` within [`STOCK_LIMIT`]; `None`, logged, when it could not start or ran out of time.
+fn stock_systemctl(system: &impl System, verb: &str, unit: &str) -> Option<orbit_host::Exit> {
+    let argv = ["/usr/bin/systemctl", verb, "--", unit].map(String::from);
+    match system.run_for(STOCK_LIMIT, &argv) {
+        Ok(exit) if matches!(exit.code, Some(orbit_host::TIMED_OUT | 137) | None) => {
+            tracing::warn!(unit, verb, "systemctl did not finish");
+            None
+        }
+        Ok(exit) => Some(exit),
+        Err(error) => {
+            let error = orbit_redact::redact_tail(&error, 5);
+            tracing::warn!(unit, verb, %error, "systemctl did not start");
+            None
+        }
     }
 }
 
@@ -888,6 +1064,7 @@ mod tests {
 
     struct RemovalHost<'a> {
         root: &'a Path,
+        unit: &'static str,
         replies: RefCell<VecDeque<(&'static str, i32, &'static str)>>,
     }
 
@@ -918,7 +1095,7 @@ mod tests {
         }
 
         fn run_for(&self, _: Duration, argv: &[String]) -> Result<orbit_host::Exit, String> {
-            assert_eq!(argv.last().map(String::as_str), Some("orbit-test.service"));
+            assert_eq!(argv.last().map(String::as_str), Some(self.unit));
             Ok(self.answer(&argv[1]))
         }
 
@@ -939,6 +1116,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let system = RemovalHost {
             root: dir.path(),
+            unit: "orbit-test.service",
             replies: RefCell::new(VecDeque::from([
                 ("show", 0, "LoadState=loaded\nActiveState=active\n"),
                 ("stop", 0, ""),
@@ -952,6 +1130,272 @@ mod tests {
         assert!(system.replies.borrow().is_empty());
     }
 
+    /// `systemctl show` as `unit_ensure` reads it: load state, unit file state and activity.
+    fn shown(load: &str, file: &str, active: &str) -> &'static str {
+        let text = format!(
+            "LoadState={load}\nUnitFileState={file}\nActiveState={active}\nJob=\nControlGroup=\n"
+        );
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// Runs the stock step against `replies` (command, exit code, output) and checks every reply was used.
+    fn stock(root: &Path, replies: &[(&'static str, i32, &'static str)]) -> bool {
+        let system = RemovalHost {
+            root,
+            unit: "varnish.service",
+            replies: RefCell::new(replies.iter().copied().collect()),
+        };
+        let changed = disable_stock_unit(&system, "varnish.service");
+        assert!(system.replies.borrow().is_empty(), "unused replies");
+        changed
+    }
+
+    #[test]
+    fn stock_unit_is_stopped_and_disabled_and_a_repeat_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = shown("loaded", "disabled", "inactive");
+        // Enabled and running, as apt's postinst leaves it.
+        let first = [
+            ("show", 0, shown("loaded", "enabled", "active")),
+            ("disable", 0, ""),
+            ("stop", 0, ""),
+            ("show", 0, off),
+        ];
+        assert!(stock(dir.path(), &first));
+        // The repeat stops nothing new: a synchronous stop of a present unit is not a change.
+        let repeat = [("show", 0, off), ("stop", 0, ""), ("show", 0, off)];
+        assert!(!stock(dir.path(), &repeat));
+        // Disabled but still running only stops.
+        let active = [
+            ("show", 0, shown("loaded", "disabled", "active")),
+            ("stop", 0, ""),
+            ("show", 0, off),
+        ];
+        assert!(stock(dir.path(), &active));
+    }
+
+    #[test]
+    fn missing_static_and_masked_stock_units_change_only_what_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        // No varnish.service at all: one read, no command.
+        let missing = shown("not-found", "", "inactive");
+        assert!(!stock(
+            dir.path(),
+            &[("show", 0, missing), ("show", 0, missing)]
+        ));
+        // A static unit cannot be disabled: it is only stopped, and a stopped one is unchanged.
+        let still = shown("loaded", "static", "inactive");
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 0, shown("loaded", "static", "active")),
+                ("stop", 0, ""),
+                ("show", 0, still),
+            ]
+        ));
+        assert!(!stock(
+            dir.path(),
+            &[("show", 0, still), ("stop", 0, ""), ("show", 0, still),]
+        ));
+        let masked = shown("masked", "masked", "inactive");
+        assert!(!stock(
+            dir.path(),
+            &[("show", 0, masked), ("stop", 0, ""), ("show", 0, masked),]
+        ));
+    }
+
+    /// A failed disable still stops a running stock unit, and the failed disable is not sent again.
+    #[test]
+    fn a_failed_stock_disable_still_stops_the_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = shown("loaded", "enabled", "active");
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 0, on),
+                ("disable", 1, ""),
+                ("is-active", 0, "active\n"),
+                ("stop", 0, ""),
+            ]
+        ));
+        // Neither took effect: the stop failed too.
+        assert!(!stock(
+            dir.path(),
+            &[
+                ("show", 0, on),
+                ("disable", 1, ""),
+                ("is-active", 0, "active\n"),
+                ("stop", 1, ""),
+            ]
+        ));
+        // Already stopped: only the disable was needed, and it failed.
+        assert!(!stock(
+            dir.path(),
+            &[
+                ("show", 0, on),
+                ("disable", 1, ""),
+                ("is-active", 3, "inactive\n"),
+            ]
+        ));
+    }
+
+    /// A failed first read or a load state `unit_ensure` refuses sends neither change, so each runs when still needed.
+    #[test]
+    fn an_unread_stock_unit_is_still_disabled_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        for first in [
+            ("show", 1, ""),
+            ("show", 0, shown("bad-setting", "enabled", "active")),
+        ] {
+            assert!(stock(
+                dir.path(),
+                &[
+                    first,
+                    ("is-enabled", 0, "enabled\n"),
+                    ("disable", 0, ""),
+                    ("is-active", 0, "active\n"),
+                    ("stop", 0, ""),
+                ]
+            ));
+            // The disable fails; the stop still runs and takes effect.
+            assert!(stock(
+                dir.path(),
+                &[
+                    first,
+                    ("is-enabled", 0, "enabled\n"),
+                    ("disable", 1, ""),
+                    ("is-active", 0, "active\n"),
+                    ("stop", 0, ""),
+                ]
+            ));
+            // Already off: queries only.
+            assert!(!stock(
+                dir.path(),
+                &[
+                    first,
+                    ("is-enabled", 1, "disabled\n"),
+                    ("is-active", 3, "inactive\n"),
+                ]
+            ));
+            // A static unit is not disabled; an unanswered query changes nothing.
+            assert!(!stock(
+                dir.path(),
+                &[first, ("is-enabled", 0, "static\n"), ("is-active", 124, ""),]
+            ));
+        }
+    }
+
+    /// Once `unit_ensure` sent both changes, a later failure sends nothing more and counts only what took effect.
+    #[test]
+    fn a_stock_unit_failure_after_both_changes_counts_what_took_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = shown("loaded", "enabled", "active");
+        // Disabled, then the stop failed: the disable took effect.
+        assert!(stock(
+            dir.path(),
+            &[("show", 0, on), ("disable", 0, ""), ("stop", 1, "")]
+        ));
+        // Both answered, but systemd still runs it.
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 0, on),
+                ("disable", 0, ""),
+                ("stop", 0, ""),
+                ("show", 0, shown("loaded", "disabled", "active")),
+            ]
+        ));
+        // Stopped a running, disabled unit, then the read-back failed: the stop took effect.
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 0, shown("loaded", "disabled", "active")),
+                ("stop", 0, ""),
+                ("show", 1, ""),
+                ("is-enabled", 1, "disabled\n"),
+            ]
+        ));
+        // Stopping an already stopped unit changes nothing, even when the read-back fails or the stop does.
+        let off = shown("loaded", "disabled", "inactive");
+        for stop in [0, 1] {
+            let read_back: &[_] = if stop == 0 { &[("show", 1, "")] } else { &[] };
+            let replies: Vec<_> = [("show", 0, off), ("stop", stop, "")]
+                .into_iter()
+                .chain(read_back.iter().copied())
+                .chain([("is-enabled", 1, "disabled\n")])
+                .collect();
+            assert!(!stock(dir.path(), &replies), "stop exit {stop}");
+        }
+    }
+
+    /// `RemoveUnit` keeps `unit_ensure`'s strict failure: a failed disable fails the removal and nothing else runs.
+    #[test]
+    fn remove_unit_fails_when_the_disable_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = RemovalHost {
+            root: dir.path(),
+            unit: "orbit-test.service",
+            replies: RefCell::new(VecDeque::from([
+                ("show", 0, shown("loaded", "enabled", "active")),
+                ("disable", 1, ""),
+            ])),
+        };
+        let removed = Run::default().remove_unit(&system, "orbit-test.service");
+        assert!(removed.is_err_and(|error| error.starts_with("unit.ensure_failed")));
+        assert!(system.replies.borrow().is_empty());
+    }
+
+    /// The distribution's unit file, an administrator's full override and a drop-in all stay; nothing reloads systemd.
+    #[test]
+    fn a_stock_unit_keeps_its_unit_files_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "usr/lib/systemd/system/varnish.service",
+            "etc/systemd/system/varnish.service",
+            "etc/systemd/system/varnish.service.d/override.conf",
+        ];
+        for file in files {
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, file).unwrap();
+        }
+        // No `daemon-reload` reply: the double panics on any command not listed.
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 0, shown("loaded", "enabled", "active")),
+                ("disable", 0, ""),
+                ("stop", 0, ""),
+                ("show", 0, shown("loaded", "disabled", "inactive")),
+            ]
+        ));
+        // Nor on the path that follows a failed read.
+        assert!(stock(
+            dir.path(),
+            &[
+                ("show", 1, ""),
+                ("is-enabled", 0, "enabled\n"),
+                ("disable", 0, ""),
+                ("is-active", 0, "active\n"),
+                ("stop", 0, ""),
+            ]
+        ));
+        for file in files {
+            assert_eq!(fs::read_to_string(dir.path().join(file)).unwrap(), file);
+        }
+    }
+
+    /// Against the real systemd of a disposable machine, as root: `ORBIT_TEST_STOCK_UNIT=varnish.service`. Prints
+    /// whether the step changed the unit.
+    #[test]
+    #[ignore = "stops and disables a real unit; run as root on a disposable machine"]
+    fn a_real_stock_unit_is_stopped_and_disabled() {
+        let unit =
+            std::env::var("ORBIT_TEST_STOCK_UNIT").expect("ORBIT_TEST_STOCK_UNIT names the unit");
+        let changed = disable_stock_unit(&NodeSystem::new(), &unit);
+        println!("ORBIT_STOCK_UNIT {unit} changed={changed}");
+    }
+
     #[test]
     fn remove_user_deletes_only_after_its_processes_exit() {
         for remaining in [true, false] {
@@ -962,6 +1406,7 @@ mod tests {
             };
             let system = RemovalHost {
                 root: Path::new("/"),
+                unit: "orbit-test.service",
                 replies: RefCell::new(replies),
             };
             let result = remove_user(&system, "orbit-test", 1234);
