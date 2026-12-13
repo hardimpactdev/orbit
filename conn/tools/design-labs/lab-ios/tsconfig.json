@@ -1,0 +1,4 @@
+{
+  "extends": "../lab-shared/tsconfig.base.json",
+  "include": ["src", "../lab-shared"]
+}

@@ -1,0 +1,53 @@
+[package]
+name = "conn-web"
+description = "Embedded Chromium browser runtime (CEF-on-demand) for conn-gpui, modeled on threadbear-web."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+# CEF download/verify/unpack dependencies. CEF itself downloads on first use at runtime.
+bzip2.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tar.workspace = true
+ureq.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cef.workspace = true
+cef-dll-sys.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+# `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.
+sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+tempfile.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[[example]]
+name = "cef_smoke"
+
+[[example]]
+name = "ensure_cef"
+
+[[test]]
+name = "early_malloc_zone"
+harness = false
+
+[[test]]
+name = "sqlite_across_cef"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,188 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["crates/conn-gateway-api"]
+
+[workspace.package]
+version = "0.7.5"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[workspace.dependencies]
+conn-ws = { path = "crates/conn-ws" }
+conn-app-db = { path = "crates/conn-app-db" }
+conn-app-services = { path = "crates/conn-app-services" }
+conn-scheduled = { path = "crates/conn-scheduled" }
+conn-settings = { path = "crates/conn-settings" }
+conn-text-generation = { path = "crates/conn-text-generation" }
+conn-pull-requests = { path = "crates/conn-pull-requests" }
+conn-contract = { path = "crates/conn-contract" }
+conn-engine = { path = "crates/conn-engine" }
+conn-provider = { path = "crates/conn-provider" }
+conn-provider-claude = { path = "crates/conn-provider-claude" }
+conn-provider-codex = { path = "crates/conn-provider-codex" }
+conn-provider-acp = { path = "crates/conn-provider-acp" }
+conn-provider-support = { path = "crates/conn-provider-support" }
+conn-preview = { path = "crates/conn-preview" }
+command-fds = { version = "0.3.3", features = ["tokio"] }
+zip = { version = "9.6", default-features = false, features = ["deflate-flate2"] }
+nix = { version = "0.32", default-features = false, features = ["net"] }
+conn-mcp = { path = "crates/conn-mcp" }
+conn-vcs = { path = "crates/conn-vcs" }
+conn-files = { path = "crates/conn-files" }
+conn-terminal = { path = "crates/conn-terminal" }
+conn-support = { path = "crates/conn-support" }
+conn-devices = { path = "crates/conn-devices" }
+# Fixed-time scheduled tasks run on the server's local calendar, across daylight saving, as
+# the T3 server's `DateTime.withCurrentZoneLocal`. The system's tz database only: no bundled
+# copy.
+jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+conn-source-control = { path = "crates/conn-source-control" }
+conn-source-control-core = { path = "crates/conn-source-control-core" }
+
+serde = { version = "1", features = ["derive"] }
+# Shared contract crates are also built by the clients and decode-check. Keep their JSON
+# features plain; conn-server opts into Laravel's representation in its own manifest.
+serde_json = "1"
+# One thread, no work-stealing pool: each container serves one or two clients.
+tokio = { version = "1", default-features = false, features = [
+  "rt",
+  "net",
+  "io-util",
+  "sync",
+  "time",
+  "macros",
+] }
+# Third-party crates that more than one crate uses: one version for the workspace.
+# HMAC-SHA256 for signed URLs and tokens, diff hashes; aligned with laravel-rust on digest 0.11.
+sha2 = { version = "0.11", default-features = false }
+# RFC 2104 HMAC over `sha2` (conn-support); aligned with laravel-rust on digest 0.11.
+hmac = { version = "0.13", default-features = false }
+# Constant-time secret equality (conn-support); already in the graph through rustls/ring.
+subtle = { version = "2", default-features = false }
+# Standard and URL-safe Base64 (conn-support); aligned with laravel-rust on 0.23.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+# Lowercase hex encoding (conn-support); already in the graph through laravel-rust.
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# Crockford base32 ULIDs for attention event IDs (conn-engine); already in the graph.
+ulid = { version = "1", default-features = false }
+# Tokens, keys and random ids from the OS random source; aligned with zip and laravel-rust on 0.4.
+getrandom = "0.4"
+# Process groups, signals and terminal calls through safe wrappers; no `unsafe` in our code.
+# Each crate adds the features it needs.
+rustix = { version = "1", default-features = false, features = ["std"] }
+# Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`);
+# aligned with laravel-rust 0.3.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
+# conn-engine search: case and accent folding and NFC queries, as T3 folds.
+unicode-normalization = "0.1.26"
+# Display and std::error::Error for the error types at crate boundaries. Already in the tree
+# through tungstenite; a proc macro, so no run-time code beyond the impls it writes.
+thiserror = "2"
+# conn-engine in-thread Find: the text a message's Markdown shows (CommonMark with GFM tables,
+# strikethrough, footnotes and task lists). No default features (no HTML writer or CLI); adds
+# only unicase, as bitflags and memchr are in the tree. Chosen over `markdown` (the parser
+# conn-gpui uses) because it parsed the same messages with about 1/24 of the CPU time.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# v4 ids: the version and variant bits and the text form, in place of four hand-written copies.
+# conn-support fills the bytes from getrandom 0.4 directly.
+uuid = { version = "1.29", default-features = false, features = ["std"] }
+# Text generator answers that the endpoint compresses: the T3 server's fetch asks for gzip and
+# deflate, so this server asks for them too and must decode them. Pure Rust (miniz_oxide).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+# Already used by conn-server and grep-regex; shared for HTML pattern scans, no new features.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "dfa-onepass", "perf", "unicode"] }
+# The Unicode general categories search reads words by (`conn-engine/src/fold.rs`). Already in
+# the binary with these tables: regex-automata's `unicode` feature turns them on.
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-gencat"] }
+# Orbit NATS (Slice 2b): the managed target's `TARGET_NOTICES` over NATS on a WebSocket.
+# Pinned to the Orbit commit whose Gateway serves `nats_url`; `ws` turns on async-nats's
+# WebSocket transport. Orbit has no crates.io release of it.
+orbit-nats = { git = "https://github.com/hardimpactdev/orbit-php", rev = "47c0ccc0be4969cc8be485233dc0933660fa0cec", default-features = false, features = ["ws"] }
+# The same git pin and features as orbit-nats, plus `websockets`, so one copy resolves:
+# conn-server builds the `ConnectOptions` itself (lab CA TLS, target credentials, the
+# disconnect callback). Pinned past 0.53.0 for upstream b8f5af176f: `native-certs` is optional
+# (off here) and a supplied `tls_client_config` is used without reading the system roots.
+# Back to crates.io at 0.54.0.
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "kv", "nuid", "server_2_14", "websockets"] }
+axum = { version = "0.8", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+  "ws",
+  "query",
+] }
+url = { version = "2.5", default-features = false, features = ["std"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+futures-util = { version = "0.3", default-features = false }
+# Embedded Laravel application foundation (`app.sqlite`, migrations, models, encryption, HTTP/CLI).
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
+stats_alloc = "0.1"
+
+# BeautifulRust's lint set (lints/beautiful-rust/lints.toml), stage 1, plus `large_futures`.
+# CRATES.md ("Lint set") lists the stages that follow and the [lib] lints that stay off.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+wildcard_imports = "warn"
+string_add = "warn"
+missing_assert_message = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+large_futures = "warn"
+
+[profile.dev]
+# File and line in backtraces, without full debug info: a fresh `cargo test --workspace
+# --no-run` is 6.6 GB instead of 7.9 GB and builds in 42 s instead of 50 s (macOS, 2026-11-16).
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debuginfo for dependencies keeps `target` small. Backtraces still name their functions.
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = false
+
+# Optimize CPU-hot C/crypto/SQLite/compression/regex leaves in dev/test builds so the
+# 2,300+ test suite runs quickly without paying opt-level = 2 across all third-party crates.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.release]
+# Smaller than opt-level 3 on every measure (README, "Memory"): binary, RSS and footprint.
+opt-level = "z"
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = true

@@ -1,0 +1,109 @@
+# The shared Rust core: the GPUI-free crates that conn-gpui (macOS) and the SwiftUI iPhone app
+# (through conn-ffi) both build on. apps/gpui and apps/server stay separate workspaces
+# and depend on these crates by path, so the server's Linux and musl builds never pull in GPUI
+# or conn-gpui's [patch.crates-io].
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Desktop and server own their workspaces and dependency patches.
+exclude = ["apps"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[workspace.dependencies]
+conn-api-client = { path = "crates/conn-api-client" }
+conn-cache = { path = "crates/conn-cache" }
+conn-client = { path = "crates/conn-client" }
+conn-database = { path = "crates/conn-database" }
+conn-ffi = { path = "crates/conn-ffi" }
+conn-image-cache = { path = "crates/conn-image-cache" }
+conn-mcp-client = { path = "crates/conn-mcp-client" }
+conn-orbit = { path = "crates/conn-orbit" }
+conn-panel-proto = { path = "crates/conn-panel-proto" }
+conn-process = { path = "crates/conn-process" }
+conn-state = { path = "crates/conn-state" }
+conn-state-testkit = { path = "crates/conn-state-testkit" }
+conn-theme = { path = "crates/conn-theme" }
+
+# The wire and contract crates, still in the conn-server workspace.
+conn-ws = { path = "apps/server/crates/conn-ws" }
+conn-contract = { path = "apps/server/crates/conn-contract" }
+
+# Same pins as apps/gpui, so both builds resolve the same versions.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tempfile = "=3.27.0"
+thiserror = "2"
+futures = "=0.3.34"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+tokio-tungstenite = "0.29"
+# conn-client's `/ws` with permessage-deflate (RFC 7692), which tungstenite lacks. `wss://`
+# through rustls with ring and webpki roots, already in the tree.
+yawc = { version = "0.5", default-features = false, features = ["rustls-ring"] }
+tracing = "=0.1.44"
+# Orbit NATS (Slice 2b): Orbit `EVENTS` over NATS on a WebSocket when `GET /api/v1/realtime`
+# names a `nats_url`. Pinned to the Orbit commit whose Gateway serves it; the same pin as
+# apps/server. `async-nats` is direct so conn-orbit builds the `ConnectOptions` (platform TLS);
+# the same git pin as orbit-nats (past 0.53.0 for upstream b8f5af176f: `native-certs` off, and
+# a supplied `tls_client_config` reads no system roots). Back to crates.io at 0.54.0.
+orbit-nats = { git = "https://github.com/hardimpactdev/orbit-php", rev = "47c0ccc0be4969cc8be485233dc0933660fa0cec", default-features = false, features = ["ws"] }
+async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "kv", "nuid", "server_2_14", "websockets"] }
+url = "2"
+
+# The same lint set as apps/gpui. `unsafe_code` is forbidden per crate (conn-client,
+# conn-state, conn-theme, conn-orbit); conn-ffi allows only UniFFI's generated FFI code.
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+rc_mutex = "deny"
+redundant_clone = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+panic_in_result_fn = "warn"
+string_add = "warn"
+missing_assert_message = "warn"
+rc_buffer = "warn"
+large_futures = "warn"
+type_complexity = "allow"
+large_enum_variant = "allow"
+
+[profile.dev]
+# File and line in backtraces and the debugger, without full debuginfo in `target`.
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debuginfo for dependencies keeps `target` small. Backtraces still name their functions.
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = false
+
+# The helper binaries inside Nick's daily `/Applications/Conn.app` (`conn-browser-panel`,
+# `conn-database-helper`), built by `apps/gpui/scripts/dev-daily.sh`. The same settings as the
+# profile of this name in `apps/gpui/Cargo.toml`, which builds the app itself.
+[profile.dev-daily]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = false
+overflow-checks = true
+
+[profile.dev-daily.package."*"]
+# Crash reports from the daily app keep file and line for dependency frames.
+debug = "line-tables-only"

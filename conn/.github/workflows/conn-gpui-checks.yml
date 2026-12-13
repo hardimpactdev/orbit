@@ -1,0 +1,184 @@
+name: Conn GPUI checks
+
+# Shared Rust core runs on GitHub-hosted Linux; the macOS GPUI desktop workspace and
+# `early_malloc_zone` integration test run on the self-hosted macOS runner (`mini-conn`,
+# label `conn-mac-release`) for same-repo PRs and `main` pushes.
+
+on:
+  pull_request:
+    paths: &paths
+      - apps/gpui/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/config.toml
+      - rust-toolchain.toml
+      - clippy.toml
+      - rustfmt.toml
+      - apps/server/Cargo.toml
+      - apps/server/crates/conn-ws/**
+      - apps/server/crates/conn-contract/**
+      - apps/server/crates/conn-preview/**
+      - .github/workflows/conn-gpui-checks.yml
+  push:
+    branches:
+      - main
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conn-gpui-checks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same as `channel` in rust-toolchain.toml and apps/gpui/rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  core:
+    name: Shared Rust core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Configure Cargo for CI
+        run: |
+          cat > "$RUNNER_TEMP/ci-cargo.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          debug = false
+          TOML
+
+      - name: Restore Cargo
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &cargo-paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ./target
+          key: conn-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: conn-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo --config "$RUNNER_TEMP/ci-cargo.toml" clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Compile tests
+        run: cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked --workspace --no-run
+
+      - name: Save Cargo on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Test
+        run: cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked --workspace
+
+  macos:
+    name: GPUI desktop (macos-arm64)
+    # nckrtl/conn is public and `conn-mac-release` is a self-hosted runner whose login keychain
+    # holds the release signing identity; never execute untrusted fork PR code on it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [conn-mac-release]
+    timeout-minutes: 45
+    concurrency:
+      group: conn-gpui-macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CONN_REQUIRE_CEF_STRESS: "1"
+    steps:
+      - name: Reset sparse or partial-clone workspace
+        run: |
+          if [ -d .git ] && (
+            [ -f .git/info/sparse-checkout ] ||
+            [ -f .git/config.worktree ] ||
+            [ "$(git -c safe.directory='*' config --local --bool --get core.sparseCheckout 2>/dev/null || echo false)" = "true" ] ||
+            [ "$(git -c safe.directory='*' config --local --bool --get remote.origin.promisor 2>/dev/null || echo false)" = "true" ]
+          ); then
+            echo "Resetting runner workspace left sparse or partial by an earlier job."
+            find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Syntax-check early_malloc_zone.c
+        run: clang -fsyntax-only -Wall -Wextra -Werror apps/gpui/crates/conn-web/native/early_malloc_zone.c
+
+      - name: Provision pinned CEF runtime
+        run: |
+          # Persist Cargo's target dir across runs on the self-hosted runner. Start it over when it
+          # is over 20 GiB or the volume has under 30 GiB free: a cold GPUI build needs about 25 GB.
+          target_root="$RUNNER_WORKSPACE/conn-gpui-target"
+          mkdir -p "$target_root"
+          target_kib="$(du -sk "$target_root" | cut -f 1)"
+          free_kib="$(df -Pk "$RUNNER_WORKSPACE" | awk 'NR == 2 { print $4 }')"
+          echo "conn-gpui-target: $((target_kib / 1024 / 1024)) GiB; free on volume: $((free_kib / 1024 / 1024)) GiB."
+          if [ "$target_kib" -gt $((20 * 1024 * 1024)) ] || [ "$free_kib" -lt $((30 * 1024 * 1024)) ]; then
+            echo "Target folder over 20 GiB or under 30 GiB free; starting it over."
+            rm -rf "$target_root"
+            echo "Free after cleanup: $(( $(df -Pk "$RUNNER_WORKSPACE" | awk 'NR == 2 { print $4 }') / 1024 / 1024 )) GiB."
+          fi
+          export CARGO_TARGET_DIR="$target_root"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
+          cargo run --locked --manifest-path apps/gpui/Cargo.toml -p conn-web --example ensure_cef
+
+      - name: Run GPUI checks
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
+          apps/gpui/scripts/check.sh --gpui-only
+
+      - name: Run early_malloc_zone and sqlite_across_cef integration tests
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
+          cargo test --locked --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone --test sqlite_across_cef
+
+  checks:
+    name: Conn GPUI checks
+    if: always()
+    needs: [core, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every native check
+        env:
+          CORE: ${{ needs.core.result }}
+          MACOS: ${{ needs.macos.result }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          test "$CORE" = success
+          if [ "$IS_FORK_PR" = "true" ]; then
+            test "$MACOS" = skipped || test "$MACOS" = success
+          else
+            test "$MACOS" = success
+          fi
