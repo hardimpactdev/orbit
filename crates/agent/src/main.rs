@@ -180,13 +180,17 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         executor::processes::egress::run(mode)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
-    let wireguard = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
+    // Short host commands that systemd units run: WireGuard and the host zram swap.
+    let host_command = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
         matches!(
             *mode,
-            "wireguard-bootstrap" | "wireguard-up" | "wireguard-down"
+            "wireguard-bootstrap"
+                | "wireguard-up"
+                | "wireguard-down"
+                | executor::roles::zram_swap::ARG
         )
     });
-    if let Some(mode) = wireguard {
+    if let Some(mode) = host_command {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -197,6 +201,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         match mode {
             "wireguard-up" => executor::vpn::wireguard_up_command(&args[2..]),
             "wireguard-down" => executor::vpn::wireguard_down_command(&args[2..]),
+            executor::roles::zram_swap::ARG => executor::roles::zram_swap::main(&args[2..]),
             _ => executor::vpn::wireguard_bootstrap(&args[2..]),
         }
         .map_err(anyhow::Error::msg)?;

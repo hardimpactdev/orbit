@@ -22,6 +22,8 @@ pub(crate) mod runner;
 pub mod runtime;
 pub mod varnish;
 pub mod websocket;
+pub mod zram_swap;
+pub mod zram_unit;
 
 pub use runner::{Run, run};
 
