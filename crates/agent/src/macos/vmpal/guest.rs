@@ -12,7 +12,9 @@
 //!   be absent or empty; `instance.create` makes it and checks the repository out there.
 //! - Conn Server at [`GUEST_CONN_BINARY`] with its state in [`GUEST_CONN_STATE`], run by the per-user LaunchAgent
 //!   [`GUEST_CONN_LAUNCH_AGENT`] on `127.0.0.1:3773`. The agent's job reads `~/.config/orbit/model.env` when it
-//!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`.
+//!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`. The state
+//!   folder's parent, `/opt/conn-server`, is owned by the guest account: the restart removes and recreates the state
+//!   folder (`0700`) without administrator rights, so every clone gets its own environment id and signing keys.
 //! - Node.js 22.3 or later on the job's `PATH`, which Conn Server needs.
 //! - `/usr/bin/git` (the Command Line Tools), `/usr/bin/curl`, `/bin/bash` and `/bin/launchctl`.
 //! - No Git identity: `instance.create` sets `user.name` and `user.email` in the checkout's own Git configuration,
@@ -41,7 +43,8 @@ use super::ports::Ports;
 
 /// The server the template carries, run as the guest user.
 pub(crate) const GUEST_CONN_BINARY: &str = "/opt/conn-server/current/conn-server";
-/// The server's state folder in the guest. A clone is one Instance, so it holds one server.
+/// The server's state folder in the guest. A clone is one Instance, so it holds one server. `instance.create` empties
+/// it before the server's restart, so the template's state never reaches a clone.
 pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
 /// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
 /// `/etc/synthetic.conf`.
