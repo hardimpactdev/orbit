@@ -1,13 +1,15 @@
 # Node files
 
-The agent embeds these files and installs them when applying a role. It fills in `{{name}}` placeholders in templates. Role-managed paths and services use `ORBIT_NAME_PREFIX`, which defaults to `orbit`.
+The agent embeds these files and installs them when applying a role. Its configuration templates live with the agent in [`crates/agent/assets/`](../crates/agent/assets); this folder keeps only this map. The agent runs no shell scripts to provision a node. It fills in `{{name}}` placeholders in templates. Role-managed paths and services use `ORBIT_NAME_PREFIX`, which defaults to `orbit`.
 
 | File | Used by | Becomes |
 | --- | --- | --- |
-| `systemd/caddy.service` | app-dev, app-prod, ingress, websocket | `<prefix>-caddy.service`. The agent writes its base JSON configuration to `/etc/<prefix>/caddy/caddy.json`. Caddy starts with `--resume` and uses its last saved configuration when available. |
-| `systemd/caddy-websocket.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket.conf` of `<prefix>-caddy.service`: `Wants=` and `After=incus.service`, so the socket-activated Incus joins the boot and Caddy starts behind the Instance bridge; and `Restart=on-failure` every 2 s with `StartLimitIntervalSec=0`, so Caddy keeps restarting until a late bridge address exists |
-| `systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service`; SMTP binds the bridge's address, so it wants and starts after `incus.service`, and restarts every 2 s with no start limit until a late address exists |
-| `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
+| `crates/agent/assets/systemd/caddy.service` | app-dev, app-prod, ingress, websocket | `<prefix>-caddy.service`. The agent writes its base JSON configuration to `/etc/<prefix>/caddy/caddy.json`. Caddy starts with `--resume` and uses its last saved configuration when available. |
+| `crates/agent/assets/systemd/caddy-websocket.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket.conf` of `<prefix>-caddy.service`: `Wants=` and `After=incus.service`, so the socket-activated Incus joins the boot and Caddy starts behind the Instance bridge; and `Restart=on-failure` every 2 s with `StartLimitIntervalSec=0`, so Caddy keeps restarting until a late bridge address exists |
+| `crates/agent/assets/systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service`; SMTP binds the bridge's address, so it wants and starts after `incus.service`, and restarts every 2 s with no start limit until a late address exists |
+| `crates/agent/assets/instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
+| `crates/agent/assets/systemd/varnish.service` | ingress | `<prefix>-varnish.service`, listening on loopback only (`127.0.0.1:<varnish_port>`) |
+| `crates/agent/assets/varnish/default.vcl` | ingress | `/etc/<prefix>/varnish/default.vcl`, one static VCL that forwards misses to Caddy's loopback origin server |
 
 The agent changes Caddy through `/run/<prefix>-caddy/admin.sock`. For private Routes, Caddy signs certificates using the node's intermediate under the Fleet Root CA. The agent stores the CA files in `/var/lib/<prefix>/caddy/orbit-ca/`.
 

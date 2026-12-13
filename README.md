@@ -21,11 +21,13 @@ For contributor checks and release ownership, see [verifying a cross-product cha
 ```
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
 crates/agent     orbit-agent: observer/ and executor/ in one binary
+crates/agent/assets
+                 configuration templates the agent embeds and installs on a node
 crates/proto     NATS subjects (<prefix>.agent.<node>.*) and shared message types
 crates/incus, crates/host, crates/git, crates/docker
                  executor libraries that the agent's actions call
 swamp/           declarative operation & endpoint proofs (Swamp does not operate the fleet)
-node/            files the agent installs on a node
+node/            the map of what the agent installs on a node
 docs/            Mintlify docs site
 docs/flows/      one Mermaid flow chart per operation (<family>/<command>.mmd), with build.py and check.py
 dev/             sync, build and restart scripts

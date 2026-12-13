@@ -15,7 +15,10 @@
 
 use super::{Owned, Settings, Step, instances, pins, render};
 
-const UNIT: &str = include_str!("../../../../../node/systemd/mailpit.service");
+const UNIT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/systemd/mailpit.service"
+));
 
 /// The release Tool's package name: `/opt/<prefix>/tools/mailpit`, linked at `/opt/<prefix>/tools/bin/mailpit`.
 pub const PACKAGE: &str = "mailpit";

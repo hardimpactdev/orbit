@@ -12,8 +12,14 @@
 
 use super::{Owned, Settings, Step, caddy, render};
 
-const UNIT: &str = include_str!("../../../../../node/systemd/varnish.service");
-const VCL: &str = include_str!("../../../../../node/varnish/default.vcl");
+const UNIT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/systemd/varnish.service"
+));
+const VCL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/varnish/default.vcl"
+));
 /// The unit the distribution's `varnish` package installs and starts.
 const STOCK_UNIT: &str = "varnish.service";
 
