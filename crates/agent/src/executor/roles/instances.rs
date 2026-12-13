@@ -26,12 +26,12 @@ use orbit_incus::{
 };
 use serde_json::{Value, json};
 
-use super::instance_image::{self, Definition, Pace};
-use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
+use super::instance_image::{self, Definition, GuestStep, Pace};
+use super::{Settings, Step, access, egress, fetch, pins, runner, runtime};
 use crate::executor::schedules::reporter;
 use runtime::Flavor;
 
-const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
+pub(crate) mod pkg_cache;
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
 pub const STOCK_IMAGE: &str = "images:ubuntu/26.04";
@@ -415,26 +415,38 @@ fn runtime_env_files(
 }
 
 /// The container files that name the node's egress proxy (`http://<gateway>:3128`) and the container's runtime
-/// selection: the runtime environment of systemd units and login shells, and apt's proxy. The image prepare script
-/// writes the same files for the default selection when the image is built on a node; `instance.transfer_import` writes
-/// them for the destination node, whose bridge gateway may differ.
+/// selection: the runtime environment of systemd units and login shells, and apt's proxy. The image recipe writes the
+/// same files for the default selection when the image is built on a node; `instance.transfer_import` writes them for the
+/// destination node, whose bridge gateway may differ.
 pub fn node_bound_files(
     s: &Settings,
     rt: &Runtime,
     proxy: &str,
     pkg_cache: bool,
 ) -> Vec<(String, String)> {
-    let mut files = runtime_env_files(
+    proxy_bound_files(
         &s.prefix,
         &runtime_dirs(s, rt).join(":"),
         &vp_home(s),
-        Some(proxy),
+        &apt_egress_conf(s),
+        proxy,
         pkg_cache,
     )
-    .to_vec();
+}
+
+/// [`node_bound_files`] from its parts: `dirs` is the runtime folder's part of the `PATH`, `apt_conf` apt's drop-in.
+fn proxy_bound_files(
+    prefix: &str,
+    dirs: &str,
+    vp_home: &str,
+    apt_conf: &str,
+    proxy: &str,
+    pkg_cache: bool,
+) -> Vec<(String, String)> {
+    let mut files = runtime_env_files(prefix, dirs, vp_home, Some(proxy), pkg_cache).to_vec();
     if let Some(proxy) = container_proxy(Some(proxy)) {
         files.push((
-            apt_egress_conf(s),
+            apt_conf.to_owned(),
             format!(
                 "// Managed by Orbit.\nAcquire::http::Proxy \"{proxy}\";\nAcquire::https::Proxy \"{proxy}\";\n"
             ),
@@ -449,63 +461,262 @@ pub fn fleet_root_file(prefix: &str) -> String {
     format!("/usr/local/share/ca-certificates/{prefix}-fleet-root.crt")
 }
 
-/// The prepare script's lines that install `root` (PEM) as [`fleet_root_file`]. A PEM certificate holds no single quote.
-fn trust_lines(prefix: &str, root: Option<&str>) -> String {
-    match root {
-        Some(pem) if !pem.contains('\'') => format!(
-            "install -d -o root -g root -m 0755 /usr/local/share/ca-certificates\nprintf '%s' '{pem}' > {file}\nchmod 0644 {file}\nupdate-ca-certificates >/dev/null\n",
-            file = fleet_root_file(prefix),
-        ),
-        _ => String::new(),
+/// The packages every Instance image installs.
+const IMAGE_PACKAGES: [&str; 8] = [
+    "ca-certificates",
+    "acl",
+    "curl",
+    "git",
+    "sudo",
+    "gcc",
+    "libc6-dev",
+    "binutils",
+];
+
+/// The `/etc/fstab` line that hides other users' processes in `/proc`.
+const PROC_HIDEPID: &str = "proc /proc proc defaults,hidepid=invisible 0 0";
+
+/// The default ACL that keeps a shared folder writable by `agent` and `www-data` and closed to others.
+const SHARED_ACL: [&str; 4] = [
+    "-m",
+    "g:www-data:rwX",
+    "-m",
+    "d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::---",
+];
+
+fn owner(uid: u32, gid: u32, mode: u32) -> orbit_incus::FileOwner {
+    orbit_incus::FileOwner { uid, gid, mode }
+}
+
+fn file(path: impl Into<String>, mode: u32, content: impl Into<Vec<u8>>) -> GuestStep {
+    GuestStep::File {
+        path: path.into(),
+        owner: owner(0, 0, mode),
+        content: content.into(),
     }
 }
 
-/// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`). `dirs` is the
-/// runtime folder's part of the default `PATH` ([`runtime_dirs`]).
-#[allow(clippy::too_many_arguments)]
-fn render_prepare_script(
-    prefix: &str,
-    shared_vp_home: &str,
-    dirs: &str,
-    vp_home: &str,
-    apt_egress_conf: &str,
-    proxy: Option<&str>,
-    fleet_root: Option<&str>,
+/// A folder `agent` owns with the group `www-data`, setgid, closed to others.
+fn shared_dir(path: &str) -> GuestStep {
+    use crate::executor::instance::{AGENT_UID, APP_GID};
+    GuestStep::Dir {
+        path: path.to_owned(),
+        owner: owner(AGENT_UID, APP_GID, 0o2770),
+    }
+}
+
+/// [`SHARED_ACL`] on `path`.
+fn shared_acl(path: &str) -> GuestStep {
+    let mut argv = vec!["setfacl"];
+    argv.extend(SHARED_ACL);
+    argv.push(path);
+    GuestStep::run(&argv)
+}
+
+/// The parts of one Instance image's guest recipe that differ by node and image. `dirs` is the runtime folder's part of
+/// the default `PATH` ([`runtime_dirs`]); `proxy` the container egress proxy (`http://<gateway>:3128`).
+#[derive(Debug, Clone, Copy)]
+struct RecipeInputs<'a> {
+    prefix: &'a str,
+    shared_vp_home: &'a str,
+    dirs: &'a str,
+    vp_home: &'a str,
+    apt_egress_conf: &'a str,
+    proxy: &'a str,
+    fleet_root: Option<&'a str>,
     pkg_cache: bool,
-) -> String {
-    let path = format!("{dirs}:{SYSTEM_PATH}");
-    let path = path.as_str();
-    let systemd_env = environment(vp_home, proxy, pkg_cache);
-    let shell_env = environment(vp_home, proxy, false);
-    let shell_pkg_cache = pkg_cache_shell_guard(pkg_cache).replace('\n', "\\n");
-    let shell_path = format!("{dirs}:$PATH");
-    let apt_proxy = match container_proxy(proxy) {
-        Some(proxy) => format!(
-            "printf '// Managed by Orbit.\\nAcquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '{proxy}' '{proxy}' > {apt_egress_conf}\nchmod 0644 {apt_egress_conf}\n",
-        ),
-        None => String::new(),
+}
+
+/// The Instance image's guest recipe, as root in the build container in order: packages, the Fleet Root CA in the system
+/// trust store, the accounts, the workspace, the writable Vite+ home, apt's egress proxy and the container environment.
+/// `www-data` (33) runs FrankenPHP and the Processes; `agent` (2750) owns the workspace and runs the setup steps, with
+/// passwordless sudo. The build has read the package index through the proxy first.
+fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
+    use crate::executor::instance::AGENT_UID;
+    let RecipeInputs {
+        prefix,
+        shared_vp_home,
+        dirs,
+        vp_home,
+        apt_egress_conf,
+        proxy,
+        fleet_root,
+        pkg_cache,
+    } = *inputs;
+    let root_dir = |path: &str| GuestStep::Dir {
+        path: path.to_owned(),
+        owner: owner(0, 0, 0o755),
     };
-    render(
-        PREPARE,
-        &[
-            ("prefix", prefix),
-            ("workspace", WORKSPACE),
-            ("vp_home", vp_home),
-            ("shared_vp_home", shared_vp_home),
-            ("vp_version", pins::VITE_PLUS_VERSION),
-            ("node_version", pins::NODE_VERSION),
-            ("apt_proxy", &apt_proxy),
-            ("fleet_root", &trust_lines(prefix, fleet_root)),
-            ("systemd_environment", &assignments(path, &systemd_env)),
-            ("shell_environment", &assignments(&shell_path, &shell_env)),
-            ("shell_pkg_cache", &shell_pkg_cache),
-        ],
-    )
+    let apt = |args: &[&str]| {
+        let mut argv = vec!["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"];
+        argv.extend_from_slice(args);
+        GuestStep::run(&argv)
+    };
+    let mut install = vec!["install", "--yes", "-q", "--no-install-recommends"];
+    install.extend(IMAGE_PACKAGES);
+    let mut steps = vec![apt(&install)];
+    if let Some(pem) = fleet_root {
+        steps.extend([
+            root_dir("/usr/local/share/ca-certificates"),
+            file(fleet_root_file(prefix), 0o644, pem),
+            GuestStep::run(&["update-ca-certificates"]),
+        ]);
+    }
+    let agent = AGENT_UID.to_string();
+    steps.extend([
+        file("/etc/cloud/cloud-init.disabled", 0o644, ""),
+        // `userdel` and `groupdel` exit 6 for a name that does not exist.
+        GuestStep::run_ok(&["userdel", "--remove", "ubuntu"], &[0, 6]),
+        GuestStep::run_ok(&["groupdel", "lxd"], &[0, 6]),
+        GuestStep::run(&["groupadd", "--gid", &agent, "agent"]),
+        GuestStep::run(&[
+            "useradd",
+            "--uid",
+            &agent,
+            "--gid",
+            "agent",
+            "--create-home",
+            "--shell",
+            "/bin/bash",
+            "agent",
+        ]),
+        GuestStep::run(&["usermod", "--append", "--groups", "www-data", "agent"]),
+        GuestStep::Dir {
+            path: "/var/www".into(),
+            owner: owner(33, 33, 0o750),
+        },
+        GuestStep::run(&["passwd", "--lock", "agent"]),
+        GuestStep::Dir {
+            path: "/home/agent".into(),
+            owner: owner(AGENT_UID, AGENT_UID, 0o700),
+        },
+        GuestStep::run(&[
+            "find",
+            "/etc/sudoers.d",
+            "-mindepth",
+            "1",
+            "!",
+            "-name",
+            "README",
+            "-delete",
+        ]),
+        file(
+            format!("/etc/sudoers.d/{prefix}-agent"),
+            0o440,
+            "agent ALL=(ALL) NOPASSWD:ALL\n",
+        ),
+        root_dir(&format!("/etc/{prefix}")),
+        root_dir(&format!("/var/lib/{prefix}")),
+        shared_dir(WORKSPACE),
+        shared_acl(WORKSPACE),
+        shared_dir(vp_home),
+        shared_acl(vp_home),
+    ]);
+    // Made after the ACL so they inherit its defaults.
+    let node_dir = format!("{vp_home}/js_runtime/node");
+    for dir in [
+        format!("{vp_home}/cache"),
+        format!("{vp_home}/js_runtime"),
+        node_dir.clone(),
+    ] {
+        steps.push(shared_dir(&dir));
+    }
+    steps.push(GuestStep::Link {
+        path: format!("{node_dir}/{}", pins::NODE_VERSION),
+        target: format!("{shared_vp_home}/js_runtime/node/{}", pins::NODE_VERSION),
+    });
+    for part in ["bin", "current", pins::VITE_PLUS_VERSION, "config.json"] {
+        steps.push(GuestStep::Link {
+            path: format!("{vp_home}/{part}"),
+            target: format!("{shared_vp_home}/{part}"),
+        });
+    }
+    for (path, mode, content) in container_no_dns_files(prefix) {
+        steps.push(file(path, mode, content));
+    }
+    steps.extend([
+        GuestStep::Line {
+            path: "/etc/fstab".into(),
+            line: PROC_HIDEPID.into(),
+        },
+        file(
+            format!("/etc/sysctl.d/90-{prefix}-no-userns.conf"),
+            0o644,
+            "# Managed by Orbit.\nuser.max_user_namespaces = 0\n",
+        ),
+    ]);
+    for (path, content) in
+        proxy_bound_files(prefix, dirs, vp_home, apt_egress_conf, proxy, pkg_cache)
+    {
+        steps.push(file(path, 0o644, content));
+    }
+    steps.extend([
+        GuestStep::MaskWaitOnline,
+        apt(&["clean"]),
+        GuestStep::run(&["find", "/var/lib/apt/lists", "-mindepth", "1", "-delete"]),
+        // D-Bus links its copy to /etc/machine-id; a copy that is a file of its own would keep the build's id. The
+        // booted container cannot write /etc/machine-id itself: the build empties it after the container stops.
+        GuestStep::RemoveFile {
+            path: "/var/lib/dbus/machine-id".into(),
+        },
+        GuestStep::RemoveFile {
+            path: "/etc/ld.so.cache".into(),
+        },
+    ]);
+    steps
+}
+
+/// The recipe as text, one step per line and file contents in full, for assertions about what it writes.
+#[cfg(test)]
+pub(super) fn recipe_text(recipe: &[GuestStep]) -> String {
+    recipe
+        .iter()
+        .map(|step| match step {
+            GuestStep::Run { argv, .. } => format!("run {}\n", argv.join(" ")),
+            GuestStep::Dir { path, owner } => {
+                format!("dir {path} {}:{} {:o}\n", owner.uid, owner.gid, owner.mode)
+            }
+            GuestStep::File {
+                path,
+                owner,
+                content,
+            } => format!(
+                "file {path} {}:{} {:o}\n{}\n",
+                owner.uid,
+                owner.gid,
+                owner.mode,
+                String::from_utf8_lossy(content)
+            ),
+            GuestStep::Line { path, line } => format!("line {path} {line}\n"),
+            GuestStep::Link { path, target } => format!("link {path} -> {target}\n"),
+            GuestStep::MaskWaitOnline => "mask wait-online\n".to_owned(),
+            GuestStep::RemoveFile { path } => format!("remove {path}\n"),
+        })
+        .collect()
+}
+
+/// The files `recipe` writes, by path: their owner and content.
+#[cfg(test)]
+fn recipe_files(recipe: &[GuestStep]) -> BTreeMap<String, (orbit_incus::FileOwner, String)> {
+    recipe
+        .iter()
+        .filter_map(|step| match step {
+            GuestStep::File {
+                path,
+                owner,
+                content,
+            } => Some((
+                path.clone(),
+                (*owner, String::from_utf8_lossy(content).into_owned()),
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
-pub fn prepare(s: &Settings, flavor: Flavor) -> String {
-    ImageBuild::from_settings(s, flavor).render_prepare(
+pub(super) fn recipe(s: &Settings, flavor: Flavor) -> Vec<GuestStep> {
+    ImageBuild::from_settings(s, flavor).recipe(
         s.instance_proxy.as_deref().unwrap_or(""),
         flavor == Flavor::Development,
     )
@@ -514,25 +725,26 @@ pub fn prepare(s: &Settings, flavor: Flavor) -> String {
 /// The two container no-DNS files written into the Instance image and converged onto existing
 /// containers (Orbit's `InstanceImage::egress`): netplan ignores DHCP DNS/domains on `eth0` and
 /// `systemd-resolved` clears global and fallback resolvers so direct lookups fail at once instead
-/// of waiting for a server the bridge does not answer for.
-pub fn container_no_dns_files(prefix: &str) -> [(String, &'static str, &'static str); 2] {
+/// of waiting for a server the bridge does not answer for. Each comes with its permission bits; netplan
+/// refuses a configuration others can read.
+pub fn container_no_dns_files(prefix: &str) -> [(String, u32, &'static str); 2] {
     [
         (
             format!("/etc/netplan/90-{prefix}-no-dns.yaml"),
-            "0600",
+            0o600,
             "# Managed by Orbit.\nnetwork:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      dhcp4-overrides:\n        use-dns: false\n        use-domains: false\n",
         ),
         (
             format!("/etc/systemd/resolved.conf.d/90-{prefix}-no-dns.conf"),
-            "0644",
+            0o644,
             "# Managed by Orbit.\n[Resolve]\nDNS=\nFallbackDNS=\n",
         ),
     ]
 }
 
 /// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
-/// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the embedded
-/// `prepare` template so `check::plan_digest` changes whenever the image definition changes.
+/// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the identity of its recipe for a
+/// representative proxy so `check::plan_digest` changes whenever the image definition changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageBuild {
     pub project: String,
@@ -548,15 +760,19 @@ pub struct ImageBuild {
     pub runtime_dirs: String,
     pub vp_home: String,
     pub apt_egress_conf: String,
-    /// The Fleet Root CA certificate (PEM) the image trusts, from the node's PKI. Its SHA-256 is part of the image's
-    /// name, so a new root builds a new image.
+    /// The Fleet Root CA certificate (PEM) the image trusts, from the node's PKI. It is a file of the recipe, so a new
+    /// root names a new image.
     pub fleet_root: Option<String>,
-    pub prepare: &'static str,
+    /// [`instance_image::recipe_identity`] of the recipe with [`PLAN_PROXY`] and the shared package cache.
+    pub recipe_digest: String,
 }
+
+/// The proxy the plan's recipe identity is taken with; the build takes it with the bridge's own.
+const PLAN_PROXY: &str = "http://192.0.2.1:3128";
 
 impl ImageBuild {
     pub fn from_settings(s: &Settings, flavor: Flavor) -> Self {
-        Self {
+        let mut build = Self {
             project: project(s, flavor),
             pool: pool(s, flavor),
             bridge: bridge(s),
@@ -569,32 +785,26 @@ impl ImageBuild {
             vp_home: vp_home(s),
             apt_egress_conf: apt_egress_conf(s),
             fleet_root: s.effective().pki.map(|p| p.root),
-            prepare: PREPARE,
-        }
+            recipe_digest: String::new(),
+        };
+        build.recipe_digest =
+            instance_image::recipe_identity(&build.stock, &build.recipe(PLAN_PROXY, true));
+        build
     }
 
-    /// Renders the image prepare script with `proxy` (`http://<gateway>:3128`).
-    /// Package cache environment variables are emitted only for development images when the node
-    /// supports idmapped mounts (`pkg_cache == true`).
-    pub fn render_prepare(&self, proxy: &str, pkg_cache: bool) -> String {
-        render_prepare_script(
-            &self.prefix,
-            &self.shared_vp_home,
-            &self.runtime_dirs,
-            &self.vp_home,
-            &self.apt_egress_conf,
-            Some(proxy),
-            self.fleet_root.as_deref(),
-            self.flavor == Flavor::Development && pkg_cache,
-        )
-    }
-
-    /// SHA-256 of the Fleet Root CA certificate the image trusts, or empty without one.
-    pub fn fleet_root_sha256(&self) -> String {
-        self.fleet_root
-            .as_deref()
-            .map(|pem| orbit_proto::pki::sha256_hex(pem.as_bytes()))
-            .unwrap_or_default()
+    /// The image's guest recipe with `proxy` (`http://<gateway>:3128`). Package cache environment variables are
+    /// written only for development images when the node supports idmapped mounts (`pkg_cache == true`).
+    pub(super) fn recipe(&self, proxy: &str, pkg_cache: bool) -> Vec<GuestStep> {
+        image_recipe(&RecipeInputs {
+            prefix: &self.prefix,
+            shared_vp_home: &self.shared_vp_home,
+            dirs: &self.runtime_dirs,
+            vp_home: &self.vp_home,
+            apt_egress_conf: &self.apt_egress_conf,
+            proxy,
+            fleet_root: self.fleet_root.as_deref(),
+            pkg_cache: self.flavor == Flavor::Development && pkg_cache,
+        })
     }
 }
 
@@ -609,40 +819,30 @@ pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let local = Local::default();
     let dev_pkg_cache = build.flavor == Flavor::Development
         && dev_pkg_cache_supported(&local, in_container(), &build.pool)?;
-    let prepare = build.render_prepare(&proxy, dev_pkg_cache);
-    converge_image(&local, build, &prepare, &Pace::node())
+    let recipe = build.recipe(&proxy, dev_pkg_cache);
+    converge_image(&local, build, &recipe, &Pace::node())
 }
 
-/// Builds or keeps the image of `build` with the rendered `prepare` script and points its stable
-/// alias at it; prunes only once the stable alias reads back at the current image.
+/// Builds or keeps the image of `build` with `recipe` and points its stable alias at it; prunes only once the stable
+/// alias reads back at the current image.
 fn converge_image(
     local: &Local,
     build: &ImageBuild,
-    prepare: &str,
+    recipe: &[GuestStep],
     pace: &Pace,
 ) -> Result<bool, String> {
-    let fleet_root_sha256 = build.fleet_root_sha256();
-    let changed = instance_image::converge(
-        local,
-        &image_definition(build, prepare, &fleet_root_sha256),
-        pace,
-    )?;
+    let changed = instance_image::converge(local, &image_definition(build, recipe), pace)?;
     let pruned = prune_old_images(local, &build.project, &build.image);
     Ok(changed || !pruned.is_empty())
 }
 
-/// What names and makes the image of `build` with the rendered `prepare` script.
-fn image_definition<'a>(
-    build: &'a ImageBuild,
-    prepare: &'a str,
-    fleet_root_sha256: &'a str,
-) -> Definition<'a> {
+/// What names and makes the image of `build` with `recipe`.
+fn image_definition<'a>(build: &'a ImageBuild, recipe: &'a [GuestStep]) -> Definition<'a> {
     Definition {
         project: &build.project,
         stable: &build.image,
         stock: &build.stock,
-        prepare,
-        fleet_root_sha256,
+        recipe,
     }
 }
 
@@ -827,6 +1027,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         nested_project: (flavor == Flavor::Development && hosts_nested(s))
             .then(|| nested_project(s)),
         address_problems: s.address_problems(),
+        zram_helper: super::zram_unit::Helper::new(&s.agent_folder()),
     })));
     steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
         s, flavor,
@@ -1354,21 +1555,7 @@ fn runtime_mount_problems(
 
 /// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
 fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let Some(state) = local
-        .query_optional::<Value>(
-            &format!("/1.0/instances/{name}/state?project={project}"),
-            deadline,
-        )
-        .map_err(|f| format!("{}: {}", f.code, f.detail))?
-    else {
-        return Ok(None);
-    };
-    let Some(pid) = state
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|pid| *pid > 0)
-    else {
+    let Some(pid) = container_pid(local, project, name)? else {
         return Ok(None);
     };
     match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
@@ -1380,6 +1567,24 @@ fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Optio
         }
         Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
     }
+}
+
+/// The node's pid of a container's init process from Incus, or `None` when the container is missing or stopped.
+fn container_pid(local: &Local, project: &str, name: &str) -> Result<Option<u64>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(state) = local
+        .query_optional::<Value>(
+            &format!("/1.0/instances/{name}/state?project={project}"),
+            deadline,
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    else {
+        return Ok(None);
+    };
+    Ok(state
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0))
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -1427,6 +1632,8 @@ pub struct Host {
     /// Where the agent records development containers it could not pin ([`crate::executor::roles::Settings::address_problems`]):
     /// the drift check names each, and converge retries it.
     pub address_problems: String,
+    /// The executable in the agent folder that `zram-swap.service` runs ([`super::zram_unit`]).
+    pub zram_helper: super::zram_unit::Helper,
 }
 
 /// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
@@ -1586,119 +1793,17 @@ pub(crate) fn ensure_prepare_profile(
     orbit_incus::profile_ensure(&request).map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
-/// Initializes `/srv/orbit-cache/{composer,npm,bun,pnpm}` once (guarded by `.initialized-v1` so
-/// subsequent wakes avoid redundant `install`/`setfacl` calls), then spawns a detached,
-/// non-blocking `flock -n /srv/orbit-cache/.prune.lock` pass (throttled every 24 hours, stamping
-/// `.last-prune` BEFORE cleanup) that prunes ONLY stale immutable Composer archive files
-/// (`*.zip`, `*.tar.gz`, `*.tgz`, `*.tar`) under `/srv/orbit-cache/composer/files/` older than
-/// 30 days and empty subdirectories there. Active extracted Bun/pnpm/npm trees are never mutated
-/// in place; their size is bounded by the ZFS volume quota.
-const PKG_CACHE_PREPARE_SCRIPT: &str = r#"cache=$1
-max_age_days=$2
-interval_mins=$3
-shift 3
-[ -d "$cache" ] || exit 0
-init_marker="$cache/.initialized-v1"
-needs_init=0
-if [ ! -f "$init_marker" ]; then
-    needs_init=1
-else
-    for sub in "$@"; do
-        if [ ! -d "$cache/$sub" ]; then
-            needs_init=1
-            break
-        fi
-    done
-fi
-if [ "$needs_init" -eq 1 ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-        install -d -o agent -g www-data -m 2770 "$cache"
-        for sub in "$@"; do
-            install -d -o agent -g www-data -m 2770 "$cache/$sub"
-        done
-        if command -v setfacl >/dev/null 2>&1; then
-            setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache" || true
-            for sub in "$@"; do
-                setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache/$sub" || true
-            done
-        fi
-        : > "$init_marker" 2>/dev/null || true
-        chown agent:www-data "$init_marker" 2>/dev/null || true
-        chmod 0660 "$init_marker" 2>/dev/null || true
-    else
-        for sub in "$@"; do
-            mkdir -p "$cache/$sub"
-        done
-        : > "$init_marker" 2>/dev/null || true
-    fi
-fi
-stamp="$cache/.last-prune"
-if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-    exit 0
-fi
-lock="$cache/.prune.lock"
-if command -v flock >/dev/null 2>&1; then
-    nohup flock -n "$lock" sh -eu -c '
-        cache=$1
-        max_age_days=$2
-        interval_mins=$3
-        stamp="$cache/.last-prune"
-        if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-            exit 0
-        fi
-        : > "$stamp" 2>/dev/null || true
-        if [ "$(id -u)" -eq 0 ]; then
-            chown agent:www-data "$stamp" 2>/dev/null || true
-            chmod 0660 "$stamp" 2>/dev/null || true
-        fi
-        composer_files="$cache/composer/files"
-        if [ -d "$composer_files" ]; then
-            find "$composer_files" -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.tgz" -o -name "*.tar" \) -mtime +"$max_age_days" -delete 2>/dev/null || true
-            find "$composer_files" -mindepth 1 -type d -empty -delete 2>/dev/null || true
-        fi
-    ' sh "$cache" "$max_age_days" "$interval_mins" </dev/null >/dev/null 2>&1 &
-fi"#;
-
-/// Best-effort helper to initialize `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
-/// container and kick off detached throttled Composer archive cleanup. Never fails the caller:
-/// errors are logged with `tracing::warn!` and ignored.
+/// Best-effort preparation of `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
+/// container, with its detached throttled Composer archive prune ([`pkg_cache`]). Never fails the
+/// caller: errors are logged with `tracing::warn!` and ignored.
 pub(crate) fn prepare_pkg_cache(project: &str, name: &str) {
-    let _ = prepare_pkg_cache_with(project, name, |argv| {
-        crate::executor::instance::incus::exec(project, name, 30, argv)
-    });
-}
-
-/// Runs the package-cache preparation script through `exec_fn`, logging a warning and returning
-/// `false` on error instead of propagating failure.
-pub(crate) fn prepare_pkg_cache_with(
-    project: &str,
-    name: &str,
-    exec_fn: impl FnOnce(&[&str]) -> Result<String, String>,
-) -> bool {
-    let max_age = PKG_CACHE_MAX_AGE_DAYS.to_string();
-    let interval = PKG_CACHE_TRIM_INTERVAL_MINS.to_string();
-    let mut argv = vec![
-        "sh",
-        "-eu",
-        "-c",
-        PKG_CACHE_PREPARE_SCRIPT,
-        "sh",
-        PKG_CACHE_MOUNT,
-        &max_age,
-        &interval,
-    ];
-    argv.extend(PKG_CACHE_SUBDIRS);
-    match exec_fn(&argv) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(
-                %project,
-                container = %name,
-                %error,
-                "failed to prepare shared package cache; continuing"
-            );
-            false
-        }
+    if let Err(error) = pkg_cache::prepare(project, name) {
+        tracing::warn!(
+            %project,
+            container = %name,
+            %error,
+            "failed to prepare shared package cache; continuing"
+        );
     }
 }
 
@@ -1943,7 +2048,7 @@ pub fn converge(
     {
         changes += 1;
     }
-    if !host.isolated && converge_zram_swap(nested)? {
+    if !host.isolated && converge_zram_swap(nested, &host.zram_helper)? {
         changes += 1;
     }
 
@@ -2334,7 +2439,8 @@ fn converge_container_no_dns(
     let mut changed = false;
     let mut resolved_changed = false;
     for (path, mode, content) in container_no_dns_files(prefix) {
-        if incus::push_file_changed(project, name, &path, 0, 0, mode, content.as_bytes())? {
+        let mode = format!("{mode:04o}");
+        if incus::push_file_changed(project, name, &path, 0, 0, &mode, content.as_bytes())? {
             changed = true;
             if path.contains("/resolved.conf.d/") {
                 resolved_changed = true;
@@ -2792,50 +2898,6 @@ pub fn zram_swap_size_bytes(meminfo: &str) -> Result<u64, String> {
     Ok(half)
 }
 
-/// The compression algorithms the zram unit tries in order; a kernel without any keeps its own default.
-pub const ZRAM_ALGORITHMS: [&str; 4] = ["lz4", "zstd", "lzo-rle", "lzo"];
-
-/// Renders `/etc/systemd/system/zram-swap.service` (50% RAM, priority 100).
-///
-/// The unit picks the first of [`ZRAM_ALGORITHMS`] the kernel lists, so a kernel without `lz4` falls back instead of
-/// failing under `set -eu`. It formats `/dev/zram0` only right after it sized the device itself: a `/dev/zram0` that
-/// something else configured is turned on only when it already holds swap, and otherwise the unit fails without
-/// formatting it. Shell variables are written `$$name`, which systemd passes on as `$name`.
-#[must_use]
-pub fn render_zram_swap_unit(size_bytes: u64) -> String {
-    let algorithms = ZRAM_ALGORITHMS.join(" ");
-    let script = [
-        "modprobe zram".to_owned(),
-        "if [ ! -e /sys/block/zram0 ]; then cat /sys/class/zram-control/hot_add >/dev/null; fi".to_owned(),
-        "if grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps; then exit 0; fi".to_owned(),
-        format!(
-            "if [ \"$(cat /sys/block/zram0/disksize)\" = \"0\" ]; then \
-             for alg in {algorithms}; do \
-             if tr -d \"[]\" < /sys/block/zram0/comp_algorithm | tr \" \" \"\\n\" | grep -qx \"$$alg\"; then \
-             echo \"$$alg\" > /sys/block/zram0/comp_algorithm; break; fi; done; \
-             echo {size_bytes} > /sys/block/zram0/disksize; mkswap /dev/zram0; \
-             elif [ \"$(blkid -p -o value -s TYPE /dev/zram0 2>/dev/null || true)\" != \"swap\" ]; then \
-             echo \"/dev/zram0 is in use and holds no swap: not formatting it\" >&2; exit 1; fi"
-        ),
-        "swapon -p 100 /dev/zram0".to_owned(),
-    ]
-    .join("; ");
-    format!(
-        "[Unit]\n\
-         Description=Configure zram swap\n\
-         After=local-fs.target\n\
-         \n\
-         [Service]\n\
-         Type=oneshot\n\
-         RemainAfterExit=yes\n\
-         ExecStart=/bin/sh -eu -c '{script}'\n\
-         ExecStop=/bin/sh -eu -c 'swapoff /dev/zram0 || true; echo 1 > /sys/block/zram0/reset || true'\n\
-         \n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    )
-}
-
 /// Whether `/proc/swaps` content lists at least one active swap device.
 #[must_use]
 pub fn parse_active_swaps(content: &str) -> bool {
@@ -2895,34 +2957,62 @@ pub struct ZramSwapPaths<'a> {
     pub unit: &'a Path,
     pub meminfo: &'a Path,
     pub swaps: &'a Path,
+    /// The executable the unit runs.
+    pub helper: &'a super::zram_unit::Helper,
+    /// The running agent binary (`/proc/self/exe`).
+    pub running: &'a Path,
+    /// The owner the agent folder and binary must have: root on a node.
+    pub owner: u32,
+}
+
+/// What converge asks systemd to do with `zram-swap.service`. Tests use a fake.
+pub trait ZramUnitControl {
+    fn is_enabled(&self) -> bool;
+    fn enable(&self) -> Result<(), String>;
+    /// `systemctl daemon-reload`, after the unit file changed.
+    fn reload(&self) -> Result<(), String>;
+    /// Enables and restarts the unit, reloading systemd first when `reload`.
+    fn activate(&self, reload: bool) -> Result<(), String>;
+}
+
+struct Systemctl;
+
+impl ZramUnitControl for Systemctl {
+    fn is_enabled(&self) -> bool {
+        host_command("systemctl", &["is-enabled", "--quiet", ZRAM_SWAP_UNIT])
+            .is_ok_and(|out| out.success())
+    }
+
+    fn enable(&self) -> Result<(), String> {
+        run_systemctl(&["enable", ZRAM_SWAP_UNIT])
+    }
+
+    fn reload(&self) -> Result<(), String> {
+        run_systemctl(&["daemon-reload"])
+    }
+
+    fn activate(&self, reload: bool) -> Result<(), String> {
+        if reload {
+            self.reload()?;
+        }
+        run_systemctl(&["enable", ZRAM_SWAP_UNIT])?;
+        run_systemctl(&["restart", ZRAM_SWAP_UNIT])
+    }
 }
 
 /// Ensures `zram` swap is provisioned and active on a non-nested `app-prod` host without
 /// disrupting live swap on an already-configured node. Skips cleanly inside nested containers or
 /// on kernels without the `zram` module.
-pub fn converge_zram_swap(nested: bool) -> Result<bool, String> {
+pub fn converge_zram_swap(nested: bool, helper: &super::zram_unit::Helper) -> Result<bool, String> {
     let paths = ZramSwapPaths {
         unit: Path::new(ZRAM_SWAP_UNIT_PATH),
         meminfo: Path::new("/proc/meminfo"),
         swaps: Path::new("/proc/swaps"),
+        helper,
+        running: Path::new("/proc/self/exe"),
+        owner: 0,
     };
-    converge_zram_swap_with(
-        &paths,
-        nested,
-        probe_zram_module,
-        |unit| {
-            host_command("systemctl", &["is-enabled", "--quiet", unit])
-                .is_ok_and(|out| out.success())
-        },
-        |unit| run_systemctl(&["enable", unit]),
-        |unit, reload| {
-            if reload {
-                run_systemctl(&["daemon-reload"])?;
-            }
-            run_systemctl(&["enable", unit])?;
-            run_systemctl(&["restart", unit])
-        },
-    )
+    converge_zram_swap_with(&paths, nested, probe_zram_module, &Systemctl)
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
@@ -2939,75 +3029,101 @@ fn run_systemctl(args: &[&str]) -> Result<(), String> {
     ))
 }
 
+/// Writes `content` to `path` (mode 0644) with one rename.
+fn write_unit_file(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("service.new");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(content.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Testable core of [`converge_zram_swap`].
+///
+/// A unit Orbit did not write is never rewritten, enabled or restarted. Orbit's unit, or a shell unit an earlier agent
+/// wrote, gets the executable refreshed to the running agent first; a shell unit is then replaced by Orbit's unit with
+/// the same size. Active swap is never restarted.
 pub fn converge_zram_swap_with(
     paths: &ZramSwapPaths<'_>,
     nested: bool,
     zram_available: impl Fn() -> bool,
-    is_enabled: impl Fn(&str) -> bool,
-    enable_unit: impl Fn(&str) -> Result<(), String>,
-    activate_unit: impl Fn(&str, bool) -> Result<(), String>,
+    units: &impl ZramUnitControl,
 ) -> Result<bool, String> {
+    use super::zram_unit::{Unit, classify, render};
     if nested {
         return Ok(false);
     }
-    let unit_exists = paths.unit.exists();
     let swap_active = has_active_swap(paths.swaps);
-    match (unit_exists, swap_active) {
-        (true, true) => {
-            // Existing unit + active swap (for example live app-prod): never overwrite or restart
-            // the unit, which would swapoff active swap. Only ensure it stays enabled for reboot.
-            if !is_enabled(ZRAM_SWAP_UNIT) {
-                enable_unit(ZRAM_SWAP_UNIT)?;
-                return Ok(true);
-            }
-            Ok(false)
-        }
-        (false, true) => {
+    let content = match std::fs::read_to_string(paths.unit) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read {}: {e}", paths.unit.display())),
+    };
+    let Some(content) = content else {
+        if swap_active {
             tracing::info!("skipping zram-swap.service provisioning: host already has active swap");
-            Ok(false)
+            return Ok(false);
         }
-        (true, false) => {
-            if !zram_available() {
-                tracing::warn!(
-                    "skipping zram-swap.service activation: zram kernel module is unavailable"
-                );
-                return Ok(false);
-            }
-            activate_unit(ZRAM_SWAP_UNIT, false)?;
-            Ok(true)
+        if !zram_available() {
+            tracing::warn!(
+                "skipping zram-swap.service provisioning: zram kernel module is unavailable"
+            );
+            return Ok(false);
         }
-        (false, false) => {
-            if !zram_available() {
-                tracing::warn!(
-                    "skipping zram-swap.service provisioning: zram kernel module is unavailable"
-                );
-                return Ok(false);
-            }
-            let meminfo = std::fs::read_to_string(paths.meminfo)
-                .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
-            let size_bytes = zram_swap_size_bytes(&meminfo)?;
-            let unit_content = render_zram_swap_unit(size_bytes);
-            if let Some(parent) = paths.unit.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let tmp = paths.unit.with_extension("service.new");
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o644)
-                .open(&tmp)
-                .and_then(|mut f| f.write_all(unit_content.as_bytes()))
-                .and_then(|()| std::fs::rename(&tmp, paths.unit))
-                .map_err(|e| format!("write {}: {e}", paths.unit.display()))?;
-            activate_unit(ZRAM_SWAP_UNIT, true)?;
-            Ok(true)
-        }
+        let meminfo = std::fs::read_to_string(paths.meminfo)
+            .map_err(|e| format!("read {}: {e}", paths.meminfo.display()))?;
+        let size_bytes = zram_swap_size_bytes(&meminfo)?;
+        paths.helper.publish(paths.running, paths.owner)?;
+        write_unit_file(paths.unit, &render(&paths.helper.path, size_bytes))?;
+        units.activate(true)?;
+        return Ok(true);
+    };
+    let unit = classify(&content, &paths.helper.path);
+    if unit == Unit::Foreign {
+        tracing::warn!(
+            unit = %paths.unit.display(),
+            "leaving zram-swap.service alone: Orbit did not write it"
+        );
+        return Ok(false);
     }
+    if !swap_active && !zram_available() {
+        tracing::warn!("skipping zram-swap.service activation: zram kernel module is unavailable");
+        return Ok(false);
+    }
+    let mut changed = paths.helper.publish(paths.running, paths.owner)?;
+    let mut reload = false;
+    if let Unit::Legacy(size_bytes) = unit {
+        write_unit_file(paths.unit, &render(&paths.helper.path, size_bytes))?;
+        changed = true;
+        reload = true;
+    }
+    if swap_active {
+        // Active swap is never restarted; a replaced unit file only needs systemd to read it again.
+        if reload {
+            units.reload()?;
+        }
+        if !units.is_enabled() {
+            units.enable()?;
+            changed = true;
+        }
+    } else {
+        units.activate(reload)?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Whether `pool` is already this prefix's ZFS Incus pool on `dataset`.
@@ -3362,79 +3478,68 @@ mod tests {
             path(&s),
             "/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         );
-        let p = prepare(&s, Flavor::Development);
+        let p = recipe_text(&recipe(&s, Flavor::Development));
         assert!(p.contains(
             "DefaultEnvironment=PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:"
         ));
         assert!(p.contains(
             "export PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:$PATH"
         ));
-        assert!(p.contains("install -d -o agent -g www-data -m 2770 /srv/workspace"));
-        assert!(p.contains("/etc/sudoers.d/orbit-alt-agent"));
-        assert!(p.contains("VP_HOME=/var/lib/orbit-alt/vite-plus-home VP_NO_UPDATE_CHECK=1"));
+        assert!(p.contains("dir /srv/workspace 2750:33 2770\nrun setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- /srv/workspace\n"), "{p}");
         assert!(p.contains(
-            "install -d -o agent -g www-data -m 2770 /var/lib/orbit-alt/vite-plus-home/js_runtime"
+            "file /etc/sudoers.d/orbit-alt-agent 0:0 440\nagent ALL=(ALL) NOPASSWD:ALL\n"
         ));
-        assert!(p.contains("install -d -o agent -g www-data -m 2770 /var/lib/orbit-alt/vite-plus-home/js_runtime/node"));
+        assert!(p.contains("VP_HOME=/var/lib/orbit-alt/vite-plus-home VP_NO_UPDATE_CHECK=1"));
+        // The Vite+ home's folders come after its ACL, so they inherit its defaults.
+        let home = "/var/lib/orbit-alt/vite-plus-home";
+        let acl = p
+            .find(&format!("run setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- {home}\n"))
+            .expect("the Vite+ home's ACL");
+        for dir in ["cache", "js_runtime", "js_runtime/node"] {
+            let at = p
+                .find(&format!("dir {home}/{dir} 2750:33 2770\n"))
+                .expect(dir);
+            assert!(acl < at, "{dir}");
+        }
         assert!(p.contains(&format!(
-            "ln -s /opt/orbit-alt-runtime/current/vite-plus-home/js_runtime/node/{0} /var/lib/orbit-alt/vite-plus-home/js_runtime/node/{0}",
+            "link {home}/js_runtime/node/{0} -> /opt/orbit-alt-runtime/current/vite-plus-home/js_runtime/node/{0}\n",
             pins::NODE_VERSION
         )));
-        assert!(p.contains(
-            "ln -s /opt/orbit-alt-runtime/current/vite-plus-home/$part /var/lib/orbit-alt/vite-plus-home/$part"
-        ));
         // The parts vp reads; `cache`, `package_manager`, and `js_runtime/node` stay writable in the container.
-        assert!(p.contains(&format!(
-            "for part in bin current {} config.json; do",
-            pins::VITE_PLUS_VERSION
-        )));
+        for part in ["bin", "current", pins::VITE_PLUS_VERSION, "config.json"] {
+            assert!(p.contains(&format!(
+                "link {home}/{part} -> /opt/orbit-alt-runtime/current/vite-plus-home/{part}\n"
+            )));
+        }
         assert!(!p.contains("/etc/apt/apt.conf.d/90orbit-alt-egress"));
     }
 
     #[test]
-    fn image_prepare_writes_apt_egress_proxy_config_when_proxied() {
+    fn the_image_recipe_writes_apt_egress_proxy_config_when_proxied() {
         let mut s = settings("orbit");
         s.instance_proxy = Some("http://10.253.0.1:3128".into());
-        let p = prepare(&s, Flavor::Development);
-        assert!(
-            p.contains("Acquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' 'http://10.253.0.1:3128' 'http://10.253.0.1:3128' > /etc/apt/apt.conf.d/90orbit-egress"),
-            "{p}"
+        let r = recipe(&s, Flavor::Development);
+        assert_eq!(
+            recipe_files(&r)["/etc/apt/apt.conf.d/90orbit-egress"],
+            (
+                orbit_incus::FileOwner { uid: 0, gid: 0, mode: 0o644 },
+                "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.0.1:3128\";\nAcquire::https::Proxy \"http://10.253.0.1:3128\";\n".to_owned()
+            )
         );
-        assert!(p.contains("chmod 0644 /etc/apt/apt.conf.d/90orbit-egress"));
+        let p = recipe_text(&r);
         assert!(p.contains("HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128"));
         assert!(p.contains("NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"));
         assert!(p.contains("no_proxy=localhost,127.0.0.1,::1,10.253.0.1,.orbit,.test,.prod"));
         assert!(p.contains("NODE_USE_ENV_PROXY=1"));
 
-        // Execute the rendered apt proxy line in a temp dir and verify apt-config parses it.
-        let dir = std::env::temp_dir().join(format!("orbit-apt-egress-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("d")).unwrap();
-        let conf = dir.join("d/90orbit-egress");
-        let snippet = p
-            .lines()
-            .find(|l| l.contains("Acquire::http::Proxy"))
-            .expect("apt proxy line")
-            .replace("/etc/apt/apt.conf.d/90orbit-egress", conf.to_str().unwrap());
-        let status = std::process::Command::new("sh")
-            .args(["-c", &snippet])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let content = std::fs::read_to_string(&conf).unwrap();
-        assert_eq!(
-            content,
-            "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.0.1:3128\";\nAcquire::https::Proxy \"http://10.253.0.1:3128\";\n"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-
         // A non-plain proxy (credentials, path, shell chars) is ignored.
         s.instance_proxy = Some("http://user:secret@10.253.0.1:3128".into());
-        let bad = prepare(&s, Flavor::Development);
+        let bad = recipe_text(&recipe(&s, Flavor::Development));
         assert!(!bad.contains("Acquire::http::Proxy"), "{bad}");
         assert!(!bad.contains("secret"), "{bad}");
     }
 
-    /// The files a transfer rewrites are exactly what the image prepare script writes for the same proxy,
+    /// The files a transfer rewrites are exactly what the image recipe writes for the same proxy,
     /// both with shared package cache enabled (idmapped-capable dev node) and disabled (nested/unsupported node).
     #[test]
     fn node_bound_files_match_what_the_image_writes() {
@@ -3447,27 +3552,24 @@ mod tests {
                 uuid::Uuid::new_v4()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            let build = ImageBuild::from_settings(&s, Flavor::Development);
-            let script = build.render_prepare(proxy, pkg_cache);
+            let written = recipe_files(
+                &ImageBuild::from_settings(&s, Flavor::Development).recipe(proxy, pkg_cache),
+            );
             let files = node_bound_files(&s, &Runtime::Legacy, proxy, pkg_cache);
             assert_eq!(files.len(), 3);
             for (path, content) in &files {
-                let local = dir.join(path.trim_start_matches('/').replace('/', "_"));
-                // The prepare lines that write `path` (a printf, and apt's chmod), pointed at a local file.
-                let lines: String = script
-                    .lines()
-                    .filter(|l| l.starts_with("printf") && l.ends_with(&format!("> {path}")))
-                    .map(|l| {
-                        l.replace(&format!("> {path}"), &format!("> {}", local.display())) + "\n"
-                    })
-                    .collect();
-                assert!(!lines.is_empty(), "the image writes {path}");
-                let status = std::process::Command::new("sh")
-                    .args(["-c", &lines])
-                    .status()
-                    .unwrap();
-                assert!(status.success());
-                assert_eq!(&std::fs::read_to_string(&local).unwrap(), content, "{path}");
+                assert_eq!(
+                    written.get(path),
+                    Some(&(
+                        orbit_incus::FileOwner {
+                            uid: 0,
+                            gid: 0,
+                            mode: 0o644
+                        },
+                        content.clone()
+                    )),
+                    "{path}"
+                );
             }
             let profile_sh = &files
                 .iter()
@@ -3530,65 +3632,31 @@ mod tests {
     }
 
     #[test]
-    fn image_prepare_disables_dns_and_masks_wait_online() {
-        let s = settings("orbit-alt");
-        let p = prepare(&s, Flavor::Development);
-        assert!(
-            p.contains("/etc/netplan/90-orbit-alt-no-dns.yaml"),
-            "missing netplan no-dns config:\n{p}"
-        );
-        assert!(p.contains("use-dns: false"), "{p}");
-        assert!(p.contains("use-domains: false"), "{p}");
-        assert!(
-            p.contains("chmod 0600 /etc/netplan/90-orbit-alt-no-dns.yaml"),
-            "{p}"
-        );
-        assert!(
-            p.contains("/etc/systemd/resolved.conf.d/90-orbit-alt-no-dns.conf"),
-            "missing resolved no-dns drop-in:\n{p}"
-        );
-        assert!(p.contains("[Resolve]"), "{p}");
-        assert!(p.contains("FallbackDNS="), "{p}");
-        let mask_at = p
-            .find("systemctl mask systemd-networkd-wait-online.service")
-            .expect("image prepare must mask systemd-networkd-wait-online.service");
-        let clean_at = p.find("apt-get clean").expect("apt-get clean");
-        assert!(mask_at < clean_at, "mask must run before apt-get clean");
-
-        // Verify the rendered netplan and resolved snippets produce the exact bytes converge writes.
-        let dir = std::env::temp_dir().join(format!("orbit-no-dns-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("netplan")).unwrap();
-        std::fs::create_dir_all(dir.join("resolved.conf.d")).unwrap();
-        let expected = container_no_dns_files("orbit-alt");
-        let netplan_out = dir.join("netplan/90-orbit-alt-no-dns.yaml");
-        let resolved_out = dir.join("resolved.conf.d/90-orbit-alt-no-dns.conf");
-        for (needle, from, to, want) in [
-            (
-                "90-orbit-alt-no-dns.yaml",
-                expected[0].0.as_str(),
-                &netplan_out,
-                expected[0].2,
-            ),
-            (
-                "90-orbit-alt-no-dns.conf",
-                expected[1].0.as_str(),
-                &resolved_out,
-                expected[1].2,
-            ),
-        ] {
-            let snippet = p
-                .lines()
-                .find(|l| l.starts_with("printf ") && l.contains(needle))
-                .expect(needle)
-                .replace(from, to.to_str().unwrap());
-            let status = std::process::Command::new("sh")
-                .args(["-c", &snippet])
-                .status()
-                .unwrap();
-            assert!(status.success(), "{snippet}");
-            assert_eq!(std::fs::read_to_string(to).unwrap(), want);
+    fn the_image_recipe_disables_dns_and_masks_wait_online() {
+        let r = recipe(&settings("orbit-alt"), Flavor::Development);
+        let written = recipe_files(&r);
+        let [netplan, resolved] = container_no_dns_files("orbit-alt");
+        assert_eq!((netplan.1, resolved.1), (0o600, 0o644));
+        for ((path, _, content), mode) in [(netplan, 0o600), (resolved, 0o644)] {
+            assert_eq!(
+                written.get(&path),
+                Some(&(
+                    orbit_incus::FileOwner {
+                        uid: 0,
+                        gid: 0,
+                        mode
+                    },
+                    content.to_owned()
+                )),
+                "{path}"
+            );
         }
-        std::fs::remove_dir_all(&dir).ok();
+        let p = recipe_text(&r);
+        let mask_at = p.find("mask wait-online\n").expect("the wait-online mask");
+        let clean_at = p
+            .find("run env DEBIAN_FRONTEND=noninteractive apt-get clean\n")
+            .expect("apt-get clean");
+        assert!(mask_at < clean_at, "mask must run before apt-get clean");
     }
 
     fn with_root(root: &str) -> Settings {
@@ -3605,28 +3673,27 @@ mod tests {
     fn the_image_trusts_the_fleet_root_and_a_new_root_is_a_new_image() {
         let root = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
         let build = ImageBuild::from_settings(&with_root(root), Flavor::Development);
-        let p = build.render_prepare("http://10.253.0.1:3128", true);
+        let r = build.recipe("http://10.253.0.1:3128", true);
+        let p = recipe_text(&r);
+        // The certificate is a file of the recipe, never a command argument.
         assert!(p.contains(&format!(
-            "printf '%s' '{root}' > /usr/local/share/ca-certificates/orbit-fleet-root.crt\nchmod 0644 /usr/local/share/ca-certificates/orbit-fleet-root.crt\nupdate-ca-certificates >/dev/null\n"
+            "dir /usr/local/share/ca-certificates 0:0 755\nfile /usr/local/share/ca-certificates/orbit-fleet-root.crt 0:0 644\n{root}\nrun update-ca-certificates\n"
         )), "{p}");
+        assert!(!r.iter().any(|step| matches!(step, GuestStep::Run { argv, .. } if argv.iter().any(|a| a.contains("BEGIN")))));
         // The root installs before the image's packages are cleaned, and the key never reaches the image.
         assert!(p.find("update-ca-certificates").unwrap() < p.find("apt-get clean").unwrap());
         assert!(!p.contains("KEY") && !p.contains("INTERMEDIATE"));
-        assert_eq!(
-            build.fleet_root_sha256(),
-            orbit_proto::pki::sha256_hex(root.as_bytes())
-        );
         // A new root changes the plan, so the role converges and builds again.
         let other = ImageBuild::from_settings(&with_root("OTHER"), Flavor::Production);
         let again = ImageBuild::from_settings(&with_root(root), Flavor::Production);
         let digest = |b: ImageBuild| {
             crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
         };
-        assert_ne!(digest(other.clone()), digest(again.clone()));
-        assert_ne!(other.fleet_root_sha256(), again.fleet_root_sha256());
+        assert_ne!(other.recipe_digest, again.recipe_digest);
+        assert_ne!(digest(other), digest(again));
         // Without a PKI the image installs no root.
-        let bare = prepare(&settings("orbit"), Flavor::Development);
-        assert!(!bare.contains("fleet-root"));
+        let bare = recipe_text(&recipe(&settings("orbit"), Flavor::Development));
+        assert!(!bare.contains("fleet-root") && !bare.contains("update-ca-certificates"));
     }
 
     /// The image builds in the Instance project the host step makes for the flavor's containers,
@@ -3654,31 +3721,85 @@ mod tests {
         }
     }
 
-    /// The image's name (`<stable>-<digest>`) follows the root's SHA-256: the same build with another root publishes
-    /// another image.
     #[test]
     fn the_image_name_changes_with_the_fleet_root() {
-        let build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
-        let alias = |root: &str| image_definition(&build, "true", root).versioned_alias();
-        let a = alias(&"a".repeat(64));
-        assert_eq!(a, alias(&"a".repeat(64)));
-        assert_ne!(a, alias(&"b".repeat(64)));
+        let alias = |root: &str| {
+            let build = ImageBuild::from_settings(&with_root(root), Flavor::Development);
+            let recipe = build.recipe("http://10.253.0.1:3128", true);
+            image_definition(&build, &recipe).versioned_alias()
+        };
+        let a = alias("A");
+        assert_eq!(a, alias("A"));
+        assert_ne!(a, alias("B"));
         assert!(a.starts_with("orbit-instance-"), "{a}");
     }
 
+    /// The same node inputs always name the same image, so a repeat never builds again; each effective input (proxy,
+    /// shared package cache, prefix, runtime folder) names another.
     #[test]
-    fn image_build_plan_digest_tracks_the_prepare_script_and_the_stock_image() {
+    fn the_image_name_follows_every_effective_input_and_nothing_else() {
+        let name = |s: &Settings, proxy: &str, pkg_cache: bool| {
+            let build = ImageBuild::from_settings(s, Flavor::Development);
+            let recipe = build.recipe(proxy, pkg_cache);
+            image_definition(&build, &recipe).versioned_alias()
+        };
+        let s = settings("orbit");
+        let base = name(&s, "http://10.253.0.1:3128", true);
+        assert_eq!(
+            base,
+            name(&settings("orbit"), "http://10.253.0.1:3128", true)
+        );
+        let mut names = BTreeSet::from([base]);
+        for other in [
+            name(&s, "http://10.253.2.1:3128", true),
+            name(&s, "http://10.253.0.1:3128", false),
+            name(&settings("orbit-alt"), "http://10.253.0.1:3128", true),
+        ] {
+            assert!(names.insert(other));
+        }
+        // The build's plan follows the recipe too, and is the same for the same settings.
+        assert_eq!(
+            ImageBuild::from_settings(&s, Flavor::Development),
+            ImageBuild::from_settings(&settings("orbit"), Flavor::Development)
+        );
+    }
+
+    /// Settings the recipe does not read leave the image's identity alone: the Instance project and pool and the
+    /// configured container proxy (the build takes its proxy from the bridge) name the same image, so changing them never
+    /// rebuilds it.
+    #[test]
+    fn unrelated_settings_do_not_change_the_image_identity() {
+        let identity = |s: &Settings| {
+            let build = ImageBuild::from_settings(s, Flavor::Development);
+            let recipe = build.recipe("http://10.253.0.1:3128", true);
+            let alias = image_definition(&build, &recipe).versioned_alias();
+            (build.recipe_digest.clone(), alias)
+        };
+        let base = identity(&settings("orbit"));
+        let mut other = settings("orbit");
+        other.instance_project = Some("orbit-dev".into());
+        other.instance_pool = Some("orbit-dev-pool".into());
+        other.instance_proxy = Some("http://10.253.9.1:3128".into());
+        assert_ne!(
+            ImageBuild::from_settings(&other, Flavor::Development).project,
+            ImageBuild::from_settings(&settings("orbit"), Flavor::Development).project
+        );
+        assert_eq!(identity(&other), base);
+    }
+
+    #[test]
+    fn image_build_plan_digest_tracks_the_recipe_and_the_stock_image() {
         let s = settings("orbit");
         let base = ImageBuild::from_settings(&s, Flavor::Development);
-        let mut changed_prepare = base.clone();
-        changed_prepare.prepare = "changed";
-        let mut changed_script = base.clone();
-        changed_script.stock = "images:ubuntu/27.04".into();
+        let mut changed_recipe = base.clone();
+        changed_recipe.recipe_digest = "changed".into();
+        let mut changed_stock = base.clone();
+        changed_stock.stock = "images:ubuntu/27.04".into();
         let digest = |b: ImageBuild| {
             crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
         };
-        assert_ne!(digest(base.clone()), digest(changed_prepare));
-        assert_ne!(digest(base), digest(changed_script));
+        assert_ne!(digest(base.clone()), digest(changed_recipe));
+        assert_ne!(digest(base), digest(changed_stock));
     }
 
     /// A fake Incus holding the development host's project and pool, and the removal that acts on them.
@@ -3898,7 +4019,7 @@ mod tests {
         assert_eq!(img.project, "orbit-releases");
         assert_eq!(img.image, "orbit-instance");
         assert_eq!(img.stock, STOCK_IMAGE);
-        let rendered = img.render_prepare("http://10.253.2.1:3128", false);
+        let rendered = recipe_text(&img.recipe("http://10.253.2.1:3128", false));
         assert!(rendered.contains("http://10.253.2.1:3128"));
         assert!(rendered.contains("/etc/apt/apt.conf.d/90orbit-egress"));
         let Some(Step::InstanceHost(host)) = steps.get(steps.len() - 2) else {
@@ -3917,17 +4038,10 @@ mod tests {
         assert!(!prof.devices[RUNTIME_DEVICE].contains_key("security.shifted"));
     }
 
-    /// No image carries the runtime: development and production image builds take the same arguments.
-    /// The booted build container holds its machine-id mounted read-only until systemd commits it,
-    /// so the build empties the file on the stopped container's disk and the prepare script never
-    /// writes it.
     #[test]
-    fn the_prepare_script_never_writes_the_machine_id() {
-        let prepare = prepare(&settings("orbit"), Flavor::Development);
-        let writes = prepare
-            .lines()
-            .filter(|l| !l.starts_with('#') && l.contains(" /etc/machine-id"));
-        assert_eq!(writes.count(), 0, "{prepare}");
+    fn the_recipe_never_writes_the_machine_id() {
+        let p = recipe_text(&recipe(&settings("orbit"), Flavor::Development));
+        assert!(!p.contains(" /etc/machine-id"), "{p}");
     }
 
     #[test]
@@ -3935,7 +4049,7 @@ mod tests {
         let s = settings("orbit");
         for flavor in [Flavor::Development, Flavor::Production] {
             let build = ImageBuild::from_settings(&s, flavor);
-            assert_eq!(build.fleet_root_sha256(), "");
+            assert_eq!(build.fleet_root, None);
             assert_eq!(build.stock, STOCK_IMAGE);
             assert_eq!(
                 build.shared_vp_home,
@@ -4255,6 +4369,7 @@ mod tests {
             isolated: true,
             nested_project: None,
             address_problems: s.address_problems(),
+            zram_helper: super::super::zram_unit::Helper::new(&s.agent_folder()),
         };
         let real = profile(&host, Some("http://10.253.0.1:3128"), true);
         // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
@@ -5010,102 +5125,8 @@ mod tests {
         assert!(fake.calls().iter().all(|c| c.method == "GET"));
     }
 
-    /// Runs the zram unit's `ExecStart` script against a scratch `/sys/block/zram0` and `/proc/swaps`, with stub
-    /// `modprobe`, `mkswap`, `swapon` and `blkid` that log their calls. Answers (exit success, calls, algorithm file).
-    fn run_zram_script(
-        algorithms: &str,
-        disksize: &str,
-        swaps: &str,
-        blkid: &str,
-    ) -> (bool, String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let zram = root.join("zram0");
-        std::fs::create_dir_all(&zram).unwrap();
-        std::fs::write(zram.join("comp_algorithm"), algorithms).unwrap();
-        std::fs::write(zram.join("disksize"), disksize).unwrap();
-        std::fs::write(root.join("swaps"), swaps).unwrap();
-        std::fs::write(root.join("blkid-type"), blkid).unwrap();
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let log = root.join("calls");
-        for (name, body) in [
-            ("modprobe", String::new()),
-            ("mkswap", format!("echo mkswap \"$@\" >> {}", log.display())),
-            ("swapon", format!("echo swapon \"$@\" >> {}", log.display())),
-            (
-                "blkid",
-                format!("cat {}", root.join("blkid-type").display()),
-            ),
-        ] {
-            let path = bin.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let unit = render_zram_swap_unit(4096);
-        let script = unit
-            .split_once("ExecStart=/bin/sh -eu -c '")
-            .and_then(|(_, rest)| rest.split_once("'\n"))
-            .map(|(script, _)| script)
-            .unwrap()
-            .replace("$$", "$")
-            .replace("/sys/block/zram0", &zram.display().to_string())
-            .replace("/proc/swaps", &root.join("swaps").display().to_string());
-        let path = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let ok = std::process::Command::new("/bin/sh")
-            .args(["-eu", "-c", &script])
-            .env("PATH", path)
-            .status()
-            .unwrap()
-            .success();
-        let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        let algorithm = std::fs::read_to_string(zram.join("comp_algorithm")).unwrap();
-        (ok, calls, algorithm)
-    }
-
     #[test]
-    fn zram_unit_probes_algorithms_and_never_formats_a_foreign_device() {
-        let empty = "Filename\tType\tSize\tUsed\tPriority\n";
-        // lz4 when the kernel has it.
-        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] lz4 zstd\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "lz4\n");
-        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
-        // A kernel without lz4 falls back to zstd instead of failing.
-        let (ok, calls, algorithm) = run_zram_script("lzo [lzo-rle] zstd\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "zstd\n");
-        assert_eq!(calls, "mkswap /dev/zram0\nswapon -p 100 /dev/zram0\n");
-        // Without any known algorithm the kernel's default stays.
-        let (ok, _, algorithm) = run_zram_script("[deflate] 842\n", "0\n", empty, "");
-        assert!(ok);
-        assert_eq!(algorithm, "[deflate] 842\n");
-        // A device something else sized as swap is only turned on.
-        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "swap\n");
-        assert!(ok);
-        assert_eq!(calls, "swapon -p 100 /dev/zram0\n");
-        // A device something else sized for another use is never formatted.
-        let (ok, calls, _) = run_zram_script("[lz4]\n", "1048576\n", empty, "ext4\n");
-        assert!(!ok);
-        assert_eq!(calls, "");
-        // An active zram swap is left alone.
-        let (ok, calls, _) = run_zram_script(
-            "[lz4]\n",
-            "4096\n",
-            &format!("{empty}/dev/zram0\tpartition\t4\t0\t100\n"),
-            "",
-        );
-        assert!(ok);
-        assert_eq!(calls, "");
-    }
-
-    #[test]
-    fn zram_swap_sizing_rendering_and_idempotent_converge() {
+    fn zram_swap_sizing_and_drift_state() {
         const GIB: u64 = 1024 * 1024 * 1024;
         // 4 GiB host -> 2 GiB zram; odd KiB aligns down to 4 KiB page.
         assert_eq!(
@@ -5116,21 +5137,6 @@ mod tests {
             zram_swap_size_bytes("MemTotal:        3997695 kB\n"),
             Ok((3_997_695 * 1024 / 2) & !4095)
         );
-        let unit = render_zram_swap_unit(2 * GIB);
-        assert!(unit.contains("modprobe zram"));
-        assert!(unit.contains("for alg in lz4 zstd lzo-rle lzo; do"));
-        assert!(unit.contains("echo \"$$alg\" > /sys/block/zram0/comp_algorithm"));
-        assert!(!unit.contains("echo lz4 >"), "lz4 is probed, never forced");
-        assert!(unit.contains(&format!("echo {} > /sys/block/zram0/disksize", 2 * GIB)));
-        assert!(unit.contains("grep -q \"^/dev/zram0[[:space:]]\" /proc/swaps"));
-        assert_eq!(
-            unit.matches("mkswap").count(),
-            1,
-            "only a device the unit sized is formatted"
-        );
-        assert!(!unit.contains("|| { mkswap"));
-        assert!(!unit.contains("!= \"0\" ]; then exit 0"));
-
         assert!(!parse_active_swaps(
             "Filename\tType\tSize\tUsed\tPriority\n"
         ));
@@ -5151,169 +5157,265 @@ mod tests {
             Some(false)
         );
         assert_eq!(swap_check_state_with(false, true, || false, || false), None);
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let unit_path = dir.path().join("zram-swap.service");
-        let meminfo_path = dir.path().join("meminfo");
-        let swaps_path = dir.path().join("swaps");
-        std::fs::write(&meminfo_path, "MemTotal:        4194304 kB\n").unwrap();
-        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
-        let paths = ZramSwapPaths {
-            unit: &unit_path,
-            meminfo: &meminfo_path,
-            swaps: &swaps_path,
+    const SWAPS_EMPTY: &str = "Filename\tType\tSize\tUsed\tPriority\n";
+    const SWAPS_ZRAM: &str =
+        "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n";
+    /// The size a 4 GiB host gets.
+    const ZRAM_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+    /// A scratch unit, `/proc/meminfo`, `/proc/swaps` and agent folder, with a recording systemd.
+    struct ZramHost {
+        dir: tempfile::TempDir,
+        helper: super::super::zram_unit::Helper,
+        owner: u32,
+        enabled: std::cell::Cell<bool>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ZramHost {
+        fn new() -> Self {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::write(root.join("meminfo"), "MemTotal:        4194304 kB\n").unwrap();
+            std::fs::write(root.join("swaps"), SWAPS_EMPTY).unwrap();
+            let folder = root.join("agent");
+            for version in ["1.0", "2.0"] {
+                let bin = folder.join(version).join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                std::fs::write(bin.join("orbit-agent"), version).unwrap();
+                std::fs::set_permissions(
+                    bin.join("orbit-agent"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let owner = std::fs::metadata(&folder).unwrap().uid();
+            let host = Self {
+                helper: super::super::zram_unit::Helper::new(folder.to_str().unwrap()),
+                dir,
+                owner,
+                enabled: std::cell::Cell::new(false),
+                calls: std::cell::RefCell::default(),
+            };
+            host.run_from("1.0");
+            host
+        }
+
+        /// Makes the running agent `<folder>/<version>/bin/orbit-agent`, as `/proc/self/exe` names it.
+        fn run_from(&self, version: &str) {
+            let running = self.dir.path().join("exe");
+            let _ = std::fs::remove_file(&running);
+            std::os::unix::fs::symlink(
+                self.helper.folder.join(version).join("bin/orbit-agent"),
+                running,
+            )
+            .unwrap();
+        }
+
+        fn unit(&self) -> std::path::PathBuf {
+            self.dir.path().join("zram-swap.service")
+        }
+
+        fn set_swaps(&self, swaps: &str) {
+            std::fs::write(self.dir.path().join("swaps"), swaps).unwrap();
+        }
+
+        fn helper_text(&self) -> Option<String> {
+            std::fs::read_to_string(&self.helper.path).ok()
+        }
+
+        fn converge(&self, nested: bool, zram: bool) -> Result<bool, String> {
+            let (unit, meminfo, swaps, running) = (
+                self.unit(),
+                self.dir.path().join("meminfo"),
+                self.dir.path().join("swaps"),
+                self.dir.path().join("exe"),
+            );
+            let paths = ZramSwapPaths {
+                unit: &unit,
+                meminfo: &meminfo,
+                swaps: &swaps,
+                helper: &self.helper,
+                running: &running,
+                owner: self.owner,
+            };
+            converge_zram_swap_with(&paths, nested, || zram, self)
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.take()
+        }
+    }
+
+    impl ZramUnitControl for ZramHost {
+        fn is_enabled(&self) -> bool {
+            self.enabled.get()
+        }
+        fn enable(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("enable".into());
+            self.enabled.set(true);
+            Ok(())
+        }
+        fn reload(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("daemon-reload".into());
+            Ok(())
+        }
+        fn activate(&self, reload: bool) -> Result<(), String> {
+            if reload {
+                self.reload()?;
+            }
+            self.calls.borrow_mut().push("enable+restart".into());
+            self.enabled.set(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn zram_converge_skips_nested_unavailable_and_foreign_swap_hosts() {
+        let host = ZramHost::new();
+        assert_eq!(host.converge(true, true), Ok(false));
+        assert_eq!(host.converge(false, false), Ok(false));
+        host.set_swaps(SWAPS_ZRAM);
+        assert_eq!(host.converge(false, true), Ok(false));
+        assert!(!host.unit().exists());
+        assert_eq!(host.helper_text(), None, "no executable without a unit");
+        assert!(host.calls().is_empty());
+    }
+
+    #[test]
+    fn zram_converge_installs_then_repeats_without_restarting() {
+        let host = ZramHost::new();
+        assert_eq!(host.converge(false, true), Ok(true));
+        let unit = std::fs::read_to_string(host.unit()).unwrap();
+        assert_eq!(
+            unit,
+            super::super::zram_unit::render(&host.helper.path, ZRAM_SIZE)
+        );
+        assert_eq!(host.helper_text().as_deref(), Some("1.0"));
+        assert_eq!(host.calls(), ["daemon-reload", "enable+restart"]);
+        host.set_swaps(SWAPS_ZRAM);
+        assert_eq!(host.converge(false, true), Ok(false));
+        assert!(host.calls().is_empty(), "active swap is never restarted");
+        // Disabled since: enabled again, still not restarted.
+        host.enabled.set(false);
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.calls(), ["enable"]);
+    }
+
+    #[test]
+    fn zram_converge_refreshes_the_executable_and_survives_rollback_and_pruning() {
+        let host = ZramHost::new();
+        host.converge(false, true).unwrap();
+        host.set_swaps(SWAPS_ZRAM);
+        host.enabled.set(true);
+        host.calls();
+        // A newer agent relinks the executable to itself, without touching the unit or the swap.
+        host.run_from("2.0");
+        let unit = std::fs::read_to_string(host.unit()).unwrap();
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.helper_text().as_deref(), Some("2.0"));
+        assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), unit);
+        assert!(host.calls().is_empty());
+        assert_eq!(
+            host.converge(false, true),
+            Ok(false),
+            "already the running agent"
+        );
+        // Pruning version 2.0 and rolling back to 1.0 leave the executable whole.
+        std::fs::remove_dir_all(host.helper.folder.join("2.0")).unwrap();
+        assert_eq!(host.helper_text().as_deref(), Some("2.0"));
+        // Swap off and the executable gone: converge publishes it again and restarts the unit.
+        host.run_from("1.0");
+        std::fs::remove_file(&host.helper.path).unwrap();
+        host.set_swaps(SWAPS_EMPTY);
+        assert_eq!(host.converge(false, true), Ok(true));
+        assert_eq!(host.helper_text().as_deref(), Some("1.0"));
+        assert_eq!(host.calls(), ["enable+restart"]);
+    }
+
+    #[test]
+    fn zram_converge_migrates_stock_units_and_leaves_foreign_ones() {
+        let size = 1_028_358_144;
+        for legacy in super::super::zram_unit::tests::legacy(size) {
+            // Active swap: replaced with the same size and reloaded, never restarted.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            host.set_swaps(SWAPS_ZRAM);
+            host.enabled.set(true);
+            assert_eq!(host.converge(false, true), Ok(true));
+            assert_eq!(
+                std::fs::read_to_string(host.unit()).unwrap(),
+                super::super::zram_unit::render(&host.helper.path, size)
+            );
+            assert_eq!(host.calls(), ["daemon-reload"]);
+            assert_eq!(host.converge(false, true), Ok(false));
+            // Swap off: replaced and started.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            assert_eq!(host.converge(false, true), Ok(true));
+            assert_eq!(host.calls(), ["daemon-reload", "enable+restart"]);
+            // Kernel without zram and swap off: left as it is.
+            let host = ZramHost::new();
+            std::fs::write(host.unit(), &legacy).unwrap();
+            assert_eq!(host.converge(false, false), Ok(false));
+            assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), legacy);
+            // An edited copy is the operator's: never rewritten, enabled or restarted.
+            for edited in [
+                format!("{legacy}# local\n"),
+                legacy.replace("-p 100", "-p 50"),
+            ] {
+                for swaps in [SWAPS_EMPTY, SWAPS_ZRAM] {
+                    let host = ZramHost::new();
+                    std::fs::write(host.unit(), &edited).unwrap();
+                    host.set_swaps(swaps);
+                    assert_eq!(host.converge(false, true), Ok(false));
+                    assert_eq!(std::fs::read_to_string(host.unit()).unwrap(), edited);
+                    assert!(host.calls().is_empty());
+                    assert_eq!(host.helper_text(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zram_converge_refuses_an_executable_it_cannot_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        // A running binary outside the agent folder's versions.
+        let host = ZramHost::new();
+        let elsewhere = host.dir.path().join("orbit-agent");
+        std::fs::write(&elsewhere, "x").unwrap();
+        let running = host.dir.path().join("exe");
+        std::fs::remove_file(&running).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &running).unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("is not an agent version"), "{err}");
+        assert!(!host.unit().exists());
+        // A binary others may write.
+        let host = ZramHost::new();
+        let binary = host.helper.folder.join("1.0/bin/orbit-agent");
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o757)).unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("writable only by it"), "{err}");
+        assert_eq!(host.helper_text(), None);
+        // An agent folder others may write.
+        let host = ZramHost::new();
+        std::fs::set_permissions(&host.helper.folder, std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        let err = host.converge(false, true).unwrap_err();
+        assert!(err.contains("writable only by it"), "{err}");
+        // A binary of another owner.
+        let host = ZramHost::new();
+        let other = ZramHost {
+            owner: host.owner + 1,
+            ..host
         };
-
-        // 1. Nested host skips cleanly.
-        let activated = std::cell::Cell::new(0_u32);
-        let enabled = std::cell::Cell::new(0_u32);
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                true,
-                || true,
-                |_| false,
-                |_| {
-                    enabled.set(enabled.get() + 1);
-                    Ok(())
-                },
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 0);
-
-        // 2. Host without zram kernel module skips gracefully without failing converge.
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || false,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 0);
-
-        // 3. Fresh non-nested host with zram writes unit and activates it with daemon-reload.
-        let saw_reload = std::cell::Cell::new(false);
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |name, reload| {
-                    assert_eq!(name, ZRAM_SWAP_UNIT);
-                    saw_reload.set(reload);
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(true)
-        );
-        assert!(unit_path.exists());
-        assert!(saw_reload.get());
-        assert_eq!(activated.get(), 1);
-        let written = std::fs::read_to_string(&unit_path).unwrap();
-        assert_eq!(written, unit);
-
-        // 4. Existing custom unit + active swap (e.g. live app-prod): never overwrites or restarts.
-        let custom = "[Unit]\nDescription=Live custom zram\n";
-        std::fs::write(&unit_path, custom).unwrap();
-        std::fs::write(
-            &swaps_path,
-            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t2097148\t0\t100\n",
-        )
-        .unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| true,
-                |_| {
-                    enabled.set(enabled.get() + 1);
-                    Ok(())
-                },
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(activated.get(), 1);
-        assert_eq!(enabled.get(), 0);
-
-        // 5. Active swap without unit file: leaves existing swap untouched.
-        std::fs::remove_file(&unit_path).unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert!(!unit_path.exists());
-        assert_eq!(activated.get(), 1);
-
-        // 6. Unit exists, swap inactive, zram missing: skips without failing.
-        std::fs::write(&unit_path, custom).unwrap();
-        std::fs::write(&swaps_path, "Filename\tType\tSize\tUsed\tPriority\n").unwrap();
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || false,
-                |_| false,
-                |_| Ok(()),
-                |_, _| {
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(false)
-        );
-        assert_eq!(activated.get(), 1);
-
-        // 7. Unit exists, swap inactive, zram available: enables and restarts without overwriting.
-        assert_eq!(
-            converge_zram_swap_with(
-                &paths,
-                false,
-                || true,
-                |_| false,
-                |_| Ok(()),
-                |_, reload| {
-                    assert!(!reload);
-                    activated.set(activated.get() + 1);
-                    Ok(())
-                },
-            ),
-            Ok(true)
-        );
-        assert_eq!(std::fs::read_to_string(&unit_path).unwrap(), custom);
-        assert_eq!(activated.get(), 2);
+        let err = other.converge(false, true).unwrap_err();
+        assert!(err.contains("must be owned by uid"), "{err}");
+        assert!(!other.unit().exists());
     }
 
     #[test]
@@ -5961,9 +6063,10 @@ mod tests {
             index_pause: Duration::ZERO,
             index_limit: Duration::from_secs(30),
         };
+        let recipe = [GuestStep::run(&["true"])];
         let builder = format!(
             "{}-build",
-            image_definition(&build, "true", "").versioned_alias()
+            image_definition(&build, &recipe).versioned_alias()
         );
         let machine_id =
             format!("/1.0/instances/{builder}/files?project={project}&path=%2Fetc%2Fmachine-id");
@@ -5977,7 +6080,7 @@ mod tests {
             });
             fake.put_guest_file(&machine_id, (0, 0, 0o444), b"id\n");
             let local = Local::at(&fake.socket());
-            let result = converge_image(&local, &build, "true", &pace);
+            let result = converge_image(&local, &build, &recipe, &pace);
             assert_eq!(result.is_ok(), built, "{result:?}");
             let image = |fp: &str| fake.doc(&format!("/1.0/images/{fp}?project={project}"));
             assert!(image(&old_used).is_some(), "a used image stays");
@@ -6003,30 +6106,53 @@ mod tests {
     }
 
     /// Builds real images through the Incus at `ORBIT_TEST_INCUS_IMAGE_SOCKET` in its project
-    /// `orbit-instances`, under the private stable alias `orbit-proof-instance`, with the node's
-    /// rendered prepare script made unique by `ORBIT_TEST_INCUS_IMAGE_NONCE` so no cached image
-    /// hides the build: a full build publishes, a repeat changes nothing, a build cut off by its
-    /// deadline or a failing prepare script keeps the last good image and leaves no container, a
-    /// build beside an unmarked container in its reserved `-build` name takes the next name and
-    /// leaves it, and a new definition retires the unused old image. Run it only on a disposable
-    /// Incus whose project is the test's own.
+    /// `ORBIT_TEST_INCUS_IMAGE_PROJECT` (default `orbit-instances`), under the private stable alias
+    /// `orbit-proof-instance`, with the node's recipe made unique by a file naming
+    /// `ORBIT_TEST_INCUS_IMAGE_NONCE` so no cached image hides the build. `ORBIT_TEST_INCUS_IMAGE_ROOT`
+    /// may name a PEM certificate the image trusts. A full build publishes and an Instance launched
+    /// from it holds every outcome of the recipe; a repeat changes nothing; a build cut off by its
+    /// deadline or a failing step keeps the last good image and leaves no container; a build beside
+    /// an unmarked container in its reserved `-build` name and its own interrupted container in
+    /// `-build-1` leaves the first, removes the second, and publishes; and a new definition retires
+    /// the unused old image. Run it only on a disposable Incus whose project is the test's own.
     #[test]
     #[ignore = "builds real images; needs a disposable Incus named by ORBIT_TEST_INCUS_IMAGE_SOCKET"]
     fn a_real_incus_builds_repeats_and_retires_the_instance_image() {
         let socket = std::env::var("ORBIT_TEST_INCUS_IMAGE_SOCKET").expect("the socket");
         let proxy = std::env::var("ORBIT_TEST_INCUS_IMAGE_PROXY").expect("the egress proxy");
         let nonce = std::env::var("ORBIT_TEST_INCUS_IMAGE_NONCE").expect("a nonce");
-        let mut build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
+        let mut s = settings("orbit");
+        let root = std::env::var("ORBIT_TEST_INCUS_IMAGE_ROOT")
+            .ok()
+            .map(|path| std::fs::read_to_string(path).expect("the root certificate"));
+        if let Some(root) = &root {
+            s.pki = Some(orbit_proto::pki::NodePki {
+                root: root.clone(),
+                intermediate: String::new(),
+                key: zeroize::Zeroizing::new(String::new()),
+            });
+        }
+        let mut build = ImageBuild::from_settings(&s, Flavor::Development);
+        if let Ok(project) = std::env::var("ORBIT_TEST_INCUS_IMAGE_PROJECT") {
+            build.project = project;
+        }
         build.image = "orbit-proof-instance".into();
         let local = Local::at(&socket);
-        let rendered = build.render_prepare(&proxy, false);
-        let prepare = |round: &str| format!("{rendered}# proof {nonce} {round}\n");
-        let builder = |prepare: &str| {
-            format!(
-                "{}-build",
-                image_definition(&build, prepare, "").versioned_alias()
-            )
+        let recipe = |round: &str| {
+            let mut steps = build.recipe(&proxy, false);
+            steps.push(GuestStep::File {
+                path: "/var/lib/orbit/proof".into(),
+                owner: orbit_incus::FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                },
+                content: format!("{nonce} {round}\n").into_bytes(),
+            });
+            steps
         };
+        let versioned = |recipe: &[GuestStep]| image_definition(&build, recipe).versioned_alias();
+        let builder = |recipe: &[GuestStep]| format!("{}-build", versioned(recipe));
         let stable = |deadline| {
             local
                 .image_alias(&build.project, &build.image, deadline)
@@ -6034,23 +6160,31 @@ mod tests {
                 .map(|alias| alias.fingerprint)
         };
         let soon = || Instant::now() + Duration::from_secs(30);
+        let gone = |name: &str| {
+            local
+                .builder(&build.project, name, soon())
+                .expect("a read")
+                .is_none()
+        };
 
-        let first = prepare("1");
+        let first = recipe("1");
         let started = Instant::now();
         assert_eq!(
             converge_image(&local, &build, &first, &Pace::node()),
             Ok(true)
         );
-        eprintln!("build: {:?}", started.elapsed());
+        eprintln!("build {}: {:?}", versioned(&first), started.elapsed());
         let good = stable(soon()).expect("the stable alias");
+        assert_real_guest(&local, &build, &proxy, root.as_deref());
         let started = Instant::now();
         assert_eq!(
             converge_image(&local, &build, &first, &Pace::node()),
             Ok(false)
         );
         eprintln!("repeat: {:?}", started.elapsed());
+        assert_eq!(stable(soon()), Some(good.clone()));
 
-        let second = prepare("2");
+        let second = recipe("2");
         let cut = Pace {
             deadline: Instant::now() + Duration::from_secs(20),
             ..Pace::node()
@@ -6059,75 +6193,66 @@ mod tests {
         let error = converge_image(&local, &build, &second, &cut).expect_err("a cut-off build");
         eprintln!("cut off after {:?}: {error}", started.elapsed());
         assert_eq!(stable(soon()), Some(good.clone()));
-        assert!(
-            local
-                .builder(&build.project, &builder(&second), soon())
-                .expect("a read")
-                .is_none()
-        );
+        assert!(gone(&builder(&second)));
 
-        // A prepare script that fails ends the build with its error and keeps the last good image.
-        let failing = format!("echo proof {nonce} failing >&2\nexit 3\n");
+        // A step that fails ends the build naming it, with its error, and keeps the last good image.
+        let missing = format!("/nonexistent-proof-{nonce}");
+        let failing = vec![GuestStep::run(&["ls", &missing])];
         let started = Instant::now();
         let error =
-            converge_image(&local, &build, &failing, &Pace::node()).expect_err("a failed prepare");
-        eprintln!("failed prepare after {:?}: {error}", started.elapsed());
+            converge_image(&local, &build, &failing, &Pace::node()).expect_err("a failed step");
+        eprintln!("failed step after {:?}: {error}", started.elapsed());
         assert!(
-            error.contains("failed with exit 3") && error.contains("failing"),
+            error.starts_with(&format!(
+                "image.step_failed: step 1 (run ls {missing}): exit 2"
+            )) && error.contains("No such file or directory"),
             "{error}"
         );
         assert_eq!(stable(soon()), Some(good.clone()));
-        assert!(
-            local
-                .builder(&build.project, &builder(&failing), soon())
-                .expect("a read")
-                .is_none()
-        );
+        assert!(gone(&builder(&failing)));
 
         // A container without the build's mark holds the reserved `-build` name, as an interrupted
-        // run of the old script would leave it: the build takes the next reserved name and leaves it.
-        let unknown = builder(&second);
+        // run of the old script would leave it, and the build's own interrupted container holds
+        // `-build-1`: the build leaves the first, removes the second and builds in its name.
+        let names = instance_image::builder_names(&versioned(&second));
         let stock = orbit_incus::RemoteImage::parse(&build.stock).expect("the stock image");
-        local
-            .launch(
-                &build.project,
-                &unknown,
-                &stock,
-                &BTreeMap::new(),
-                soon() + Duration::from_secs(120),
-            )
-            .expect("an unmarked container");
+        let launch = |name: &str, config: BTreeMap<String, String>| {
+            local
+                .launch(
+                    &build.project,
+                    name,
+                    &stock,
+                    &config,
+                    soon() + Duration::from_secs(120),
+                )
+                .expect("a container");
+        };
+        launch(&names[0], BTreeMap::new());
+        launch(
+            &names[1],
+            BTreeMap::from([(instance_image::BUILDER_KEY.to_owned(), versioned(&second))]),
+        );
         let started = Instant::now();
         assert_eq!(
             converge_image(&local, &build, &second, &Pace::node()),
             Ok(true)
         );
-        eprintln!(
-            "rebuild beside an unknown container: {:?}",
-            started.elapsed()
-        );
+        eprintln!("recovery beside leftovers: {:?}", started.elapsed());
         let held = local
-            .builder(&build.project, &unknown, soon())
+            .builder(&build.project, &names[0], soon())
             .expect("a read")
             .expect("the unknown container stays");
         assert_eq!(held.status, "Running");
         assert!(!held.config.contains_key(instance_image::BUILDER_KEY));
-        let versioned = image_definition(&build, &second, "").versioned_alias();
-        for name in instance_image::builder_names(&versioned).iter().skip(1) {
-            assert!(
-                local
-                    .builder(&build.project, name, soon())
-                    .expect("a read")
-                    .is_none(),
-                "{name}"
-            );
+        for name in names.iter().skip(1) {
+            assert!(gone(name), "{name}");
         }
         // The test made the unknown container, so the test removes it.
         local
-            .power(&build.project, &unknown, orbit_incus::Power::Kill, soon())
+            .power(&build.project, &names[0], orbit_incus::Power::Kill, soon())
             .expect("a kill");
         local
-            .delete_instance(&build.project, &unknown, soon())
+            .delete_instance(&build.project, &names[0], soon())
             .expect("a delete");
         let current = stable(soon()).expect("the stable alias");
         assert_ne!(current, good);
@@ -6138,11 +6263,196 @@ mod tests {
         );
         assert_eq!(
             local
-                .image_alias(&build.project, &versioned, soon())
+                .image_alias(&build.project, &versioned(&second), soon())
                 .expect("a read")
                 .map(|alias| alias.fingerprint),
             Some(current)
         );
+    }
+
+    /// Launches an Instance from the stable alias of `build` and checks what the recipe made in it,
+    /// then removes it.
+    fn assert_real_guest(local: &Local, build: &ImageBuild, proxy: &str, root: Option<&str>) {
+        let project = build.project.as_str();
+        let name = "orbit-proof-guest";
+        let soon = || Instant::now() + Duration::from_secs(120);
+        orbit_incus::instance_create(&orbit_incus::CreateRequest {
+            socket: Some(local_socket()),
+            project: project.to_owned(),
+            name: name.to_owned(),
+            image: build.image.clone(),
+            config: BTreeMap::new(),
+            profiles: None,
+            root: None,
+            timeout_seconds: 300,
+        })
+        .expect("a guest from the image");
+        local
+            .power(project, name, orbit_incus::Power::Start, soon())
+            .expect("a start");
+        let run = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|part| (*part).to_owned()).collect();
+            let out = local
+                .exec(
+                    project,
+                    name,
+                    &orbit_incus::LocalCommand {
+                        argv: &argv,
+                        uid: 0,
+                        gid: 0,
+                        cwd: "/",
+                        stdin: None,
+                        max_output: 1 << 20,
+                    },
+                    soon(),
+                )
+                .expect("an exec");
+            (out.code, String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        // Each container writes its own machine-id at its first start.
+        let mut machine_id = String::new();
+        for _ in 0..60 {
+            machine_id = run(&["cat", "/etc/machine-id"]).1.trim().to_owned();
+            if !machine_id.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(
+            machine_id.len() == 32 && machine_id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{machine_id:?}"
+        );
+        let home = "/var/lib/orbit/vite-plus-home";
+        let (code, owners) = run(&[
+            "stat",
+            "-c",
+            "%n %U:%G %a",
+            WORKSPACE,
+            home,
+            &format!("{home}/cache"),
+            &format!("{home}/js_runtime/node"),
+            "/home/agent",
+            "/var/www",
+            "/etc/sudoers.d/orbit-agent",
+            "/etc/netplan/90-orbit-no-dns.yaml",
+            "/etc/systemd/resolved.conf.d/90-orbit-no-dns.conf",
+            "/etc/apt/apt.conf.d/90orbit-egress",
+            "/etc/profile.d/90-orbit-runtime.sh",
+            "/etc/systemd/system.conf.d/90-orbit-runtime.conf",
+            "/etc/sysctl.d/90-orbit-no-userns.conf",
+            "/etc/cloud/cloud-init.disabled",
+            "/etc/orbit",
+        ]);
+        assert_eq!(code, 0, "{owners}");
+        assert_eq!(
+            owners,
+            format!(
+                "{WORKSPACE} agent:www-data 2770\n{home} agent:www-data 2770\n{home}/cache agent:www-data 2770\n\
+                 {home}/js_runtime/node agent:www-data 2770\n/home/agent agent:agent 700\n/var/www www-data:www-data 750\n\
+                 /etc/sudoers.d/orbit-agent root:root 440\n/etc/netplan/90-orbit-no-dns.yaml root:root 600\n\
+                 /etc/systemd/resolved.conf.d/90-orbit-no-dns.conf root:root 644\n\
+                 /etc/apt/apt.conf.d/90orbit-egress root:root 644\n/etc/profile.d/90-orbit-runtime.sh root:root 644\n\
+                 /etc/systemd/system.conf.d/90-orbit-runtime.conf root:root 644\n\
+                 /etc/sysctl.d/90-orbit-no-userns.conf root:root 644\n/etc/cloud/cloud-init.disabled root:root 644\n\
+                 /etc/orbit root:root 755\n"
+            )
+        );
+        // The shared folders' default ACL reaches the folders made inside them.
+        for dir in [
+            WORKSPACE,
+            &format!("{home}/cache"),
+            &format!("{home}/js_runtime/node"),
+        ] {
+            let acl = run(&["getfacl", "--omit-header", "--absolute-names", dir]).1;
+            for entry in [
+                "group:www-data:rwx",
+                "default:group:www-data:rwx",
+                "default:other::---",
+            ] {
+                assert!(acl.lines().any(|line| line == entry), "{dir}: {acl}");
+            }
+        }
+        assert_eq!(run(&["id", "-u", "agent"]).1, "2750\n");
+        assert!(
+            run(&["id", "-nG", "agent"])
+                .1
+                .split_whitespace()
+                .any(|g| g == "www-data")
+        );
+        assert_eq!(
+            run(&["passwd", "-S", "agent"]).1.split_whitespace().nth(1),
+            Some("L")
+        );
+        assert_eq!(run(&["getent", "passwd", "ubuntu"]).0, 2);
+        assert_eq!(run(&["getent", "group", "lxd"]).0, 2);
+        let sudoers = run(&["ls", "-A", "/etc/sudoers.d"]).1;
+        assert!(
+            sudoers.lines().all(|f| f == "README" || f == "orbit-agent")
+                && sudoers.lines().any(|f| f == "orbit-agent"),
+            "{sudoers}"
+        );
+        assert_eq!(
+            run(&["runuser", "-u", "agent", "--", "sudo", "-n", "true"]).0,
+            0
+        );
+        let mut query = vec!["dpkg-query", "-W", "-f=${Status}\n"];
+        query.extend(IMAGE_PACKAGES);
+        let status = run(&query).1;
+        assert_eq!(
+            status,
+            "install ok installed\n".repeat(IMAGE_PACKAGES.len()),
+            "{status}"
+        );
+        assert_eq!(
+            run(&[
+                "readlink",
+                crate::executor::instance::incus::WAIT_ONLINE_UNIT_PATH
+            ])
+            .1,
+            "/dev/null\n"
+        );
+        assert_eq!(run(&["grep", "-cx", PROC_HIDEPID, "/etc/fstab"]).1, "1\n");
+        assert_eq!(
+            run(&["readlink", &format!("{home}/bin")]).1,
+            "/opt/orbit-runtime/current/vite-plus-home/bin\n"
+        );
+        let profile = run(&["cat", "/etc/profile.d/90-orbit-runtime.sh"]).1;
+        assert!(
+            profile.contains(&format!("HTTPS_PROXY={proxy}")),
+            "{profile}"
+        );
+        let resolved = run(&["cat", "/etc/systemd/resolved.conf.d/90-orbit-no-dns.conf"]).1;
+        assert_eq!(resolved, container_no_dns_files("orbit")[1].2);
+        assert_ne!(
+            run(&[
+                "test",
+                "-f",
+                "/var/lib/dbus/machine-id",
+                "-a",
+                "!",
+                "-L",
+                "/var/lib/dbus/machine-id"
+            ])
+            .0,
+            0
+        );
+        if let Some(pem) = root {
+            let line = pem.lines().nth(1).expect("a certificate body");
+            assert_eq!(
+                run(&["grep", "-cxF", line, "/etc/ssl/certs/ca-certificates.crt"]).1,
+                "1\n"
+            );
+        }
+        local
+            .power(project, name, orbit_incus::Power::Kill, soon())
+            .expect("a kill");
+        local
+            .delete_instance(project, name, soon())
+            .expect("a delete");
+    }
+
+    fn local_socket() -> String {
+        std::env::var("ORBIT_TEST_INCUS_IMAGE_SOCKET").expect("the socket")
     }
 
     #[test]
@@ -6315,9 +6625,9 @@ mod tests {
         let s = settings("orbit");
         let dev_build = ImageBuild::from_settings(&s, Flavor::Development);
         let prod_build = ImageBuild::from_settings(&s, Flavor::Production);
-        let dev_prepare = dev_build.render_prepare("http://10.253.0.1:3128", true);
-        let nested_dev_prepare = dev_build.render_prepare("http://10.253.0.1:3128", false);
-        let prod_prepare = prod_build.render_prepare("http://10.253.0.1:3128", true);
+        let dev_prepare = recipe_text(&dev_build.recipe("http://10.253.0.1:3128", true));
+        let nested_dev_prepare = recipe_text(&dev_build.recipe("http://10.253.0.1:3128", false));
+        let prod_prepare = recipe_text(&prod_build.recipe("http://10.253.0.1:3128", true));
         assert!(
             PKG_CACHE_ENV
                 .iter()
@@ -6467,256 +6777,5 @@ mod tests {
             del_prepare < del_vol && put_profile < del_vol && del_vol < del_proj,
             "{writes:?}"
         );
-    }
-
-    #[test]
-    fn prepare_pkg_cache_with_swallows_errors_and_never_fails_caller() {
-        let mut saw_argv = false;
-        let ok = prepare_pkg_cache_with("orbit-instances", "instance-1", |argv| {
-            saw_argv = argv.contains(&PKG_CACHE_MOUNT) && argv.contains(&"pnpm");
-            Err("incus.operation_timeout: exec timed out".into())
-        });
-        assert!(saw_argv);
-        assert!(!ok);
-
-        assert!(prepare_pkg_cache_with(
-            "orbit-instances",
-            "instance-1",
-            |_| Ok(String::new())
-        ));
-    }
-
-    #[test]
-    fn pkg_cache_prepare_script_initializes_once_prunes_only_composer_archives_and_honors_flock() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("orbit-cache");
-        std::fs::create_dir_all(&cache).unwrap();
-
-        let wait_unlocked = || {
-            let lock = cache.join(".prune.lock");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&lock)
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: flock on a valid file descriptor is safe.
-                    let rc =
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                    if rc == 0 {
-                        // SAFETY: release our test lock immediately.
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("timed out waiting for detached prune lock");
-        };
-
-        let run = |interval_mins: &str| {
-            let out = std::process::Command::new("sh")
-                .args([
-                    "-eu",
-                    "-c",
-                    PKG_CACHE_PREPARE_SCRIPT,
-                    "sh",
-                    cache.to_str().unwrap(),
-                    "30",
-                    interval_mins,
-                ])
-                .args(PKG_CACHE_SUBDIRS)
-                .output()
-                .expect("run pkg cache prepare script");
-            assert!(
-                out.status.success(),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // Stamp must be written before any `find ... -delete` runs.
-        let stamp_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find(": > \"$stamp\"")
-            .expect("writes stamp");
-        let delete_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find("-delete")
-            .expect("runs prune");
-        assert!(stamp_pos < delete_pos, "stamp must precede cleanup");
-
-        // First run creates all 4 subdirs, `.initialized-v1`, and detached `.last-prune`.
-        run("1440");
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "missing {sub}");
-        }
-        assert!(cache.join(".initialized-v1").is_file());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !cache.join(".last-prune").is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(cache.join(".last-prune").is_file());
-
-        // Populate stale (>30d) files across Composer files, Composer repo, npm, bun, pnpm,
-        // plus a fresh Composer archive.
-        let old_archive_dir = cache.join("composer/files/old-vendor/pkg");
-        let fresh_archive_dir = cache.join("composer/files/new-vendor/pkg");
-        let composer_repo_dir = cache.join("composer/repo/https---repo.packagist.org");
-        let bun_tree = cache.join("bun/@scope/pkg@1.0.0");
-        let pnpm_tree = cache.join("pnpm/v3/files/ab");
-        let npm_tree = cache.join("npm/_cacache/content-v2/sha512");
-        for d in [
-            &old_archive_dir,
-            &fresh_archive_dir,
-            &composer_repo_dir,
-            &bun_tree,
-            &pnpm_tree,
-            &npm_tree,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let old_zip = old_archive_dir.join("stale.zip");
-        let old_targz = old_archive_dir.join("stale.tar.gz");
-        let fresh_zip = fresh_archive_dir.join("fresh.zip");
-        let old_repo_json = composer_repo_dir.join("packages.json");
-        let old_bun_file = bun_tree.join("index.js");
-        let old_pnpm_file = pnpm_tree.join("object");
-        let old_npm_file = npm_tree.join("blob");
-        for f in [
-            &old_zip,
-            &old_targz,
-            &fresh_zip,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            std::fs::write(f, b"data").unwrap();
-        }
-        for old in [
-            &old_zip,
-            &old_targz,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            let status = std::process::Command::new("touch")
-                .args(["-d", "40 days ago", old.to_str().unwrap()])
-                .status()
-                .expect("touch old file");
-            assert!(status.success());
-        }
-
-        // Within the throttle window, stale archives are not pruned yet.
-        run("1440");
-        wait_unlocked();
-        assert!(old_zip.is_file());
-
-        // Backdate `.last-prune`, hold `.prune.lock` exclusively, and verify non-blocking skip.
-        let backdate = || {
-            let status = std::process::Command::new("touch")
-                .args([
-                    "-d",
-                    "2 days ago",
-                    cache.join(".last-prune").to_str().unwrap(),
-                ])
-                .status()
-                .expect("backdate stamp");
-            assert!(status.success());
-        };
-        backdate();
-        let old_stamp_mtime = std::fs::metadata(cache.join(".last-prune"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        {
-            use std::os::unix::io::AsRawFd;
-            let lock_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(cache.join(".prune.lock"))
-                .unwrap();
-            // SAFETY: exclusive non-blocking flock held across the test run.
-            assert_eq!(
-                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                0
-            );
-            run("1440");
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(old_zip.is_file(), "held lock must skip pruning");
-            assert_eq!(
-                std::fs::metadata(cache.join(".last-prune"))
-                    .unwrap()
-                    .modified()
-                    .unwrap(),
-                old_stamp_mtime,
-                "held lock must not advance stamp"
-            );
-            // SAFETY: release lock.
-            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        }
-
-        // With the lock free and stamp stale, ONLY stale Composer archives under `composer/files`
-        // (and empty dirs under `composer/files`) are pruned; Bun/pnpm/npm/repo trees stay intact.
-        run("1440");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while old_zip.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(!old_zip.exists(), "stale composer .zip should be pruned");
-        assert!(
-            !old_targz.exists(),
-            "stale composer .tar.gz should be pruned"
-        );
-        assert!(
-            !old_archive_dir.exists(),
-            "empty composer/files subdir should be pruned"
-        );
-        assert!(fresh_zip.is_file(), "fresh composer archive must stay");
-        assert!(
-            old_repo_json.is_file(),
-            "composer repo metadata outside files/ must stay"
-        );
-        assert!(
-            old_bun_file.is_file(),
-            "live bun tree must never be mutated by mtime find"
-        );
-        assert!(
-            old_pnpm_file.is_file(),
-            "live pnpm store must never be mutated by mtime find"
-        );
-        assert!(
-            old_npm_file.is_file(),
-            "live npm cache must never be mutated by mtime find"
-        );
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "top-level {sub} must stay");
-        }
-
-        // Missing mount directory is a clean no-op and never creates the directory.
-        let missing = dir.path().join("unmounted");
-        let out = std::process::Command::new("sh")
-            .args([
-                "-eu",
-                "-c",
-                PKG_CACHE_PREPARE_SCRIPT,
-                "sh",
-                missing.to_str().unwrap(),
-                "30",
-                "1440",
-            ])
-            .args(PKG_CACHE_SUBDIRS)
-            .output()
-            .expect("run unmounted");
-        assert!(out.status.success());
-        assert!(!missing.exists());
     }
 }

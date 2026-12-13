@@ -1165,6 +1165,9 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
         .filter_map(|part| part.as_str().map(str::to_owned))
         .collect();
     let reply = (handler.0)(&name, &argv);
+    if reply.code == 0 {
+        rename_guest_file(state, target, &name, &argv);
+    }
     let (id, operation) = next_operation(
         state,
         json!({"status": "Success", "status_code": 200, "metadata": {"return": reply.code}}),
@@ -1189,6 +1192,27 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
         },
     );
     FakeReply::async_op(operation, json!({"metadata": {"fds": fds}}))
+}
+
+/// A successful `mv -f -T -- <from> <to>` in the instance `name` renames its guest file, as [`crate::Local::publish_file`]
+/// relies on in a running instance.
+fn rename_guest_file(state: &mut State, target: &str, name: &str, argv: &[String]) {
+    let [mv, force, plain, dashes, from, to] = argv else {
+        return;
+    };
+    if (mv.as_str(), force.as_str(), plain.as_str(), dashes.as_str()) != ("mv", "-f", "-T", "--") {
+        return;
+    }
+    let query = split_query(target).1.unwrap_or_default();
+    let url = |path: &str| {
+        format!(
+            "/1.0/instances/{name}/files?{query}&path={}",
+            crate::exec::encoded(path)
+        )
+    };
+    if let Some(file) = state.guest_files.remove(&url(from)) {
+        state.guest_files.insert(url(to), file);
+    }
 }
 
 /// Serves one exec websocket: standard input is read to its end, then both outputs are written and closed.
