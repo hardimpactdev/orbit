@@ -164,6 +164,17 @@ pub fn unpack(
     Ok(binary)
 }
 
+/// Unpacks the `.tar.gz` `tarball` into the empty folder `folder` with the same bounds and refusals as [`unpack`], for
+/// a caller that checks the unpacked layout itself.
+///
+/// # Errors
+///
+/// Fails when the tarball cannot be read or holds an entry [`unpack`] refuses: an escaping path, a duplicate path, a
+/// link `symlinks` does not allow, a hardlink, device or FIFO, or more content than the unpack bound.
+pub fn unpack_tree(tarball: &Path, folder: &Path, symlinks: Symlinks) -> io::Result<()> {
+    extract(tarball, folder, MAX_UNPACKED_BYTES, symlinks)
+}
+
 /// The most bytes a tarball may unpack to, across all its files.
 const MAX_UNPACKED_BYTES: u64 = 2 * MAX_TARBALL_BYTES;
 /// The most entries a tarball may hold.
@@ -218,12 +229,13 @@ fn refuse_through_symlink(folder: &Path, relative: &Path) -> io::Result<()> {
 
 /// Unpacks the `.tar.gz` `tarball` into the empty folder `folder`: regular files (mode masked to 0755 at most),
 /// directories and, when `symlinks` allows, relative symlinks that stay inside `folder`; every path relative and free
-/// of `..`, no entry written through a symlink, and at most `max_bytes` of file content in all. Hardlinks, devices
-/// and FIFOs never unpack.
+/// of `..`, no entry written through a symlink, no path named twice (a folder may repeat), and at most `max_bytes` of
+/// file content in all. Hardlinks, devices and FIFOs never unpack.
 fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) -> io::Result<()> {
     let refuse = |what: String| Err(io::Error::new(io::ErrorKind::InvalidData, what));
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(tarball)?));
     let mut left = max_bytes;
+    let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     for (count, entry) in archive.entries()?.enumerate() {
         if count >= MAX_ENTRIES {
             return refuse(format!("more than {MAX_ENTRIES} entries"));
@@ -241,6 +253,13 @@ fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) ->
         let kind = entry.header().entry_type();
         if kind != tar::EntryType::XGlobalHeader {
             refuse_through_symlink(folder, &relative)?;
+            // A path named twice would let a later entry silently replace an earlier one; only folders may repeat.
+            let folder_entry = kind == tar::EntryType::Directory;
+            if let Some(was_folder) = seen.insert(relative.clone(), folder_entry)
+                && !(was_folder && folder_entry)
+            {
+                return refuse(format!("entry {} appears twice", path.display()));
+            }
         }
         match kind {
             tar::EntryType::XGlobalHeader => continue,
@@ -429,6 +448,34 @@ mod tests {
         let error = extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::Reject).unwrap_err();
         assert!(error.to_string().contains("leaves the folder"), "{error}");
         assert!(!dir.join("escaped-ag").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_named_twice_is_refused_but_a_folder_may_repeat() {
+        let dir = scratch();
+        let tarball = archive(&dir, |b| {
+            file(b, "bin/tool", b"first");
+            file(b, "bin/tool", b"second");
+        });
+        let error = unpack_tree(&tarball, &dir.join("out"), Symlinks::Reject).unwrap_err();
+        assert!(error.to_string().contains("appears twice"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+
+        let dir = scratch();
+        let tarball = archive(&dir, |b| {
+            for _ in 0..2 {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o755);
+                b.append_data(&mut header, "bin/", std::io::empty())
+                    .unwrap();
+            }
+            file(b, "bin/tool", b"tool");
+        });
+        unpack_tree(&tarball, &dir.join("out"), Symlinks::Reject).unwrap();
+        assert_eq!(fs::read(dir.join("out/bin/tool")).unwrap(), b"tool");
         fs::remove_dir_all(dir).unwrap();
     }
 

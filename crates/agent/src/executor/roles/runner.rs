@@ -42,6 +42,9 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
         Step::RuntimeCheck { php_dir, .. } => format!("check runtime {php_dir}"),
+        Step::RuntimeAgentCli { cli, version, .. } => {
+            format!("runtime {} {version}", cli.folder())
+        }
         Step::RuntimePrune { root, .. } => format!("prune runtime {root}"),
         Step::CaddyPrune { versions_dir, .. } => format!("prune caddy {versions_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
@@ -207,6 +210,23 @@ impl Run {
                     &orbit_host::NodeSystem::new(),
                 )?;
                 Ok(false)
+            }
+            Step::RuntimeAgentCli {
+                cli,
+                root,
+                version,
+                archive,
+            } => {
+                let changed = super::runtime::install_agent_cli(
+                    *cli,
+                    Path::new(root),
+                    version,
+                    Path::new(archive),
+                )?;
+                // As the script step did: a change marks the paths it names.
+                self.mark(root, changed);
+                self.mark(archive, changed);
+                Ok(changed)
             }
             Step::RuntimePrune {
                 root,

@@ -372,6 +372,14 @@ pub enum Step {
         php_dir: String,
         minor: String,
     },
+    /// Claude Code or the Codex CLI unpacked from its pinned archive at `<root>/<cli>/<version>`, checked by its version
+    /// before it is published ([`runtime::install_agent_cli`]).
+    RuntimeAgentCli {
+        cli: runtime::AgentCli,
+        root: String,
+        version: String,
+        archive: String,
+    },
     /// Best-effort cleanup of what the runtime folder no longer serves once every live link has flipped: unserved
     /// minors, superseded patches and tool versions, the earlier layout's versions, unreferenced Vite+ homes and stale
     /// downloads ([`runtime::prune`]).
@@ -855,6 +863,7 @@ pub(crate) mod tests {
             Step::RuntimePrune {
                 root, cache_dir, ..
             } => vec![root.clone(), cache_dir.clone()],
+            Step::RuntimeAgentCli { root, .. } => vec![root.clone()],
             Step::CaddyPrune {
                 versions_dir,
                 cache_dir,
