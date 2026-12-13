@@ -215,8 +215,28 @@ class ProseOnlyChanges(unittest.TestCase):
         run = self.cli("run", "--strict", "--paths", *self.PROSE)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_agent_instructions_beside_prose_are_checked_with_it(self):
+        for paths in (["monorepo/README.md", "AGENTS.md"], ["monorepo/README.md", "conn/AGENTS.md"],
+                      ["conn/apps/ios/README.md", "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f"{len(paths)} prose path(s), 0 problem(s)", run.stdout)
+                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
+        # Alone, the instructions are unchanged: no step, so a strict run fails.
+        for path in ("AGENTS.md", "conn/AGENTS.md"):
+            with self.subTest(path):
+                run = self.cli("run", "--strict", "--paths", path)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("FAIL  the selection has no check step", run.stdout)
+                self.assertEqual(self.cli("prose", path).returncode, 2)
+
     def test_other_changes_gain_no_prose_step(self):
-        for paths in (["AGENTS.md"], ["conn/README.md"], ["monorepo/README.md", "AGENTS.md"],
+        for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.orbit.md"], ["conn/README.md"],
+                      ["monorepo/README.md", "CLAUDE.md"], ["monorepo/README.md", "conn/CLAUDE.md"],
+                      ["monorepo/README.md", "AGENTS.md", "newtop/x"],
+                      ["monorepo/README.md", "AGENTS.md", "apps/macos/Sources/x.swift"],
+                      ["conn/apps/ios/docs/features.md", "conn/apps/ios/Conn/features.md", "AGENTS.md"],
                       ["conn/apps/ios/README.md", "conn/apps/server/README.md"],
                       ["conn/apps/ios/README.md", "apps/macos/Sources/x.swift"],
                       ["conn/apps/ios/README.md", "conn/apps/ios/project.yml"],
@@ -225,16 +245,17 @@ class ProseOnlyChanges(unittest.TestCase):
                 steps, _ = check.plan(paths)
                 self.assertNotIn("prose", {s.group for s in steps})
         # Empty, and prose beside another inert file, still fail strict runs.
-        for paths in (["AGENTS.md"], ["monorepo/README.md", "AGENTS.md"]):
+        for paths in (["AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
                 run = self.cli("run", "--strict", "--paths", *paths)
                 self.assertEqual(run.returncode, 1, run.stdout)
                 self.assertIn("FAIL  the selection has no check step", run.stdout)
         # Beside a step that cannot run here, prose does not make a strict run pass.
         if not check.IS_MAC:
-            run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md", "apps/macos/Sources/x.swift")
-            self.assertEqual(run.returncode, 1, run.stdout)
-            self.assertIn("no check step ran", run.stdout)
+            for extra in ([], ["AGENTS.md"]):
+                run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md", "apps/macos/Sources/x.swift", *extra)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("no check step ran", run.stdout)
 
     def test_trusted_and_ios_inputs_keep_their_checks(self):
         steps, info = check.plan(["monorepo/README.md", "monorepo/check.py"])
@@ -244,7 +265,8 @@ class ProseOnlyChanges(unittest.TestCase):
         self.assertEqual({s.group for s in steps}, {"conn-ios"})
 
     def test_the_prose_command_refuses_other_paths(self):
-        for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"]):
+        for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"],
+                      ["AGENTS.md"], ["AGENTS.md", "conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
                 run = self.cli("prose", *paths)
                 self.assertEqual(run.returncode, 2, run.stdout)
@@ -418,9 +440,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_ios_selection_on_the_real_graphs(self):
         tracked_ios = sorted(p for p in tracked() if p.startswith("conn/apps/ios/"))
         self.assertTrue(any(p.startswith("conn/apps/ios/ConnCore/Generated/") for p in tracked_ios))
-        prose = {p for p in tracked_ios if any(surfaces.match(p, g) for g in surfaces.IOS_DOCS)}
-        self.assertEqual(prose, {"conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
-                                 "conn/apps/ios/scripts/thread-qa/README.md"})
+        prose = {p for p in tracked_ios if surfaces.is_prose(p)}
+        self.assertLessEqual({"conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                              "conn/apps/ios/scripts/thread-qa/README.md"}, prose)
         for path in tracked_ios:
             with self.subTest(path):
                 self.assertEqual(select(path).jobs(), set() if path in prose else {"conn-ios"})
@@ -610,9 +632,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         """monorepo/README.md and the iPhone app's standalone prose select nothing, so nothing may
         read them: no Xcode target or project file, no compile-time include, no CI definition or
         check script, and neither docs site."""
-        prose = ["monorepo/README.md", *sorted(p for p in tracked() if p.startswith("conn/apps/ios/")
-                                              and any(surfaces.match(p, g) for g in surfaces.IOS_DOCS))]
-        self.assertEqual(len(prose), 4)
+        prose = sorted(p for p in tracked() if surfaces.is_prose(p))
+        self.assertLessEqual({"monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                              "conn/apps/ios/scripts/thread-qa/README.md"}, set(prose))
         ios = ROOT / "conn/apps/ios"
         import yaml
         spec = yaml.safe_load((ios / "project.yml").read_text())

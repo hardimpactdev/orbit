@@ -412,8 +412,6 @@ class SelectorTests(unittest.TestCase):
                      "conn/apps/iosx/README.md", "monorepo/docs/README.md", "monorepo/README.md.orig",
                      "README.md", "x/monorepo/README.md"):
             self.assertFalse(surfaces.is_prose(path), path)
-        result = self.select("conn/apps/ios/README.md", "monorepo/README.md", "conn/apps/ios/project.yml")
-        self.assertEqual(result.prose, {"conn/apps/ios/README.md", "monorepo/README.md"})
 
     def test_conn_ffi_inputs_select_ios_and_dev_only_users_do_not(self):
         self.assertIn("conn-ios", self.select("conn/crates/conn-ffi/src/lib.rs").jobs())

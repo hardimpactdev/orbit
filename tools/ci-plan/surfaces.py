@@ -317,8 +317,6 @@ class Selection:
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
-    # Exempt prose among the paths. Not a CI output: check.py gives a prose-only change its local link check.
-    prose: set[str] = field(default_factory=set)
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
@@ -400,8 +398,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
-        if is_prose(path):
-            result.prose.add(path)
         if path not in TRUSTED_PROSE and any(
                 path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
             result.full.append(f"CI definition or selector changed: {path}")

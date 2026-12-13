@@ -272,9 +272,10 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
             Step("tooling", "import snapshot and history roots", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
-    if paths and not steps and all(surfaces.is_prose(p) for p in paths):
-        # Only exempt prose changed (no CI job reads it): its links, offline. A mixed change gets
-        # nothing from this, so an otherwise empty or inapplicable selection still fails strict runs.
+    if prose_only(paths) and not steps:
+        # Only exempt prose changed (no CI job reads it), perhaps with the agent instructions that
+        # select nothing either: their links, offline. Anything else that selected no step still
+        # fails strict runs.
         steps.append(Step("prose", "links in the changed prose", ".",
                           [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "prose", *sorted(set(paths))]))
     info = {
@@ -508,12 +509,24 @@ def relative_links(file: str, text: str) -> list[tuple[str, str]]:
     return out
 
 
+# Agent instructions that no check reads. Alone they still select no step; beside exempt prose
+# they are checked with it.
+PROSE_COMPANIONS = ("AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md")
+
+
+def prose_only(paths: list[str]) -> bool:
+    """At least one exempt prose file, and otherwise only PROSE_COMPANIONS."""
+    return any(surfaces.is_prose(p) for p in paths) and all(
+        surfaces.is_prose(p) or p in PROSE_COMPANIONS for p in paths)
+
+
 def cmd_prose(paths: list[str]) -> int:
     """The exempt prose's own check: a present file's relative links resolve and it has no conflict
-    markers; a deleted file is linked from no tracked Markdown. Refuses any other path."""
-    other = [p for p in paths if not surfaces.is_prose(p)]
-    if other or not paths:
-        print(f"FAIL  not exempt prose: {', '.join(other) or '(no path)'}")
+    markers; a deleted file is linked from no tracked Markdown. Refuses any other path, and
+    companions without exempt prose."""
+    if not prose_only(paths):
+        other = [p for p in paths if not surfaces.is_prose(p) and p not in PROSE_COMPANIONS]
+        print(f"FAIL  not exempt prose: {', '.join(other or paths) or '(no path)'}")
         return 2
     problems = []
     markdown = None
