@@ -26,7 +26,8 @@ sequenceDiagram
     %%> - packages: installs only those dpkg does not list, from one read of dpkg's status
     %%> - files and links: rewrites only content that differs; owner and mode are set when they differ
     %%> - services: start when stopped, reload or cycle only when a file they depend on changed
-    %%> - scripts: each reports `changed` or `unchanged` and acts only when needed
+    %%> - downloads, runtime and Caddy installs: each acts only when its pinned result is not in place; no step runs a shell
+    %%> - the Instance image: built only when its recipe's digest changed, so an agent update that changes the recipe rebuilds it once
     %% not built yet: role certificate signing, fleet role-site publication, and private DNS publication during role converge
     opt certificates, fleet sites, or DNS (being built)
       Note over GW,N: Sign certs, publish sites & private DNS (being built)
