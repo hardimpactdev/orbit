@@ -33,9 +33,12 @@ jobs:
   plan:
     name: Plan and format
     runs-on: ubuntu-24.04
+    # Read only. A main push's proof lookup (github.py proof) reads runs and artifacts, commits and
+    # trees, and the pull request a run tested with its base changes.
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     outputs:
       selected: ${{ steps.plan.outputs.selected }}
       clean: ${{ steps.plan.outputs.clean }}
