@@ -33,7 +33,7 @@ fn a_thread_chip_names_the_thread_to_read() {
 }
 
 #[test]
-fn an_environment_chip_does_not_offer_the_removed_link_tool() {
+fn an_environment_chip_targets_the_environment_without_a_session_tool() {
     let record = serde_json::json!({
         "version": 1, "kind": "environment", "contextId": "env_ref", "label": "Remote",
         "environmentId": "env-1",
@@ -43,8 +43,15 @@ fn an_environment_chip_does_not_offer_the_removed_link_tool() {
         &[record],
     );
     assert!(
-        projected.contains("conn-environment-session"),
+        projected.contains("target.environmentId for delegate_task"),
         "{projected}"
     );
-    assert!(!projected.contains("conn_environment_link"), "{projected}");
+    // Conn opens Orbit sessions itself: the chip names no session or Orbit listing tool.
+    for stale in [
+        "conn_environment_link",
+        "conn-environment-session",
+        "conn-environment-list",
+    ] {
+        assert!(!projected.contains(stale), "{stale}: {projected}");
+    }
 }

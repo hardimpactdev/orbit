@@ -9,11 +9,15 @@
 #    X-Orbit-OpenAPI-SHA256 header to a temp file.
 # 2. Compare: the served bytes equal docs/openapi.json, and the header, the file's sha256 and the
 #    pin in conn-gateway-api/openapi.source are one digest.
-# 3. Orbit's side of the fixtures in contracts/: its handlers answer conn-me.json and
-#    conn-profiles.json, and its replay provisioning answers realtime-auth.json.
+# 3. Orbit's side of the fixtures in contracts/: its handlers answer conn-me.json,
+#    conn-profiles.json and conn-session.json (host and Instance Conn Servers), the document's
+#    examples are conn-session.json's answers, and its replay provisioning answers
+#    realtime-auth.json.
 # 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
 #    checked-in src/, and its tests decode every fixture with the generated types. conn-orbit's
 #    hand-written clients (OrbitProfileClient, the realtime grant request) decode the same fixtures.
+#    The iPhone app's Gateway mock (conn/apps/ios/scripts/thread-inventory-gateway.mjs) answers
+#    conn-session.json: its one comparison test runs on the node on PATH.
 # 5. Negative (in temp copies, never in the checkout):
 #    a. retyping GET /conn/me's profile (`settings_version` a string, `updated_at` an integer)
 #       fails the drift gate (`--check`: digest);
@@ -21,7 +25,10 @@
 #       `conn_me_get_decodes_the_bound_contract`, with its expected diagnostic: the untouched
 #       contracts/conn-me.json no longer decodes with ConnMe. A compile error or any other failure
 #       fails this step;
-#    c. a document that drops a generated operation (conn-me) fails the generator.
+#    c. a document that drops a generated operation (conn-me) fails the generator;
+#    d. a document that drops the session's 502, pinned and regenerated, fails exactly
+#       `conn_environment_session_decodes_every_documented_failure` on the 502 of
+#       contracts/conn-session.json.
 #
 # Nothing is fetched from a Gateway; cargo may download crates unless CARGO_NET_OFFLINE=true.
 # Each crate builds from its own directory, so rustup picks its toolchain: Orbit's
@@ -106,6 +113,9 @@ orbit_tests=(
   api::realtime::tests::the_shared_replay_request_is_accepted
   api::realtime::tests::realtime_auth_documents_the_replay_cursor_and_grant
   api::realtime::tests::realtime_replay_grants_are_scoped_to_the_bound_profile
+  api::conn_client_tests::openapi_describes_the_held_session_contract
+  api::conn_client_tests::openapi_examples_are_the_shared_session_contract
+  api::conn_client_tests::held_session_answers_match_the_shared_contract_fixture
 )
 ORBIT_OPENAPI_EXPORT="$served" run_in "$repo" test --locked "${jobs[@]}" -p orbit-gateway --bins -- \
   --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 || { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
@@ -143,7 +153,9 @@ expect_ran "$work/gateway-api.log" \
   conn_me_profile_put_decodes_the_bound_and_unbound_contract \
   conn_me_types_refuse_broken_contract_answers \
   profile_operations_decode_the_shared_contract \
-  realtime_auth_asks_for_replay_and_decodes_the_grant
+  realtime_auth_asks_for_replay_and_decodes_the_grant \
+  conn_environment_session_decodes_the_held_and_operation_contract \
+  conn_environment_session_decodes_every_documented_failure
 echo "   unsupported (not generated, mapped in CONTRACT.md):" \
   "$(grep -c '^unsupported ' "$crate/operations.txt") ids, of them still called by Conn code:"
 sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt"
@@ -158,6 +170,19 @@ CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -
   --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||
   { cat "$work/conn-orbit.log"; fail "conn-orbit's contract tests failed"; }
 expect_ran "$work/conn-orbit.log" "${conn_orbit_tests[@]##*::}"
+
+# The iPhone app's Gateway mock answers conn-session.json too. Only its comparison test runs here,
+# so a fixture-only change proves the mock without the iOS checks; those run the whole file.
+ios_test=apps/ios/scripts/thread-inventory-gateway.test.mjs
+ios_name='held-session answers match the shared contract fixture (contracts/conn-session.json)'
+command -v node >/dev/null || fail "node is required for $ios_test"
+(cd "$repo/conn" && node --test --test-reporter=tap \
+  --test-name-pattern='^held-session answers match the shared contract fixture ' "$ios_test") \
+  >"$work/ios-gateway.log" 2>&1 || { cat "$work/ios-gateway.log"; fail "the iOS Gateway mock's contract test failed"; }
+grep -qxF "ok 1 - $ios_name" "$work/ios-gateway.log" && grep -qx '# pass 1' "$work/ios-gateway.log" &&
+  grep -qx '# fail 0' "$work/ios-gateway.log" ||
+  { cat "$work/ios-gateway.log"; fail "$ios_name did not run and pass alone"; }
+echo "   ok  $ios_name"
 
 [ "$negative" = 1 ] || { say "negative proofs skipped (--no-negative)"; say "gateway API contract checks passed"; exit 0; }
 
@@ -248,5 +273,33 @@ if gen "$dropped" "$negative_target-dropped" >"$work/5c.log" 2>&1; then
 fi
 grep -q "the document does not serve conn-me" "$work/5c.log" || { cat "$work/5c.log"; fail "5c failed for another reason"; }
 echo "   refused: $(grep -o 'the document does not serve conn-me' "$work/5c.log")"
+
+say "5d. without the session's 502, the generated failure branch rejects the fixture"
+no502=$(copy no502)
+python3 -I - "$no502/../../../../../docs/openapi.json" <<'EOF2'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path))
+del doc["paths"]["/api/v1/conn/environments/{environment}/session"]["get"]["responses"]["502"]
+open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
+EOF2
+repin "$no502"
+gen "$no502" "$negative_target-no502" >"$work/5d-gen.log" 2>&1 || { cat "$work/5d-gen.log"; fail "regeneration failed"; }
+grep -q 'ERROR_STATUSES: &.static \[u16\] = &\[403, 404, 409\];' "$no502/src/ops.rs" ||
+  fail "the regenerated session operation still lists 502"
+if crate_tests "$no502" "$negative_target-no502" --no-fail-fast >"$work/5d.log" 2>&1; then
+  fail "a document without the session's 502 passed the contract tests"
+fi
+if grep -E '^error(\[E[0-9]+\])?:|could not compile' "$work/5d.log" |
+  grep -Evq '^error: (test failed, to rerun pass|[0-9]+ targets? failed:)'; then
+  cat "$work/5d.log"; fail "5d failed on a build or infrastructure error, not on the contract"
+fi
+failed=$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$work/5d.log" | sort | tr '\n' ' ')
+expected_failure="conn_environment_session_decodes_every_documented_failure "
+expected_message='CONTRACT conn-environment-session session_failed: undocumented status 502'
+[ "$failed" = "$expected_failure" ] || { cat "$work/5d.log"; fail "5d expected exactly [${expected_failure% }] to fail, got [${failed% }]"; }
+grep -qF "$expected_message" "$work/5d.log" || { cat "$work/5d.log"; fail "5d failed without the expected diagnostic"; }
+echo "   failed exactly: ${failed% }"
+echo "   diagnostic:     $expected_message"
 
 say "gateway API contract checks passed"

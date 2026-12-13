@@ -72,6 +72,11 @@ before.
 - Error bodies decode as `ErrorResponse` (was `Error`). `details` is an object.
 - `conn-me`, `conn-me-profile`: `name` and `profile` (nullable) are required, and so are the
   profile's `id`, `name`, `settings_version` and `updated_at`.
+- `conn-environment-session`: 502 `conn.session_failed` is documented, and its 409 names
+  `conn.admin_session_expired` too: a host Node's session is issued over HTTP during the request.
+  `conn-environment-unregister`: 409 `conn.session_pending` and `node.busy`, and 502
+  `conn.revoke_failed`, are documented. The Gateway already answered all of these.
+- `Operation` has `error_code` (string or null), which every Operation answer already carried.
 - `ADDED_FIELDS` is empty: its entries belonged to `conn-environment-list`.
 
 No production crate imports `conn-gateway-api`, so none of these changes breaks a build. Conn's

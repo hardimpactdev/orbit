@@ -1258,6 +1258,18 @@ mod tests {
 
     const NOW: &str = "2026-11-13T00:00:00.000Z";
 
+    /// The orchestration text sends agents to a linked environment's `environmentId`; Conn
+    /// opens Orbit sessions itself, so it names no Orbit tool that would hand a model a
+    /// session token.
+    #[test]
+    fn orchestration_text_targets_environments_not_session_tools() {
+        assert!(AGENT_INSTRUCTIONS.contains("`conn_environment_links`"));
+        assert!(AGENT_INSTRUCTIONS.contains("`target.environmentId` for `delegate_task`"));
+        for stale in ["conn-environment-session", "conn-environment-list"] {
+            assert!(!AGENT_INSTRUCTIONS.contains(stale), "{stale}");
+        }
+    }
+
     /// A provider that answers every turn with one assistant message and a terminal.
     struct EchoProvider {
         id: ProviderInstanceId,

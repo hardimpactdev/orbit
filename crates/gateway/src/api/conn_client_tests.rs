@@ -24,6 +24,7 @@ use crate::{
 
 const DEV: &str = "dev";
 const HOST: &str = "10.44.0.5";
+const HOST_IP: [u8; 4] = [10, 44, 0, 5];
 const CLIENT: [u8; 4] = [10, 44, 0, 13];
 const SESSION: &str = "/api/v1/conn/environments/env-default/session";
 const REALTIME_URL: &str = "wss://gateway.alt.test:4223";
@@ -192,13 +193,131 @@ fn openapi_describes_the_held_session_contract() {
         instance["properties"]["environment_id"]["type"],
         json!(["string", "null"])
     );
-    let conflict = openapi["paths"]["/api/v1/conn/environments/{environment}/session"]["get"]
-        ["responses"]["409"]["description"].as_str().unwrap();
-    let codes: Vec<_> = conflict.split('`').skip(1).step_by(2).collect();
-    assert_eq!(
-        codes,
-        ["conn.environment_unavailable", "conn.session_pending"]
+    let operation = &schemas["Operation"];
+    assert!(
+        operation["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("error_code")),
+        "every Operation answer carries error_code"
     );
+    assert_eq!(
+        operation["properties"]["error_code"]["type"],
+        json!(["string", "null"])
+    );
+
+    // Each error status names exactly the codes its handler answers with (`conn.rs`, `Locks::claim_revoking`).
+    let codes = |path: &str, method: &str, status: &str| -> Vec<String> {
+        let description = openapi["paths"][path][method]["responses"][status]["description"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{method} {path} documents {status}"));
+        description
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let register = "/api/v1/conn/environments";
+    let unregister = "/api/v1/conn/environments/{environment}";
+    let session = "/api/v1/conn/environments/{environment}/session";
+    for (path, method, status, expected) in [
+        (
+            session,
+            "get",
+            "409",
+            &[
+                "conn.admin_session_expired",
+                "conn.environment_unavailable",
+                "conn.session_pending",
+            ][..],
+        ),
+        (session, "get", "502", &["conn.session_failed"]),
+        (
+            unregister,
+            "delete",
+            "409",
+            &[
+                "conn.environment_is_instance",
+                "conn.session_pending",
+                "node.busy",
+            ],
+        ),
+        (unregister, "delete", "502", &["conn.revoke_failed"]),
+        (
+            register,
+            "post",
+            "409",
+            &["conn.environment_conflict", "node.busy"],
+        ),
+        (
+            register,
+            "post",
+            "502",
+            &["conn.host_unreachable", "conn.revoke_failed"],
+        ),
+    ] {
+        assert_eq!(
+            codes(path, method, status),
+            expected,
+            "{method} {path} {status}"
+        );
+    }
+}
+
+/// The document's examples are the shared fixture's answers, so a reader of the document sees what Conn decodes.
+#[test]
+fn openapi_examples_are_the_shared_session_contract() {
+    let openapi: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    let contract = session_contract();
+    let paths = &openapi["paths"];
+    let session = &paths["/api/v1/conn/environments/{environment}/session"]["get"]["responses"];
+    let unregister = &paths["/api/v1/conn/environments/{environment}"]["delete"]["responses"];
+    let show = &paths["/api/v1/operations/{id}"]["get"]["responses"];
+    for (responses, status, example, case) in [
+        (session, "200", "held", "held"),
+        (session, "202", "pending", "pending"),
+        (session, "409", "session_pending", "session_pending"),
+        (
+            session,
+            "409",
+            "environment_unavailable",
+            "environment_unavailable",
+        ),
+        (
+            session,
+            "409",
+            "admin_session_expired",
+            "admin_session_expired",
+        ),
+        (session, "502", "session_failed", "session_failed"),
+        (show, "200", "conn_session_hold_succeeded", "succeeded"),
+        (show, "200", "conn_session_hold_failed", "failed"),
+        (
+            unregister,
+            "409",
+            "session_pending",
+            "unregister_session_pending",
+        ),
+        (
+            unregister,
+            "502",
+            "revoke_failed",
+            "unregister_revoke_failed",
+        ),
+    ] {
+        assert_eq!(
+            contract[case]["status"].as_u64().map(|s| s.to_string()),
+            Some(status.to_owned()),
+            "{case}"
+        );
+        assert_eq!(
+            responses[status]["content"]["application/json"]["examples"][example]["value"],
+            contract[case]["answer"],
+            "{status} example {example} is contracts/conn-session.json {case}"
+        );
+    }
 }
 
 #[test]
@@ -500,6 +619,386 @@ fn conn_client_flow() {
         assert!(conn::get_held(held_id).await.unwrap().is_none());
         let refused = call(&s, Method::GET, SESSION, None, StatusCode::FORBIDDEN).await;
         assert_eq!(refused["error"]["code"], "node_access.required");
+    };
+    laravel::testing::__run(app.scope(flow));
+}
+
+/// `contracts/conn-session.json`: the answers of `conn:environment:session`, `conn:environment:unregister` and the
+/// `conn.session_hold` Operation that Conn's clients decode.
+fn session_contract() -> Value {
+    serde_json::from_str(include_str!("../../../../contracts/conn-session.json"))
+        .expect("the contract is JSON")
+}
+
+/// The CONN_SESSION_ISSUE answers of [`contract_answer`]: `false` seals `fixture-token`, `true` refuses with
+/// `conn.environment_asleep`.
+static REFUSE_ISSUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn contract_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    match kind {
+        action::CONN_SESSION_ISSUE if REFUSE_ISSUE.load(std::sync::atomic::Ordering::SeqCst) => {
+            Err(orbit_proto::ActionError::coded(
+                "conn.environment_asleep",
+                "instance 1 is asleep",
+            ))
+        }
+        action::CONN_SESSION_ISSUE => {
+            let sealed = orbit_proto::seal::seal(
+                params["seal_to"]
+                    .as_str()
+                    .expect("the hold carries a seal key"),
+                br#"{"token":"fixture-token"}"#,
+            )
+            .expect("seal the held token");
+            Ok(json!({"session_id": "00000000-0000-4000-8000-000000000002", "sealed": sealed}))
+        }
+        _ => answer(kind, params),
+    }
+}
+
+/// What the scripted host Conn Server answers. Every value is synthetic.
+struct HostScript {
+    /// The status of `POST /api/auth/pairing-token`; anything but 200 refuses with it.
+    pairing: u16,
+    /// The status of `POST /api/auth/clients/revoke`.
+    revoke: u16,
+    /// Labels it issued sessions for, listed by `GET /api/auth/clients`.
+    labels: Vec<String>,
+    /// Set: the next revoke signals `entered` and waits for `resume` before it answers.
+    pause: Option<(
+        futures::channel::oneshot::Sender<()>,
+        futures::channel::oneshot::Receiver<()>,
+    )>,
+}
+
+type Host = Arc<std::sync::Mutex<HostScript>>;
+
+/// A host Conn Server on a local port that answers what [`HostScript`] says.
+async fn scripted_host() -> (String, Host) {
+    use axum::{
+        Json, Router,
+        extract::State,
+        routing::{get, post},
+    };
+    let host: Host = Arc::new(std::sync::Mutex::new(HostScript {
+        pairing: 200,
+        revoke: 200,
+        labels: Vec::new(),
+        pause: None,
+    }));
+    let status = |code: u16| StatusCode::from_u16(code).expect("scripted status");
+    let app = Router::new()
+        .route(
+            "/api/auth/pairing-token",
+            post(move |State(h): State<Host>, Json(body): Json<Value>| async move {
+                let mut h = h.lock().unwrap();
+                if h.pairing != 200 {
+                    return (status(h.pairing), Json(json!({"error": "scripted"})));
+                }
+                h.labels.push(body["label"].as_str().unwrap_or_default().to_owned());
+                (StatusCode::OK, Json(json!({"credential": "fixture-credential"})))
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(|| async { Json(json!({"access_token": "fixture-token", "token_type": "Bearer"})) }),
+        )
+        .route(
+            "/api/auth/clients",
+            get(|State(h): State<Host>| async move {
+                let h = h.lock().unwrap();
+                let rows: Vec<Value> = h
+                    .labels
+                    .iter()
+                    .map(|label| json!({"sessionId": "fixture-host-session", "client": {"label": label}}))
+                    .collect();
+                Json(Value::Array(rows))
+            }),
+        )
+        .route(
+            "/api/auth/clients/revoke",
+            post(move |State(h): State<Host>| async move {
+                let pause = h.lock().unwrap().pause.take();
+                if let Some((entered, resume)) = pause {
+                    let _ = entered.send(());
+                    let _ = resume.await;
+                }
+                let mut h = h.lock().unwrap();
+                if h.revoke == 200 {
+                    h.labels.clear();
+                }
+                (status(h.revoke), Json(json!({})))
+            }),
+        )
+        .route("/api/auth/logout", post(|| async { Json(json!({})) }))
+        .with_state(Arc::clone(&host));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}"), host)
+}
+
+/// `actual` is `expected` once the values minted per run are taken from `expected`: an Operation's id, timestamps
+/// and row ids (each checked for its form first), and an error's message (checked to be text). Everything else, the
+/// status and every key included, must be the contract's.
+fn assert_contract(case: &str, status: StatusCode, actual: &Value, expected: &Value) {
+    assert_eq!(
+        status.as_u16(),
+        expected["status"].as_u64().expect("contract status") as u16,
+        "{case}: {actual}"
+    );
+    let expected = &expected["answer"];
+    let mut actual = actual.clone();
+    if let Some(error) = actual.get_mut("error") {
+        assert!(
+            error["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{case}: an error says what failed: {error}"
+        );
+        error["message"] = expected["error"]["message"].clone();
+    } else {
+        let op = &mut actual["data"];
+        if op.get("kind").is_some() {
+            uuid::Uuid::parse_str(op["id"].as_str().expect("Operation id"))
+                .expect("Operation UUID");
+            DateTime::parse_from_rfc3339(op["created_at"].as_str().expect("created_at"))
+                .expect("RFC 3339 created_at");
+            if let Some(at) = op["finished_at"].as_str() {
+                DateTime::parse_from_rfc3339(at).expect("RFC 3339 finished_at");
+            }
+            for pointer in [
+                "/id",
+                "/created_at",
+                "/finished_at",
+                "/input/held_id",
+                "/input/instance_id",
+                "/result/instance_id",
+            ] {
+                if let Some(value) = op.pointer_mut(pointer) {
+                    assert!(
+                        value.is_string() || value.is_i64() || value.is_null(),
+                        "{case}: {pointer} is {value}"
+                    );
+                    *value = expected["data"]
+                        .pointer(pointer)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+            }
+            if let Some(error) = op["error"].as_str() {
+                assert!(!error.is_empty(), "{case}: a failed Operation says why");
+                op["error"] = expected["data"]["error"].clone();
+            }
+        } else {
+            for field in ["environment_id", "url"] {
+                assert!(op[field].is_string(), "{case}: {field}");
+                op[field] = expected["data"][field].clone();
+            }
+        }
+    }
+    assert_eq!(actual, *expected, "{case}");
+}
+
+/// The answers Conn's clients branch on, from the real handlers of both kinds of Conn Server (an Instance's, which
+/// issues in a `conn.session_hold` Operation, and a host Node's, which issues over HTTP in the request), match
+/// `contracts/conn-session.json`, and each documented status and code is in `docs/openapi.json`.
+#[test]
+fn held_session_answers_match_the_shared_contract_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::new(contract_answer);
+    let app = crate::app::testing_on_changed(
+        &dir.path().join("gateway.db"),
+        &Encrypter::generate_key(Cipher::Aes256Cbc),
+        Arc::clone(&agent),
+        Arc::default(),
+        |_| {},
+    );
+    let flow = async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let contract = session_contract();
+        let default_id = seed(&agent).await;
+        let now = Utc::now();
+        db::access::add_grant("phone", DEV, now).await.unwrap();
+        // A second consumer, so a failure is shown before it holds a session.
+        db::access::insert_operator_node("tablet", "10.44.0.14", "ipados", now)
+            .await
+            .unwrap();
+        db::access::add_grant("tablet", DEV, now).await.unwrap();
+        const TABLET: [u8; 4] = [10, 44, 0, 14];
+        let get_as = async |ip: [u8; 4], path: &str| {
+            let response = app.get(path).with_ip(ip).await;
+            let body: Value = serde_json::from_str(&response.text()).expect("JSON");
+            (response.status(), body)
+        };
+        let access_changing = || {
+            s.locks
+                .try_claim([crate::locks::Locks::node_access_key(DEV)])
+                .expect("no claim on the serving node")
+        };
+
+        // Instance Conn Server: pending, then the succeeded Operation, then the held session.
+        agent.hold_kind(action::CONN_SESSION_ISSUE);
+        let (status, pending) = get_as(CLIENT, SESSION).await;
+        agent.wait_for_held_receipt().await;
+        assert_contract("instance pending", status, &pending, &contract["pending"]);
+        let id = pending["data"]["id"]
+            .as_str()
+            .expect("Operation id")
+            .to_owned();
+        complete(&s, &agent, &id, &pending).await;
+        let (status, done) = get_as(CLIENT, &format!("/api/v1/operations/{id}")).await;
+        assert_contract("instance succeeded", status, &done, &contract["succeeded"]);
+        let (status, held) = get_as(CLIENT, SESSION).await;
+        assert_contract("instance held", status, &held, &contract["held"]);
+
+        let claim = access_changing();
+        let (status, body) = get_as(CLIENT, SESSION).await;
+        assert_contract(
+            "instance session_pending",
+            status,
+            &body,
+            &contract["session_pending"],
+        );
+        drop(claim);
+
+        instances::set_status(default_id, instances::status::DESTROYING, now)
+            .await
+            .unwrap();
+        let (status, body) = get_as(CLIENT, SESSION).await;
+        assert_contract(
+            "instance environment_unavailable",
+            status,
+            &body,
+            &contract["environment_unavailable"],
+        );
+        instances::set_status(default_id, instances::status::ACTIVE, now)
+            .await
+            .unwrap();
+
+        // A refused issue fails the Operation with the node's code.
+        REFUSE_ISSUE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, started) = get_as(TABLET, SESSION).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let id = started["data"]["id"]
+            .as_str()
+            .expect("Operation id")
+            .to_owned();
+        crate::api::tests::finished(&s, &id).await;
+        let (status, failed) = get_as(TABLET, &format!("/api/v1/operations/{id}")).await;
+        assert_contract("instance failed", status, &failed, &contract["failed"]);
+        REFUSE_ISSUE.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Host Node Conn Server on `dev`: issued over HTTP during the request.
+        let (url, host) = scripted_host().await;
+        let host_session = "/api/v1/conn/environments/env-host/session";
+        let register = async |url: &str| {
+            conn::upsert_node_env(
+                DEV,
+                "env-host",
+                "dev",
+                url,
+                "fixture-admin",
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        };
+        register(&url).await;
+        let (status, held) = get_as(CLIENT, host_session).await;
+        assert_contract("host held", status, &held, &contract["held"]);
+        assert_eq!(held["data"]["environment_id"], "env-host");
+        assert_eq!(held["data"]["url"], url.as_str());
+
+        let claim = access_changing();
+        let (status, body) = get_as(CLIENT, host_session).await;
+        assert_contract(
+            "host session_pending",
+            status,
+            &body,
+            &contract["session_pending"],
+        );
+        drop(claim);
+
+        host.lock().unwrap().pairing = 401;
+        let (status, body) = get_as(TABLET, host_session).await;
+        assert_contract(
+            "host admin_session_expired",
+            status,
+            &body,
+            &contract["admin_session_expired"],
+        );
+        host.lock().unwrap().pairing = 500;
+        let (status, body) = get_as(TABLET, host_session).await;
+        assert_contract(
+            "host session_failed",
+            status,
+            &body,
+            &contract["session_failed"],
+        );
+        host.lock().unwrap().pairing = 200;
+
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+        };
+        register(&closed).await;
+        let (status, body) = get_as(TABLET, host_session).await;
+        assert_contract(
+            "host environment_unavailable",
+            status,
+            &body,
+            &contract["environment_unavailable"],
+        );
+        register(&url).await;
+
+        // Unregistration: the server does not confirm the revoke, then a session appears while it revokes.
+        let environment = "/api/v1/conn/environments/env-host";
+        let delete = async || {
+            let response = app.delete(environment).with_ip(HOST_IP).await;
+            let body: Value = serde_json::from_str(&response.text()).expect("JSON");
+            (response.status(), body)
+        };
+        host.lock().unwrap().revoke = 500;
+        let (status, body) = delete().await;
+        assert_contract(
+            "unregister revoke_failed",
+            status,
+            &body,
+            &contract["unregister_revoke_failed"],
+        );
+        host.lock().unwrap().revoke = 200;
+
+        // Issuing waits on the node access claim the unregistration holds, so no request can land in this window;
+        // the row is written directly, as an issue that raced the revoke would leave it.
+        let (entered, entered_rx) = futures::channel::oneshot::channel();
+        let (resume_tx, resume) = futures::channel::oneshot::channel();
+        host.lock().unwrap().pause = Some((entered, resume));
+        let ((status, body), ()) = futures::join!(delete(), async {
+            entered_rx.await.expect("the revoke reached the server");
+            conn::insert_node_issuing(DEV, "tablet", "fixture-late", Utc::now())
+                .await
+                .unwrap();
+            resume_tx.send(()).expect("the revoke waits");
+        });
+        assert_contract(
+            "unregister session_pending",
+            status,
+            &body,
+            &contract["unregister_session_pending"],
+        );
+        assert!(
+            conn::node_env(DEV).await.unwrap().is_some(),
+            "the record stays"
+        );
+        let (status, body) = delete().await;
+        assert_eq!(
+            (status, &body),
+            (StatusCode::OK, &json!({"data": {"removed": true}}))
+        );
     };
     laravel::testing::__run(app.scope(flow));
 }

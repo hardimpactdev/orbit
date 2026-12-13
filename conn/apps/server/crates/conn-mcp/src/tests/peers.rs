@@ -330,6 +330,10 @@ async fn links_off_hides_the_link_tools_and_keeps_calls_here() {
         .await;
     assert_eq!(code, "capability_denied");
     assert!(message.starts_with("Linked environments is off on this machine"));
+    assert!(message.contains("`conn_environment_links`"), "{message}");
+    for stale in ["conn-environment-session", "conn-environment-list"] {
+        assert!(!message.contains(stale), "{message}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

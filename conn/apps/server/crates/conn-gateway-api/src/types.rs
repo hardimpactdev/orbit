@@ -436,6 +436,9 @@ pub struct Operation {
     ///Error message if the Operation failed, or null.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub error: ::std::option::Option<::std::string::String>,
+    ///Stable code of the failure, such as `conn.environment_asleep`, if the Operation failed, or null. Branch on this code, not on `error`.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub error_code: ::std::option::Option<::std::string::String>,
     ///UTC timestamp when the Operation finished, or null while running.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub finished_at: ::std::option::Option<::std::string::String>,

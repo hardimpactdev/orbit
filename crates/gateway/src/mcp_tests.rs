@@ -560,18 +560,34 @@ async fn a_streaming_tool_response_is_refused_without_reading_it() {
 
 #[laravel::test(app = crate::app::testing)]
 async fn http_only_operations_refuse_tool_calls(app: Application) {
+    let (status, list) = rpc(&app, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: BTreeSet<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(listed.contains("gateway-status"), "{listed:?}");
+    // Secret-bearing answers (session bearers, tokens, credentials) never reach a model.
     for name in [
         "github-app-adopt",
         "github-token",
         "seed-archive-create",
         "database-import",
         "mcp-tools",
+        "conn-environment-session",
+        "conn-environment-register",
+        "conn-environment-unregister",
+        "realtime-auth",
+        "node-credentials",
     ] {
         let op = api::catalogue()
             .iter()
             .find(|op| op.name.replace(':', "-") == name)
             .unwrap();
         assert!(!op.tool, "{name}");
+        assert!(!listed.contains(name), "{name} is listed as an MCP tool");
         let (status, reply) = rpc(&app, "tools/call", json!({"name": name})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
         assert_eq!(reply["error"]["code"], -32602, "{name}");

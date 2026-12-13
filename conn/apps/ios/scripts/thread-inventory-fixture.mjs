@@ -1,8 +1,14 @@
-// bun apps/ios/scripts/thread-inventory-fixture.mjs <task simulator UDID>
+// bun apps/ios/scripts/thread-inventory-fixture.mjs <task simulator UDID> [scenario]   (from conn/)
+// Scenarios: inventory (default), child-project, archived-child-project, sleeping.
+// The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
+// version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
+// retired environment list and pairing links, only to replay old builds).
 import { readFileSync, readdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { CURRENT, createGateway, toResponse } from "./thread-inventory-gateway.mjs";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
@@ -13,9 +19,8 @@ const scenario = process.argv[3] ?? "inventory";
 const archivedChild = scenario === "archived-child-project";
 const childProjectTest = scenario === "child-project" || archivedChild;
 const sleepingTest = scenario === "sleeping";
-let fleetState = "running";
 const releaseDiscovery = Promise.withResolvers();
-let sleepingConnectionAttempts = 0;
+let sleepingServerAttempts = 0;
 let wakeCount = 0;
 let sleepingDriver;
 const driverClosed = Promise.withResolvers();
@@ -97,8 +102,9 @@ function environment(name) {
     hostname: "127.0.0.1", port: 0,
     fetch(req, server) {
       const path = new URL(req.url).pathname;
+      const fleetState = gateway.state.fleetState;
       if (name === "linked" && sleepingTest && fleetState !== "running") {
-        sleepingConnectionAttempts++;
+        sleepingServerAttempts++;
         return new Response(null, { status: 503 });
       }
       if (sleepingTest && name === "witness" && fleetState === "removed" && path === "/.well-known/t3/environment") {
@@ -127,7 +133,7 @@ function environment(name) {
               send([snapshot([row({ id: "transient-" + name })])]);
               receiveAck = receiveSubscription;
             } else {
-              const id = name === "witness" ? "witness-" + fleetState : "old-" + name;
+              const id = name === "witness" ? "witness-" + gateway.state.fleetState : "old-" + name;
               const title = name === "linked" && wakeCount ? "Linked machine resumed " + wakeCount : id;
               send([snapshot([row({ id, title })]), marker]);
             }
@@ -200,6 +206,20 @@ function environment(name) {
 
 const primary = environment("primary"), linked = environment("linked");
 const witness = sleepingTest ? environment("witness") : null;
+// Synthetic held bearers, new each run. They are never printed.
+const heldSecret = randomBytes(16).toString("hex");
+const gateway = createGateway({
+  version: process.env.CONN_FIXTURE_GATEWAY || CURRENT,
+  servers: {
+    primary: { kind: "node", url: primary.url },
+    ...(witness ? { witness: { kind: "node", url: witness.url },
+      "witness-alias": { kind: "node", url: witness.url } } : {}),
+    linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url },
+  },
+  token: (id) => "synthetic-held-" + id + "-" + heldSecret,
+  beforeList: async () => { if (gateway.state.fleetState === "stopped") await releaseDiscovery.promise; },
+  log: (line) => console.log(line),
+});
 let held;
 function simulatorSupportDirectory() {
   const dir = execFileSync("xcrun", ["simctl", "get_app_container", device, "com.nckrtl.conn.ios", "data"], { encoding: "utf8" }).trim();
@@ -233,55 +253,33 @@ async function waitForSavedInventories() {
 const control = Bun.serve({
   hostname: "127.0.0.1", port: 0, idleTimeout: 60,
   async fetch(req) {
-    const step = new URL(req.url).pathname.slice(1);
+    const url = new URL(req.url);
+    if (url.pathname.startsWith("/api/v1/")) {
+      return toResponse(await gateway.handle(req.method, url.pathname + url.search));
+    }
+    const step = url.pathname.slice(1);
     switch (step) {
-      case "api/v1/conn/me":
-        return Response.json({ data: { id: 1, name: "phone", wireguard_ip: "127.0.0.1" } });
-      case "api/v1/conn/environments": {
-        if (fleetState === "stopped") await releaseDiscovery.promise;
-        const registration = (id, server) => ({
-          environment_id: id, label: id, url: server.url, status: "registered", roles: [],
-        });
-        const data = [registration("primary", primary), registration("witness", witness)];
-        if (fleetState === "removed") data.push(registration("witness-alias", witness));
-        else data.push({
-          ...registration("linked", linked), instance_id: 19, instance_name: "Linked instance", power_state: fleetState,
-        });
-        return Response.json({ data });
-      }
-      case "api/v1/conn/environments/linked/pairings":
-      case "api/v1/conn/environments/witness/pairings": {
-        const id = step.split("/").at(-2);
-        if (id === "linked" && fleetState !== "running") {
-          sleepingConnectionAttempts++;
-          return new Response(null, { status: 403 });
-        }
-        return Response.json({ data: {
-          pairing_url: (id === "linked" ? linked : witness).url + "#token=test", pairing: { environment_id: id },
-        } });
-      }
       case "saved": await waitForSavedInventories(); break;
-      case "sleep": fleetState = "stopped"; break;
+      case "sleep": gateway.setFleetState("stopped"); break;
       case "discover-sleeping": releaseDiscovery.resolve(); break;
       case "wake-machine":
         wakeCount++;
-        fleetState = "running";
+        gateway.setFleetState("running");
         primary.closeSocket();
         break;
       case "sleep-live":
         sleepingDriver = linked.socketId();
-        fleetState = "stopped";
+        gateway.setFleetState("stopped");
         primary.closeSocket();
         break;
       case "driver-stopped": await driverClosed.promise; break;
       case "remove-machine":
-        fleetState = "removed";
+        gateway.setFleetState("removed");
         primary.closeSocket();
         break;
-      case "api/v1/instances/19/wake":
-        sleepingConnectionAttempts++;
-        return new Response(null, { status: 403 });
-      case "sleeping-connection-attempts": return new Response(String(sleepingConnectionAttempts));
+      case "sleeping-connection-attempts":
+        return new Response(String(sleepingServerAttempts + gateway.state.sleepingConnectionAttempts));
+      case "retired-gateway-calls": return new Response(String(gateway.state.retiredCalls.length));
       case "follow-up-project": return new Response(await followUp.promise);
       case "hold": held = Promise.all([primary.hold(), linked.hold()]); break;
       case "staged": await held; break;
@@ -334,4 +332,10 @@ const child = spawn("xcodebuild", ["test", "-project", "apps/ios/Conn.xcodeproj"
     TEST_RUNNER_CONN_PAIRING_URL: primary.url + "#token=test",
     TEST_RUNNER_CONN_LINKED_PAIRING_URL: linked.url + "#token=test",
   } });
-child.on("exit", (code) => process.exit(code ?? 1));
+child.on("exit", (code) => {
+  if (gateway.state.retiredCalls.length) {
+    console.error("The app called retired Gateway routes: " + [...new Set(gateway.state.retiredCalls)].join(", "));
+    if (gateway.version === CURRENT) process.exit(code || 1);
+  }
+  process.exit(code ?? 1);
+});

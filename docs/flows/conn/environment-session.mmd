@@ -9,8 +9,8 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
   %% lane S icon=server pill=target tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
-  participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: HTTP-only caller lane replaces CLI / MCP lane — Orbit has no CLI, and a session-bearing answer is never an MCP tool
+  participant C as HTTP<br/>API client
   %% deviation: plain orbit-gateway and Conn Server naming instead of Laravel API and T3 server — plain Orbit naming
   participant GW as Gateway<br/>orbit-gateway
   %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace Swamp runs, vault copies, mktemp private directories, and curl on serve — whole-action JetStream orders (ADR 0271)
@@ -20,7 +20,7 @@ sequenceDiagram
   C->>GW: Read the held session<br/>GET /api/v1/conn/environments/{environment}/session
   %%> Request:
   %%> - `GET /api/v1/conn/environments/{environment}/session`
-  %%> - MCP: `tools/call` with name `conn-environment-session` and `environment`
+  %%> - HTTP only: no MCP tool, because the answer carries a bearer; agents pass a linked environment's `environmentId` (from Conn's `conn_environment_links`) to Conn tools, and Conn opens the session
   %%> Input:
   %%> - a registered host Conn Server or a container Instance's Conn Server; the calling node is whose session it is
   Note over GW: Check peer, access, find session<br/>held pairing · node · environment

@@ -1480,7 +1480,7 @@ impl PeerLinks {
             PeerLinkError::new(
                 "unknown_link",
                 format!(
-                    "This environment is not linked to {environment_id}. For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For a linked external machine, use conn_environment_links."
+                    "This environment is not linked to {environment_id}. Use an environmentId from conn_environment_links, which lists the Orbit instances and linked machines this machine reaches."
                 ),
             )
         };
@@ -3918,6 +3918,28 @@ mod tests {
                 }
             }
             assert_eq!(session_reads(&asked), 1, "{case}");
+        }
+    }
+
+    /// An environment this machine does not reach points the agent at `conn_environment_links`
+    /// and its `environmentId`, never at Orbit's session tools, which a model cannot call.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unknown_environment_points_at_the_links_tool() {
+        let peers = links_with_orbit(
+            "unknown-env",
+            Some(r#"{"linkedEnvironmentsEnabled":true}"#),
+            None,
+        );
+        let refused = peers.call(workflow_stop()).await.unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("environmentId from conn_environment_links"),
+            "{}",
+            refused.message
+        );
+        for stale in ["conn-environment-session", "conn-environment-list"] {
+            assert!(!refused.message.contains(stale), "{}", refused.message);
         }
     }
 

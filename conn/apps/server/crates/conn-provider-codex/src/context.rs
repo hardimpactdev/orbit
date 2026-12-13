@@ -112,4 +112,27 @@ mod tests {
             assert_eq!(built, sample["context"], "case {runtime}");
         }
     }
+
+    /// The composed context sends agents to `conn_environment_links` and an `environmentId`,
+    /// with the line Claude gets, and never to Orbit's session tools, which a model cannot call.
+    #[test]
+    fn context_targets_linked_environments_not_session_tools() {
+        let context = additional_context("gpt-5.4", None, ToolAvailability::default());
+        let built = context
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|entry| entry["value"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line = conn_provider::AGENT_INSTRUCTIONS
+            .lines()
+            .find(|line| line.contains("`conn_environment_links`"))
+            .unwrap();
+        assert!(built.contains(line));
+        assert!(built.contains("`target.environmentId` for `delegate_task`"));
+        for stale in ["conn-environment-session", "conn-environment-list"] {
+            assert!(!built.contains(stale), "{stale}");
+        }
+    }
 }

@@ -8732,6 +8732,58 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OperationEnvelope"
+                },
+                "examples": {
+                  "conn_session_hold_succeeded": {
+                    "summary": "A finished conn.session_hold",
+                    "value": {
+                      "data": {
+                        "id": "00000000-0000-4000-8000-000000000001",
+                        "node": "dev",
+                        "kind": "conn.session_hold",
+                        "input": {
+                          "held_id": 1,
+                          "instance_id": 1,
+                          "consumer": "phone"
+                        },
+                        "status": "succeeded",
+                        "result": {
+                          "instance_id": 1,
+                          "consumer": "phone",
+                          "session_id": "00000000-0000-4000-8000-000000000002"
+                        },
+                        "error": null,
+                        "error_code": null,
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                        "finished_at": "2026-01-01T00:00:01+00:00",
+                        "poll_after_seconds": null,
+                        "progress": []
+                      }
+                    }
+                  },
+                  "conn_session_hold_failed": {
+                    "summary": "A failed conn.session_hold with its error_code",
+                    "value": {
+                      "data": {
+                        "id": "00000000-0000-4000-8000-000000000003",
+                        "node": "dev",
+                        "kind": "conn.session_hold",
+                        "input": {
+                          "held_id": 2,
+                          "instance_id": 1,
+                          "consumer": "tablet"
+                        },
+                        "status": "failed",
+                        "result": null,
+                        "error": "conn.environment_asleep: instance 1 is asleep",
+                        "error_code": "conn.environment_asleep",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                        "finished_at": "2026-01-01T00:00:01+00:00",
+                        "poll_after_seconds": null,
+                        "progress": []
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9054,7 +9106,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session.",
+        "description": "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session. A host Node's session is issued over HTTP during the request: `409 conn.admin_session_expired` when that server refuses the Gateway's admin session, `409 conn.environment_unavailable` when it cannot be reached, and `502 conn.session_failed` when it fails to issue.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ConnEnvironmentId"
@@ -9075,6 +9127,20 @@
                       "$ref": "#/components/schemas/ConnHeldSession"
                     }
                   }
+                },
+                "examples": {
+                  "held": {
+                    "summary": "A held session that lasts until revoked",
+                    "value": {
+                      "data": {
+                        "environment_id": "env-default",
+                        "url": "http://10.44.0.5:3800",
+                        "token_type": "Bearer",
+                        "access_token": "fixture-token",
+                        "expires_at": null
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9085,6 +9151,30 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OperationEnvelope"
+                },
+                "examples": {
+                  "pending": {
+                    "summary": "A running conn.session_hold",
+                    "value": {
+                      "data": {
+                        "id": "00000000-0000-4000-8000-000000000001",
+                        "node": "dev",
+                        "kind": "conn.session_hold",
+                        "input": {
+                          "held_id": 1,
+                          "instance_id": 1,
+                          "consumer": "phone"
+                        },
+                        "status": "running",
+                        "result": null,
+                        "error": null,
+                        "error_code": null,
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                        "finished_at": null,
+                        "poll_after_seconds": 2
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9103,11 +9193,61 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`conn.environment_unavailable` or `conn.session_pending`).",
+            "description": "Conflict (`conn.admin_session_expired`, `conn.environment_unavailable`, `conn.session_pending`).",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "session_pending": {
+                    "summary": "Node access is changing; read again",
+                    "value": {
+                      "error": {
+                        "code": "conn.session_pending",
+                        "message": "Node access is changing. Read again."
+                      }
+                    }
+                  },
+                  "environment_unavailable": {
+                    "summary": "The Instance is not active, or the host server cannot be reached",
+                    "value": {
+                      "error": {
+                        "code": "conn.environment_unavailable",
+                        "message": "instance 1 is destroying"
+                      }
+                    }
+                  },
+                  "admin_session_expired": {
+                    "summary": "The host server refused the Gateway's admin session",
+                    "value": {
+                      "error": {
+                        "code": "conn.admin_session_expired",
+                        "message": "Orbit Gateway's admin session on dev was rejected (HTTP 401 Unauthorized)"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The host Conn Server failed to issue the session (`conn.session_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "session_failed": {
+                    "summary": "The host server failed to issue",
+                    "value": {
+                      "error": {
+                        "code": "conn.session_failed",
+                        "message": "host Conn Server dev failed to issue pairing token (HTTP 500 Internal Server Error)"
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -21042,7 +21182,7 @@
             }
           },
           "409": {
-            "description": "Conflict (`conn.environment_conflict`).",
+            "description": "Conflict (`conn.environment_conflict`, `node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -21062,7 +21202,7 @@
             }
           },
           "502": {
-            "description": "Host Conn Server unreachable (`conn.host_unreachable`).",
+            "description": "Host Conn Server unreachable (`conn.host_unreachable`), or the replaced server did not confirm a revocation (`conn.revoke_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -21142,11 +21282,43 @@
             }
           },
           "409": {
-            "description": "Conflict (`conn.environment_is_instance`).",
+            "description": "Conflict (`conn.environment_is_instance`, `conn.session_pending`, `node.busy`).",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "session_pending": {
+                    "summary": "A session was issued during the unregistration; repeat it",
+                    "value": {
+                      "error": {
+                        "code": "conn.session_pending",
+                        "message": "A Conn session was issued during the unregistration. Repeat the request."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The host Conn Server did not confirm a revocation; the record and its unrevoked sessions stay (`conn.revoke_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "examples": {
+                  "revoke_failed": {
+                    "summary": "Repeat, or force it when the server is gone",
+                    "value": {
+                      "error": {
+                        "code": "conn.revoke_failed",
+                        "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway authority) when the server is gone."
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -22954,6 +23126,7 @@
           "status",
           "result",
           "error",
+          "error_code",
           "created_at",
           "finished_at",
           "poll_after_seconds"
@@ -22998,6 +23171,13 @@
               "null"
             ],
             "description": "Error message if the Operation failed, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable code of the failure, such as `conn.environment_asleep`, if the Operation failed, or null. Branch on this code, not on `error`."
           },
           "created_at": {
             "type": "string",

@@ -3,7 +3,7 @@
 //! One struct per Gateway operation in `operations.txt`.
 
 /// sha256 of the Gateway document this code comes from (`openapi.source`).
-pub const OPENAPI_SHA256: &str = "017415a1b97bd192b17d654f1aa478bd55c39d48a660f2585688364b7ffe0951";
+pub const OPENAPI_SHA256: &str = "5b43ef58903e68c1580653b7a02ddaa7eeab1ffb607aeb48d409f0a0fbd14ee5";
 /// The `operationId` of every generated operation.
 pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-register",
@@ -132,7 +132,7 @@ impl crate::GatewayOperation for ConnEnvironmentSession {
     const PATH_TEMPLATE: &'static str = "/api/v1/conn/environments/{environment}/session";
     const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
     const SUCCESS_STATUSES: &'static [u16] = &[200, 202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 502];
     type Body = crate::NoBody;
     type Success = ConnEnvironmentSessionSuccess;
     type Error = crate::types::ErrorResponse;
@@ -185,7 +185,7 @@ impl crate::GatewayOperation for ConnEnvironmentUnregister {
     const PATH_TEMPLATE: &'static str = "/api/v1/conn/environments/{environment}";
     const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
     const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 409];
+    const ERROR_STATUSES: &'static [u16] = &[403, 409, 502];
     type Body = crate::types::ConnEnvironmentUnregisterRequest;
     type Success = crate::types::ConnEnvironmentUnregisterResponse;
     type Error = crate::types::ErrorResponse;
