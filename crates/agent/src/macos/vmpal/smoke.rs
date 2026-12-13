@@ -3,8 +3,8 @@
 //! `ORBIT_TEST_VMPAL_TEMPLATE` names the template (default `mac-base`), `ORBIT_TEST_VMPAL_PORT` the host port to forward.
 //! It runs as the current user, so it needs no root and no `primary_user`.
 //!
-//! `ORBIT_TEST_VMPAL_CONN=1` also round-trips the Conn relay through a throwaway clone: the template (or a staged
-//! copy of it) must carry `conn-server` at the guest contract's paths ([`super::guest`]).
+//! The create waits for the guest's Conn Server, so the template (or a staged copy of it) must meet the guest contract
+//! in [`super::guest`]. `ORBIT_TEST_VMPAL_CONN=1` also round-trips the Conn relay through a throwaway clone.
 
 use std::collections::HashSet;
 
@@ -14,6 +14,7 @@ use super::cli::VmpalCommand;
 use super::lifecycle::{Host, reconcile_orphans};
 use super::names::clone_name;
 use super::parse::parse_list;
+use super::smoke_git::smoke_model;
 use super::system::SystemHost;
 use super::{create, destroy, guest};
 
@@ -45,10 +46,10 @@ fn clone_boot_and_destroy_a_real_template() {
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
-        "conn": {"port": port},
+        "conn": {"port": port, "title": "Smoke"},
     });
     let state = tempfile::tempdir().expect("state folder");
-    let created = create(None, state.path(), &params);
+    let created = create(None, state.path(), &smoke_model, &params);
     let output = match created {
         Ok(output) => output,
         Err(error) => {
@@ -60,7 +61,8 @@ fn clone_boot_and_destroy_a_real_template() {
             panic!("create failed: {error:?}");
         }
     };
-    assert_eq!(output["clone"], name);
+    assert_eq!(output["container"], name);
+    assert!(output["conn"]["environment_id"].is_string(), "{output}");
     assert!(listed(&host).contains(&name));
 
     // The sweep keeps the clone while its Instance is known, and removes it once it is not.
@@ -108,9 +110,9 @@ fn conn_session_round_trips_through_a_real_clone() {
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
-        "conn": {"port": port},
+        "conn": {"port": port, "title": "Smoke"},
     });
-    create(None, state.path(), &params).expect("create");
+    create(None, state.path(), &smoke_model, &params).expect("create");
     let guest = guest(state.path(), || Ok(None));
     let seal = orbit_proto::seal::SealKey::generate();
     let issue = IssueParams {

@@ -4,6 +4,10 @@
 //! a host mirror with the Gateway's short-lived read `source_token`, bundles what the clone lacks, copies that bundle into
 //! the guest with `vmpal cp` and unpacks it there, so the token never reaches the guest. Both orders keep the Linux
 //! executor's error codes (`executor/instance/publish.rs`).
+//!
+//! `instance.create`'s first checkout ([`first_checkout`]) takes the same path: the base branch is fetched into the host
+//! mirror, bundled whole, and checked out in the guest's `/srv/workspace` as the task branch. The guest's `origin` is
+//! the plain repository URL.
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +39,25 @@ trap '/bin/rm -f -- "$bundle"' EXIT
 orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false bundle verify --quiet -- "$bundle"
 orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules --force -- "$bundle" "+$2:$3"
 orbit_git rev-parse --verify "$3^{commit}"
+"#;
+
+/// Makes the workspace (`$PWD`) a checkout of the bundle `$1` (a plain name in the guest's home): `$2`, the base branch,
+/// lands at its tracking ref, and the new branch `$3` starts at `$4`, the pinned commit. `origin` becomes `$5`, the plain
+/// repository URL. Answers HEAD's commit. Every `[[ ]]` ends in `|| exit 1`: macOS bash 3.2 does not stop on a failed
+/// `[[ ]]` under `-e`.
+const FIRST_CHECKOUT_SCRIPT: &str = r#"
+bundle="$(cd ~ && pwd)/$1"
+trap '/bin/rm -f -- "$bundle"' EXIT
+[[ -f "$bundle" && ! -L "$bundle" ]] || exit 1
+orbit_git init --quiet
+orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false bundle verify --quiet -- "$bundle"
+orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules --force -- "$bundle" "+refs/heads/$2:refs/remotes/origin/$2"
+orbit_git checkout --quiet -B "$3" "$4"
+orbit_git config remote.origin.url "$5"
+orbit_git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+head=$(orbit_git rev-parse --verify 'HEAD^{commit}')
+[[ "$head" == "$4" ]] || exit 1
+printf '%s\n' "$head"
 "#;
 
 pub(super) fn drift() -> ActionError {
@@ -98,14 +121,18 @@ pub(crate) fn verify(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
 
 /// The host side of a merge-base fetch: the origin, through a mirror kept on this node.
 pub(crate) trait Origin {
-    /// Fetches `branch` of `url` into the mirror of `instance_id` and answers its commit.
+    /// Fetches `branch` of `url` into the mirror of `instance_id` and answers its commit. `token` is the GitHub App's
+    /// read token, which a private repository needs.
     fn fetch(
         &self,
         instance_id: u64,
         url: &str,
         branch: &str,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<Option<String>, String>;
+
+    /// Writes `branch` of the mirror to the bundle `file`, with its whole history.
+    fn bundle_head(&self, instance_id: u64, branch: &str, file: &Path) -> Result<(), String>;
 
     /// Writes `branch` of the mirror to the bundle `file`, leaving out what `exclude` reaches.
     fn bundle(
@@ -115,6 +142,10 @@ pub(crate) trait Origin {
         exclude: &str,
         file: &Path,
     ) -> Result<(), String>;
+
+    /// Deletes the mirror of `instance_id`, which holds the repository's data. A mirror that is not there is
+    /// progress; any other failure is logged and never replaces the error of the caller's own work.
+    fn remove(&self, instance_id: u64);
 }
 
 /// Mirrors under `<root>/instance-repositories/<id>.git`, through `orbit-git`: the token reaches Git only as an askpass
@@ -128,10 +159,14 @@ impl MirrorOrigin {
         Self { root: root.into() }
     }
 
-    fn mirror(&self, instance_id: u64) -> Result<String, String> {
+    fn mirror_path(&self, instance_id: u64) -> PathBuf {
         self.root
             .join("instance-repositories")
             .join(format!("{instance_id}.git"))
+    }
+
+    fn mirror(&self, instance_id: u64) -> Result<String, String> {
+        self.mirror_path(instance_id)
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| "the mirror path is not UTF-8".to_owned())
@@ -157,17 +192,19 @@ impl Origin for MirrorOrigin {
         instance_id: u64,
         url: &str,
         branch: &str,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<Option<String>, String> {
         let mirror = self.mirror(instance_id)?;
         if let Some(parent) = Path::new(&mirror).parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create mirror folder: {e}"))?;
         }
         let mut system = NodeSystem::new();
-        let credential = system.blob_of(credential_line(url, token)?);
+        let credential = token
+            .map(|token| credential_line(url, token).map(|line| system.blob_of(line)))
+            .transpose()?;
         let reference = format!("refs/heads/{branch}");
-        let input = FetchInput::mirror(&mirror, url, &reference, Some(credential))
-            .map_err(|e| e.to_string())?;
+        let input =
+            FetchInput::mirror(&mirror, url, &reference, credential).map_err(|e| e.to_string())?;
         orbit_git::fetch(&system, &input)
             .map(|fetched| fetched.commit)
             .map_err(|e| e.to_string())
@@ -188,6 +225,27 @@ impl Origin for MirrorOrigin {
         bundle_ensure(&NodeSystem::new(), &input)
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn bundle_head(&self, instance_id: u64, branch: &str, file: &Path) -> Result<(), String> {
+        let mirror = self.mirror(instance_id)?;
+        let target = file.to_str().ok_or("the bundle path is not UTF-8")?;
+        let input = BundleInput::new(&mirror, &format!("refs/heads/{branch}"), target)
+            .map_err(|e| e.to_string())?;
+        bundle_ensure(&NodeSystem::new(), &input)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, instance_id: u64) {
+        let path = self.mirror_path(instance_id);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(error = %e, instance_id, "cannot remove the host mirror");
+            }
+        }
     }
 }
 
@@ -225,7 +283,7 @@ pub(crate) fn merge_base(
             order.checkout.instance_id,
             &order.repository_url,
             &order.base_branch,
-            &order.source_token,
+            Some(&order.source_token),
         )
         .map_err(unavailable)?;
     if head.as_deref() != Some(order.base.as_str()) {
@@ -258,6 +316,108 @@ pub(crate) fn merge_base(
     }
     checked(&guest, &order.checkout)?;
     Ok(Value::Null)
+}
+
+/// What `instance.create` checks out in a new clone.
+pub(crate) struct FirstCheckout<'a> {
+    /// The plain `https` repository URL; it becomes the guest's `origin`.
+    pub(crate) repository_url: &'a str,
+    /// The GitHub App's read token; it stays on the host.
+    pub(crate) token: Option<&'a str>,
+    /// The branch the new branch starts from.
+    pub(crate) base_branch: &'a str,
+    /// The branch the workspace has checked out.
+    pub(crate) branch: &'a str,
+}
+
+/// A plain `https` URL with a host and no user part, so `origin` never holds a credential.
+fn plain_https(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
+        && url.len() <= 2048
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// `instance.create`'s checkout: `base_branch` is fetched into the host mirror with the token, bundled whole, and
+/// checked out in the guest's workspace as `branch`. Answers the commit the workspace holds.
+///
+/// The host bundle and the guest copy are removed on every path. No error names the token.
+///
+/// # Errors
+/// A branch or the URL is invalid, the origin has no such branch, or the guest could not check it out.
+pub(crate) fn first_checkout(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    owner: Option<u32>,
+    instance_id: u64,
+    source: &FirstCheckout<'_>,
+) -> Result<String, String> {
+    if !plain_https(source.repository_url) {
+        return Err("repository_url must be a plain https URL".into());
+    }
+    for branch in [source.base_branch, source.branch] {
+        if !orbit_proto::is_valid_branch(branch) {
+            return Err(format!("{branch:?} is not a valid branch name"));
+        }
+    }
+    let commit = origin
+        .fetch(
+            instance_id,
+            source.repository_url,
+            source.base_branch,
+            source.token,
+        )?
+        .ok_or_else(|| format!("the origin has no branch {}", source.base_branch))?;
+
+    let scratch = Scratch::new(owner)?;
+    let file = GuestFile::new("checkout");
+    let bundle = scratch.file(file.name());
+    origin.bundle_head(instance_id, source.base_branch, &bundle)?;
+    scratch.share(&bundle)?;
+
+    let guest = GuestVm::new(host, instance_id);
+    let made = guest.exec_in_home(
+        vec![
+            "/bin/mkdir".into(),
+            "-p".into(),
+            super::guest::GUEST_WORKSPACE.into(),
+        ],
+        SCRIPT_TIMEOUT,
+    )?;
+    if !made.success {
+        return Err(format!(
+            "cannot make the guest workspace: {}",
+            describe(&made)
+        ));
+    }
+    let checked_out = guest.put(&bundle, &file).and_then(|()| {
+        let output = guest.bash(
+            FIRST_CHECKOUT_SCRIPT,
+            &[
+                file.name(),
+                source.base_branch,
+                source.branch,
+                &commit,
+                source.repository_url,
+            ],
+            SCRIPT_TIMEOUT,
+        )?;
+        if output.success {
+            Ok(output.stdout.trim().to_owned())
+        } else {
+            Err(format!("guest checkout failed: {}", describe(&output)))
+        }
+    });
+    if checked_out.is_err() {
+        guest.discard(&file);
+    }
+    let head = checked_out?;
+    if head == commit {
+        Ok(commit)
+    } else {
+        Err("the guest checked out another commit than the origin's".into())
+    }
 }
 
 /// Copies `bundle` in and unpacks it; answers the commit the guest's tracking ref now names.
@@ -334,8 +494,14 @@ mod tests {
     }
 
     impl Origin for FakeOrigin {
-        fn fetch(&self, _: u64, _: &str, _: &str, token: &str) -> Result<Option<String>, String> {
-            *self.seen_token.borrow_mut() = Some(token.to_owned());
+        fn fetch(
+            &self,
+            _: u64,
+            _: &str,
+            _: &str,
+            token: Option<&str>,
+        ) -> Result<Option<String>, String> {
+            *self.seen_token.borrow_mut() = token.map(str::to_owned);
             Ok(Some(if self.advanced {
                 "f".repeat(40)
             } else {
@@ -353,6 +519,21 @@ mod tests {
                 target,
                 &format!("refs/heads/{branch}"),
                 &format!("^{exclude}"),
+            ]);
+            Ok(())
+        }
+
+        fn remove(&self, _: u64) {}
+
+        fn bundle_head(&self, _: u64, branch: &str, file: &Path) -> Result<(), String> {
+            self.bundles.borrow_mut().push(file.to_path_buf());
+            let target = file.to_str().expect("utf8");
+            self.repository.git(&[
+                "bundle",
+                "create",
+                "--quiet",
+                target,
+                &format!("refs/heads/{branch}"),
             ]);
             Ok(())
         }
@@ -496,6 +677,101 @@ mod tests {
                 .is_none()
         );
         assert!(!origin.bundles.borrow()[0].exists());
+    }
+
+    fn first(url: &str) -> FirstCheckout<'_> {
+        FirstCheckout {
+            repository_url: url,
+            token: Some("ghs_secrettoken123"),
+            base_branch: "main",
+            branch: "orbit/task-7",
+        }
+    }
+
+    #[test]
+    fn the_first_checkout_starts_the_task_branch_at_the_base_with_a_plain_origin() {
+        let (_, origin, _, pinned) = fixture();
+        let guest = LocalGuest::new();
+        let url = "https://github.com/acme/shop.git";
+        let commit = first_checkout(&guest, &origin, None, 7, &first(url)).expect("checkout");
+        assert_eq!(commit, pinned);
+        assert_eq!(guest.git(&["rev-parse", "HEAD"]), pinned);
+        assert_eq!(
+            guest.git(&["symbolic-ref", "HEAD"]),
+            "refs/heads/orbit/task-7"
+        );
+        assert_eq!(
+            guest.git(&["rev-parse", "refs/remotes/origin/main"]),
+            pinned
+        );
+        assert_eq!(guest.git(&["config", "remote.origin.url"]), url);
+        assert_eq!(
+            origin.seen_token.borrow().as_deref(),
+            Some("ghs_secrettoken123")
+        );
+        for run in guest.runs.borrow().iter() {
+            assert!(
+                !format!("{run:?}").contains("ghs_secrettoken123"),
+                "{run:?}"
+            );
+        }
+        assert!(!origin.bundles.borrow()[0].exists());
+        assert!(
+            std::fs::read_dir(&guest.home)
+                .expect("home")
+                .next()
+                .is_none(),
+            "the guest copy is removed"
+        );
+        // The checkout is what `instance.task_verify` later reads.
+        verify(
+            &guest,
+            &json!({"instance_id": 7, "branch": "orbit/task-7", "commit": pinned}),
+        )
+        .expect("verified");
+    }
+
+    #[test]
+    fn the_first_checkout_refuses_a_credential_url_or_bad_branches_before_fetching() {
+        let (_, origin, ..) = fixture();
+        let guest = LocalGuest::new();
+        for url in [
+            "https://x-access-token:ghs_abc@github.com/acme/shop.git",
+            "http://github.com/acme/shop.git",
+            "https://github.com/acme/shop.git\nx",
+        ] {
+            let error = first_checkout(&guest, &origin, None, 7, &first(url)).unwrap_err();
+            assert!(!error.contains("ghs_abc"), "{error}");
+        }
+        let mut bad = first("https://github.com/acme/shop.git");
+        bad.branch = "-x";
+        assert!(first_checkout(&guest, &origin, None, 7, &bad).is_err());
+        assert!(origin.seen_token.borrow().is_none());
+        assert!(guest.runs.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_first_checkout_leaves_no_bundle_on_either_side() {
+        let (_, origin, ..) = fixture();
+        let guest = LocalGuest::new();
+        *guest.copy_fails.borrow_mut() = Some("into");
+        assert!(
+            first_checkout(
+                &guest,
+                &origin,
+                None,
+                7,
+                &first("https://github.com/acme/shop.git")
+            )
+            .is_err()
+        );
+        assert!(!origin.bundles.borrow()[0].exists());
+        assert!(
+            std::fs::read_dir(&guest.home)
+                .expect("home")
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

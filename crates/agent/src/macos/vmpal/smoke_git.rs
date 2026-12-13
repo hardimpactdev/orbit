@@ -1,6 +1,7 @@
 //! Opt-in task Git orders in a real VMPal clone: `ORBIT_TEST_VMPAL_GIT=1 cargo test -p orbit-agent smoke_git`.
 //!
-//! It clones the template (`ORBIT_TEST_VMPAL_TEMPLATE`, default `mac-base`; the template must provide `/srv/workspace`),
+//! It clones the template (`ORBIT_TEST_VMPAL_TEMPLATE`, default `mac-base`; the template must meet the guest contract in
+//! [`super::guest`], Conn Server and `/srv/workspace` included),
 //! starts a repository there on branch `task`, then runs `instance.task_verify`, `instance.check`,
 //! `instance.task_merge_base` (from a host-side repository standing in for GitHub, so no token is needed) and
 //! `instance.task_export` (into memory instead of NATS) through the real `vmpal exec` and `vmpal cp`, and destroys the
@@ -16,7 +17,15 @@ use super::export::{self, BundleSink};
 use super::git::{self, Origin};
 use super::guest::{GUEST_WORKSPACE, GuestVm, SCRIPT_TIMEOUT};
 use super::system::SystemHost;
-use super::{check, create, destroy};
+use super::{ModelFiles, check, create, destroy};
+
+/// Model files for a live clone outside a node: a placeholder no forwarder admits, and the real Codex provider.
+pub(super) fn smoke_model(_: u64) -> Result<ModelFiles, String> {
+    Ok(ModelFiles {
+        env: zeroize::Zeroizing::new("ORBIT_SMOKE=1\n".into()),
+        codex_config: orbit_ai_forwarder::codex_config(std::net::Ipv4Addr::new(192, 168, 64, 1)),
+    })
+}
 
 const SETUP: &str = r#"
 if [ ! -d .git ]; then
@@ -83,9 +92,15 @@ impl HostOrigin {
 }
 
 impl Origin for HostOrigin {
-    fn fetch(&self, _: u64, _: &str, _: &str, _: &str) -> Result<Option<String>, String> {
+    fn fetch(&self, _: u64, _: &str, _: &str, _: Option<&str>) -> Result<Option<String>, String> {
         Ok(Some(self.commit.clone()))
     }
+
+    fn bundle_head(&self, instance_id: u64, branch: &str, file: &Path) -> Result<(), String> {
+        self.bundle(instance_id, branch, "", file)
+    }
+
+    fn remove(&self, _: u64) {}
 
     fn bundle(&self, _: u64, branch: &str, _: &str, file: &Path) -> Result<(), String> {
         let out = Command::new("/usr/bin/git")
@@ -118,10 +133,11 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
     create(
         None,
         state.path(),
+        &smoke_model,
         &json!({
             "instance_id": instance_id,
             "vm_template": {"name": template},
-            "conn": {"port": port},
+            "conn": {"port": port, "title": "Smoke"},
         }),
     )
     .expect("create the clone");

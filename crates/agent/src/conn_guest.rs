@@ -5,7 +5,10 @@
 //! live here once: their subjects, scopes and lifetimes, how an answer is read, and how a token is sealed. No token
 //! enters a command line, a log or an error.
 
+use std::io::{Read, Write as _};
+use std::net::{SocketAddrV4, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use orbit_proto::conn::ReceiptFile;
 use serde::Deserialize;
@@ -19,6 +22,134 @@ pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
 
 /// The server's port inside the guest.
 pub const PORT: u16 = 3773;
+/// The server's environment document, which names its environment id.
+pub const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
+/// The longest answer read from the server.
+pub const MAX_ANSWER: u64 = 1024 * 1024;
+
+/// What the server's environment document names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Environment {
+    /// The server's environment id.
+    pub id: String,
+    /// The server's version, when the document names one.
+    pub version: Option<String>,
+}
+
+/// Reads the server's environment document at `at`, once.
+///
+/// # Errors
+/// `conn.unready` when the server cannot be reached, answers another status, or names no environment.
+pub fn environment(at: SocketAddrV4) -> Result<Environment, String> {
+    let (status, body) =
+        http(at, "GET", ENVIRONMENT_PATH, None, None).map_err(|e| format!("conn.unready: {e}"))?;
+    parse_environment(status, &body)
+}
+
+/// The environment an answer of [`ENVIRONMENT_PATH`] names.
+///
+/// # Errors
+/// `conn.unready` for a status other than 200, a body that is not JSON, or no environment id.
+pub fn parse_environment(status: u16, body: &str) -> Result<Environment, String> {
+    if status != 200 {
+        return Err(format!("conn.unready: the server answered {status}"));
+    }
+    let doc: Value = serde_json::from_str(body).map_err(|e| format!("conn.unready: {e}"))?;
+    let short = |value: &Value| {
+        value
+            .as_str()
+            .filter(|t| !t.is_empty() && t.len() <= 128 && !t.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    let id = short(&doc["environmentId"])
+        .ok_or_else(|| "conn.unready: the server named no environment".to_owned())?;
+    Ok(Environment {
+        id,
+        version: short(&doc["version"]),
+    })
+}
+
+/// One HTTP/1.0 request to the server at `at`; answers the status and the body. A bearer goes only into the request's
+/// header.
+///
+/// # Errors
+/// The server could not be reached or its answer could not be read.
+pub fn http(
+    at: SocketAddrV4,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut stream = TcpStream::connect_timeout(&at.into(), Duration::from_secs(5))
+        .map_err(|e| format!("connect {at}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(15))))
+        .map_err(|e| e.to_string())?;
+    let mut request = Zeroizing::new(format!(
+        "{method} {path} HTTP/1.0\r\nHost: {at}\r\nAccept: application/json\r\n"
+    ));
+    if let Some(token) = bearer {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    let body = body.unwrap_or("");
+    if !body.is_empty() || method == "POST" {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("send to {at}: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(MAX_ANSWER)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read from {at}: {e}"))?;
+    parse_answer(&raw)
+}
+
+/// The status and body of a raw HTTP answer; a chunked body is joined.
+///
+/// # Errors
+/// The answer has no header end, no status, or a malformed chunk.
+pub fn parse_answer(raw: &[u8]) -> Result<(u16, String), String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("the server's answer has no header end")?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("the server's answer has no status")?;
+    let chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    if !chunked {
+        return Ok((status, body.to_owned()));
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let (size, after) = rest.split_once("\r\n").ok_or("a chunk has no size line")?;
+        let size = usize::from_str_radix(size.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "a chunk size is not hex")?;
+        if size == 0 {
+            return Ok((status, out));
+        }
+        let chunk = after
+            .get(..size)
+            .ok_or("a chunk is shorter than its size")?;
+        out.push_str(chunk);
+        rest = after.get(size..).unwrap_or("").trim_start_matches("\r\n");
+    }
+}
 
 /// A short text the server's CLI takes as one value: no control character and no leading `-`.
 #[must_use]
@@ -224,6 +355,7 @@ impl<G: Guest> Instances for GuestInstances<G> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::io::{Read, Write};
 
     use super::*;
 
@@ -334,6 +466,68 @@ mod tests {
             serde_json::from_slice::<Value>(&plain).unwrap(),
             json!({"token": "secret-token"})
         );
+    }
+
+    #[test]
+    fn answers_parse_plain_and_chunked_bodies() {
+        let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 16\r\n\r\n{\"revoked\":true}";
+        assert_eq!(parse_answer(plain), Ok((200, "{\"revoked\":true}".into())));
+        let chunked = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(parse_answer(chunked), Ok((403, "{\"a\":1}".into())));
+        assert!(parse_answer(b"garbage").is_err());
+    }
+
+    #[test]
+    fn the_environment_document_names_the_id_and_the_version_when_present() {
+        assert_eq!(
+            parse_environment(200, r#"{"environmentId":"env-1","a":true}"#),
+            Ok(Environment {
+                id: "env-1".into(),
+                version: None
+            })
+        );
+        assert_eq!(
+            parse_environment(200, r#"{"environmentId":"env-1","version":"0.9.1"}"#),
+            Ok(Environment {
+                id: "env-1".into(),
+                version: Some("0.9.1".into())
+            })
+        );
+        for (status, body) in [
+            (503, r#"{"environmentId":"env-1"}"#),
+            (200, "not json"),
+            (200, r#"{"environmentId":""}"#),
+            (200, r#"{"environmentId":7}"#),
+            (200, "{}"),
+        ] {
+            let error = parse_environment(status, body).unwrap_err();
+            assert!(
+                error.starts_with("conn.unready"),
+                "{status} {body}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_environment_is_read_with_one_plain_get() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let served = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0; 4096];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 25\r\n\r\n{\"environmentId\":\"env-1\"}",
+            )
+            .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(environment(at).unwrap().id, "env-1");
+        let request = served.join().unwrap();
+        assert!(request.starts_with("GET /.well-known/t3/environment HTTP/1.0\r\n"));
+        assert!(!request.contains("Authorization"));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 pub use files::{
-    CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, LEGACY_MODEL_ENV, MODEL_ENV, model_files,
-    without_obsolete_codex_provider,
+    CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, LEGACY_MODEL_ENV, MODEL_ENV, codex_config,
+    model_files, without_obsolete_codex_provider,
 };
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]

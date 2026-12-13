@@ -1,18 +1,33 @@
 //! `instance.create`, `instance.destroy` and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
 //! not yet run at startup; see the module note in `mod.rs`.
 //!
+//! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
+//!
+//! 1. `clone`, `network`, `start`: the clone of the template, `shared` NAT with the Conn Server forward, and a boot.
+//! 2. `home`: the order's `agent_home_files` under the guest account's `~/.orbit`.
+//! 3. `model`: the clone's AI forwarder identity is admitted, and `~/.config/orbit/model.env` and
+//!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted so it starts with the model environment.
+//! 4. `conn`: the guest's Conn Server answers on its port, then once through the host forward, which names the
+//!    environment id.
+//! 5. `checkout`: with a `repository_url`, the base branch is checked out in `/srv/workspace` as the task branch.
+//! 6. `project`: the workspace becomes Conn Server's project.
+//!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
+use orbit_agent::conn_guest::{self, ENVIRONMENT_PATH};
 use orbit_proto::ActionError;
-use orbit_proto::instance::{INSTANCE_VM_LIMIT_REACHED, VmTemplate};
-use serde::Deserialize;
+use orbit_proto::instance::{AgentHomeFile, INSTANCE_VM_LIMIT_REACHED, VmTemplate};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
-use super::cli::VmpalCommand;
+use super::cli::{GUEST_CONN_PORT, VmpalCommand};
+use super::git::{FirstCheckout, Origin, first_checkout};
+use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_WORKSPACE, conn_cli};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
@@ -37,13 +52,77 @@ pub(crate) trait Host {
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String>;
 }
 
-/// How long one guest command or file copy of the model-environment delivery may run.
+/// How long one guest command or file copy of the home files or the model delivery may run.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the guest's readiness loop waits for Conn Server, and the `vmpal exec` that runs it.
+const CONN_READY_SECS: u32 = 45;
+const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The guest directory that holds the model environment, relative to the guest account's home.
 const GUEST_MODEL_DIR: &str = ".config/orbit";
 /// The guest file Conn Server and the model clients read, relative to the guest account's home.
 const GUEST_MODEL_ENV: &str = ".config/orbit/model.env";
+/// Codex's user configuration folder and file, relative to the guest account's home.
+const GUEST_CODEX_DIR: &str = ".codex";
+const GUEST_CODEX_CONFIG: &str = ".codex/config.toml";
+/// The folder the order's home files live in, relative to the guest account's home.
+const GUEST_ORBIT_DIR: &str = ".orbit";
+
+/// Restarts the guest's Conn Server job, so it starts again with the model environment in place.
+const CONN_RESTART_SCRIPT: &str = r#"exec /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$1""#;
+
+/// Waits up to `$2` seconds for the guest's Conn Server to answer its environment document at `$1`.
+const CONN_READY_SCRIPT: &str = r#"
+i=0
+while [ "$i" -lt "$2" ]; do
+  if /usr/bin/curl -fsS --max-time 2 -o /dev/null "$1"; then exit 0; fi
+  i=$((i + 1))
+  /bin/sleep 1
+done
+echo "Conn Server did not answer within $2 s" >&2
+exit 1
+"#;
+
+/// The files a clone's model clients read: the environment, which holds the clone's placeholder, and Codex's
+/// provider configuration, which holds no secret.
+pub(crate) struct ModelFiles {
+    pub(crate) env: Zeroizing<String>,
+    pub(crate) codex_config: String,
+}
+
+/// What `instance.create` needs besides the `vmpal` CLI.
+pub(crate) struct Services<'a> {
+    /// Admits the clone's AI forwarder identity and answers its model files.
+    pub(crate) model: &'a dyn Fn(u64) -> Result<ModelFiles, String>,
+    /// Reads the Conn Server environment document once through the host port.
+    pub(crate) environment: &'a dyn Fn(u16) -> Result<conn_guest::Environment, String>,
+    /// The host mirror the checkout is fetched through.
+    pub(crate) origin: &'a dyn Origin,
+    /// The account that owns the VMs, which must read the host bundle.
+    pub(crate) owner: Option<u32>,
+}
+
+/// A secret order value. Its `Debug` never shows it, and its memory is cleared when it drops.
+#[derive(Clone)]
+pub(crate) struct SecretString(Zeroizing<String>);
+
+impl SecretString {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
 
 /// The params of a macOS `instance.create` this module reads. Others are ignored.
 #[derive(Debug, Deserialize)]
@@ -54,14 +133,67 @@ struct CreateParams {
     /// The Linux clone source. Its presence beside `vm_template` is refused.
     #[serde(default)]
     source: Option<Value>,
+    /// The repository the workspace checks out; none leaves `/srv/workspace` alone.
+    #[serde(default)]
+    repository_url: Option<String>,
+    /// The GitHub App's read token for the host's fetch. A secret that never enters the guest.
+    #[serde(default)]
+    source_token: Option<SecretString>,
+    /// The branch the task branch starts from; required with `repository_url`.
+    #[serde(default)]
+    base_branch: Option<String>,
+    /// The task branch; none checks out `base_branch` itself.
+    #[serde(default)]
+    branch: Option<String>,
+    /// Files installed under the guest account's `~/.orbit` before anything else runs.
+    /// A missing field and `null` both mean none.
+    #[serde(default, deserialize_with = "null_to_default")]
+    agent_home_files: Vec<AgentHomeFile>,
     /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
-    /// forwards to the guest's Conn Server.
+    /// forwards to the guest's Conn Server, and its title names the workspace's project.
     conn: ConnParams,
+}
+
+/// Reads `null` as the type's default, as the Gateway sends it for an empty list.
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Debug, Deserialize)]
 struct ConnParams {
     port: u16,
+    title: String,
+}
+
+/// What the checkout phase checks out.
+struct Checkout<'a> {
+    repository_url: &'a str,
+    token: Option<&'a str>,
+    base_branch: &'a str,
+    branch: &'a str,
+}
+
+impl CreateParams {
+    /// The checkout the order asks for, or `None` without a repository.
+    fn checkout(&self) -> Result<Option<Checkout<'_>>, ActionError> {
+        let Some(repository_url) = self.repository_url.as_deref() else {
+            return Ok(None);
+        };
+        let base_branch = self
+            .base_branch
+            .as_deref()
+            .ok_or_else(|| invalid("base_branch is required with repository_url"))?;
+        Ok(Some(Checkout {
+            repository_url,
+            token: self.source_token.as_ref().map(SecretString::expose),
+            base_branch,
+            branch: self.branch.as_deref().unwrap_or(base_branch),
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,18 +223,24 @@ pub(super) fn describe(output: &CmdOutput) -> String {
     }
 }
 
-/// `instance.create`: clones the template, pins `shared` NAT with the Conn Server forward, and starts the VM.
+/// `instance.create`: the phases the module note lists, from the template clone to the Conn Server project.
 ///
 /// A clone left by an earlier attempt of this Instance is removed first, so a redelivery after an interrupted run
 /// starts clean. Every failure removes the clone before it returns; Apple's VM limit returns
-/// [`INSTANCE_VM_LIMIT_REACHED`].
+/// [`INSTANCE_VM_LIMIT_REACHED`]. Answers `{container, address, branch, commit, conn: {environment_id}}` as the
+/// Linux create does, with `platform`, `template`, `network` and `host_port`.
 ///
 /// # Errors
 /// `validation.failed` for params the chart refuses, [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and an
-/// uncoded failure with the phase (`clone`, `network`, `start`, `cleanup`) for anything else.
-pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionError> {
-    let params: CreateParams = serde_json::from_value(params.clone())
-        .map_err(|e| invalid(format!("invalid instance.create params: {e}")))?;
+/// uncoded failure with the phase (`clone`, `network`, `start`, `home`, `model`, `conn`, `checkout`, `project`,
+/// `cleanup`) for anything else.
+pub(crate) fn create(
+    host: &dyn Host,
+    services: &Services<'_>,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    // The order carries a token: a malformed one is named, never echoed.
+    let params: CreateParams = super::git::parse("instance.create", params)?;
     let template = match (&params.vm_template, &params.source) {
         (Some(_), Some(_)) => {
             return Err(invalid(
@@ -119,6 +257,19 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
             "conn.port must be {MIN_PORT} or higher: the host binds it without privilege"
         )));
     }
+    if !conn_guest::text(&params.conn.title) {
+        return Err(invalid("conn.title is not a title"));
+    }
+    if !params
+        .agent_home_files
+        .iter()
+        .all(|file| AgentHomeFile::valid_path(&file.path))
+    {
+        return Err(invalid(
+            "agent bootstrap paths must be relative to ~/.orbit",
+        ));
+    }
+    let checkout = params.checkout()?;
     let name = clone_name(params.instance_id);
 
     let listed = list(host).map_err(|e| failed("clone", e))?;
@@ -135,6 +286,8 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
 
     let fail = |phase: &str, detail: String| -> ActionError {
         let error = failed(phase, detail);
+        // The mirror holds the repository's data and outlives no failed create.
+        services.origin.remove(params.instance_id);
         match remove_clone(host, &name) {
             Ok(()) => error,
             Err(cleanup) => failed(
@@ -202,25 +355,188 @@ pub(crate) fn create(host: &dyn Host, params: &Value) -> Result<Value, ActionErr
             None
         }
     };
+
+    if let Err(e) = install_home_files(host, &name, &params.agent_home_files) {
+        return Err(fail("home", e));
+    }
+    if let Err(e) =
+        (services.model)(params.instance_id).and_then(|files| deliver_model(host, &name, &files))
+    {
+        return Err(fail("model", e));
+    }
+    let environment = match start_conn(host, &name, host_port, services) {
+        Ok(environment) => environment,
+        Err(e) => return Err(fail("conn", e)),
+    };
+    let (branch, commit) = match &checkout {
+        Some(checkout) => {
+            let source = FirstCheckout {
+                repository_url: checkout.repository_url,
+                token: checkout.token,
+                base_branch: checkout.base_branch,
+                branch: checkout.branch,
+            };
+            match first_checkout(
+                host,
+                services.origin,
+                services.owner,
+                params.instance_id,
+                &source,
+            ) {
+                Ok(commit) => (Some(checkout.branch), Some(commit)),
+                Err(e) => return Err(fail("checkout", e)),
+            }
+        }
+        None => (None, None),
+    };
+    if checkout.is_some() {
+        let add = conn_cli(
+            host,
+            params.instance_id,
+            &[
+                "project",
+                "add",
+                GUEST_WORKSPACE,
+                "--title",
+                &params.conn.title,
+            ],
+        );
+        if let Err(e) = add {
+            return Err(fail("project", format!("conn.project_failed: {e}")));
+        }
+    }
+
+    let mut conn = json!({"environment_id": environment.id});
+    if let Some(version) = environment.version {
+        conn["version"] = json!(version);
+    }
     Ok(json!({
         "platform": "macos",
-        "clone": name,
+        "container": name,
         "template": template.name,
         "network": "shared",
         "address": address,
         "host_port": host_port,
+        "branch": branch,
+        "commit": commit,
+        "conn": conn,
     }))
 }
 
-/// `instance.destroy`: turns the VM off and deletes it. A VM already gone is progress.
+/// One guest command, without a shell, in the guest account's home.
+fn guest_command(name: &str, timeout: Duration, command: &[&str]) -> VmpalCommand {
+    VmpalCommand::Exec {
+        name: name.to_owned(),
+        cwd: None,
+        timeout,
+        command: command.iter().map(|part| (*part).to_owned()).collect(),
+    }
+}
+
+/// Puts `contents` at `guest_path` in the clone with mode `mode`. The bytes travel in a private host file and
+/// `vmpal cp`, never in an argument. The error never holds `contents`.
+fn put_file(
+    host: &dyn Host,
+    name: &str,
+    guest_path: &str,
+    contents: &[u8],
+    mode: &str,
+) -> Result<(), String> {
+    let copied = host.copy_in(name, guest_path, contents)?;
+    if !copied.success {
+        return Err(format!(
+            "vmpal cp {guest_path} failed: {}",
+            describe(&copied)
+        ));
+    }
+    checked(
+        host,
+        &guest_command(name, DELIVERY_TIMEOUT, &["/bin/chmod", mode, guest_path]),
+    )?;
+    Ok(())
+}
+
+/// Installs the order's files under `~/.orbit`, which is closed (`0700`) first. Each path was checked against
+/// [`AgentHomeFile::valid_path`] before the clone was made.
+fn install_home_files(host: &dyn Host, name: &str, files: &[AgentHomeFile]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let run = |command: &[&str]| checked(host, &guest_command(name, DELIVERY_TIMEOUT, command));
+    run(&["/bin/mkdir", "-p", GUEST_ORBIT_DIR])?;
+    run(&["/bin/chmod", "0700", GUEST_ORBIT_DIR])?;
+    for file in files {
+        if let Some((parent, _)) = file.path.rsplit_once('/')
+            && parent != GUEST_ORBIT_DIR
+        {
+            run(&["/bin/mkdir", "-p", parent])?;
+        }
+        put_file(host, name, &file.path, file.content.as_bytes(), file.mode())?;
+    }
+    Ok(())
+}
+
+/// Puts the clone's model files in the guest: `~/.config/orbit/model.env` (`0600`, in a `0700` folder) and
+/// `~/.codex/config.toml` (`0644`).
+fn deliver_model(host: &dyn Host, name: &str, files: &ModelFiles) -> Result<(), String> {
+    let run = |command: &[&str]| checked(host, &guest_command(name, DELIVERY_TIMEOUT, command));
+    run(&["/bin/mkdir", "-p", GUEST_MODEL_DIR])?;
+    run(&["/bin/chmod", "0700", GUEST_MODEL_DIR])?;
+    put_file(host, name, GUEST_MODEL_ENV, files.env.as_bytes(), "0600")?;
+    run(&["/bin/mkdir", "-p", GUEST_CODEX_DIR])?;
+    put_file(
+        host,
+        name,
+        GUEST_CODEX_CONFIG,
+        files.codex_config.as_bytes(),
+        "0644",
+    )
+}
+
+/// Restarts the guest's Conn Server so it reads the model environment, waits in the guest until it answers, and then
+/// reads its environment document once through the host forward.
+fn start_conn(
+    host: &dyn Host,
+    name: &str,
+    host_port: u16,
+    services: &Services<'_>,
+) -> Result<conn_guest::Environment, String> {
+    let bash = |body: &str, args: &[&str], timeout| {
+        let mut command = vec!["/bin/bash", "-c", body, "orbit-guest"];
+        command.extend_from_slice(args);
+        checked(host, &guest_command(name, timeout, &command))
+    };
+    bash(
+        CONN_RESTART_SCRIPT,
+        &[GUEST_CONN_LAUNCH_AGENT],
+        DELIVERY_TIMEOUT,
+    )
+    .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
+    let url = format!("http://127.0.0.1:{GUEST_CONN_PORT}{ENVIRONMENT_PATH}");
+    bash(
+        CONN_READY_SCRIPT,
+        &[&url, &CONN_READY_SECS.to_string()],
+        CONN_READY_TIMEOUT,
+    )
+    .map_err(|e| format!("conn.unready: {e}"))?;
+    (services.environment)(host_port)
+}
+
+/// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is
+/// progress.
 ///
 /// # Errors
 /// `validation.failed` for bad params, and an uncoded failure with phase `cleanup` while the VM remains.
-pub(crate) fn destroy(host: &dyn Host, params: &Value) -> Result<Value, ActionError> {
+pub(crate) fn destroy(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    params: &Value,
+) -> Result<Value, ActionError> {
     let params: DestroyParams = serde_json::from_value(params.clone())
         .map_err(|e| invalid(format!("invalid instance.destroy params: {e}")))?;
     let name = clone_name(params.instance_id);
     remove_clone(host, &name).map_err(|e| failed("cleanup", e))?;
+    origin.remove(params.instance_id);
     Ok(json!({"platform": "macos", "clone": name, "removed": true}))
 }
 
@@ -260,36 +576,6 @@ pub(crate) fn clone_instances(host: &dyn Host) -> Result<Vec<u64>, String> {
         .iter()
         .filter_map(|vm| orbit_clone_instance(&vm.name))
         .collect())
-}
-
-/// Puts `contents` (the guest's model environment, which holds the clone's placeholder token) in the running clone of
-/// `instance_id` at `~/.config/orbit/model.env`, readable by the guest account only.
-///
-/// The directory is closed (`0700`) before the file lands, and the file is `0600` once it has. The token travels in a
-/// private host file and `vmpal cp`, never in an argument, an Operation output or a log.
-///
-/// # Errors
-/// A guest command or the copy failed. The message never holds `contents`.
-pub(crate) fn deliver_model_env(
-    host: &dyn Host,
-    instance_id: u64,
-    contents: &str,
-) -> Result<(), String> {
-    let name = clone_name(instance_id);
-    let guest = |command: &[&str]| VmpalCommand::Exec {
-        name: name.clone(),
-        cwd: None,
-        timeout: DELIVERY_TIMEOUT,
-        command: command.iter().map(|part| (*part).to_owned()).collect(),
-    };
-    checked(host, &guest(&["/bin/mkdir", "-p", GUEST_MODEL_DIR]))?;
-    checked(host, &guest(&["/bin/chmod", "0700", GUEST_MODEL_DIR]))?;
-    let copied = host.copy_in(&name, GUEST_MODEL_ENV, contents.as_bytes())?;
-    if !copied.success {
-        return Err(format!("vmpal cp failed: {}", describe(&copied)));
-    }
-    checked(host, &guest(&["/bin/chmod", "0600", GUEST_MODEL_ENV]))?;
-    Ok(())
 }
 
 /// A run that exited 0.
@@ -332,6 +618,7 @@ pub(crate) mod fake {
     use std::cell::RefCell;
     use std::collections::{BTreeSet, VecDeque};
 
+    use super::super::git::MirrorOrigin;
     use super::*;
 
     type Queue = VecDeque<Result<CmdOutput, String>>;
@@ -349,6 +636,86 @@ pub(crate) mod fake {
         pub(crate) delete_fails_after_clone: RefCell<bool>,
         /// What `copy_in` was asked to copy: clone, guest path and bytes.
         pub(crate) copies: RefCell<Vec<(String, String, Vec<u8>)>>,
+        /// The first run whose arguments contain the text answers the result, once.
+        pub(crate) fail_when: RefCell<Vec<(&'static str, Result<CmdOutput, String>)>>,
+    }
+
+    /// The commit the fake origin's base branch names.
+    pub(crate) const BASE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// An origin whose base branch names [`BASE_COMMIT`], or nothing; it records the tokens it was given.
+    #[derive(Default)]
+    pub(crate) struct FakeOrigin {
+        pub(crate) missing: bool,
+        pub(crate) tokens: RefCell<Vec<Option<String>>>,
+        /// The state folder whose mirror a fetch fills and a removal deletes, through the real [`MirrorOrigin`].
+        pub(crate) state: Option<std::path::PathBuf>,
+    }
+
+    impl FakeOrigin {
+        /// The mirror folder of `instance_id` under this origin's state folder.
+        pub(crate) fn mirror_dir(state: &std::path::Path, instance_id: u64) -> std::path::PathBuf {
+            state
+                .join("instance-repositories")
+                .join(format!("{instance_id}.git"))
+        }
+    }
+
+    impl Origin for FakeOrigin {
+        fn fetch(
+            &self,
+            instance_id: u64,
+            _: &str,
+            _: &str,
+            token: Option<&str>,
+        ) -> Result<Option<String>, String> {
+            self.tokens.borrow_mut().push(token.map(str::to_owned));
+            if let Some(state) = &self.state {
+                let mirror = Self::mirror_dir(state, instance_id);
+                std::fs::create_dir_all(&mirror).map_err(|e| e.to_string())?;
+                std::fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok((!self.missing).then(|| BASE_COMMIT.to_owned()))
+        }
+
+        fn remove(&self, instance_id: u64) {
+            if let Some(state) = &self.state {
+                MirrorOrigin::new(state).remove(instance_id);
+            }
+        }
+
+        fn bundle(&self, _: u64, _: &str, _: &str, _: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn bundle_head(&self, _: u64, _: &str, file: &std::path::Path) -> Result<(), String> {
+            std::fs::write(file, b"bundle").map_err(|e| e.to_string())
+        }
+    }
+
+    pub(crate) fn model_files(id: u64) -> Result<ModelFiles, String> {
+        Ok(ModelFiles {
+            env: Zeroizing::new(format!("ROUTER_TOKEN=placeholder-{id}\n")),
+            codex_config: "model_provider = \"orbit\"\n".into(),
+        })
+    }
+
+    pub(crate) fn environment(_: u16) -> Result<conn_guest::Environment, String> {
+        Ok(conn_guest::Environment {
+            id: "env-1".into(),
+            version: None,
+        })
+    }
+
+    /// Services that admit every clone, answer `env-1`, and fetch through `origin`.
+    pub(crate) fn services(origin: &FakeOrigin) -> Services<'_> {
+        Services {
+            model: &model_files,
+            environment: &environment,
+            origin,
+            owner: None,
+        }
     }
 
     pub(crate) fn ok(stdout: &str) -> Result<CmdOutput, String> {
@@ -418,6 +785,17 @@ pub(crate) mod fake {
         fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
             let cloned_before = self.cloned();
             self.runs.borrow_mut().push(command.clone());
+            let joined = command.args().join(" ");
+            let planted = {
+                let mut fail_when = self.fail_when.borrow_mut();
+                fail_when
+                    .iter()
+                    .position(|(needle, _)| joined.contains(needle))
+                    .map(|at| fail_when.remove(at).1)
+            };
+            if let Some(answer) = planted {
+                return answer;
+            }
             let word = command.args()[0].clone();
             let queued = self
                 .answers
@@ -456,6 +834,12 @@ pub(crate) mod fake {
                     ok(&list_of(&names))
                 }
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
+                // The first checkout's script answers the commit it was asked to check out, its fourth argument.
+                VmpalCommand::Exec { command, .. }
+                    if command.len() == 9 && command[2].contains("checkout --quiet -B") =>
+                {
+                    ok(&format!("{}\n", command[7]))
+                }
                 VmpalCommand::Configure { .. }
                 | VmpalCommand::Start { .. }
                 | VmpalCommand::Exec { .. }
@@ -485,7 +869,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{FakeHost, exit_error, list_of, ok};
+    use super::fake::{BASE_COMMIT, FakeHost, FakeOrigin, exit_error, list_of, ok, services};
     use super::*;
 
     fn order(extra: Value) -> Value {
@@ -500,6 +884,51 @@ mod tests {
         base
     }
 
+    fn task_order() -> Value {
+        order(json!({
+            "repository_url": "https://github.com/acme/shop.git",
+            "source_token": "ghs_secrettoken123",
+            "base_branch": "main",
+            "branch": "orbit/task-7",
+            "agent_home_files": [
+                {"path": ".orbit/hooks/turn", "content": "#!/bin/sh\n", "executable": true},
+                {"path": ".orbit/notes", "content": "n", "executable": false},
+            ],
+        }))
+    }
+
+    fn run(host: &FakeHost, params: &Value) -> Result<Value, ActionError> {
+        create(host, &services(&FakeOrigin::default()), params)
+    }
+
+    /// The guest commands of a run, as their argument vectors after `--`.
+    fn guest_commands(host: &FakeHost) -> Vec<Vec<String>> {
+        host.runs
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                VmpalCommand::Exec { command, .. } => Some(command.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where a phase's first guest command or copy falls in the run, by a text its arguments contain.
+    fn position(host: &FakeHost, needle: &str) -> usize {
+        host.runs
+            .borrow()
+            .iter()
+            .position(|c| c.args().join(" ").contains(needle))
+            .unwrap_or_else(|| panic!("no run contains {needle}"))
+    }
+
+    /// The lifecycle words of a create without a checkout, after `list` and before nothing else.
+    const PLAIN_CREATE: [&str; 14] = [
+        "list", "clone", "set", "start", "status", // the VM
+        "exec", "exec", "cp", "exec", "exec", "cp", "exec", // the model files
+        "exec", "exec", // Conn Server restart and readiness
+    ];
+
     #[test]
     fn create_clones_pins_shared_nat_and_starts() {
         let host = FakeHost::with_template("mac-base");
@@ -507,13 +936,17 @@ mod tests {
             "status",
             ok(r#"{"state":"running","vm":{"internetAddress":"192.168.64.9"}}"#),
         );
-        let out = create(&host, &order(json!({}))).unwrap();
-        assert_eq!(out["clone"], "orbit-task-7");
+        let out = run(&host, &order(json!({}))).unwrap();
+        assert_eq!(out["container"], "orbit-task-7");
+        assert!(out.get("clone").is_none());
         assert_eq!(out["address"], "192.168.64.9");
         assert_eq!(out["network"], "shared");
         assert_eq!(out["host_port"], 41000);
+        assert_eq!(out["conn"], json!({"environment_id": "env-1"}));
+        assert_eq!(out["branch"], Value::Null);
+        assert_eq!(out["commit"], Value::Null);
         // One list finds the template and no earlier clone, so nothing is deleted first.
-        assert_eq!(host.words(), ["list", "clone", "set", "start", "status"]);
+        assert_eq!(host.words(), PLAIN_CREATE);
         assert!(host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
         let forward = host.runs.borrow()[2].args();
@@ -521,14 +954,319 @@ mod tests {
     }
 
     #[test]
+    fn a_task_create_runs_every_phase_in_order_and_answers_like_linux() {
+        let host = FakeHost::with_template("mac-base");
+        let origin = FakeOrigin::default();
+        let out = create(&host, &services(&origin), &task_order()).unwrap();
+        assert_eq!(out["platform"], "macos");
+        assert_eq!(out["container"], "orbit-task-7");
+        assert_eq!(out["branch"], "orbit/task-7");
+        assert_eq!(out["commit"], BASE_COMMIT);
+        assert_eq!(out["conn"]["environment_id"], "env-1");
+
+        let order = [
+            "start orbit-task-7",
+            ".orbit/hooks/turn",
+            ".config/orbit/model.env",
+            ".codex/config.toml",
+            "launchctl kickstart -k",
+            "/usr/bin/curl",
+            "/bin/mkdir -p /srv/workspace",
+            "checkout --quiet -B",
+            "project add /srv/workspace --title Shop --base-dir /opt/conn-server/state",
+        ];
+        let at: Vec<usize> = order.iter().map(|needle| position(&host, needle)).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?} at {at:?}");
+        assert_eq!(
+            origin.tokens.borrow().as_slice(),
+            [Some("ghs_secrettoken123".to_owned())]
+        );
+        // The token reaches the host fetch only: no vmpal argument, copy or answer holds it.
+        for run in host.runs.borrow().iter() {
+            assert!(
+                !run.args().join(" ").contains("ghs_secrettoken123"),
+                "{run:?}"
+            );
+        }
+        for (_, _, bytes) in host.copies.borrow().iter() {
+            assert!(!String::from_utf8_lossy(bytes).contains("ghs_secrettoken123"));
+        }
+        assert!(!out.to_string().contains("ghs_secrettoken123"));
+        // The checkout script sets `origin` to the plain URL.
+        let checkout = guest_commands(&host)
+            .into_iter()
+            .find(|c| c.len() == 9 && c[2].contains("checkout --quiet -B"))
+            .unwrap();
+        assert_eq!(
+            checkout[5..],
+            [
+                "main",
+                "orbit/task-7",
+                BASE_COMMIT,
+                "https://github.com/acme/shop.git"
+            ]
+        );
+    }
+
+    #[test]
+    fn home_files_land_under_orbit_with_their_modes() {
+        let host = FakeHost::with_template("mac-base");
+        run(&host, &task_order()).unwrap();
+        let copies = host.copies.borrow();
+        assert_eq!(copies[0].1, ".orbit/hooks/turn");
+        assert_eq!(copies[0].2, b"#!/bin/sh\n");
+        assert_eq!(copies[1].1, ".orbit/notes");
+        let commands = guest_commands(&host);
+        for expected in [
+            vec!["/bin/mkdir", "-p", ".orbit"],
+            vec!["/bin/chmod", "0700", ".orbit"],
+            vec!["/bin/mkdir", "-p", ".orbit/hooks"],
+            vec!["/bin/chmod", "0700", ".orbit/hooks/turn"],
+            vec!["/bin/chmod", "0600", ".orbit/notes"],
+        ] {
+            assert!(commands.iter().any(|c| *c == expected), "{expected:?}");
+        }
+        // `.orbit` itself needs no second mkdir for a file directly in it.
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| c[..] == ["/bin/mkdir", "-p", ".orbit"])
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_files_land_private_and_before_conn_server_restarts() {
+        let host = FakeHost::with_template("mac-base");
+        run(&host, &order(json!({}))).unwrap();
+        let copies = host.copies.borrow();
+        assert_eq!(
+            copies
+                .iter()
+                .map(|(vm, path, _)| (vm.as_str(), path.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("orbit-task-7", ".config/orbit/model.env"),
+                ("orbit-task-7", ".codex/config.toml")
+            ]
+        );
+        assert_eq!(copies[0].2, b"ROUTER_TOKEN=placeholder-7\n");
+        let commands = guest_commands(&host);
+        for expected in [
+            vec!["/bin/chmod", "0700", ".config/orbit"],
+            vec!["/bin/chmod", "0600", ".config/orbit/model.env"],
+            vec!["/bin/chmod", "0644", ".codex/config.toml"],
+        ] {
+            assert!(commands.iter().any(|c| *c == expected), "{expected:?}");
+        }
+        let restart = commands
+            .iter()
+            .find(|c| c[2].contains("kickstart"))
+            .unwrap();
+        assert_eq!(restart[..2], ["/bin/bash", "-c"]);
+        assert_eq!(restart[4], "com.nckrtl.conn-server");
+        assert!(position(&host, ".codex/config.toml") < position(&host, "kickstart"));
+        let ready = commands.iter().find(|c| c[2].contains("curl")).unwrap();
+        assert_eq!(
+            ready[4..],
+            ["http://127.0.0.1:3773/.well-known/t3/environment", "45"]
+        );
+    }
+
+    #[test]
+    fn a_failed_model_delivery_removes_the_clone_and_never_echoes_the_placeholder() {
+        // The failing step, by a text its arguments contain, and the phase it fails.
+        for (needle, phase) in [
+            (".config/orbit/model.env", "model"),
+            ("0600 .config/orbit/model.env", "model"),
+            (".codex/config.toml", "model"),
+            ("0644 .codex/config.toml", "model"),
+            ("kickstart", "conn"),
+            ("/usr/bin/curl", "conn"),
+        ] {
+            let host = FakeHost::with_template("mac-base");
+            host.fail_when
+                .borrow_mut()
+                .push((needle, exit_error("guest refused")));
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(error.phase(), Some(phase), "{needle}");
+            assert!(error.message().contains("guest refused"), "{needle}");
+            assert!(!error.message().contains("placeholder-7"), "{needle}");
+            assert!(!host.has_vm("orbit-task-7"), "{needle}");
+        }
+
+        // The forwarder identity cannot be admitted: nothing is copied and the clone goes.
+        let host = FakeHost::with_template("mac-base");
+        let origin = FakeOrigin::default();
+        let refuse =
+            |_: u64| -> Result<ModelFiles, String> { Err("the node key is unreadable".into()) };
+        let services = Services {
+            model: &refuse,
+            ..services(&origin)
+        };
+        let error = create(&host, &services, &order(json!({}))).unwrap_err();
+        assert_eq!(error.phase(), Some("model"));
+        assert!(host.copies.borrow().is_empty());
+        assert!(!host.has_vm("orbit-task-7"));
+    }
+
+    #[test]
+    fn an_unreachable_host_forward_fails_the_conn_phase_and_removes_the_clone() {
+        let host = FakeHost::with_template("mac-base");
+        let origin = FakeOrigin::default();
+        let unready = |_: u16| -> Result<conn_guest::Environment, String> {
+            Err("conn.unready: connect 127.0.0.1:41000: refused".into())
+        };
+        let services = Services {
+            environment: &unready,
+            ..services(&origin)
+        };
+        let error = create(&host, &services, &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("conn"));
+        assert!(error.message().contains("conn.unready"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(
+            origin.tokens.borrow().is_empty(),
+            "no checkout after a failed conn phase"
+        );
+    }
+
+    #[test]
+    fn a_failed_checkout_or_project_add_removes_the_clone() {
+        let host = FakeHost::with_template("mac-base");
+        let origin = FakeOrigin {
+            missing: true,
+            ..FakeOrigin::default()
+        };
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("checkout"));
+        assert!(error.message().contains("no branch main"));
+        assert!(!host.has_vm("orbit-task-7"));
+
+        let host = FakeHost::with_template("mac-base");
+        host.fail_when
+            .borrow_mut()
+            .push(("checkout --quiet -B", exit_error("bundle verify failed")));
+        let error = run(&host, &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("checkout"));
+        assert!(!host.has_vm("orbit-task-7"));
+
+        let host = FakeHost::with_template("mac-base");
+        host.fail_when
+            .borrow_mut()
+            .push(("project add", exit_error("already registered")));
+        let error = run(&host, &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("project"));
+        assert!(error.message().starts_with("conn.project_failed"));
+        assert!(!host.has_vm("orbit-task-7"));
+    }
+
+    #[test]
+    fn a_failed_create_deletes_the_host_mirror() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        // The checkout fetched into the mirror; the project phase after it fails.
+        let host = FakeHost::with_template("mac-base");
+        host.fail_when
+            .borrow_mut()
+            .push(("project add", exit_error("already registered")));
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("project"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!mirror.exists(), "the failed create left its mirror");
+    }
+
+    #[test]
+    fn a_successful_create_keeps_the_mirror_and_destroy_deletes_it() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        let host = FakeHost::with_template("mac-base");
+        create(&host, &services(&origin), &task_order()).unwrap();
+        assert!(mirror.exists(), "the merge-base fetch reuses the mirror");
+
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap();
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!mirror.exists(), "destroy left the mirror");
+        // A mirror that is already gone is progress.
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap();
+    }
+
+    #[test]
+    fn a_destroy_that_leaves_the_vm_keeps_the_mirror() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        std::fs::create_dir_all(&mirror).unwrap();
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        let host = FakeHost::default();
+        host.vms.borrow_mut().insert("orbit-task-7".into());
+        *host.delete_fails.borrow_mut() = true;
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap_err();
+        assert!(mirror.exists());
+    }
+
+    #[test]
+    fn agent_home_files_accepts_missing_null_and_empty() {
+        let params = |files: Option<Value>| -> CreateParams {
+            let mut order = order(json!({}));
+            if let Some(files) = files {
+                order["agent_home_files"] = files;
+            }
+            serde_json::from_value(order).unwrap()
+        };
+        assert!(params(None).agent_home_files.is_empty());
+        assert!(params(Some(Value::Null)).agent_home_files.is_empty());
+        assert!(params(Some(json!([]))).agent_home_files.is_empty());
+        let one = json!([{"path": ".orbit/notes", "content": "n", "executable": false}]);
+        assert_eq!(params(Some(one)).agent_home_files.len(), 1);
+
+        // End to end: a null list creates without installing any home file.
+        let host = FakeHost::with_template("mac-base");
+        run(&host, &order(json!({"agent_home_files": null}))).unwrap();
+        assert_eq!(host.words(), PLAIN_CREATE);
+    }
+
+    #[test]
+    fn the_task_branch_defaults_to_the_base_branch() {
+        let host = FakeHost::with_template("mac-base");
+        let mut params = task_order();
+        params.as_object_mut().unwrap().remove("branch");
+        let out = run(&host, &params).unwrap();
+        assert_eq!(out["branch"], "main");
+    }
+
+    #[test]
+    fn the_source_token_never_shows_in_debug_output_or_errors() {
+        let params: CreateParams = serde_json::from_value(task_order()).unwrap();
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("ghs_secrettoken123"), "{debug}");
+        assert!(debug.contains("<redacted>"));
+
+        let host = FakeHost::with_template("mac-base");
+        let mut bad = task_order();
+        bad["instance_id"] = json!("ghs_secrettoken123");
+        let error = run(&host, &bad).unwrap_err();
+        assert_eq!(error.code(), "validation.failed");
+        assert!(!error.message().contains("ghs_secrettoken123"));
+    }
+
+    #[test]
     fn an_earlier_clone_of_the_instance_is_deleted_first() {
         let host = FakeHost::with_template("mac-base");
         host.vms.borrow_mut().insert("orbit-task-7".into());
-        create(&host, &order(json!({}))).unwrap();
-        assert_eq!(
-            host.words(),
-            ["list", "delete", "clone", "set", "start", "status"]
-        );
+        run(&host, &order(json!({}))).unwrap();
+        assert_eq!(host.words()[..4], ["list", "delete", "clone", "set"]);
         assert!(host.has_vm("orbit-task-7"));
     }
 
@@ -536,7 +1274,7 @@ mod tests {
     fn the_template_name_comes_from_the_order() {
         let host = FakeHost::with_template("nick-vm");
         let params = order(json!({"vm_template": {"name": "nick-vm"}}));
-        create(&host, &params).unwrap();
+        run(&host, &params).unwrap();
         let clone = host
             .runs
             .borrow()
@@ -552,19 +1290,26 @@ mod tests {
     #[test]
     fn create_refuses_bad_orders_before_running_anything() {
         let host = FakeHost::with_template("mac-base");
+        let home = |path: &str| json!({"agent_home_files": [{"path": path, "content": "", "executable": false}]});
         let cases = [
             order(json!({"source": {"instance_id": 1, "snapshot": "s"}})),
-            json!({"instance_id": 7, "conn": {"port": 41000}}),
+            json!({"instance_id": 7, "conn": {"port": 41000, "title": "Shop"}}),
             order(json!({"vm_template": {"name": "../etc"}})),
             order(json!({"vm_template": {"name": ".."}})),
-            order(json!({"conn": {"port": 0}})),
-            order(json!({"conn": {"port": 1023}})),
+            order(json!({"conn": {"port": 0, "title": "Shop"}})),
+            order(json!({"conn": {"port": 1023, "title": "Shop"}})),
             order(json!({"conn": {"listen": "10.44.0.5"}})),
+            order(json!({"conn": {"port": 41000}})),
+            order(json!({"conn": {"port": 41000, "title": "--all"}})),
+            order(home("../.ssh/authorized_keys")),
+            order(home(".orbit/../../etc/x")),
+            order(home("/Users/agent/.orbit/x")),
+            order(json!({"repository_url": "https://github.com/acme/shop.git"})),
             json!({"instance_id": 7, "vm_template": {"name": "mac-base"}, "host_port": 41000}),
             json!({}),
         ];
         for case in cases {
-            let error = create(&host, &case).unwrap_err();
+            let error = run(&host, &case).unwrap_err();
             assert_eq!(error.code(), "validation.failed", "{case}");
         }
         assert!(host.runs.borrow().is_empty());
@@ -574,7 +1319,7 @@ mod tests {
     fn a_missing_template_is_refused_after_one_list() {
         let host = FakeHost::with_template("mac-base");
         let params = order(json!({"vm_template": {"name": "absent"}}));
-        let error = create(&host, &params).unwrap_err();
+        let error = run(&host, &params).unwrap_err();
         assert_eq!(error.code(), "validation.failed");
         assert_eq!(host.words(), ["list"]);
     }
@@ -583,7 +1328,7 @@ mod tests {
     fn a_failed_clone_leaves_no_vm() {
         let host = FakeHost::with_template("mac-base");
         host.answer("clone", exit_error("copy failed"));
-        let error = create(&host, &order(json!({}))).unwrap_err();
+        let error = run(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.phase(), Some("clone"));
         assert!(error.message().contains("copy failed"));
         assert!(!host.has_vm("orbit-task-7"));
@@ -596,10 +1341,11 @@ mod tests {
         for word in ["set", "start", "status"] {
             let host = FakeHost::with_template("mac-base");
             host.answer(word, exit_error("boom"));
-            let error = create(&host, &order(json!({}))).unwrap_err();
+            let error = run(&host, &order(json!({}))).unwrap_err();
             assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED, "{word}");
             assert!(!host.has_vm("orbit-task-7"), "{word}");
             assert!(host.has_vm("mac-base"));
+            assert!(host.copies.borrow().is_empty(), "{word}");
         }
     }
 
@@ -607,7 +1353,7 @@ mod tests {
     fn a_vm_that_is_not_running_after_start_is_removed() {
         let host = FakeHost::with_template("mac-base");
         host.answer("status", ok(r#"{"state":"stopped"}"#));
-        let error = create(&host, &order(json!({}))).unwrap_err();
+        let error = run(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.phase(), Some("start"));
         assert!(!host.has_vm("orbit-task-7"));
     }
@@ -619,7 +1365,7 @@ mod tests {
             "start",
             exit_error("VZErrorDomain: VZErrorVirtualMachineLimitExceeded"),
         );
-        let error = create(&host, &order(json!({}))).unwrap_err();
+        let error = run(&host, &order(json!({}))).unwrap_err();
         assert_eq!(error.code(), INSTANCE_VM_LIMIT_REACHED);
         assert!(!host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
@@ -630,7 +1376,7 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         host.answer("start", exit_error("Maximum number of virtual machines"));
         *host.delete_fails_after_clone.borrow_mut() = true;
-        let error = create(&host, &order(json!({}))).unwrap_err();
+        let error = run(&host, &order(json!({}))).unwrap_err();
         assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED);
         assert_eq!(error.phase(), Some("cleanup"));
         assert!(error.message().contains("still there"));
@@ -640,11 +1386,16 @@ mod tests {
     fn destroy_deletes_and_is_repeatable() {
         let host = FakeHost::default();
         host.vms.borrow_mut().insert("orbit-task-7".into());
-        let out = destroy(&host, &json!({"instance_id": 7, "nested": false})).unwrap();
+        let out = destroy(
+            &host,
+            &FakeOrigin::default(),
+            &json!({"instance_id": 7, "nested": false}),
+        )
+        .unwrap();
         assert_eq!(out["removed"], true);
         assert!(!host.has_vm("orbit-task-7"));
         // Again, with the VM gone: the delete fails, the list shows it absent, and that is progress.
-        destroy(&host, &json!({"instance_id": 7})).unwrap();
+        destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap();
         assert_eq!(host.words(), ["delete", "delete", "list"]);
     }
 
@@ -653,7 +1404,7 @@ mod tests {
         let host = FakeHost::default();
         host.vms.borrow_mut().insert("orbit-task-7".into());
         *host.delete_fails.borrow_mut() = true;
-        let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
+        let error = destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap_err();
         assert_eq!(error.phase(), Some("cleanup"));
         assert!(error.message().contains("cannot delete the VM"));
         assert!(host.has_vm("orbit-task-7"));
@@ -661,9 +1412,9 @@ mod tests {
         let host = FakeHost::default();
         host.answer("delete", exit_error("busy"));
         host.answer("list", ok("garbage"));
-        let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
+        let error = destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap_err();
         assert!(error.message().contains("confirm it is gone"));
-        assert!(destroy(&host, &json!({})).is_err());
+        assert!(destroy(&host, &FakeOrigin::default(), &json!({})).is_err());
     }
 
     #[test]
@@ -696,49 +1447,6 @@ mod tests {
         for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
             assert!(host.has_vm(kept), "{kept}");
         }
-    }
-
-    #[test]
-    fn the_model_env_lands_in_a_closed_guest_directory_as_a_private_file() {
-        let host = FakeHost::default();
-        deliver_model_env(&host, 7, "ANTHROPIC_AUTH_TOKEN=t\n").unwrap();
-        assert_eq!(host.words(), ["exec", "exec", "cp", "exec"]);
-        let runs = host.runs.borrow();
-        let exec = |command: &[&str]| VmpalCommand::Exec {
-            name: "orbit-task-7".into(),
-            cwd: None,
-            timeout: DELIVERY_TIMEOUT,
-            command: command.iter().map(|part| (*part).to_owned()).collect(),
-        };
-        assert_eq!(runs[0], exec(&["/bin/mkdir", "-p", ".config/orbit"]));
-        assert_eq!(runs[1], exec(&["/bin/chmod", "0700", ".config/orbit"]));
-        assert_eq!(
-            runs[3],
-            exec(&["/bin/chmod", "0600", ".config/orbit/model.env"])
-        );
-        assert_eq!(
-            host.copies.borrow().as_slice(),
-            [(
-                "orbit-task-7".to_owned(),
-                ".config/orbit/model.env".to_owned(),
-                b"ANTHROPIC_AUTH_TOKEN=t\n".to_vec()
-            )]
-        );
-    }
-
-    #[test]
-    fn a_failed_delivery_stops_at_the_failing_step_and_never_echoes_the_contents() {
-        let host = FakeHost::default();
-        host.answer("cp", exit_error("no such guest directory"));
-        let error = deliver_model_env(&host, 7, "ANTHROPIC_AUTH_TOKEN=secret\n").unwrap_err();
-        assert!(error.contains("no such guest directory"));
-        assert!(!error.contains("secret"));
-        assert_eq!(host.words(), ["exec", "exec", "cp"]);
-
-        let host = FakeHost::default();
-        host.answer("exec", exit_error("not running"));
-        assert!(deliver_model_env(&host, 7, "x").is_err());
-        assert!(host.copies.borrow().is_empty());
     }
 
     #[test]

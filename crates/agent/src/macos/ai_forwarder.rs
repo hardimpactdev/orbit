@@ -16,12 +16,13 @@
 //!
 //! A placeholder's HMAC is stateless, so [`Clones`] holds the Instances that exist on this node and the forwarder
 //! refuses the placeholder of any other ([`orbit_ai_forwarder::Forwarder::with_identity_check`]).
-//! `instance.create` registers the Instance when its clone runs, and `instance.destroy` or a failed create revokes
-//! it ([`settle`]). After an agent restart the registry is rebuilt from the clones VMPal still lists.
+//! `instance.create` admits the Instance once its clone runs, before the model files land ([`admit`]), so the forwarder
+//! binds the bridge before the guest's Conn Server starts with them. `instance.destroy` or a failed create revokes it
+//! ([`settle`]). After an agent restart the registry is rebuilt from the clones VMPal still lists.
 //!
 //! The placeholder is a bridge credential, but it still never enters an Operation's output, the journal or the
-//! Gateway's database. [`settle`] hands the guest's model environment straight to the clone (`vmpal cp` into
-//! `~/.config/orbit/model.env`) and puts only the base URL in the output.
+//! Gateway's database. The create hands the guest's model environment straight to the clone (`vmpal cp` into
+//! `~/.config/orbit/model.env`), and [`settle`] puts only the base URL in the output.
 //!
 //! # Address and `pf`
 //!
@@ -52,6 +53,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
     Forwarder, PORT, TaskGuardClient, connection_options, container_environment, follow,
     node_proof, placeholder,
@@ -182,48 +184,61 @@ fn base_url() -> String {
     format!("http://{BRIDGE}:{PORT}")
 }
 
-/// Applies an `instance.create` or `instance.destroy` outcome to `clones` and, for a created clone, delivers its
-/// model environment.
+/// Codex's provider configuration for a clone: the `orbit` provider at the bridge forwarder. It holds no secret.
+pub(crate) fn codex_config() -> String {
+    codex_config_for(BRIDGE)
+}
+
+/// Admits the Instance's placeholder in `clones` and answers the clone's model environment, which holds it.
 ///
-/// A created Instance is registered. `deliver(instance_id, env)` puts the environment, which holds the clone's
-/// placeholder, in the running clone; the output gets only `ai_router: {base_url}`, and only once delivery worked, so
-/// the placeholder never reaches the Operation's output. A failed create revokes the registration, because the
-/// lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone that could not be
-/// deleted still stops reaching the Gateway. `seed` is read only for a created clone; when it cannot be read, or the
-/// delivery fails, the output has no `ai_router`.
+/// Admission wakes the forwarder, which binds the bridge if it has no listener yet.
+///
+/// # Errors
+/// The node key could not be read. The message never holds the key.
+fn admit_in(
+    clones: &Clones,
+    instance_id: u64,
+    seed: impl FnOnce() -> anyhow::Result<Zeroizing<String>>,
+) -> Result<Zeroizing<String>, String> {
+    let seed = seed().map_err(|_| "the node key is unreadable".to_owned())?;
+    let token = Zeroizing::new(placeholder(&seed, &identity(instance_id)));
+    clones.register(instance_id);
+    Ok(Zeroizing::new(container_environment(BRIDGE, &token)))
+}
+
+/// [`admit_in`] on the node's registry, reading the seed from the node's nkey file.
+///
+/// # Errors
+/// The node key could not be read.
+pub(crate) fn admit(
+    nkey_path: &std::path::Path,
+    instance_id: u64,
+) -> Result<Zeroizing<String>, String> {
+    admit_in(&CLONES, instance_id, || {
+        crate::credentials::nats_seed(nkey_path).map(Zeroizing::new)
+    })
+}
+
+/// Applies an `instance.create` or `instance.destroy` outcome to `clones`.
+///
+/// A created clone already holds its model files and its admission ([`admit`]); its output gets only
+/// `ai_router: {base_url}`, so the placeholder never reaches the Operation's output. A failed create revokes the
+/// admission, because the lifecycle already removed the clone. A destroy revokes it whatever the outcome, so a clone
+/// that could not be deleted still stops reaching the Gateway.
 pub(crate) fn settle(
     clones: &Clones,
     kind: &str,
     params: &Value,
     outcome: Result<Value, ActionError>,
-    seed: impl FnOnce() -> anyhow::Result<Zeroizing<String>>,
-    deliver: impl FnOnce(u64, &str) -> Result<(), String>,
 ) -> Result<Value, ActionError> {
     let Some(id) = instance_id(params) else {
         return outcome;
     };
     match (kind, outcome) {
         (action::INSTANCE_CREATE, Ok(mut output)) => {
-            match seed() {
-                Ok(seed) => {
-                    let token = Zeroizing::new(placeholder(&seed, &identity(id)));
-                    let env = Zeroizing::new(container_environment(BRIDGE, &token));
-                    match deliver(id, &env) {
-                        Ok(()) => {
-                            if let Some(object) = output.as_object_mut() {
-                                object.insert("ai_router".into(), json!({"base_url": base_url()}));
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, instance_id = id, "no model forwarding for the clone: the model environment was not delivered");
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, instance_id = id, "no model forwarding for the clone: node key unreadable");
-                }
+            if let Some(object) = output.as_object_mut() {
+                object.insert("ai_router".into(), json!({"base_url": base_url()}));
             }
-            clones.register(id);
             Ok(output)
         }
         (action::INSTANCE_CREATE | action::INSTANCE_DESTROY, outcome) => {
@@ -234,22 +249,13 @@ pub(crate) fn settle(
     }
 }
 
-/// [`settle`] on the node's registry, reading the seed from the node's nkey file.
+/// [`settle`] on the node's registry.
 pub(crate) fn settle_order(
-    nkey_path: &std::path::Path,
     kind: &str,
     params: &Value,
     outcome: Result<Value, ActionError>,
-    deliver: impl FnOnce(u64, &str) -> Result<(), String>,
 ) -> Result<Value, ActionError> {
-    settle(
-        &CLONES,
-        kind,
-        params,
-        outcome,
-        || crate::credentials::nats_seed(nkey_path).map(Zeroizing::new),
-        deliver,
-    )
+    settle(&CLONES, kind, params, outcome)
 }
 
 /// Registers the Instances whose clones VMPal still lists, after an agent restart.
@@ -392,8 +398,6 @@ async fn reachable() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-
     use serde_json::json;
 
     use super::*;
@@ -405,7 +409,7 @@ mod tests {
     }
 
     fn created() -> Result<Value, ActionError> {
-        Ok(json!({"platform": "macos", "clone": "orbit-task-7"}))
+        Ok(json!({"platform": "macos", "container": "orbit-task-7"}))
     }
 
     fn failed() -> Result<Value, ActionError> {
@@ -443,49 +447,49 @@ mod tests {
         assert!(!clones.admits("instance-7"));
     }
 
-    /// A delivery that records what the clone was given.
-    fn deliver_into(
-        sink: &RefCell<Vec<(u64, String)>>,
-    ) -> impl FnOnce(u64, &str) -> Result<(), String> + '_ {
-        move |id, env| {
-            sink.borrow_mut().push((id, env.to_owned()));
-            Ok(())
-        }
-    }
-
-    fn no_delivery(_: u64, _: &str) -> Result<(), String> {
-        panic!("nothing to deliver");
+    #[test]
+    fn admission_answers_the_placeholder_environment_and_admits_the_identity() {
+        let clones = Clones::new();
+        let mut registered = clones.registrations();
+        let env = admit_in(&clones, 7, seed).unwrap();
+        assert!(clones.admits("instance-7"));
+        assert!(registered.has_changed().unwrap());
+        registered.mark_unchanged();
+        let token = placeholder(SEED, "instance-7");
+        assert!(env.contains("ANTHROPIC_BASE_URL=http://192.168.64.1:8319\n"));
+        assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={token}\n")));
+        assert!(env.contains(&format!("ROUTER_TOKEN={token}\n")));
+        assert!(env.contains("GROK_MODELS_BASE_URL=http://192.168.64.1:8319/v1\n"));
     }
 
     #[test]
-    fn a_created_clone_gets_its_placeholder_directly_and_the_output_only_the_base_url() {
+    fn an_unreadable_key_admits_nothing_and_names_no_key() {
         let clones = Clones::new();
+        let error = admit_in(&clones, 7, || anyhow::bail!("bad seed {SEED}")).unwrap_err();
+        assert!(!error.contains(SEED));
+        assert!(!clones.admits("instance-7"));
+    }
+
+    #[test]
+    fn codex_points_its_orbit_provider_at_the_bridge_without_a_secret() {
+        let config = codex_config();
+        assert!(config.contains("model_provider = \"orbit\"\n"));
+        assert!(config.contains("base_url = \"http://192.168.64.1:8319/v1\"\n"));
+        assert!(config.contains("$ROUTER_TOKEN"));
+    }
+
+    #[test]
+    fn a_created_clone_answers_only_the_base_url() {
+        let clones = Clones::new();
+        admit_in(&clones, 7, seed).unwrap();
         let params = json!({"instance_id": 7});
-        let delivered = RefCell::new(Vec::new());
-        let output = settle(
-            &clones,
-            action::INSTANCE_CREATE,
-            &params,
-            created(),
-            seed,
-            deliver_into(&delivered),
-        )
-        .unwrap();
+        let output = settle(&clones, action::INSTANCE_CREATE, &params, created()).unwrap();
         assert!(clones.admits("instance-7"));
         assert_eq!(
             output["ai_router"],
             json!({"base_url": "http://192.168.64.1:8319"})
         );
         let token = placeholder(SEED, "instance-7");
-        let delivered = delivered.borrow();
-        let [(id, env)] = delivered.as_slice() else {
-            panic!("one delivery, got {delivered:?}");
-        };
-        assert_eq!(*id, 7);
-        assert!(env.contains("ANTHROPIC_BASE_URL=http://192.168.64.1:8319\n"));
-        assert!(env.contains(&format!("ANTHROPIC_AUTH_TOKEN={token}\n")));
-        assert!(env.contains("GROK_MODELS_BASE_URL=http://192.168.64.1:8319/v1\n"));
-        // Neither the placeholder nor the HMAC key reaches the Operation's output.
         let output = output.to_string();
         assert!(!output.contains(token.as_str()));
         assert!(!output.contains(SEED));
@@ -493,19 +497,11 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_create_leaves_no_registration_even_after_an_earlier_one() {
+    fn a_failed_create_revokes_the_admission_it_made() {
         let clones = Clones::new();
-        clones.register(7);
+        admit_in(&clones, 7, seed).unwrap();
         let params = json!({"instance_id": 7});
-        let error = settle(
-            &clones,
-            action::INSTANCE_CREATE,
-            &params,
-            failed(),
-            seed,
-            no_delivery,
-        )
-        .unwrap_err();
+        let error = settle(&clones, action::INSTANCE_CREATE, &params, failed()).unwrap_err();
         assert_eq!(error.code(), "validation.failed");
         assert!(!clones.admits("instance-7"));
     }
@@ -516,16 +512,7 @@ mod tests {
         clones.register(7);
         clones.register(8);
         let params = json!({"instance_id": 7});
-        let destroy = |outcome| {
-            settle(
-                &clones,
-                action::INSTANCE_DESTROY,
-                &params,
-                outcome,
-                seed,
-                no_delivery,
-            )
-        };
+        let destroy = |outcome| settle(&clones, action::INSTANCE_DESTROY, &params, outcome);
         destroy(failed()).unwrap_err();
         assert!(!clones.admits("instance-7"));
         assert!(clones.admits("instance-8"));
@@ -534,62 +521,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_key_registers_the_clone_without_wiring() {
-        let clones = Clones::new();
-        let params = json!({"instance_id": 7});
-        let output = settle(
-            &clones,
-            action::INSTANCE_CREATE,
-            &params,
-            created(),
-            || anyhow::bail!("missing"),
-            no_delivery,
-        )
-        .unwrap();
-        assert!(output.get("ai_router").is_none());
-        assert!(clones.admits("instance-7"));
-    }
-
-    #[test]
-    fn a_failed_delivery_registers_the_clone_without_wiring() {
-        let clones = Clones::new();
-        let params = json!({"instance_id": 7});
-        let output = settle(
-            &clones,
-            action::INSTANCE_CREATE,
-            &params,
-            created(),
-            seed,
-            |_, _| Err("guest unreachable".into()),
-        )
-        .unwrap();
-        assert!(output.get("ai_router").is_none());
-        assert!(clones.admits("instance-7"));
-    }
-
-    #[test]
     fn orders_without_an_instance_id_or_of_another_kind_change_nothing() {
         let clones = Clones::new();
         clones.register(7);
-        let none = json!({});
-        settle(
-            &clones,
-            action::INSTANCE_DESTROY,
-            &none,
-            created(),
-            seed,
-            no_delivery,
-        )
-        .unwrap();
-        settle(
-            &clones,
-            action::PING,
-            &json!({"instance_id": 7}),
-            created(),
-            seed,
-            no_delivery,
-        )
-        .unwrap();
+        settle(&clones, action::INSTANCE_DESTROY, &json!({}), created()).unwrap();
+        settle(&clones, action::PING, &json!({"instance_id": 7}), created()).unwrap();
         assert!(clones.admits("instance-7"));
     }
 

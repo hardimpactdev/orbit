@@ -43,8 +43,10 @@ use serde_json::Value;
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink};
+use git::Origin;
 use guest::{HostSource, VmGuest};
-use lifecycle::Host;
+pub(crate) use lifecycle::ModelFiles;
+use lifecycle::{Host, Services};
 use ports::Ports;
 use system::SystemHost;
 
@@ -79,31 +81,42 @@ fn exclusive() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Runs a macOS `instance.create` order. `run_as` is the `primary_user`'s uid under the root daemon.
+/// Runs a macOS `instance.create` order. `run_as` is the `primary_user`'s uid under the root daemon. `model` admits the
+/// clone's AI forwarder identity and answers its model files; the caller revokes that identity when the create fails.
 ///
 /// The clone's forward port is reserved once the VM runs, so the relay can reach its Conn Server. A failed create
 /// leaves no VM and no reservation.
 pub(crate) fn create(
     run_as: Option<u32>,
     state_dir: &Path,
+    model: &dyn Fn(u64) -> Result<ModelFiles, String>,
     params: &Value,
 ) -> Result<Value, ActionError> {
     let _exclusive = exclusive();
-    reserving(&SystemHost::new(run_as), &Ports::new(state_dir), params)
+    let origin = git::MirrorOrigin::new(state_dir);
+    let environment = |port: u16| {
+        orbit_agent::conn_guest::environment(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            port,
+        ))
+    };
+    let services = Services {
+        model,
+        environment: &environment,
+        origin: &origin,
+        owner: run_as,
+    };
+    reserving(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        &services,
+        params,
+    )
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
 pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
     lifecycle::clone_instances(&SystemHost::new(run_as))
-}
-
-/// Puts the clone's model environment in its running guest. See [`lifecycle::deliver_model_env`].
-pub(crate) fn deliver_model_env(
-    run_as: Option<u32>,
-    instance_id: u64,
-    contents: &str,
-) -> Result<(), String> {
-    lifecycle::deliver_model_env(&SystemHost::new(run_as), instance_id, contents)
 }
 
 /// Runs a macOS `instance.destroy` order and drops the clone's port reservation with it.
@@ -113,12 +126,22 @@ pub(crate) fn destroy(
     params: &Value,
 ) -> Result<Value, ActionError> {
     let _exclusive = exclusive();
-    releasing(&SystemHost::new(run_as), &Ports::new(state_dir), params)
+    releasing(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        &git::MirrorOrigin::new(state_dir),
+        params,
+    )
 }
 
-fn reserving(host: &dyn Host, ports: &Ports, params: &Value) -> Result<Value, ActionError> {
+fn reserving(
+    host: &dyn Host,
+    ports: &Ports,
+    services: &Services<'_>,
+    params: &Value,
+) -> Result<Value, ActionError> {
     let instance = params["instance_id"].as_u64();
-    let created = lifecycle::create(host, params);
+    let created = lifecycle::create(host, services, params);
     let (Some(instance), Some(port)) = (instance, created.as_ref().ok().and_then(host_port)) else {
         // No VM stands, so no earlier attempt's reservation may outlive it.
         if let Some(instance) = instance {
@@ -129,6 +152,7 @@ fn reserving(host: &dyn Host, ports: &Ports, params: &Value) -> Result<Value, Ac
     if let Err(error) = ports.reserve(instance, port) {
         return Err(cleanup_after(
             host,
+            services.origin,
             instance,
             format!("cannot record the Conn forward port: {error}"),
         ));
@@ -136,8 +160,13 @@ fn reserving(host: &dyn Host, ports: &Ports, params: &Value) -> Result<Value, Ac
     created
 }
 
-fn releasing(host: &dyn Host, ports: &Ports, params: &Value) -> Result<Value, ActionError> {
-    let removed = lifecycle::destroy(host, params)?;
+fn releasing(
+    host: &dyn Host,
+    ports: &Ports,
+    origin: &dyn Origin,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let removed = lifecycle::destroy(host, origin, params)?;
     if let Some(instance) = params["instance_id"].as_u64() {
         release(ports, instance)?;
     }
@@ -159,8 +188,13 @@ fn release(ports: &Ports, instance: u64) -> Result<(), ActionError> {
 }
 
 /// A VM that runs without a recorded port is unreachable: remove it, so the order's retry starts clean.
-fn cleanup_after(host: &dyn Host, instance: u64, reason: String) -> ActionError {
-    let removal = lifecycle::destroy(host, &serde_json::json!({"instance_id": instance}));
+fn cleanup_after(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    instance: u64,
+    reason: String,
+) -> ActionError {
+    let removal = lifecycle::destroy(host, origin, &serde_json::json!({"instance_id": instance}));
     let detail = match removal {
         Ok(_) => reason,
         Err(error) => format!("{reason}; the clone is still there: {}", error.message()),
@@ -206,7 +240,7 @@ pub(crate) fn task_export(
 
 #[cfg(test)]
 mod tests {
-    use super::lifecycle::fake::FakeHost;
+    use super::lifecycle::fake::{FakeHost, FakeOrigin, services};
     use super::*;
     use serde_json::json;
 
@@ -223,9 +257,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ports = Ports::new(dir.path());
         let host = FakeHost::with_template("mac-base");
-        reserving(&host, &ports, &order()).unwrap();
+        reserving(&host, &ports, &services(&FakeOrigin::default()), &order()).unwrap();
         assert_eq!(ports.get(7), Some(41000));
-        releasing(&host, &ports, &json!({"instance_id": 7})).unwrap();
+        releasing(
+            &host,
+            &ports,
+            &FakeOrigin::default(),
+            &json!({"instance_id": 7}),
+        )
+        .unwrap();
         assert_eq!(ports.get(7), None);
         assert!(!host.has_vm("orbit-task-7"));
     }
@@ -237,7 +277,7 @@ mod tests {
         ports.reserve(7, 40000).unwrap();
         let host = FakeHost::with_template("mac-base");
         host.answer("start", lifecycle::fake::exit_error("boom"));
-        assert!(reserving(&host, &ports, &order()).is_err());
+        assert!(reserving(&host, &ports, &services(&FakeOrigin::default()), &order()).is_err());
         assert_eq!(ports.get(7), None);
         assert!(!host.has_vm("orbit-task-7"));
     }
@@ -247,9 +287,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ports = Ports::new(dir.path());
         let host = FakeHost::with_template("mac-base");
-        reserving(&host, &ports, &order()).unwrap();
+        reserving(&host, &ports, &services(&FakeOrigin::default()), &order()).unwrap();
         *host.delete_fails.borrow_mut() = true;
-        assert!(releasing(&host, &ports, &json!({"instance_id": 7})).is_err());
+        assert!(
+            releasing(
+                &host,
+                &ports,
+                &FakeOrigin::default(),
+                &json!({"instance_id": 7})
+            )
+            .is_err()
+        );
         assert_eq!(ports.get(7), Some(41000));
     }
 }

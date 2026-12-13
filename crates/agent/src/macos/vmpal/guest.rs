@@ -3,8 +3,24 @@
 //!
 //! The Gateway never connects to a guest. The agent reaches the server at `127.0.0.1:<host_port>`, the port VMPal
 //! forwards to the guest's 3773, and runs the server's CLI and reads turn receipts inside the guest with `vmpal exec`.
-//! The guest contract below (where the server, its state and the workspace live) is what the `mac-base` bake
-//! must provide; it is pinned here so the host and the template agree in one place.
+//!
+//! # Guest template contract
+//!
+//! A `vm_template` is a shut-down macOS VM whose guest account (the one `vmpal exec` runs as) provides:
+//!
+//! - `/srv/workspace`, writable by the guest account (the template maps `/srv` through `/etc/synthetic.conf`). It may
+//!   be absent or empty; `instance.create` makes it and checks the repository out there.
+//! - Conn Server at [`GUEST_CONN_BINARY`] with its state in [`GUEST_CONN_STATE`], run by the per-user LaunchAgent
+//!   [`GUEST_CONN_LAUNCH_AGENT`] on `127.0.0.1:3773`. The agent's job reads `~/.config/orbit/model.env` when it
+//!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`.
+//! - Node.js 22.3 or later on the job's `PATH`, which Conn Server needs.
+//! - `/usr/bin/git` (the Command Line Tools), `/usr/bin/curl`, `/bin/bash` and `/bin/launchctl`.
+//! - A Git identity (`user.name` and `user.email`) in the guest account's global Git configuration, so the task
+//!   agent's commits work. The host's Git calls in the guest use none of it.
+//! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which
+//!   `instance.create` writes; the template carries neither.
+//!
+//! These names are pinned here so the host and the template agree in one place.
 //!
 //! The decisions are plain code over the [`Host`] trait and run in Linux tests with a fake host.
 
@@ -30,6 +46,8 @@ pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
 /// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
 /// `/etc/synthetic.conf`.
 pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
+/// The guest account's LaunchAgent that runs Conn Server.
+pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
 
 /// A fixed script's wait for the guest: a Git read, a bundle unpack or export, a Conn Server CLI call or a receipt read.
 pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,7 +76,11 @@ impl<S> VmGuest<S> {
 
 /// Runs the server's CLI in the clone of `instance`, on the clone's own state. Only the CLI's output is read: a failure
 /// names its exit, never its output, which can hold a token.
-fn conn_cli(host: &dyn Host, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
+pub(crate) fn conn_cli(
+    host: &dyn Host,
+    instance: u64,
+    args: &[&str],
+) -> Result<Zeroizing<String>, String> {
     let argv = [GUEST_CONN_BINARY]
         .into_iter()
         .chain(args.iter().copied())
@@ -184,6 +206,20 @@ impl<'a> GuestVm<'a> {
         self.host.run(&VmpalCommand::Exec {
             name: self.vm.clone(),
             cwd: Some(GUEST_WORKSPACE.into()),
+            timeout,
+            command,
+        })
+    }
+
+    /// Runs `command` in the guest account's home without a shell, for work before the workspace exists.
+    pub(crate) fn exec_in_home(
+        &self,
+        command: Vec<String>,
+        timeout: Duration,
+    ) -> Result<CmdOutput, String> {
+        self.host.run(&VmpalCommand::Exec {
+            name: self.vm.clone(),
+            cwd: None,
             timeout,
             command,
         })
@@ -476,11 +512,16 @@ pub(crate) mod local {
             self.runs.borrow_mut().push(command.clone());
             match command {
                 VmpalCommand::Exec { command, cwd, .. } => {
-                    assert_eq!(cwd.as_deref(), Some(GUEST_WORKSPACE));
+                    // The workspace, or the guest account's home when no folder is named.
+                    let dir = match cwd.as_deref() {
+                        Some(GUEST_WORKSPACE) => &self.workspace,
+                        None => &self.home,
+                        Some(other) => panic!("unexpected cwd {other}"),
+                    };
                     let argv: Vec<String> = command.iter().map(|arg| self.local(arg)).collect();
                     let output = Command::new(&argv[0])
                         .args(&argv[1..])
-                        .current_dir(&self.workspace)
+                        .current_dir(dir)
                         .env("HOME", &self.home)
                         .stdin(Stdio::null())
                         .output()

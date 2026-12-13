@@ -21,6 +21,28 @@ pub struct AgentHomeFile {
     pub executable: bool,
 }
 
+impl AgentHomeFile {
+    /// Whether `path` is a plain relative path under `.orbit/`: at most 200 bytes, no empty, `.` or `..` part, and
+    /// only ASCII letters, digits, `-`, `_` and `.` in each part.
+    #[must_use]
+    pub fn valid_path(path: &str) -> bool {
+        path.starts_with(".orbit/")
+            && path.len() <= 200
+            && path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            })
+    }
+
+    /// The file's mode: `0700` for an executable, `0600` otherwise.
+    #[must_use]
+    pub fn mode(&self) -> &'static str {
+        if self.executable { "0700" } else { "0600" }
+    }
+}
+
 /// The VMPal template a macOS `instance.create` clones, sent as the `vm_template` param.
 ///
 /// It names the template and nothing else: never a free-form command or path. The Incus `source`
@@ -46,6 +68,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn agent_home_paths_stay_plain_and_under_orbit() {
+        for good in [".orbit/hooks/pre", ".orbit/a-b_c.d"] {
+            assert!(AgentHomeFile::valid_path(good), "{good}");
+        }
+        let long = format!(".orbit/{}", "a".repeat(200));
+        for bad in [
+            ".orbit",
+            ".orbit/",
+            "/home/agent/.orbit/x",
+            ".orbit/../x",
+            ".orbit/./x",
+            ".orbit//x",
+            ".ssh/authorized_keys",
+            ".orbit/a b",
+            ".orbit/x\n",
+            long.as_str(),
+        ] {
+            assert!(!AgentHomeFile::valid_path(bad), "{bad:?}");
+        }
+        let file = |executable| AgentHomeFile {
+            path: ".orbit/x".into(),
+            content: String::new(),
+            executable,
+        };
+        assert_eq!(file(true).mode(), "0700");
+        assert_eq!(file(false).mode(), "0600");
+    }
 
     #[test]
     fn error_code_is_the_charted_wire_string() {
