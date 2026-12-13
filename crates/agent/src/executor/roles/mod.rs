@@ -406,6 +406,12 @@ pub enum Step {
         args: Vec<String>,
         user: Option<String>,
     },
+    /// Stops and disables a distribution unit no role manages, such as the `varnish.service` the package starts, at
+    /// best effort: a failure is logged and does not fail the run, and a failed disable or read still lets the stop run.
+    /// Its unit files stay in place.
+    DisableStockUnit {
+        unit: String,
+    },
     /// Enables and starts a unit. When a unit file changed earlier in the run, systemd
     /// reloads first. A running unit restarts when its unit file (`/etc/systemd/system/<unit>`)
     /// or a path in `restart_when` (its binary, runtime, settings it reads only at start)
@@ -875,6 +881,8 @@ pub(crate) mod tests {
                 .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
+            // The distribution's unit: the step creates and removes nothing.
+            Step::DisableStockUnit { .. } => vec![],
             // The cache belongs to every role of the node.
             Step::Fetch { .. } => vec![],
             Step::IncusInstall { nested_conf, .. } => vec![nested_conf.clone()],

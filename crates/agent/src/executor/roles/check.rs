@@ -573,9 +573,10 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
         Step::ReverbContainer(r) => super::websocket::in_place(r),
-        // OS check, container hosts, image build, database removal, scripts and waits
+        // OS check, container hosts, image build, database removal, scripts, stock units and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
+        | Step::DisableStockUnit { .. }
         | Step::Fetch { .. }
         | Step::RuntimeCheck { .. }
         | Step::RuntimePrune { .. }

@@ -10,11 +10,12 @@
 //! verified by Caddy before rewriting to internal `PURGE`, Varnish's VCL stays completely static
 //! across Route changes.
 
-use super::{Owned, Settings, Step, caddy, render, script};
+use super::{Owned, Settings, Step, caddy, render};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/varnish.service");
 const VCL: &str = include_str!("../../../../../node/varnish/default.vcl");
-const DISABLE_STOCK: &str = include_str!("../../../../../node/scripts/varnish-disable-stock.sh");
+/// The unit the distribution's `varnish` package installs and starts.
+const STOCK_UNIT: &str = "varnish.service";
 
 pub fn user(s: &Settings) -> String {
     format!("{}-varnish", s.prefix)
@@ -128,11 +129,13 @@ pub fn install(s: &Settings) -> Vec<Step> {
         "varnish-modules".into(),
     ])];
 
-    // On primary `orbit` installations, disable Ubuntu's stock varnish.service so apt postinst
-    // does not leave an unconfigured daemon listening on 0.0.0.0:6081. Coexistence prefixes leave
-    // the host's own services alone.
+    // On primary `orbit` installations, stop and disable Ubuntu's stock varnish.service so apt's
+    // postinst does not leave an unconfigured daemon listening on 0.0.0.0:6081. Coexistence
+    // prefixes leave the host's own services alone.
     if s.prefix == "orbit" {
-        steps.push(script("varnish-disable-stock", DISABLE_STOCK, Vec::new()));
+        steps.push(Step::DisableStockUnit {
+            unit: STOCK_UNIT.into(),
+        });
     }
 
     steps.extend([
@@ -213,10 +216,19 @@ mod tests {
             step,
             Step::Packages(pkgs) if pkgs == &vec!["varnish".to_owned(), "varnish-modules".to_owned()]
         )));
-        assert!(steps.iter().any(|step| matches!(
-            step,
-            Step::Script { name, .. } if *name == "varnish-disable-stock"
-        )));
+        // The stock unit goes off right after the packages that start it, through no script.
+        assert_eq!(
+            steps[1],
+            Step::DisableStockUnit {
+                unit: "varnish.service".into()
+            }
+        );
+        assert!(!steps.iter().any(|step| matches!(step, Step::Script { .. })));
+        let digest = crate::executor::roles::check::plan_digest(&steps);
+        assert_eq!(
+            digest,
+            crate::executor::roles::check::plan_digest(&install(&s))
+        );
         assert!(steps.iter().any(|step| matches!(
             step,
             Step::File { owned, content, check }
@@ -241,10 +253,20 @@ mod tests {
     fn coexistence_prefix_does_not_touch_stock_varnish_service() {
         let s = settings("orbit-alt");
         let steps = install(&s);
-        assert!(!steps.iter().any(|step| matches!(
-            step,
-            Step::Script { name, .. } if *name == "varnish-disable-stock"
-        )));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::DisableStockUnit { .. } | Step::Script { .. }))
+        );
+        // Removal never touches the stock unit, under either prefix.
+        for prefix in ["orbit", "orbit-alt"] {
+            let removal = uninstall(&settings(prefix));
+            assert!(!removal.iter().any(|step| match step {
+                Step::DisableStockUnit { .. } => true,
+                Step::RemoveUnit { unit } => unit == "varnish.service",
+                _ => false,
+            }));
+        }
         assert!(steps.iter().any(|step| matches!(
             step,
             Step::Service { unit, .. } if unit == "orbit-alt-varnish.service"
@@ -280,6 +302,20 @@ mod tests {
         let strict_vcl = render_vcl(&s);
         assert!(strict_vcl.contains("if (req.http.Cookie) {\n        return (pass);\n    }"));
         assert!(!strict_vcl.contains("set req.http.X-Orbit-App-Cookies ="));
+    }
+
+    /// Applies the Varnish steps to the real host, as root on a disposable machine, with the role settings it has
+    /// stored: `ORBIT_TEST_VARNISH_PREFIX=orbit`. Prints each step and whether it changed.
+    #[test]
+    #[ignore = "installs packages and starts units; run as root on a disposable machine"]
+    fn a_real_varnish_install_converges() {
+        let prefix = std::env::var("ORBIT_TEST_VARNISH_PREFIX")
+            .expect("ORBIT_TEST_VARNISH_PREFIX names the prefix");
+        let report = crate::executor::roles::run(&install(&settings(&prefix)))
+            .expect("the Varnish steps apply");
+        for step in report {
+            println!("ORBIT_VARNISH_STEP {step}");
+        }
     }
 
     #[test]
