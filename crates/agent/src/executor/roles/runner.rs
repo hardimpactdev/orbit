@@ -2,8 +2,8 @@
 //! anything. The first failing step stops the run; its error names the step.
 //!
 //! Files, folders, links and removals go through `orbit-host`'s `file_ensure`, and units through
-//! its `manager_ensure` and `unit_ensure`; packages, users, scripts and the HTTP wait stay
-//! commands here.
+//! its `manager_ensure` and `unit_ensure`; packages, users and the HTTP wait stay commands
+//! here, with fixed arguments.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -223,14 +223,14 @@ impl Run {
                     Path::new(archive),
                     &orbit_host::NodeSystem::new(),
                 )?;
-                // As the script step did: a change marks the paths it names.
+                // A change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);
                 Ok(changed)
             }
             Step::RuntimeTool(tool) => {
                 let changed = super::runtime::install_tool(tool)?;
-                // As the script step did: a change marks the paths it names.
+                // A change marks the paths it names.
                 for path in tool.paths() {
                     self.mark(path, changed);
                 }
@@ -248,7 +248,7 @@ impl Run {
                     version,
                     Path::new(archive),
                 )?;
-                // As the script step did: a change marks the paths it names.
+                // A change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);
                 Ok(changed)
@@ -260,7 +260,7 @@ impl Run {
             } => {
                 let changed =
                     super::caddy::binary::install(Path::new(deb), Path::new(binary), version)?;
-                // As the script step did: a change marks the paths it names, so the binary restarts Caddy.
+                // A change marks the paths it names, so the binary restarts Caddy.
                 self.mark(binary, changed);
                 self.mark(deb, changed);
                 Ok(changed)

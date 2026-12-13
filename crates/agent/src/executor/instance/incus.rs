@@ -138,6 +138,37 @@ pub(super) fn exec_private(
     }
 }
 
+/// Runs `argv` as root in `/` and answers its exit code and both output streams, whatever the code. Only an Incus
+/// failure or the `secs` deadline is an error.
+pub fn exec_status(
+    project: &str,
+    name: &str,
+    secs: u64,
+    argv: &[&str],
+) -> Result<orbit_incus::Executed, String> {
+    run(project, name, secs, &Session::default(), argv)
+}
+
+fn run(
+    project: &str,
+    name: &str,
+    secs: u64,
+    session: &Session<'_>,
+    argv: &[&str],
+) -> Result<orbit_incus::Executed, String> {
+    let label = argv.first().copied().unwrap_or("exec");
+    let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+    node()?
+        .exec_as(project, name, &argv, session, after(secs))
+        .map_err(|f| {
+            if f.code == "incus.operation_timeout" {
+                format!("{label} did not finish within {secs}s")
+            } else {
+                format!("{label}: {}", incus_error(f))
+            }
+        })
+}
+
 /// [`exec`] in `session`'s folder with its environment.
 pub fn exec_in(
     project: &str,
@@ -147,16 +178,7 @@ pub fn exec_in(
     argv: &[&str],
 ) -> Result<String, String> {
     let label = argv.first().copied().unwrap_or("exec");
-    let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
-    let done = node()?
-        .exec_as(project, name, &argv, session, after(secs))
-        .map_err(|f| {
-            if f.code == "incus.operation_timeout" {
-                format!("{label} did not finish within {secs}s")
-            } else {
-                format!("{label}: {}", incus_error(f))
-            }
-        })?;
+    let done = run(project, name, secs, session, argv)?;
     if done.code == 0 {
         return Ok(String::from_utf8_lossy(&done.stdout).into_owned());
     }

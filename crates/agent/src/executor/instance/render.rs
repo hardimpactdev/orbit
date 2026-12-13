@@ -10,7 +10,10 @@ pub const WEB_PORT: u16 = 8080;
 pub const APP_USER: &str = "www-data";
 pub const APP_HOME: &str = "/var/www";
 
-const CADDYFILE: &str = include_str!("../../../../../node/instances/frankenphp.Caddyfile");
+const CADDYFILE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/instances/frankenphp.Caddyfile"
+));
 
 /// Names inside a container, from the agent's prefix.
 pub struct Names<'a> {

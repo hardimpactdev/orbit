@@ -228,6 +228,11 @@ impl Container {
     }
 
     fn run(&self, argv: &[&str]) -> io::Result<Executed> {
+        self.run_until(argv, deadline())
+    }
+
+    /// Runs a command that must finish by `deadline`, which several commands may share.
+    fn run_until(&self, argv: &[&str], deadline: Instant) -> io::Result<Executed> {
         let argv = argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
         Local::default()
             .exec(
@@ -241,7 +246,7 @@ impl Container {
                     stdin: None,
                     max_output: MAX_OUTPUT,
                 },
-                deadline(),
+                deadline,
             )
             .map_err(file_error)
     }
@@ -597,13 +602,9 @@ exit "$status"
     }
 
     fn start_reporter(&mut self, unit: &str) -> bool {
-        self.succeeds(&[
-            "sh",
-            "-c",
-            r#"systemctl daemon-reload && systemctl enable --now -- "$1""#,
-            "sh",
-            unit,
-        ])
+        activate_reporter(unit, deadline(), |argv, deadline| {
+            self.run_until(argv, deadline).is_ok_and(|r| r.code == 0)
+        })
     }
 
     fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -638,9 +639,64 @@ exit "$status"
     }
 }
 
+/// Reloads systemd, then enables and starts the reporter's path `unit`, each as its own command under one shared
+/// `deadline`. The enable runs only after the reload succeeded.
+fn activate_reporter(
+    unit: &str,
+    deadline: Instant,
+    mut succeeds: impl FnMut(&[&str], Instant) -> bool,
+) -> bool {
+    succeeds(&["systemctl", "daemon-reload"], deadline)
+        && succeeds(&["systemctl", "enable", "--now", "--", unit], deadline)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PREPARE_SCRIPT;
+    use std::time::{Duration, Instant};
+
+    use super::{PREPARE_SCRIPT, activate_reporter};
+
+    /// Activates with `outcomes` answering each command in turn; returns the result and the commands it ran.
+    fn activate(outcomes: &[bool]) -> (bool, Vec<Vec<String>>) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ran = Vec::new();
+        let mut answers = outcomes.iter().copied();
+        let started = activate_reporter("orbit-schedule-reports.path", deadline, |argv, until| {
+            assert_eq!(until, deadline, "{argv:?} shares the one deadline");
+            ran.push(argv.iter().map(|a| (*a).to_owned()).collect());
+            answers.next().expect("no command beyond the answers")
+        });
+        (started, ran)
+    }
+
+    #[test]
+    fn the_reporter_reloads_then_enables_its_unit_as_two_commands() {
+        let (started, ran) = activate(&[true, true]);
+        assert!(started);
+        assert_eq!(
+            ran,
+            [
+                vec!["systemctl", "daemon-reload"],
+                vec![
+                    "systemctl",
+                    "enable",
+                    "--now",
+                    "--",
+                    "orbit-schedule-reports.path"
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_reload_skips_the_enable_and_a_failed_enable_fails() {
+        let (started, ran) = activate(&[false]);
+        assert!(!started);
+        assert_eq!(ran, [vec!["systemctl", "daemon-reload"]]);
+        let (started, ran) = activate(&[true, false]);
+        assert!(!started);
+        assert_eq!(ran.len(), 2);
+    }
 
     /// Shell functions standing in for the guest's programs; `systemd-analyze` parses options as getopt does, so an
     /// argument before `--` that starts with `-` is an option, and `--help` answers success.

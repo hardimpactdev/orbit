@@ -96,6 +96,20 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.packages, ["fixture", "orbit-agent", "outer-tests", "test-support"])
         self.assertEqual(result.releases, [])
 
+    def test_a_file_under_node_runs_the_agent_tests_and_releases_nothing(self):
+        for path in ("node/foo.sh", "node/scripts/setup", "node/systemd/x.service"):
+            with self.subTest(path=path):
+                result = plan(self.workspace, None, {path})
+                self.assertIn("orbit-agent", result.packages)
+                self.assertEqual(result.releases, [])
+                self.assertFalse(result.docs)
+        for path in ("node/README.md", "node/notes.md"):
+            with self.subTest(path=path):
+                result = plan(self.workspace, None, {path})
+                self.assertEqual(result.packages, [])
+                self.assertEqual(result.releases, [])
+                self.assertFalse(result.docs)
+
     def test_dev_only_manifest_edits_do_not_release(self):
         base = self.make_workspace(self.root / "base", '[target."cfg(unix)".dev-dependencies]\nfoo = "1"\n')
         result = plan(self.workspace, base, {"crates/agent/Cargo.toml", "Cargo.lock"})

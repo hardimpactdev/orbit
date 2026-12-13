@@ -11,7 +11,10 @@ use orbit_docker::reconcile as docker;
 
 use super::{Owned, Settings, Step, caddy};
 
-const CADDY_DROPIN: &str = include_str!("../../../../../node/systemd/caddy-websocket.conf");
+const CADDY_DROPIN: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/systemd/caddy-websocket.conf"
+));
 const APPS_MOUNT: &str = "/etc/orbit-reverb";
 const OWNER: &str = "orbit.websocket";
 const PORT: u16 = 8080;

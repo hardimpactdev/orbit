@@ -2,8 +2,8 @@
 //!
 //! Each role module plans its steps from [`Settings`]; [`run`] carries them out and reports
 //! what changed. Planning is pure, so tests check every role's steps without touching the
-//! host. Files the steps write and the scripts they run live in `node/` and are embedded in
-//! the binary. Every name a step creates on the node starts with the configured prefix.
+//! host. Templates the steps write live in `crates/agent/assets/` and are embedded in the
+//! binary. Every name a step creates on the node starts with the configured prefix.
 
 pub mod access;
 pub(crate) mod ai_forwarder;

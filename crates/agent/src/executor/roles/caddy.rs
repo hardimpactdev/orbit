@@ -14,7 +14,10 @@ use super::{Owned, Secret, Settings, Step, fetch, pins, render};
 use orbit_caddy::config::KeyPair;
 use orbit_caddy::{self as caddy, Authority, Base, State};
 
-const UNIT: &str = include_str!("../../../../../node/systemd/caddy.service");
+const UNIT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/systemd/caddy.service"
+));
 
 pub(super) mod binary;
 

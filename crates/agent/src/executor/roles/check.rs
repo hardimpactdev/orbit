@@ -20,7 +20,7 @@ use crate::executor::accounts;
 #[cfg(test)]
 use crate::executor::roles;
 
-/// The SHA-256 of a role's plan: every step with its content, scripts and pins. Planning is pure
+/// The SHA-256 of a role's plan: every step with its content and pins. Planning is pure
 /// and reads only the agent's settings, so the same code and settings give the same digest. The
 /// digest stays on the node (in the role mark); the observer reports only keyed digests.
 pub fn plan_digest(steps: &[Step]) -> String {
@@ -368,9 +368,10 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
         .collect()
 }
 
-/// The steps of an applied plan whose result is no longer in place, by description. Scripts and
-/// waits are not read: their result is covered by the plan digest of the last apply. A secret
-/// file is checked for presence, owner and mode only; its content is never read.
+/// The steps of an applied plan whose result is no longer in place, by description. Downloads,
+/// runtime and Caddy installs, container hosts, the image build and waits are not read: their result is
+/// covered by the plan digest of the last apply. A secret file is checked for presence, owner and mode
+/// only; its content is never read.
 pub fn drift(steps: &[Step], facts: &Facts) -> Vec<String> {
     steps
         .iter()
@@ -573,7 +574,8 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
         Step::ReverbContainer(r) => super::websocket::in_place(r),
-        // OS check, container hosts, image build, database removal, scripts, stock units and waits
+        // OS check, downloads, runtime and Caddy installs, container hosts, image build, database removal,
+        // stock units and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
         | Step::DisableStockUnit { .. }

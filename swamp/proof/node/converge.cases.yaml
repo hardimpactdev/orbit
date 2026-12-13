@@ -102,6 +102,93 @@ cases:
             test "$(sha256sum "$ca" | cut -d ' ' -f1)" = "${fleet_root_hash}" &&
             openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"
 
+  - id: restore-role-template-drift
+    batch: enrolled-nodes
+    exclusive: true
+    covers: [converge, drift, role-template]
+    timeout: 600
+    summary: >-
+      A converge of app-dev restores an operator-edited Mailpit unit to the agent's template and keeps the
+      service active. Disposable fan-out clone only: the original unit is kept in /run, a final expect step and a
+      transient timer on the guest both put it back, so a failed or aborted case still leaves the unit as it was.
+    setup:
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - {path: data.health, equals: healthy}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            cp -p /etc/systemd/system/orbit-mailpit.service /run/orbit-proof-mailpit.service.orig &&
+            sha256sum /etc/systemd/system/orbit-mailpit.service | cut -d ' ' -f1
+          save_stdout: mailpit_hash
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            systemd-run --quiet --unit=orbit-proof-mailpit-restore --on-active=900 /bin/sh -c
+            'if [ -f /run/orbit-proof-mailpit.service.orig ] &&
+            ! cmp -s /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service; then
+            cp --preserve=mode,ownership /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service &&
+            systemctl daemon-reload && systemctl restart orbit-mailpit.service; fi;
+            rm -f /run/orbit-proof-mailpit.service.orig'
+    act:
+      - node_sh:
+          on: app-dev
+          cmd: printf '%s\n' '# orbit-proof operator edit' >> /etc/systemd/system/orbit-mailpit.service
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - {path: data.health, equals: drifted}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 480
+          expect:
+            status: 202
+            json:
+              - {path: data.input.roles, equals: [app-dev]}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: converged}
+              - {path: result.nodes.app-dev.roles.app-dev.status, equals: converged}
+              - {path: result.nodes.app-dev.roles.app-dev.changed, contains: file /etc/systemd/system/orbit-mailpit.service}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            test "$(sha256sum /etc/systemd/system/orbit-mailpit.service | cut -d ' ' -f1)" = "${mailpit_hash}" &&
+            ! grep -q 'orbit-proof' /etc/systemd/system/orbit-mailpit.service
+      - node_sh:
+          on: app-dev
+          cmd: systemctl is-active orbit-mailpit.service
+          contains: [active]
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - {path: data.health, equals: healthy}
+      # Always runs, also after a failed assertion above: put the original back and drop the timer.
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            if ! cmp -s /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service; then
+            cp --preserve=mode,ownership /run/orbit-proof-mailpit.service.orig /etc/systemd/system/orbit-mailpit.service &&
+            systemctl daemon-reload && systemctl restart orbit-mailpit.service; fi;
+            systemctl stop orbit-proof-mailpit-restore.timer 2>/dev/null;
+            rm -f /run/orbit-proof-mailpit.service.orig
+
   - id: selected-roles-scope
     batch: enrolled-nodes
     covers: [roles]
